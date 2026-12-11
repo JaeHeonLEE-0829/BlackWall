@@ -232,6 +232,22 @@ function Invoke-Tray {
     return @{ ExitCode = $code; Output = $text }
 }
 
+function Invoke-TrayExpect {
+    # Runs a read-only tray command and retries until its output contains `Expected`.
+    #
+    # The service serves one request per connection and re-arms right after (KH-018), so a
+    # read can land in the swap window. `--print-menu` / `--print-dashboard` therefore exit 3
+    # when the snapshot is missing, and this wrapper polls instead of trusting one exchange.
+    param([string[]]$TrayArgs, [string]$Expected, [int]$Attempts = 4)
+    $result = $null
+    for ($attempt = 1; $attempt -le $Attempts; $attempt++) {
+        $result = Invoke-Tray -TrayArgs $TrayArgs
+        if ($result.Output.Contains($Expected)) { return $result }
+        Start-Sleep -Milliseconds 400
+    }
+    return $result
+}
+
 function Test-LoopbackConnect {
     # True when a TCP connection to 127.0.0.1 still succeeds (host isolation must permit it).
     param([int]$TimeoutMs = 3000)
@@ -575,7 +591,7 @@ try {
     Assert-True -Condition ($statusRun.Output.Contains('"frozen_processes"')) -Message "tray --status returned a status snapshot" | Out-Null
     Assert-True -Condition ($statusRun.Output.Contains([string]$simPid)) -Message ("tray --status lists the frozen pid " + $simPid) | Out-Null
 
-    $menuRun = Invoke-Tray -TrayArgs @("--print-menu")
+    $menuRun = Invoke-TrayExpect -TrayArgs @("--print-menu") -Expected ("id=resume:" + $simPid)
     Assert-True -Condition ($menuRun.ExitCode -eq 0) -Message ("blackwall-tray --print-menu exited 0 (got " + $menuRun.ExitCode + ")") | Out-Null
     Write-Summary "[smoke] tray --print-menu:"
     foreach ($menuLine in ($menuRun.Output -split "`r?`n")) {
@@ -591,7 +607,7 @@ try {
 
     # 12b. On-demand dashboard: the view model is built without a window, so CI verifies the
     #      layout, the incident list and the action buttons even in a session-less runner.
-    $dashboardRun = Invoke-Tray -TrayArgs @("--print-dashboard")
+    $dashboardRun = Invoke-TrayExpect -TrayArgs @("--print-dashboard") -Expected ("button id=dashboard:resume:" + $simPid)
     Assert-True -Condition ($dashboardRun.ExitCode -eq 0) -Message ("blackwall-tray --print-dashboard exited 0 (got " + $dashboardRun.ExitCode + ")") | Out-Null
     Write-Summary "[smoke] tray --print-dashboard:"
     foreach ($dashboardLine in ($dashboardRun.Output -split "`r?`n")) {
@@ -782,10 +798,15 @@ try {
         if (Test-Path $svcLog) {
             $watchText = Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue
             if ($null -ne $watchText) {
-                $attributedMatch = [regex]::Match($watchText, 'msg="etw_stats" pushed=\d+ dropped=\d+ attributed=([1-9][0-9]*)')
-                Assert-True -Condition $attributedMatch.Success -Message "ETW attributed file activity to a kernel-provided pid" | Out-Null
-                $canaryMatch = [regex]::Match($watchText, 'msg="etw_stats" pushed=\d+ dropped=\d+ attributed=\d+ canary_writes=([1-9][0-9]*)')
-                Assert-True -Condition $canaryMatch.Success -Message "ETW reported a canary write with the exact pid" | Out-Null
+                $etwCanaryMatch = [regex]::Match($watchText, 'msg="etw_canary_write" pid=([0-9]+) path=([^ ]+) operation=([a-z]+)')
+                Assert-True -Condition $etwCanaryMatch.Success -Message "ETW reported a canary write with the exact kernel pid" | Out-Null
+                if ($etwCanaryMatch.Success) {
+                    Write-Summary ("[smoke] ETW canary write: pid=" + $etwCanaryMatch.Groups[1].Value + " operation=" + $etwCanaryMatch.Groups[3].Value + " path=" + $etwCanaryMatch.Groups[2].Value)
+                }
+                $etwStats = [regex]::Matches($watchText, 'msg="etw_stats".*')
+                foreach ($statsLine in $etwStats) {
+                    Write-Summary ("[smoke] " + $statsLine.Value)
+                }
                 Assert-True -Condition ($watchText.Contains('msg="watchdog_killed"')) -Message "service logged the decoy death" | Out-Null
                 Assert-True -Condition ($watchText.Contains('msg="watchdog_kill_attributed"')) -Message "service attributed the kill attempt to a process" | Out-Null
                 Assert-True -Condition ($watchText.Contains("watchdog_kill_attempt")) -Message "the freeze names the watchdog_kill_attempt signal" | Out-Null

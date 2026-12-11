@@ -74,8 +74,18 @@ fn main() -> ExitCode {
 }
 
 /// Dumps the context menu model exactly as the tray would build it.
+///
+/// A menu built from a failed status fetch would say "service unreachable" and silently
+/// drop every action row, so a missing snapshot is reported as exit code 3 and the caller
+/// (the smoke script, a human, systemd-style retry) can try again.
 fn print_menu() -> ExitCode {
-    let state = live_state();
+    let state = match live_state_checked() {
+        Ok(state) => state,
+        Err(message) => {
+            eprintln!("[tray] {message}");
+            return ExitCode::from(EXIT_UNAVAILABLE);
+        }
+    };
     let menu = model::build_menu(&state);
     print!("{}", menu.render_text());
     println!("shield={}", state.shield().name());
@@ -85,7 +95,13 @@ fn print_menu() -> ExitCode {
 
 /// Dumps the dashboard view model exactly as the window would build it.
 fn print_dashboard() -> ExitCode {
-    let state = live_state();
+    let state = match live_state_checked() {
+        Ok(state) => state,
+        Err(message) => {
+            eprintln!("[tray] {message}");
+            return ExitCode::from(EXIT_UNAVAILABLE);
+        }
+    };
     let view = dashboard::build_view(&state);
     print!("{}", view.render_text());
     ExitCode::SUCCESS
@@ -159,6 +175,10 @@ fn run_tray() -> ExitCode {
 }
 
 /// Current state, taken from the service when it answers.
+///
+/// Used by the Win32 tray loop, which must keep showing the last snapshot (with an error
+/// line) instead of exiting when the service is momentarily unreachable.
+#[cfg(windows)]
 fn live_state() -> TrayState {
     let mut state = TrayState::disconnected("service not queried");
     match fetch_status() {
@@ -168,8 +188,35 @@ fn live_state() -> TrayState {
     state
 }
 
+/// Reads the status snapshot, retrying a few times.
+///
+/// The service answers one request per connection and re-arms its instance right after
+/// (KH-018), so a read-only request can land in the swap window and see the pipe close
+/// before the reply. Retrying a read is harmless — unlike a user action, which is never
+/// retried automatically.
 fn fetch_status() -> Result<blackwall_core::ipc::StatusSnapshot, String> {
-    with_client(|client| client.status().map_err(|err| err.to_string()))
+    const ATTEMPTS: usize = 3;
+    let mut last = "service unreachable".to_string();
+    for attempt in 0..ATTEMPTS {
+        match with_client(|client| client.status().map_err(|err| err.to_string())) {
+            Ok(status) => return Ok(status),
+            Err(message) => {
+                last = message;
+                if attempt + 1 < ATTEMPTS {
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                }
+            }
+        }
+    }
+    Err(last)
+}
+
+/// State for a read-only command; `Err` when the service did not answer.
+fn live_state_checked() -> Result<TrayState, String> {
+    let mut state = TrayState::disconnected("service not queried");
+    let status = fetch_status()?;
+    state.apply_status(status);
+    Ok(state)
 }
 
 fn send(action: &UserAction) -> Result<ActionReply, String> {
