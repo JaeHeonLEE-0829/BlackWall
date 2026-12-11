@@ -488,8 +488,9 @@ BlackWall의 핵심 차별점은 **상시 대기 시 존재감이 없는 초경�
 
 1. **지속 개발 및 한도 95% 안전 대기/재시작 (`docs/PROGRESS.md`)**:
    - 일일/주간 한도의 95% 이상을 사용했거나 다음 작업 완료 시 초과가 예상되면 즉시 안전 정리·커밋·푸시 후 `docs/PROGRESS.md`에 체크포인트를 남기고 다음 초기화 시각까지 대기한 뒤 자동 재개한다.
-2. **기능 단위 검증·커밋·UI 스크린샷 보고 (`docs/PICKLE_BRIEF.md` 5.2절)**:
-   - 모든 기능/모듈 구현 완료 시 코드검증(`cargo fmt --check`, `cargo clippy`, `cargo test`)과 실검증(실행·시뮬레이터·UI 동작 및 RAM/CPU 측정)을 통과할 때마다 즉시 커밋하고, `docs/reports/screenshots/`에 UI/실행 화면 캡처 PNG를 저장하여 변경점과 함께 사용자에게 직관적으로 보고한다.
+2. **기능 단위 검증·커밋·보고 게이트 (Linux 에이전트 3-Tier 검증 포함, `AGENTS.md` 및 `docs/PICKLE_BRIEF.md` 5.2/5.4절)**:
+   - Windows 전용 API는 trait 추상화 + `#[cfg(windows)]` / Mock으로 분리해 Linux 환경에서도 `blackwall-core` 단위 테스트 및 `cargo check --target x86_64-pc-windows-msvc` 크로스체크(Tier 1)를 수행한다.
+   - Linux에서 Rust 설치가 불가능하거나 Windows 네이티브 빌드/테스트가 필요할 때는 `.github/workflows/windows-ci.yml` (`windows-latest`, Tier 2)을 1급 검증 게이트로 사용하고, Windows 실기 전용 UI/WFP 확인 항목은 `[PENDING_WINDOWS_HOST_VERIFY]` / `[PENDING_WINDOWS_UI_CAPTURE]`로 표시한 뒤 개발을 이어간다.
 3. **엔지니어링 노하우 축적·재활용 (`docs/KNOWHOW.md`)**:
    - 개발·디버깅 중 발견한 Windows API 함정, 크레이트 해결책, 최적화 기법은 커밋 전 `docs/KNOWHOW.md`에 `KH-XXX`로 기록하고, 신규 작업 및 오류 대응 시 반드시 먼저 조회하여 재활용한다.
 

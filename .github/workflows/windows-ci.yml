@@ -1,0 +1,129 @@
+name: BlackWall Windows & Cross-Check CI
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+      - "fix/**"
+      - "chore/**"
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  linux-cross-check:
+    name: Linux Core Tests & Windows Cross-Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Cargo workspace presence
+        id: cargo_check
+        run: |
+          if [ -f "Cargo.toml" ]; then
+            echo "has_cargo=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_cargo=false" >> "$GITHUB_OUTPUT"
+            echo "Cargo.toml not found yet (docs/scaffold stage). Skipping Rust checks."
+          fi
+
+      - name: Setup Rust toolchain (stable + Windows cross target)
+        if: steps.cargo_check.outputs.has_cargo == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cargo cache
+        if: steps.cargo_check.outputs.has_cargo == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Check formatting
+        if: steps.cargo_check.outputs.has_cargo == 'true'
+        run: cargo fmt --all -- --check
+
+      - name: Cross-check Windows target from Linux
+        if: steps.cargo_check.outputs.has_cargo == 'true'
+        run: cargo check --workspace --target x86_64-pc-windows-msvc
+
+      - name: Run platform-independent core tests
+        if: steps.cargo_check.outputs.has_cargo == 'true' && hashFiles('crates/blackwall-core/Cargo.toml') != ''
+        run: cargo test -p blackwall-core
+
+  windows-build-and-test:
+    name: Windows Native Build, Test & Smoke
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Cargo workspace presence
+        id: cargo_check
+        shell: pwsh
+        run: |
+          if (Test-Path "Cargo.toml") {
+            "has_cargo=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } else {
+            "has_cargo=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            Write-Host "Cargo.toml not found yet (docs/scaffold stage). Skipping Windows build."
+          }
+
+      - name: Setup Rust toolchain (stable MSVC)
+        if: steps.cargo_check.outputs.has_cargo == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cargo cache
+        if: steps.cargo_check.outputs.has_cargo == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Check formatting
+        if: steps.cargo_check.outputs.has_cargo == 'true'
+        run: cargo fmt --all -- --check
+
+      - name: Clippy lints
+        if: steps.cargo_check.outputs.has_cargo == 'true'
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace unit & integration tests
+        if: steps.cargo_check.outputs.has_cargo == 'true'
+        run: cargo test --workspace
+
+      - name: Build release binaries
+        if: steps.cargo_check.outputs.has_cargo == 'true'
+        run: cargo build --workspace --release
+
+      - name: Run Windows CI smoke verification (if present)
+        if: steps.cargo_check.outputs.has_cargo == 'true' && hashFiles('scripts/ci-smoke-windows.ps1') != ''
+        shell: pwsh
+        run: |
+          & .\scripts\ci-smoke-windows.ps1 -SandboxDir "C:\BlackWallSandbox_CI"
+
+      - name: Upload release binaries & CI artifacts
+        if: always() && steps.cargo_check.outputs.has_cargo == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: blackwall-windows-artifacts
+          path: |
+            target/release/blackwall-*.exe
+            ci-artifacts/**
+            docs/reports/screenshots/*.png
+          if-no-files-found: ignore

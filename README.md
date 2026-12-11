@@ -30,8 +30,9 @@ BlackWall은 상용 보안 솔루션의 무거운 상시 점유율 없이 개인
 ## 자율 에이전트 개발 운영 원칙
 
 1. **지속 개발 & 한도 95% 안전 대기/재시작**: 일일 또는 주간 한도 95% 도달·초과 예상 시 검증 통과분을 커밋하고 `docs/PROGRESS.md`에 체크포인트를 기록한 뒤, 다음 초기화 시각까지 안전하게 대기했다가 초기화 직후 중단 지점부터 자동 재시작합니다.
-2. **기능별 검증 후 커밋 + UI 스크린샷 보고**: 모든 기능은 코드검증(`fmt`, `clippy`, `test`)과 실검증을 통과할 때마다 즉시 커밋·푸시하며, UI/실행 화면 캡처(`docs/reports/screenshots/`)와 변경점을 직관적으로 보고합니다.
-3. **노하우 축적 및 선조회**: 개발 중 얻은 기술 노하우는 `docs/KNOWHOW.md`에 기록하고, 새 작업·디버깅 시 먼저 조회해 재활용합니다.
+2. **Linux 에이전트 + Windows CI 3-Tier 검증**: Linux 개발 에이전트가 Rust가 없거나 Windows 실행이 불가해도 막히지 않도록 `scripts/setup-linux-dev.sh`(무권한 Rust + Windows 크로스체크) 및 `.github/workflows/windows-ci.yml`(`windows-latest` 자동 빌드/테스트/스모크 CI)를 1급 검증 게이트로 활용합니다.
+3. **기능별 검증 후 커밋 + 직관 보고**: 모든 기능은 Tier 1/2 검증을 통과할 때마다 즉시 커밋·푸시하며, UI/실행 화면 캡처(`docs/reports/screenshots/`) 또는 `[PENDING_WINDOWS_UI_CAPTURE]` 증빙(CI Run + 레이아웃)과 변경점을 보고합니다.
+4. **노하우 축적 및 선조회**: 개발 중 얻은 기술 노하우는 `docs/KNOWHOW.md`에 기록하고, 새 작업·디버깅 시 먼저 조회해 재활용합니다.
 
 ---
 
@@ -39,6 +40,10 @@ BlackWall은 상용 보안 솔루션의 무거운 상시 점유율 없이 개인
 
 ```text
 BlackWall/
+├── .gitattributes            # *.sh/*.yml/*.rs/*.md LF 강제, *.ps1 CRLF 강제
+├── .github/
+│   └── workflows/
+│       └── windows-ci.yml    # ubuntu 크로스체크 + windows-latest 네이티브 빌드/테스트/스모크 CI
 ├── AGENTS.md                 # AI 에이전트 공통 작업 지침
 ├── README.md                 # 프로젝트 개요
 ├── Cargo.toml                # Rust Workspace 매니페스트 (구현 단계에서 생성)
@@ -59,6 +64,8 @@ BlackWall/
 │   └── blackwall_flt/        # Phase 3: C/WDK FltMgr 커널 미니필터 드라이버
 ├── installer/                # WiX Toolset v4/v5 원클릭 MSI 인스톨러 정의
 └── scripts/
+    ├── setup-linux-dev.sh    # Linux 에이전트용 무권한 Rust + Windows 타깃 부트스트랩
+    ├── ci-smoke-windows.ps1  # Windows CI 무해 시뮬레이터 스모크 검증
     └── vm-test/              # Hyper-V / VirtualBox 스냅샷 기반 자동화 E2E 검증 스크립트
 ```
 

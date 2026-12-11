@@ -10,10 +10,10 @@
 | :--- | :--- |
 | **현재 Phase** | Phase 1 준비 (설계 및 운영 문서 정비 완료, 구현 착수 대기) |
 | **에이전트 상태** | `ACTIVE` (가능한 상태: `ACTIVE` / `WAITING_QUOTA_RESET` / `BLOCKED`) |
-| **마지막 완료 커밋** | `docs: add quota-safe resume, commit UI reporting, and know-how base for Pickle` (작성 중) |
-| **현재 진행 중 작업** | 없음 (다음 착수: Phase 1 Cargo Workspace 스캐폴딩) |
-| **다음 예정 작업** | `Cargo.toml` 워크스페이스 초기화 및 `blackwall-core` (엔트로피/스코어러/카나리/AES 키 스캐너) 구현·검증·커밋 |
-| **마지막 업데이트 (KST)** | `2026-12-11 14:10 KST` |
+| **마지막 완료 커밋** | `ci(docs): add Linux Rust bootstrap, Windows CI workflow, and 3-tier verification rules` (작성 중) |
+| **현재 진행 중 작업** | 없음 (다음 착수: Linux 환경 부트스트랩 + Phase 1 Cargo Workspace 스캐폴딩) |
+| **다음 예정 작업** | `bash scripts/setup-linux-dev.sh` 실행 후 `Cargo.toml` 워크스페이스 초기화 및 `blackwall-core` 구현·검증(Tier 1/2)·커밋 |
+| **마지막 업데이트 (KST)** | `2026-12-11 14:20 KST` |
 
 ---
 
@@ -30,7 +30,7 @@
 | **다음 초기화 예정 시각 (KST)** | `-` |
 | **안전 커밋 해시 (`main`)** | `-` |
 | **작업 트리 청결 여부** | `CLEAN` |
-| **재개 시 첫 번째 실행 지시** | `1) AGENTS.md, docs/PROGRESS.md, docs/KNOWHOW.md 읽기 -> 2) Phase 1 Cargo Workspace 생성 및 blackwall-core 착수` |
+| **재개 시 첫 번째 실행 지시** | `1) AGENTS.md, docs/PROGRESS.md, docs/KNOWHOW.md 읽기 -> 2) bash scripts/setup-linux-dev.sh 실행 -> 3) Phase 1 Cargo Workspace 생성 및 blackwall-core 착수 (로컬 Rust 불가 시 windows-ci.yml Tier 2 검증 사용)` |
 
 ---
 

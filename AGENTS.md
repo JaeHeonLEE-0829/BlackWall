@@ -4,7 +4,7 @@
 작업을 시작하기 전(및 한도 초기화 후 재개 시) 반드시 아래 네 문서를 먼저 읽으십시오.
 
 1. [`docs/TDD.md`](./docs/TDD.md) — 전체 아키텍처, 기술 스택, 모듈 상세 설계, 성능 목표, 로드맵
-2. [`docs/PICKLE_BRIEF.md`](./docs/PICKLE_BRIEF.md) — 구현 순서, 모노레포 구조, Phase별 완료 기준(DoD), 자율 운영 프로토콜
+2. [`docs/PICKLE_BRIEF.md`](./docs/PICKLE_BRIEF.md) — 구현 순서, 모노레포 구조, Phase별 완료 기준(DoD), 자율 운영 및 Linux/CI 검증 프로토콜
 3. [`docs/PROGRESS.md`](./docs/PROGRESS.md) — 현재 진행 상태, 한도 안전 대기 체크포인트, 커밋/UI 보고 이력
 4. [`docs/KNOWHOW.md`](./docs/KNOWHOW.md) — 축적된 개발·디버깅·OS API·성능 최적화 노하우 지식베이스
 
@@ -26,6 +26,9 @@
    - MalwareBazaar / ThreatFox API는 무료 `Auth-Key` 헤더가 필수이므로, 기본 공개 피드(Tier 1)와 선택적 사용자 Auth-Key 연동(Tier 2, DPAPI 암호화 저장)을 분리합니다.
 5. **무결성 검증 없는 자동 업데이트 금지**
    - GitHub Releases 기반 룰셋/모듈/바이너리 업데이트는 반드시 SHA-256 해시 및 Ed25519(또는 Authenticode) 서명 검증과 스테이징 사전 검증(Dry-run) 통과 후에만 Atomic Swap 적용합니다.
+6. **크로스 플랫폼 테스트 가능한 OS 추상화 (Linux 에이전트 개발 보장)**
+   - Windows 전용 OS API(`NtSuspendProcess`, `MiniDumpWriteDump`, WFP, `ReadDirectoryChangesW`, `ferrisetw`, `tray-icon`)는 반드시 trait 인터페이스 뒤로 캡슐화하고 `#[cfg(windows)]` / `#[cfg(not(windows))]`로 분리합니다.
+   - Linux 환경에서도 코어 로직·스코어러·인메모리 Mock 파이프라인 단위 테스트(`cargo test -p blackwall-core`)와 Windows 타깃 타입체크(`cargo check --target x86_64-pc-windows-msvc`)가 항상 통과하도록 구현합니다.
 
 ---
 
@@ -42,19 +45,26 @@
 
 ---
 
-## 기능별 검증 · 커밋 · UI 스크린샷 보고 규칙
+## Linux 에이전트 호환 3-Tier 검증 · 커밋 · UI 보고 규칙
 
-하나의 기능(모듈/화면/파이프라인)을 구현할 때마다 **반드시 아래 게이트를 모두 통과한 직후 커밋·푸시하고 사용자에게 보고**하십시오.
+에이전트가 Linux 환경(및 Rust 미설치 상태)에서 작업할 수 있으므로 검증을 **3단계(3-Tier)**로 분리해 멈춤 없이 개발·검증합니다.
 
-1. **코드 검증 (Code Verification)**:
-   - `cargo fmt --check` 통과
-   - `cargo clippy --workspace -- -D warnings` (또는 해당 대상 패키지) 통과
-   - `cargo test` 단위·통합 테스트 통과
-2. **실검증 (Runtime / Real Verification)**:
-   - 실제 실행(`blackwall-svc --console`, `blackwall-tray`, `blackwall-sim --target-dir ...`)을 통해 탐지·동결·덤프·WFP·UI 상호작용과 리소스 수치(RAM/CPU/지연시간)를 직접 확인합니다.
-3. **UI 스크린샷 첨부 및 직관적 보고**:
-   - UI가 변경되거나 실행 화면이 있는 모든 커밋은 실제 UI/트레이/대시보드(필요 시 시뮬레이터·테스트 결과 창 포함) 스크린샷을 **`docs/reports/screenshots/YYYYMMDD_<slug>.png`**로 저장해 함께 커밋합니다.
-   - `docs/PROGRESS.md`에 보고 이력을 누적하고, 사용자에게는 **UI 이미지 + 핵심 변경점(3~5줄) + 코드/실검증 결과표 + 신규 노하우 ID + 다음 작업** 순으로 직관적으로 보고합니다.
+1. **사전 환경 준비 (Linux에서 Rust 미설치 시)**:
+   - 작업 시작 시 `bash scripts/setup-linux-dev.sh`를 실행해 root 권한 없이 `$HOME/.cargo`에 Rust와 `x86_64-pc-windows-msvc` 타깃 설치를 시도합니다.
+   - 네트워크·권한 제한으로 로컬 Rust 설치가 실패하더라도 **개발을 중단하지 말고** 즉시 **Tier 2(원격 Windows CI 검증)** 모드로 전환합니다.
+2. **Tier 1 — Linux 로컬 검증 (Rust 설치 성공 시)**:
+   - `cargo fmt --all -- --check`
+   - `cargo test -p blackwall-core` (및 Mock 기반 OS 비종속 통합 테스트)
+   - `cargo check --workspace --target x86_64-pc-windows-msvc` (링킹 없이 `windows-rs` 타입·API 정합성 검증)
+   - `cargo clippy --workspace --target x86_64-pc-windows-msvc -- -D warnings`
+3. **Tier 2 — 원격 Windows 자동 검증 (`.github/workflows/windows-ci.yml`, Rust 미설치 환경 필수 게이트)**:
+   - 기능 단위 구현 후 커밋·푸시(`main` 또는 작업 브랜치)하여 `windows-latest` 러너에서 네이티브 MSVC `clippy`, 전체 `cargo test --workspace`, `cargo build --release`, `scripts/ci-smoke-windows.ps1`을 실행합니다.
+   - `gh run watch`로 통과 여부를 확인하고, 실패 시 `gh run view --log-failed`를 읽어 즉시 수정 커밋합니다.
+4. **Tier 3 — Windows 실기 검증 & UI 스크린샷 규칙 현실화**:
+   - **Linux에서 캡처 가능한 화면**: `egui` 대시보드 프리뷰나 CLI/시뮬레이터 실행 결과는 Linux 헤드리스/Xvfb 또는 테스트 렌더링으로 PNG를 생성해 `docs/reports/screenshots/YYYYMMDD_<slug>.png`에 저장·커밋합니다.
+   - **Linux에서 실행·캡처 불가능한 항목** (Win32 트레이 아이콘 실물, 실제 WFP 커널 필터, UAC/Session 0 서비스):
+     - 개발을 멈추지 말고 보고서와 `docs/PROGRESS.md`에 **`[PENDING_WINDOWS_HOST_VERIFY]`** / **`[PENDING_WINDOWS_UI_CAPTURE]`** 상태를 명시합니다.
+     - 대신 1) **Windows CI Run URL/결과**, 2) **UI 상태·레이아웃 다이어그램(ASCII/Mermaid)**, 3) **사용자가 Windows PC에서 바로 실행할 1줄 검증 명령**을 함께 보고하고 다음 기능으로 계속 진행합니다.
 
 ---
 
@@ -75,5 +85,5 @@
 
 ## 권장 작업 흐름
 
-- Phase 1 MVP를 먼저 동작시키고 `cargo test` 및 격리 시뮬레이터 E2E 검증을 통과한 뒤 Phase 2로 진행하십시오.
+- Phase 1 MVP를 먼저 동작시키고 Tier 1(가능 시) + Tier 2(`windows-ci.yml`) 검증을 통과한 뒤 Phase 2로 진행하십시오.
 - Windows 전용 API 코드가 포함되므로 크로스 플랫폼 단위 테스트(`blackwall-core`)와 Windows/VM 타깃 통합 테스트를 명확히 분리하십시오.

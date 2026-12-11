@@ -23,6 +23,7 @@
 | [KH-002](#kh-002-readdirectorychangesw-pid-미반환-한계와-단계별-역추적) | ReadDirectoryChangesW PID 미반환 한계와 단계별 역추적 | `blackwall-svc` | `#windows-api`, `#etw` | 2026-12-11 |
 | [KH-003](#kh-003-상시-ram-25mb-미만-유지를-위한-on-demand-ui와-12kb-샘플링) | 상시 RAM 25MB 미만 유지를 위한 On-Demand UI와 12KB 샘플링 | `blackwall-core`, `blackwall-tray` | `#performance`, `#ui` | 2026-12-11 |
 | [KH-004](#kh-004-windows-powershell-51-자동화-스크립트-주의사항) | Windows PowerShell 5.1 자동화 스크립트 주의사항 | `scripts/vm-test` | `#tooling`, `#vm-test` | 2026-12-11 |
+| [KH-005](#kh-005-linux-에이전트rust-미설치-환경에서-windows-타깃-rust-프로젝트-검증-전략) | Linux 에이전트(Rust 미설치) 환경에서 Windows 타깃 Rust 프로젝트 검증 전략 | `scripts/setup-linux-dev.sh`, `.github/workflows` | `#tooling`, `#rust`, `#vm-test` | 2026-12-11 |
 
 ---
 
@@ -87,3 +88,16 @@
   - 명령어 체이닝은 `;`를 사용하고 네이티브 명령 직후 `if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`를 명시.
   - 파일 쓰기는 `-Encoding utf8` 또는 에이전트 파일 도구를 사용.
 - **재발 방지 주의사항**: 모든 CI/로컬/VM 테스트 스크립트는 PowerShell 5.1 호환 문법 기준으로 작성하고 실제 실행으로 검증한다.
+
+### [KH-005] Linux 에이전트(Rust 미설치) 환경에서 Windows 타깃 Rust 프로젝트 검증 전략
+- **작성일**: 2026-12-11
+- **관련 크레이트/파일**: `scripts/setup-linux-dev.sh`, `.github/workflows/windows-ci.yml`, `.gitattributes`
+- **태그**: `#tooling` `#rust` `#vm-test`
+- **상황 / 증상**: Linux 기반 AI 코딩 에이전트에 Rust 툴체인이 사전 설치되어 있지 않거나 Windows 전용 API(`windows-rs`) 때문에 로컬 빌드/UI 캡처 검증이 막힐 수 있음.
+- **원인**: Windows API 바이너리 링킹·실행은 Windows 환경이 필요하며, 제한된 Linux 컨테이너에서는 `sudo`나 로컬 Rust 설치 자체가 제한될 수 있음.
+- **검증된 해결책**:
+  1. `bash scripts/setup-linux-dev.sh`로 비권한 사용자 홈(`$HOME/.cargo`) 설치 및 `x86_64-pc-windows-msvc` 타깃 크로스 타입체크(`cargo check --target x86_64-pc-windows-msvc`, 링커 없이 API 시그니처 검증)를 우선 시도한다.
+  2. 로컬 설치 불가 시 `.github/workflows/windows-ci.yml` (`ubuntu-latest` + `windows-latest`)에 푸시해 `gh run watch`로 원격 MSVC 빌드·Clippy·전체 테스트·스모크 검증을 수행한다.
+  3. Windows 전용 API는 `trait` + `#[cfg(windows)]` / Mock으로 분리해 `blackwall-core`가 Linux에서도 `cargo test`를 통과하도록 유지한다.
+- **재발 방지 주의사항**: `.gitattributes`로 `*.sh`는 반드시 `LF` 줄바꿈을 강제하고, Linux에서 실행 불가한 Win32 UI 캡처는 개발을 멈추는 대신 `[PENDING_WINDOWS_UI_CAPTURE]`로 표시하고 CI 결과를 보고한다.
+
