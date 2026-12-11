@@ -77,21 +77,25 @@ $logPath = Join-Path $OutDir "build.log"
 
 $script:lines = @()
 
+# Write-Output (not Write-Host): the caller captures the success stream, so a SKIP
+# reason must travel with it. `Write-Host` writes to the information stream, which
+# `& script 2>&1 | Out-String` does not capture - a SKIP with no reason is exactly
+# what happened on the first CI run and it cost a whole iteration (KH-038).
 function Write-Step {
     param([string]$Message)
-    Write-Host ("[driver] " + $Message)
+    Write-Output ("[driver] " + $Message)
     $script:lines += $Message
 }
 
 function Write-Skip {
     param([string]$Message)
-    Write-Host ("[driver] SKIP: " + $Message)
+    Write-Output ("[driver] SKIP: " + $Message)
     exit 3
 }
 
 function Write-Fail {
     param([string]$Message)
-    Write-Host ("[driver] FAIL: " + $Message)
+    Write-Output ("[driver] FAIL: " + $Message)
     exit 1
 }
 
@@ -106,12 +110,19 @@ function Save-Log {
 function Find-VsInstall {
     # Returns the Visual Studio installation path that has the C++ toolset.
     $programFilesX86 = ${env:ProgramFiles(x86)}
-    if ([string]::IsNullOrWhiteSpace($programFilesX86)) { return "" }
+    if ([string]::IsNullOrWhiteSpace($programFilesX86)) { $programFilesX86 = "C:\Program Files (x86)" }
     $vswhere = Join-Path $programFilesX86 "Microsoft Visual Studio\Installer\vswhere.exe"
     if (-not (Test-Path $vswhere)) { return "" }
     $paths = @(& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null)
     foreach ($path in $paths) {
         if (-not [string]::IsNullOrWhiteSpace($path) -and (Test-Path $path)) { return $path }
+    }
+    # Some images do not report that component id even though the toolset is there;
+    # accept any installation that actually carries vcvarsall.bat.
+    $fallback = @(& $vswhere -latest -products * -property installationPath 2>$null)
+    foreach ($path in $fallback) {
+        if ([string]::IsNullOrWhiteSpace($path)) { continue }
+        if (Test-Path (Join-Path $path "VC\Auxiliary\Build\vcvarsall.bat")) { return $path }
     }
     return ""
 }
@@ -183,14 +194,28 @@ if (-not (Test-Path $sources[0])) {
     Write-Fail ("missing source: " + $sources[0])
 }
 
+$programFilesX86 = ${env:ProgramFiles(x86)}
+if ([string]::IsNullOrWhiteSpace($programFilesX86)) {
+    $programFilesX86 = "C:\Program Files (x86)"
+}
+Write-Step ("program files x86 = " + $programFilesX86)
+$vswherePath = Join-Path $programFilesX86 "Microsoft Visual Studio\Installer\vswhere.exe"
+Write-Step ("vswhere present = " + (Test-Path $vswherePath) + " (" + $vswherePath + ")")
+
 $vsPath = Find-VsInstall
 if ([string]::IsNullOrWhiteSpace($vsPath)) {
-    Write-Skip "Visual Studio with the C++ toolset (cl.exe) is not installed"
+    if (Test-Path $vswherePath) {
+        $all = @(& $vswherePath -products * -property installationPath 2>$null)
+        Write-Step ("vswhere installations = " + (@($all) -join " | "))
+    }
+    Write-Skip "Visual Studio with the C++ toolset (cl.exe) is not installed (vswhere found no VC.Tools.x86.x64)"
 }
+Write-Step ("visual studio = " + $vsPath)
 $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvarsall.bat"
 if (-not (Test-Path $vcvars)) {
     Write-Skip ("vcvarsall.bat not found under " + $vsPath)
 }
+Write-Step ("vcvarsall = " + $vcvars)
 
 New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 New-Item -ItemType Directory -Path $objDir -Force | Out-Null
@@ -201,6 +226,7 @@ $kmDir = ""
 $sharedDir = ""
 $ucrtDir = ""
 $sdkVersions = Find-KitInclude
+Write-Step ("windows kits include versions = " + ($sdkVersions -join ", "))
 
 # 1. A real WDK install (developer machine): km, shared and ucrt all from the kit.
 foreach ($versionDir in $sdkVersions) {
