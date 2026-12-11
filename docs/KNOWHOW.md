@@ -39,6 +39,7 @@
 | [KH-018](#kh-018-원-요청-파이프-서버의-인스턴스-공백과-클라이언트-재시도) | 원-요청 파이프 서버의 인스턴스 공백과 클라이언트 재시도 | `crates/blackwall-svc/src/pipe_server.rs`, `crates/blackwall-tray/src/pipe_client.rs` | `#windows-api`, `#tooling`, `#vm-test` | 2026-12-11 |
 | [KH-019](#kh-019-지연된-파일-통지가-끝난-프로세스를-다시-동결하는-루프와-그-방지) | 지연된 파일 통지가 끝난 프로세스를 다시 동결하는 루프와 그 방지 | `crates/blackwall-svc/src/runtime.rs` | `#security`, `#windows-api`, `#performance` | 2026-12-11 |
 | [KH-020](#kh-020-재개되었는가를-cpu-시간으로-단정하지-말-것) | "재개되었는가"를 CPU 시간으로 단정하지 말 것 | `scripts/ci-smoke-windows.ps1` | `#vm-test`, `#tooling`, `#performance` | 2026-12-11 |
+| [KH-021](#kh-021-powershell-스모크에서-멈추지-않는-프로브wmi소켓-금지) | PowerShell 스모크에서 멈추지 않는 프로브(WMI·소켓) 금지 | `scripts/ci-smoke-windows.ps1` | `#vm-test`, `#tooling` | 2026-12-11 |
 
 ---
 
@@ -311,3 +312,15 @@
   - 재개 증거를 **두 신호의 OR**로 판정한다: ① 동일 구간 CPU 델타 > 0, ② 샌드박스 카나리 중 하나 이상의 `LastWriteTimeUtc` 변화. 샌드박스를 쓰는 프로세스는 시뮬레이터뿐이므로 ②는 실행 재개의 직접 증거다.
   - 참고 정보로 재개 후 스레드 상태(`Win32_Thread` Wait/Suspended 개수)를 로그에 남긴다(KH-012).
 - **재발 방지 주의사항**: "프로세스가 동작 중"이라는 주장은 **그 프로세스만 만들 수 있는 관측 가능한 부작용**(파일 쓰기, 소켓 연결, 로그 출력)으로 증명한다. 스케줄링·sleep 패턴에 의존하는 CPU 시간은 보조 지표로만 쓴다.
+
+### [KH-021] PowerShell 스모크에서 멈추지 않는 프로브(WMI·소켓) 금지
+- **작성일**: 2026-12-11
+- **관련 크레이트/파일**: `scripts/ci-smoke-windows.ps1` (권장: `.github/workflows/windows-ci.yml` 단계 타임아웃)
+- **태그**: `#vm-test` `#tooling`
+- **상황 / 증상**: 동일 커밋(`fcd3eaa`)의 첫 CI 실행은 전 항목 PASS였는데, 재실행(rerun)은 `Run Windows CI smoke verification` 단계에서 12분 넘게 멈춰 워크플로가 끝나지 않았다(수동 취소).
+- **원인**: 스모크 스크립트의 두 프로브가 **시간 상한이 없는 블로킹 호출**이었다. ① `Get-CimInstance Win32_Thread`(WMI 스레드 상태, 정보용)는 러너 부하 상태에서 수 분씩 걸릴 수 있고, ② `TcpListener.AcceptTcpClient()`는 SYN 이후 핸드셰이크가 완료되지 않으면 무한 대기한다. PowerShell 5.1에는 cmdlet 타임아웃이 없어 스크립트가 그대로 멈춘다.
+- **검증된 해결책**:
+  - WMI 스레드 상태 프로브를 제거하고 `Get-Process ... .Threads.Count`(정보용)로 대체한다. 동결/재개 판정은 이미 `TotalProcessorTime` 델타 + 카나리 파일 쓰기로 충분하다(KH-020).
+  - 소켓 수락은 `AcceptTcpClientAsync()` + `Wait(TimeoutMs)`로 상한을 둔다.
+  - 워크플로의 스모크 단계에 `timeout-minutes: 8`을 거는 것이 바람직하다(스모크 자체 소요는 1분 미만). 다만 이 리포지토리에 연결된 GitHub App 토큰에는 `workflows` 권한이 없어(`refusing to allow a GitHub App to create or update workflow`) 워크플로 파일은 에이전트가 커밋할 수 없다 → 사용자가 직접 추가해야 한다.
+- **재발 방지 주의사항**: CI 자동화에는 **시간 상한이 없는 블로킹 호출을 남기지 않는다**(WMI, `AcceptTcpClient`, `Wait-Process` 무한 대기 등). 정보용 프로브는 판정에 필요한 최소한으로 줄이고, 단계 타임아웃을 항상 함께 건다.

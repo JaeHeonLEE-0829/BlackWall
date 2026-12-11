@@ -157,18 +157,16 @@ function Measure-CpuDelta {
     return [math]::Round(($after - $before), 3)
 }
 
-function Get-SuspendedThreadInfo {
-    # Informational only: a suspended process has every thread in Wait/Suspended.
+function Get-ThreadCount {
+    # Informational only, and deliberately cheap: WMI (Win32_Thread) can block for minutes
+    # on a busy runner and used to hang this step (KH-021), so only the thread count from
+    # the process object is reported.
     param([int]$ProcessId)
     try {
-        $threads = Get-CimInstance -ClassName Win32_Thread -Filter ("ProcessHandle='" + $ProcessId + "'") -ErrorAction Stop
-        if ($null -eq $threads) { return "wmi_unavailable" }
-        $list = @($threads)
-        if ($list.Count -eq 0) { return "no_threads_reported" }
-        $suspended = @($list | Where-Object { $_.ThreadState -eq 5 -and $_.ThreadWaitReason -eq 5 })
-        return ("threads=" + $list.Count + " wait_suspended=" + $suspended.Count)
+        $process = Get-Process -Id $ProcessId -ErrorAction Stop
+        return ("threads=" + $process.Threads.Count)
     } catch {
-        return ("wmi_error: " + $_.Exception.Message)
+        return ("threads_unknown: " + $_.Exception.Message)
     }
 }
 
@@ -212,7 +210,12 @@ function Test-LoopbackConnect {
             Write-Summary ("[smoke] loopback connect to 127.0.0.1:" + $port + " timed out")
             return $false
         }
-        $accepted = $listener.AcceptTcpClient()
+        $acceptTask = $listener.AcceptTcpClientAsync()
+        if (-not $acceptTask.Wait($TimeoutMs)) {
+            Write-Summary ("[smoke] loopback accept on 127.0.0.1:" + $port + " timed out")
+            return $false
+        }
+        $accepted = $acceptTask.Result
         return $client.Connected
     } catch {
         Write-Summary ("[smoke] loopback connect failed: " + $_.Exception.Message)
@@ -360,8 +363,8 @@ try {
         $cpuDelta = Measure-CpuDelta -ProcessId $simPid -Seconds 1.5
         Write-Summary ("[smoke] simulator CPU delta over 1.5s: " + $cpuDelta + " s")
         Assert-True -Condition ($cpuDelta -le 0.05) -Message ("simulator CPU time is frozen (delta " + $cpuDelta + "s)") | Out-Null
-        $threadInfo = Get-SuspendedThreadInfo -ProcessId $simPid
-        Write-Summary ("[smoke] thread state (informational): " + $threadInfo)
+        $threadInfo = Get-ThreadCount -ProcessId $simPid
+        Write-Summary ("[smoke] thread count while frozen (informational): " + $threadInfo)
     }
 
     # 8. Quarantine artifacts.
@@ -552,8 +555,8 @@ try {
         }
 
         Write-Summary ("[smoke] after resume: CPU delta over 1.5s = " + $resumeCpu + " s, decoys written in the same window = " + $changedDecoys)
-        $threadInfoAfterResume = Get-SuspendedThreadInfo -ProcessId $simPid
-        Write-Summary ("[smoke] thread state after resume (informational): " + $threadInfoAfterResume)
+        $threadInfoAfterResume = Get-ThreadCount -ProcessId $simPid
+        Write-Summary ("[smoke] thread count after resume (informational): " + $threadInfoAfterResume)
         Assert-True -Condition (($resumeCpu -gt 0) -or ($changedDecoys -gt 0)) -Message ("the simulator is executing again (cpu " + $resumeCpu + "s, " + $changedDecoys + " decoy(s) written)") | Out-Null
     }
 
