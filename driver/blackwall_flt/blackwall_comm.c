@@ -342,11 +342,12 @@ NTSTATUS BwCommAskVerdict(
                 InterlockedIncrement(&g_Bw.Allows);
             }
         } else {
-            /* A verdict we cannot attribute to this decision is not usable; a canary
-               modification defaults to blocked. */
+            /* A verdict we cannot attribute to this decision is not usable. A canary
+               modification defaults to blocked, and the status stays successful so the
+               caller applies that decision (the counter records the malformed reply). */
             InterlockedIncrement(&g_Bw.BadReplies);
             *Block = TRUE;
-            status = STATUS_INVALID_PARAMETER;
+            status = STATUS_SUCCESS;
         }
     }
 

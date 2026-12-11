@@ -380,7 +380,7 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
         BW_TRACE(DPFLTR_WARNING_LEVEL, "self-protection unavailable 0x%08X", status);
     }
 
-    portName = RTL_CONSTANT_STRING(BW_COMM_PORT_NAME);
+    RtlInitUnicodeString(&portName, BW_COMM_PORT_NAME);
     BW_TRACE(DPFLTR_INFO_LEVEL, "loaded port=%wZ self_protect=0x%08X", &portName, status);
     return STATUS_SUCCESS;
 }

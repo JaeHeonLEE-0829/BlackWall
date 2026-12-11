@@ -178,8 +178,8 @@ function Install-WdkNuGet {
 
     $nupkg = Join-Path $cacheRoot ("microsoft.windows.wdk.x64." + $version + ".nupkg")
     $zip = Join-Path $cacheRoot ("microsoft.windows.wdk.x64." + $version + ".zip")
-    if (-not (Test-Path $packageDir)) {
-        New-Item -ItemType Directory -Path $packageDir -Force | Out-Null
+    if (-not (Test-Path $cacheRoot)) {
+        New-Item -ItemType Directory -Path $cacheRoot -Force | Out-Null
     }
     if (-not (Test-Path $nupkg)) {
         $url = "https://api.nuget.org/v3-flatcontainer/microsoft.windows.wdk.x64/" + $version + "/microsoft.windows.wdk.x64." + $version + ".nupkg"
@@ -192,7 +192,20 @@ function Install-WdkNuGet {
     }
     Copy-Item -Path $nupkg -Destination $zip -Force
     Write-Step "unpacking the WDK nuget package"
-    Expand-Archive -Path $zip -DestinationPath $packageDir -Force 2>$null
+    # Expand-Archive -Force is broken on PowerShell 5.1: it calls the three-argument
+    # ExtractToDirectory overload, which only exists in .NET Core ("Cannot find an
+    # overload for ExtractToDirectory and the argument count: 3", fourth CI run).
+    # The .NET Framework 4.5 two-argument overload is what Windows has.
+    if (Test-Path $packageDir) {
+        Remove-Item -Path $packageDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    New-Item -ItemType Directory -Path $packageDir -Force | Out-Null
+    try {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $packageDir)
+    } catch {
+        Write-Skip ("the WDK nuget package could not be unpacked: " + $_.Exception.Message)
+    }
     if (-not (Test-Path (Join-Path $wdkRoot "Include"))) {
         Write-Skip "the WDK nuget package did not contain an Include folder"
     }

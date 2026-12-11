@@ -582,7 +582,10 @@
 - **정정(같은 날, CI 1회차가 드러낸 것)**:
   1. SDK 존재 확인은 `shared\winnt.h`가 아니라 **`shared\ntdef.h`**로 해야 한다. `winnt.h`는 `um`에만 있고 드라이버 include 경로에는 일부러 들어가지 않는다. `km\ntddk.h`가 `ntdef.h`·`ntstatus.h`를 include하므로 `shared`만 있으면 된다(`ucrt`는 있으면 추가, 없어도 됨).
   2. **`PROCESS_TERMINATE` 계열은 km 헤더에 없다**(`wdm.h`에는 `FILE_*`·`GENERIC_*`·`MAXIMUM_ALLOWED`만 있다). `um\winnt.h`를 끌어오면 커널 빌드가 오염되므로, `#ifndef PROCESS_TERMINATE … #define 0x0001` 식으로 문서화된 값을 드라이버에 두고 `#ifndef` 가드로 중복 정의만 피한다.
-  3. **SKIP 이유는 `Write-Host`로 남기면 사라진다**: 스모크가 `& script 2>&1 | Out-String`으로 자식을 부르면 정보 스트림(Write-Host)은 캡처되지 않아 로그에 "SKIP"만 남고 이유가 없다. 빌드 스크립트의 진행/실패 메시지는 **성공 스트림(Write-Output)**으로 내보내야 호출자가 읽는다. 이걸로 CI 한 사이클(≈15분)을 잃었다.
+  3. **진행 메시지를 성공 스트림에 쓰면 함수 반환값이 오염된다**: `Write-Output`으로 진행 로그를 내보내면 `Install-WdkNuGet`의 반환값이 `("[driver] downloading https://…", "D:\…\c")` 배열이 되고, 이어지는 `Join-Path $wdkRoot "Include"`가 `Cannot find drive. A drive with the name '[driver] downloading https' does not exist`로 죽는다(3회차 CI). 진행 로그는 `Write-Host`(사람용) + 로그 파일(자식 프로세스 캡처용)로만 보내고, **성공 스트림에는 반환값만** 남긴다. 반대로 자식을 `& script`로 부르면 예외가 부모(스모크)까지 전파되어 그 실행 전체가 죽으므로, 자식은 `Start-Process powershell.exe -RedirectStandardOutput/-Error -Wait`로 띄워 종료 코드·로그로만 판정한다(KH-022 패턴).
+  4. **PowerShell 5.1의 `Expand-Archive -Force`는 .NET Core 전용 오버로드를 부른다**: `Cannot find an overload for "ExtractToDirectory" and the argument count: "3"`(4회차 CI). .NET Framework에는 2인자 오버로드만 있으므로 `Add-Type -AssemblyName System.IO.Compression.FileSystem` + `[System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $dir)`를 쓴다(대상 폴더는 미리 비워 둬야 한다).
+  5. **`RTL_CONSTANT_STRING`은 초기화 전용이다**: `portName = RTL_CONSTANT_STRING(...)`처럼 대입에 쓰면 컴파일 오류다(초기자 리스트). 런타임에는 `RtlInitUnicodeString(&portName, L"...")`을 쓴다.
+  6. **`wdm.h`에는 `PROCESS_TERMINATE` 같은 PROCESS_* 권한 비트가 없다**(2번 항목과 같은 이유).
 
 ### [KH-039] FltMgr 통신 포트 프로토콜은 `C_ASSERT`로 레이아웃을 고정하고 `ReplyLength`의 의미를 확인한다
 - **작성일**: 2026-12-11
