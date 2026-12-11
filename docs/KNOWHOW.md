@@ -36,6 +36,7 @@
 | [KH-015](#kh-015-ipc-제어-액션의-토큰-승격-인가와-actionresult-응답) | IPC 제어 액션의 토큰 승격 인가와 `ActionResult` 응답 | `crates/blackwall-svc/src/authz.rs`, `pipe_server.rs`, `blackwall-core/src/ipc.rs` | `#security`, `#windows-api` | 2026-12-11 |
 | [KH-016](#kh-016-wfp-호스트-격리의-루프백dhcp-예외는-permit-가중치로-이긴다) | WFP 호스트 격리의 루프백/DHCP 예외는 permit 가중치로 이긴다 | `crates/blackwall-svc/src/wfp.rs` | `#wfp`, `#windows-api`, `#security` | 2026-12-11 |
 | [KH-017](#kh-017-헤드리스-트레이-cli로-무인-ci에서-ipc-제어-경로-검증) | 헤드리스 트레이 CLI로 무인 CI에서 IPC 제어 경로 검증 | `crates/blackwall-tray/src/main.rs`, `scripts/ci-smoke-windows.ps1` | `#tooling`, `#vm-test`, `#ui` | 2026-12-11 |
+| [KH-018](#kh-018-원-요청-파이프-서버의-인스턴스-공백과-클라이언트-재시도) | 원-요청 파이프 서버의 인스턴스 공백과 클라이언트 재시도 | `crates/blackwall-svc/src/pipe_server.rs`, `crates/blackwall-tray/src/pipe_client.rs` | `#windows-api`, `#tooling`, `#vm-test` | 2026-12-11 |
 
 ---
 
@@ -270,3 +271,15 @@
   - 스모크는 `--print-menu`의 `id=resume:<pid> enabled=true` 같은 **ASCII id**로 단정한다. 한국어 라벨은 콘솔 코드페이지에서 깨질 수 있으므로 문자열 비교에 쓰지 않는다.
   - 오탐 재개 검증: 서비스가 `accepted=true`를 돌려주고 → 시뮬레이터 CPU 델타가 다시 0보다 커지고 → `allowlist.json`에 항목이 생기고 → 서비스 로그에 `resume:<pid>:ok`가 남는지 4중으로 확인한다.
 - **재발 방지 주의사항**: 이 CLI는 진단용으로도 유용하므로 트레이 UI와 동작이 어긋나지 않게 같은 `model`/`pipe_client` 코드를 공유해야 한다. GUI 경로에만 로직을 두면 CI가 검증하는 것과 사용자가 보는 것이 달라진다.
+
+### [KH-018] 원-요청 파이프 서버의 인스턴스 공백과 클라이언트 재시도
+- **작성일**: 2026-12-11
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/pipe_server.rs`, `crates/blackwall-tray/src/pipe_client.rs`, `scripts/ci-smoke-windows.ps1`
+- **태그**: `#windows-api` `#tooling` `#vm-test`
+- **상황 / 증상**: 같은 바이너리(`4a0740f`)로 돌린 CI 스모크가 첫 실행은 전부 PASS, 다음 실행은 `status reports host_isolated=true` 한 항목만 FAIL. 바로 뒤의 unisolate와 그 다음 `--status`는 정상이었다. 즉 상태는 맞는데 **그 요청 하나만 서비스에 닿지 않았다**.
+- **원인**: 파이프 서버가 `CreateNamedPipeW` → `ConnectNamedPipe` → `serve` → `DisconnectNamedPipe`를 순차로 도는 구조라, disconnect와 다음 `CreateNamedPipeW` 사이에 **파이프 이름이 존재하지 않는 구간**이 생긴다. 그 구간에 클라이언트가 `CreateFileW`하면 `ERROR_PIPE_BUSY`가 아니라 `ERROR_FILE_NOT_FOUND`가 오고, `WaitNamedPipeW`는 기다릴 인스턴스가 없어 즉시 반환한다. 3회 즉시 재시도로는 이 구간을 피하지 못해 "서비스 없음"으로 오판했다.
+- **검증된 해결책**:
+  - **서비스**: 다음 인스턴스를 현재 클라이언트를 *서비스하기 전에* 미리 만든다(arm → serve → disconnect → swap). 이러면 요청 사이에 이름이 사라지는 창이 거의 없어진다. 인스턴스 생성이 실패하면 500 ms 간격으로 재시도하고, `ConnectNamedPipe`가 `ERROR_PIPE_CONNECTED` 외 오류면 그 인스턴스를 교체한다(같은 인스턴스로 스핀하지 않음).
+  - **클라이언트**: `CreateFileW` 실패 시 `WaitNamedPipeW(100ms)` + 25 ms sleep으로 최대 12회 재시도하고, 마지막 오류 문자열을 메시지에 남긴다. 최악의 경우(서비스 다운) 약 0.4초 안에 "unreachable"로 끝난다.
+  - **스모크**: `--status`는 3초까지 폴링해 확인하고(250 ms 간격), `Invoke-Tray`는 종료 코드 3(미도달)일 때 300 ms 간격으로 1~2회 더 시도한다. 상태 확인을 "한 번의 왕복"에 걸지 않는다.
+- **재발 방지 주의사항**: 커스텀 IPC를 "연결 1회 = 요청 1건"으로 설계하면 **이름이 비는 창**이 생긴다는 것을 전제해야 한다. 클라이언트에는 반드시 유한 재시도를 넣고, 테스트는 단일 왕복 성공에 의존하지 않게 폴링으로 작성한다.

@@ -182,9 +182,17 @@ function Get-JsonField {
 
 function Invoke-Tray {
     # Runs blackwall-tray.exe in headless mode and returns @{ ExitCode; Output }.
+    # Exit code 3 means "service unreachable"; the tray retries a gap itself, so a single
+    # retry here keeps the smoke honest without hiding a service that is really down.
     param([string[]]$TrayArgs)
-    $text = & $trayExe @TrayArgs 2>&1 | Out-String
-    $code = $LASTEXITCODE
+    $text = ""
+    $code = 3
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        $text = & $trayExe @TrayArgs 2>&1 | Out-String
+        $code = $LASTEXITCODE
+        if ($code -ne 3) { break }
+        Start-Sleep -Milliseconds 300
+    }
     return @{ ExitCode = $code; Output = $text }
 }
 
@@ -573,8 +581,27 @@ try {
     Assert-True -Condition $script:hostIsolated -Message "WFP host isolation filters were installed" | Out-Null
 
     if ($script:hostIsolated) {
-        $isolatedStatus = Invoke-Tray -TrayArgs @("--status")
-        Assert-True -Condition ($isolatedStatus.Output.Contains('"host_isolated": true')) -Message "status reports host_isolated=true" | Out-Null
+        # The service answers one request per connection and re-arms its pipe right
+        # after, so poll for a moment instead of trusting a single exchange (KH-018).
+        $isolatedStatus = $null
+        $isolatedDeadline = (Get-Date).AddSeconds(3)
+        while ((Get-Date) -lt $isolatedDeadline) {
+            $isolatedStatus = Invoke-Tray -TrayArgs @("--status")
+            if ($isolatedStatus.ExitCode -eq 0 -and $isolatedStatus.Output.Contains('"host_isolated": true')) {
+                break
+            }
+            Start-Sleep -Milliseconds 250
+        }
+        if ($null -ne $isolatedStatus) {
+            Write-Summary ("[smoke] tray --status (isolated): exit=" + $isolatedStatus.ExitCode)
+            foreach ($statusLine in ($isolatedStatus.Output -split "`r?`n")) {
+                if ($statusLine.Trim().Length -gt 0) {
+                    Write-Summary ("[smoke] | " + $statusLine)
+                }
+            }
+        }
+        Assert-True -Condition ($null -ne $isolatedStatus -and $isolatedStatus.ExitCode -eq 0) -Message "tray --status answers while the host is isolated" | Out-Null
+        Assert-True -Condition ($null -ne $isolatedStatus -and $isolatedStatus.Output.Contains('"host_isolated": true')) -Message "status reports host_isolated=true" | Out-Null
 
         $loopbackOk = Test-LoopbackConnect -TimeoutMs 3000
         Assert-True -Condition $loopbackOk -Message "loopback TCP still connects while the host is isolated (TDD 3.2.C)" | Out-Null
@@ -584,8 +611,16 @@ try {
         Assert-True -Condition ($unisolateRun.Output.Contains("accepted=true")) -Message "host isolation was lifted" | Out-Null
         if ($unisolateRun.Output.Contains("accepted=true")) {
             $script:hostIsolated = $false
-            $normalStatus = Invoke-Tray -TrayArgs @("--status")
-            Assert-True -Condition ($normalStatus.Output.Contains('"host_isolated": false')) -Message "status reports host_isolated=false again" | Out-Null
+            $normalStatus = $null
+            $normalDeadline = (Get-Date).AddSeconds(3)
+            while ((Get-Date) -lt $normalDeadline) {
+                $normalStatus = Invoke-Tray -TrayArgs @("--status")
+                if ($normalStatus.ExitCode -eq 0 -and $normalStatus.Output.Contains('"host_isolated": false')) {
+                    break
+                }
+                Start-Sleep -Milliseconds 250
+            }
+            Assert-True -Condition ($null -ne $normalStatus -and $normalStatus.Output.Contains('"host_isolated": false')) -Message "status reports host_isolated=false again" | Out-Null
         }
     }
 }

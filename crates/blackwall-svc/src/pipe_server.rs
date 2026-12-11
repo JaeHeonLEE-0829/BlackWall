@@ -266,51 +266,118 @@ mod imp {
             None
         };
 
+        // Keep one instance listening at all times: the next instance is created
+        // *before* the current client is served, so a client that connects in the gap
+        // between two requests never finds the pipe name missing (KH-018).
+        let Some(mut listening) =
+            arm_instance(&wide, &attributes, descriptor_guard.is_some(), stop, logger)
+        else {
+            return;
+        };
+
         while !stop.load(Ordering::SeqCst) {
-            // SAFETY: name is NUL-terminated; the security attributes outlive the call.
-            let handle = unsafe {
-                CreateNamedPipeW(
-                    PCWSTR(wide.as_ptr()),
-                    FILE_FLAGS_AND_ATTRIBUTES(PIPE_ACCESS_DUPLEX.0),
-                    NAMED_PIPE_MODE(PIPE_TYPE_BYTE.0 | PIPE_READMODE_BYTE.0 | PIPE_WAIT.0),
-                    PIPE_INSTANCES,
-                    PIPE_BUFFER_BYTES,
-                    PIPE_BUFFER_BYTES,
-                    1_000,
-                    if descriptor_guard.is_some() {
-                        Some(&attributes)
-                    } else {
-                        None
-                    },
-                )
-            };
-            if handle.is_invalid() {
-                logger.warn(
-                    "pipe_create_failed",
-                    &[("detail", "CreateNamedPipeW".to_string())],
-                );
-                std::thread::sleep(std::time::Duration::from_millis(500));
+            if !wait_for_client(listening.0, logger) {
+                // This instance is unusable (the name was closed or the wait failed):
+                // replace it instead of spinning on it.
+                match arm_instance(&wide, &attributes, descriptor_guard.is_some(), stop, logger) {
+                    Some(next) => listening = next,
+                    None => return,
+                }
                 continue;
             }
-            let handle = OwnedHandle(handle);
 
-            // SAFETY: `handle` is a named pipe instance created above.
-            let connected = unsafe { ConnectNamedPipe(handle.0, None) };
-            if connected.is_err() {
-                // SAFETY: resets the same instance; the client may already be attached.
-                let error = unsafe { GetLastError() };
-                if error != ERROR_PIPE_CONNECTED {
-                    continue;
-                }
+            // Best effort: arm the next instance first, so there is no gap while this
+            // client is being served.
+            let next = create_instance(&wide, &attributes, descriptor_guard.is_some())
+                .ok()
+                .map(OwnedHandle);
+
+            serve_client(listening.0, dispatcher);
+
+            // SAFETY: disconnects this instance before the guard closes it.
+            unsafe {
+                let _ = DisconnectNamedPipe(listening.0);
             }
 
-            serve_client(handle.0, dispatcher);
-
-            // SAFETY: disconnects this instance before it is closed by the guard.
-            unsafe {
-                let _ = DisconnectNamedPipe(handle.0);
+            let next = match next {
+                Some(next) => Some(next),
+                None => arm_instance(&wide, &attributes, descriptor_guard.is_some(), stop, logger),
+            };
+            match next {
+                Some(next) => listening = next,
+                None => return,
             }
         }
+    }
+
+    /// Creates a pipe instance, retrying (and logging) until it succeeds or the service
+    /// is asked to stop. Returns `None` only when stopping.
+    fn arm_instance(
+        wide: &[u16],
+        attributes: &SECURITY_ATTRIBUTES,
+        secured: bool,
+        stop: &AtomicBool,
+        logger: &Arc<Logger>,
+    ) -> Option<OwnedHandle> {
+        loop {
+            match create_instance(wide, attributes, secured) {
+                Ok(handle) => return Some(OwnedHandle(handle)),
+                Err(err) => {
+                    logger.warn(
+                        "pipe_create_failed",
+                        &[("detail", format!("CreateNamedPipeW: {err}"))],
+                    );
+                    if stop.load(Ordering::SeqCst) {
+                        return None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                }
+            }
+        }
+    }
+
+    /// Creates one instance of the service pipe.
+    fn create_instance(
+        wide: &[u16],
+        attributes: &SECURITY_ATTRIBUTES,
+        secured: bool,
+    ) -> windows::core::Result<HANDLE> {
+        // SAFETY: name is NUL-terminated; the security attributes outlive the call.
+        let handle = unsafe {
+            CreateNamedPipeW(
+                PCWSTR(wide.as_ptr()),
+                FILE_FLAGS_AND_ATTRIBUTES(PIPE_ACCESS_DUPLEX.0),
+                NAMED_PIPE_MODE(PIPE_TYPE_BYTE.0 | PIPE_READMODE_BYTE.0 | PIPE_WAIT.0),
+                PIPE_INSTANCES,
+                PIPE_BUFFER_BYTES,
+                PIPE_BUFFER_BYTES,
+                1_000,
+                if secured { Some(attributes) } else { None },
+            )
+        };
+        if handle.is_invalid() {
+            return Err(windows::core::Error::from_win32());
+        }
+        Ok(handle)
+    }
+
+    /// Blocks until a client connects; `false` when the instance must be replaced.
+    fn wait_for_client(handle: HANDLE, logger: &Arc<Logger>) -> bool {
+        // SAFETY: `handle` is a named pipe instance created above.
+        let connected = unsafe { ConnectNamedPipe(handle, None) };
+        if connected.is_ok() {
+            return true;
+        }
+        // SAFETY: reads the thread-local last error.
+        let error = unsafe { GetLastError() };
+        if error == ERROR_PIPE_CONNECTED {
+            return true;
+        }
+        logger.warn(
+            "pipe_connect_failed",
+            &[("detail", format!("ConnectNamedPipe: {error:?}"))],
+        );
+        false
     }
 
     fn serve_client(handle: HANDLE, dispatcher: &Arc<dyn ActionDispatcher>) {

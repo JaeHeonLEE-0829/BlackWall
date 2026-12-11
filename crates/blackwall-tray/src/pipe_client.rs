@@ -191,13 +191,29 @@ mod windows_impl {
         }
     }
 
+    /// How many times a client retries before calling the service unreachable.
+    ///
+    /// The service arms its pipe instances one at a time, so between serving a client and
+    /// creating the next instance there is a sub-millisecond window in which the pipe name
+    /// does not exist at all (`ERROR_FILE_NOT_FOUND`, not `ERROR_PIPE_BUSY`). A single
+    /// `CreateFileW` inside that window would otherwise be reported as "the service is
+    /// gone" — exactly the one flake a CI run saw (KH-018).
+    const CONNECT_ATTEMPTS: usize = 12;
+    /// Upper bound of one `WaitNamedPipeW`, in milliseconds.
+    const CONNECT_WAIT_MS: u32 = 100;
+    /// Extra pause between attempts: `WaitNamedPipeW` returns immediately when the pipe
+    /// does not exist yet, so there is nothing to wait for.
+    const CONNECT_RETRY_SLEEP: std::time::Duration = std::time::Duration::from_millis(25);
+
     impl WindowsPipeTransport {
         /// Connects to `\\.\pipe\BlackWallIPC`, waiting briefly if every instance is busy.
         pub fn connect() -> Result<Self, TransportError> {
             let mut wide: Vec<u16> = PIPE_NAME.encode_utf16().collect();
             wide.push(0);
 
-            for attempt in 0..3 {
+            let mut last_error = String::from("no attempt was made");
+
+            for attempt in 0..CONNECT_ATTEMPTS {
                 // SAFETY: NUL-terminated name and plain Win32 arguments.
                 let handle = unsafe {
                     CreateFileW(
@@ -218,18 +234,22 @@ mod windows_impl {
                         })
                     }
                     Err(err) => {
-                        if attempt == 2 {
-                            return Err(TransportError::Unavailable(format!("{PIPE_NAME}: {err}")));
+                        last_error = format!("{err}");
+                        if attempt + 1 == CONNECT_ATTEMPTS {
+                            break;
                         }
-                        // All instances busy: give the service a moment to serve the
-                        // previous client (it answers one request per connection).
-                        // SAFETY: name is NUL-terminated; a 200 ms wait is bounded.
-                        let _ = unsafe { WaitNamedPipeW(PCWSTR(wide.as_ptr()), 200) };
+                        // Waits for a busy instance to free up; returns immediately when the
+                        // service is between instances, hence the short sleep afterwards.
+                        // SAFETY: name is NUL-terminated; the wait is bounded.
+                        let _ = unsafe { WaitNamedPipeW(PCWSTR(wide.as_ptr()), CONNECT_WAIT_MS) };
+                        std::thread::sleep(CONNECT_RETRY_SLEEP);
                     }
                 }
             }
 
-            Err(TransportError::Unavailable(PIPE_NAME.to_string()))
+            Err(TransportError::Unavailable(format!(
+                "{PIPE_NAME}: {last_error} (after {CONNECT_ATTEMPTS} attempts)"
+            )))
         }
     }
 
