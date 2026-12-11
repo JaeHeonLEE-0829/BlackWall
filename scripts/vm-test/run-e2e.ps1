@@ -25,7 +25,11 @@
       D. uninstall       - `msiexec /x`, then verifies the service, binaries, Run entry and
                            ARP entry are gone,
       E. cleanup+report  - removes the sandbox, writes a PASS/FAIL table, a .log and a .json
-                           next to `ci-artifacts\`, and exits non-zero on any failure.
+                           next to `ci-artifacts\`, and exits non-zero on any failure,
+      F. kernel driver   - optional (`-DriverDir`): runs `driver-verify.ps1`, which
+                           installs `blackwall_flt.sys`, loads it with `fltmc`, proves
+                           that the first canary write is refused before it reaches the
+                           disk, and that `taskkill /F` on the service is denied.
 
     PowerShell 5.1 compatible (KH-004, KH-012, KH-021):
       * no `&&` / `||` / `??` / ternary, native calls are followed by `$LASTEXITCODE`,
@@ -93,6 +97,10 @@ param(
     [double]$RamBudgetMb = 25,
     [double]$ServiceRamBudgetMb = 18,
     [double]$TrayRamBudgetMb = 7,
+
+    # Phase 3: when set, the kernel minifilter section runs first through
+    # scripts/vm-test/driver-verify.ps1 (needs testsigning + a built driver).
+    [string]$DriverDir = "",
 
     [switch]$SkipInstallCheck,
     [switch]$SkipConsolePipeline,
@@ -1208,12 +1216,46 @@ function Write-SummaryReport {
 
 # ---------------------------------------------------------------- main
 
+# ---------------------------------------------------------------- section F (Phase 3)
+
+function Invoke-DriverSection {
+    # The kernel minifilter has its own lifecycle (install key, fltmc load, port
+    # connection, pre-write block, taskkill denial, unload), so it lives in
+    # driver-verify.ps1 and this section only folds its verdict into this report.
+    # It runs before the MSI section because loading the filter would otherwise
+    # interfere with the installed service's WFP isolation checks.
+    $section = "driver"
+    $scriptPath = Join-Path $scriptRoot "driver-verify.ps1"
+    if (-not (Test-Path $scriptPath)) {
+        Add-Skip -Section $section -Name "kernel minifilter" -Detail "driver-verify.ps1 not found"
+        return
+    }
+    $driverSandbox = $SandboxDir + "_flt"
+    Add-Info ("running driver verification: " + $driverSandbox)
+    $driverLog = Join-Path $artifactsDir ("driver-verify-" + $stamp + ".log")
+    & $scriptPath -DriverDir $DriverDir -SandboxDir $driverSandbox -Configuration $Configuration -ReportPath $driverLog
+    $code = $LASTEXITCODE
+    Add-Check -Section $section -Name "kernel minifilter verification" -Condition ($code -eq 0) `
+        -Detail ("driver-verify.ps1 exit=" + $code + " report=" + $driverLog) | Out-Null
+    if ($code -ne 0) {
+        Show-LogTail -Path $driverLog -Lines 40
+    }
+}
+
 try {
     New-Item -ItemType Directory -Path $workDir -Force | Out-Null
     Invoke-Prerequisites
 
     if (-not $script:prereqOk) {
         throw "prerequisites failed; see the FAIL lines above"
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($DriverDir)) {
+        try {
+            Invoke-DriverSection
+        } catch {
+            Add-Failure -Section "driver" -Message $_.Exception.Message
+        }
     }
 
     $useInstall = ($false)

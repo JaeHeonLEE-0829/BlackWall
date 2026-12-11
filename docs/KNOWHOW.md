@@ -579,6 +579,10 @@
   4. 링크: `link /DRIVER /SUBSYSTEM:NATIVE /ENTRY:DriverEntry /MACHINE:X64 /NODEFAULTLIB /LIBPATH:<km\x64> ntoskrnl.lib fltMgr.lib BufferOverflowK.lib`
   5. 종료 코드로 파이프라인이 "여기서는 못 만든다"와 "깨졌다"를 구분하게 한다: `0` 성공, `3` 툴체인/헤더 없음(SKIP), `1` 컴파일 실패(FAIL). WiX 단계(KH-032)와 같은 규약이다.
 - **재발 방지 주의사항**: ① 이 이미지에서 `msbuild <driver>.vcxproj`를 기대하지 말 것 — WDK VS 확장과 `km` 트리가 없으면 실패한다. `.vcxproj`는 WDK가 설치된 개발자 PC용으로 남겨 두고, CI는 `build-driver.ps1`(cl/link 직접 호출)을 쓴다. ② WDK NuGet의 `km`와 설치된 SDK의 `shared` 버전이 어긋나면 알 수 없는 구조체 크기 오류가 나므로 SDK 버전 접두사로 패키지를 고른다. ③ 드라이버 빌드는 네트워크(누겟)를 쓰므로 오프라인 러너에서는 SKIP으로 떨어져야 한다(절대 FAIL 아님).
+- **정정(같은 날, CI 1회차가 드러낸 것)**:
+  1. SDK 존재 확인은 `shared\winnt.h`가 아니라 **`shared\ntdef.h`**로 해야 한다. `winnt.h`는 `um`에만 있고 드라이버 include 경로에는 일부러 들어가지 않는다. `km\ntddk.h`가 `ntdef.h`·`ntstatus.h`를 include하므로 `shared`만 있으면 된다(`ucrt`는 있으면 추가, 없어도 됨).
+  2. **`PROCESS_TERMINATE` 계열은 km 헤더에 없다**(`wdm.h`에는 `FILE_*`·`GENERIC_*`·`MAXIMUM_ALLOWED`만 있다). `um\winnt.h`를 끌어오면 커널 빌드가 오염되므로, `#ifndef PROCESS_TERMINATE … #define 0x0001` 식으로 문서화된 값을 드라이버에 두고 `#ifndef` 가드로 중복 정의만 피한다.
+  3. **SKIP 이유는 `Write-Host`로 남기면 사라진다**: 스모크가 `& script 2>&1 | Out-String`으로 자식을 부르면 정보 스트림(Write-Host)은 캡처되지 않아 로그에 "SKIP"만 남고 이유가 없다. 빌드 스크립트의 진행/실패 메시지는 **성공 스트림(Write-Output)**으로 내보내야 호출자가 읽는다. 이걸로 CI 한 사이클(≈15분)을 잃었다.
 
 ### [KH-039] FltMgr 통신 포트 프로토콜은 `C_ASSERT`로 레이아웃을 고정하고 `ReplyLength`의 의미를 확인한다
 - **작성일**: 2026-12-11

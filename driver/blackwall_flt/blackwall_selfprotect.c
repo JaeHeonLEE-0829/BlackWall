@@ -46,6 +46,35 @@ extern PCHAR PsGetProcessImageFileName(_In_ PEPROCESS Process);
 #define ObCallbackRegistrationVersion 0
 #endif
 
+/* Process access rights. `wdm.h` exposes the file/generic masks but not the
+   PROCESS_* bits (they live in the user-mode `winnt.h`), so the documented values
+   are defined here when the build does not provide them. Keep the #ifndef guards:
+   if a future WDK moves them into the kernel headers, ours disappear. */
+#ifndef PROCESS_TERMINATE
+#define PROCESS_TERMINATE 0x0001
+#endif
+#ifndef PROCESS_CREATE_THREAD
+#define PROCESS_CREATE_THREAD 0x0002
+#endif
+#ifndef PROCESS_VM_OPERATION
+#define PROCESS_VM_OPERATION 0x0008
+#endif
+#ifndef PROCESS_VM_WRITE
+#define PROCESS_VM_WRITE 0x0020
+#endif
+#ifndef PROCESS_SET_QUOTA
+#define PROCESS_SET_QUOTA 0x0100
+#endif
+#ifndef PROCESS_SET_INFORMATION
+#define PROCESS_SET_INFORMATION 0x0200
+#endif
+#ifndef PROCESS_SUSPEND_RESUME
+#define PROCESS_SUSPEND_RESUME 0x0800
+#endif
+#ifndef PROCESS_QUERY_LIMITED_INFORMATION
+#define PROCESS_QUERY_LIMITED_INFORMATION 0x1000
+#endif
+
 /* Rights an attacker needs to stop or hollow out the service. */
 #define BW_STRIPPED_PROCESS_ACCESS                                            \
     (PROCESS_TERMINATE | PROCESS_VM_WRITE | PROCESS_VM_OPERATION |             \

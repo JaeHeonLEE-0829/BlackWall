@@ -245,15 +245,21 @@ if ([string]::IsNullOrWhiteSpace($kmDir)) {
     if ($SkipNuGet) {
         Write-Skip "-SkipNuGet was set and no installed WDK headers were found"
     }
+    # The WDK package carries only `km`; the kernel headers include ntdef.h,
+    # guiddef.h and ntstatus.h from the SDK's `shared` tree, so that is the file to
+    # probe (winnt.h lives in `um` and is deliberately not on a driver's path).
     $sdkVersionDir = ""
     foreach ($versionDir in $sdkVersions) {
-        if (Test-Path (Join-Path $versionDir "shared\winnt.h")) {
+        if (Test-Path (Join-Path $versionDir "shared\ntdef.h")) {
             $sdkVersionDir = $versionDir
             break
         }
     }
     if ([string]::IsNullOrWhiteSpace($sdkVersionDir)) {
-        Write-Skip "no Windows SDK (shared/ucrt headers) found under Windows Kits\10\Include"
+        foreach ($versionDir in $sdkVersions) {
+            Write-Step ("  include dir " + $versionDir + ": shared=" + (Test-Path (Join-Path $versionDir "shared")) + " ucrt=" + (Test-Path (Join-Path $versionDir "ucrt")) + " um=" + (Test-Path (Join-Path $versionDir "um")))
+        }
+        Write-Skip "no Windows SDK shared/ucrt headers found under Windows Kits\10\Include"
     }
     $sdkIncludeVersion = Split-Path -Leaf $sdkVersionDir
     Write-Step ("Windows SDK " + $sdkIncludeVersion + " found; WDK km headers come from nuget")
@@ -333,9 +339,11 @@ $defines = @(
 )
 $includes = @(
     ("/I" + '"' + $kmDir + '"'),
-    ("/I" + '"' + $sharedDir + '"'),
-    ("/I" + '"' + $ucrtDir + '"')
+    ("/I" + '"' + $sharedDir + '"')
 )
+if (-not [string]::IsNullOrWhiteSpace($ucrtDir) -and (Test-Path $ucrtDir)) {
+    $includes += ("/I" + '"' + $ucrtDir + '"')
+}
 
 $clArgs = @("/nologo", "/c", "/W4", "/GS-", "/Oi", "/O2")
 $clArgs += $defines
