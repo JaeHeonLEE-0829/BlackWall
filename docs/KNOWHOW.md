@@ -27,6 +27,11 @@
 | [KH-006](#kh-006-c-링커가-없는-linux-컨테이너에서-zig-cc로-rust-링커-대체) | C 링커가 없는 Linux 컨테이너에서 `zig cc`로 Rust 링커 대체 | `Cargo.toml`, 로컬 빌드 | `#tooling`, `#rust` | 2026-12-11 |
 | [KH-007](#kh-007-aes-키-스케줄-일관성-스캔-설계와-덤프-청크-스캔) | AES 키 스케줄 일관성 스캔 설계와 덤프 청크 스캔 | `crates/blackwall-core/src/key_scanner.rs` | `#security`, `#performance` | 2026-12-11 |
 | [KH-008](#kh-008-named-pipe-json-프레임스키마-하위-호환-설계) | Named Pipe JSON 프레임/스키마 하위 호환 설계 | `crates/blackwall-core/src/ipc.rs` | `#windows-api`, `#rust` | 2026-12-11 |
+| [KH-009](#kh-009-readdirectorychangesw-pid-상관-3단계와-버스트-캐시) | `ReadDirectoryChangesW` PID 상관 3단계와 버스트 캐시 | `crates/blackwall-svc/src/watcher.rs` | `#windows-api`, `#security`, `#performance` | 2026-12-11 |
+| [KH-010](#kh-010-wfp-동적-세션-필터-설치-함정) | WFP 동적 세션 필터 설치 함정 | `crates/blackwall-svc/src/wfp.rs` | `#wfp`, `#windows-api` | 2026-12-11 |
+| [KH-011](#kh-011-filenotifyinformation-바이트-오프셋-파싱과-열린-파일-알림-지연-대응) | `FILE_NOTIFY_INFORMATION` 바이트 오프셋 파싱과 열린 파일 알림 지연 대응 | `crates/blackwall-svc/src/watcher.rs` | `#windows-api`, `#performance` | 2026-12-11 |
+| [KH-012](#kh-012-powershell-51-스모크에서-프로세스-suspended-입증-패턴) | PowerShell 5.1 스모크에서 프로세스 `Suspended` 입증 패턴 | `scripts/ci-smoke-windows.ps1` | `#tooling`, `#vm-test` | 2026-12-11 |
+| [KH-013](#kh-013-동결-프로세스-덤프에서-시뮬레이터-aes-키를-100-회복하는-패턴) | 동결 프로세스 덤프에서 시뮬레이터 AES 키를 100% 회복하는 패턴 | `crates/blackwall-sim`, `crates/blackwall-svc/src/dumper.rs` | `#security`, `#performance` | 2026-12-11 |
 
 ---
 
@@ -143,3 +148,69 @@
   - 선택 필드는 `#[serde(default, skip_serializing_if = "Option::is_none")]`, 신규 필드는 `#[serde(default)]`(+ 필요 시 `default = "함수"`)로 추가해 구버전과 상호 호환한다.
   - 프레임은 4바이트 리틀엔디언 길이 프리픽스 + UTF-8 JSON, 최대 1 MiB. 스트림 리더는 부분 프레임을 `Ok(None)`으로 돌려받아 계속 읽고, 초과 길이는 즉시 오류로 끊는다.
 - **재발 방지 주의사항**: 메시지 스키마를 바꿀 때는 반드시 `PROTOCOL_VERSION`을 올리고, serde 왕복·미지 action 거부·부분 프레임 테스트를 함께 갱신한다.
+
+### [KH-009] `ReadDirectoryChangesW` PID 상관 3단계와 버스트 캐시
+- **작성일**: 2026-12-11
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/watcher.rs`
+- **태그**: `#windows-api` `#security` `#performance`
+- **상황 / 증상**: 카나리 변조 알림에는 PID가 없고, `GetProcessIoCounters` 델타만으로는 유휴 CI 러너에서도 후보가 2~3개 나올 수 있음. 오탐 동결은 실제 사용자 도구를 멈추므로 절대 허용할 수 없음(KH-002).
+- **원인**: 디렉터리 통지 API는 요청자 컨텍스트를 반환하지 않고, I/O 카운터는 "범인일 가능성이 높은 순위"만 줄 뿐 확정 근거가 아님.
+- **검증된 해결책**:
+  1. **1순위 `restart_manager`**: `RmStartSession` → `RmRegisterResources(카나리 경로)` → `RmGetList`로 그 파일 핸들을 **지금** 쥐고 있는 프로세스 PID를 얻는다. 시뮬레이터/랜섬웨어처럼 핸들을 열어둔 주체는 정확히 잡힌다(CI 스모크에서 `attribution=restart_manager`, `correlate_ms=25`).
+  2. **2순위 `io_counter_delta`**: 200 ms 주기 샘플러가 `\Windows` 밖 프로세스의 `GetProcessIoCounters().WriteTransferCount`를 12개 보관하고, 이벤트 시점 값과 300~1500 ms 전 기준값의 차이를 비교한다. 최대 델타가 4 KiB 이상이고 2위의 2배 이상일 때만 채택한다.
+  3. **3순위 `recent_process`**: `\Windows` 밖에서 3분 내 시작한 프로세스가 **정확히 1개**일 때만.
+  4. 어느 것도 성립하지 않으면 PID 없이 이벤트만 기록하고 **동결하지 않는다**.
+  - 성공한 상관 결과는 2초간 캐시해, 같은 주체가 4개 카나리를 연속 변조할 때 Restart Manager 왕복을 1회로 줄인다(로그 `correlate_ms=0`).
+- **재발 방지 주의사항**: 상관 실패를 "탐지 실패"로 뭉개지 말고 `attribution` 필드로 항상 남긴다. CI 스모크가 이 값을 읽어 어떤 경로로 통과했는지 보고한다.
+
+### [KH-010] WFP 동적 세션 필터 설치 함정
+- **작성일**: 2026-12-11
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/wfp.rs`
+- **태그**: `#wfp` `#windows-api`
+- **상황 / 증상**: 관리자 권한으로 실행해도 `FwpmSubLayerAdd0`가 `0x80320023`으로 실패하고, 서브레이어를 고친 뒤에는 `FwpmFilterAdd0`가 같은 코드로 실패해 `incident.json`에 `isolate:<pid>:fail`만 남음.
+- **원인**: `0x80320023` = `FWP_E_NULL_DISPLAY_NAME`. WFP는 **서브레이어와 필터 모두** `displayData.name`이 NULL이면 추가를 거부한다(필터는 선택 항목처럼 보이지만 필수).
+- **검증된 해결책**:
+  - `FWPM_SESSION0 { flags: FWPM_SESSION_FLAG_DYNAMIC }`로 엔진을 열고, `FwpmSubLayerAdd0`에 `displayData.name = PWSTR("BlackWall")`, `FwpmFilterAdd0`에 각각 `"BlackWall process outbound block"` / `"BlackWall host isolation"`을 넣는다. 이름 버퍼는 호출 동안 살아 있어야 한다(`Vec<u16>` + NUL).
+  - 프로세스 차단은 `FWPM_LAYER_ALE_AUTH_CONNECT_V4/V6` + `FWPM_CONDITION_ALE_APP_ID`(`FWP_BYTE_BLOB_TYPE`, `FWP_MATCH_EQUAL`) + `FwpmGetAppIdFromFileName0` blob, `FWP_ACTION_BLOCK`.
+  - 동적 세션이므로 엔진 핸들이 닫히면(서비스 종료·크래시) 필터가 자동 소거된다. 별도 정리 코드가 필요 없다.
+- **재발 방지 주의사항**: 네트워크 격리는 **best effort**로 취급한다. 실패 시에도 `incident.json`의 `errors`에 남기고 동결·덤프는 계속 진행하며, 스모크 스크립트가 `isolate:<pid>:ok` 단계를 실제로 검사하게 한다(로 Hierarchical 로그만 보고 넘어가지 말 것).
+- **알려진 한계(Phase 1)**: 호스트 전체 격리는 루프백/DHCP/업데이트 예외 필터를 아직 넣지 않아 로컬 통신까지 차단한다. Phase 2에서 permit 필터(가중치 우선순위) 추가 예정.
+
+### [KH-011] `FILE_NOTIFY_INFORMATION` 바이트 오프셋 파싱과 열린 파일 알림 지연 대응
+- **작성일**: 2026-12-11
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/watcher.rs`
+- **태그**: `#windows-api` `#performance`
+- **상황 / 증상**: 첫 Windows CI 스모크에서 감지가 전혀 되지 않았고, 서비스 로그의 경로가 `C:\BlackWallSandbox_CI\!0რ邡Ư^@…` 같은 깨진 문자열로 찍힘. `is_canary_path`가 항상 false → `not_a_canary`로 전부 무시.
+- **원인**: 두 가지가 겹쳤다.
+  1. `FILE_NOTIFY_INFORMATION`을 `ptr::read_unaligned`로 **값 복사**해 읽었다. 이 구조체는 `WCHAR FileName[1]` 유연 배열로 끝나므로, 복사본의 `FileName` 포인터는 원본 버퍼가 아니라 스택 복사본을 가리켜 이름이 쓰레기가 된다.
+  2. NTFS는 **핸들이 열려 있는 파일**의 디렉터리 통지(LAST_WRITE 등)를 닫힐 때까지 지연·병합한다. 랜섬웨어(와 시뮬레이터)는 핸들을 열어둔 채 쓰므로 통지가 "암호화가 끝난 뒤" 몰려서 온다.
+- **검증된 해결책**:
+  - 파싱은 반드시 바이트 오프셋으로: `NextEntryOffset(0..4)`, `Action(4..8)`, `FileNameLength(8..12)`, 이름은 `12..12+len` 바이트를 UTF-16LE로 디코드한다.
+  - 통지에 의존하지 않는 **카나리 무결성 폴링**을 추가: 500 ms마다 카나리 4종의 `(size, mtime)`을 기준값과 비교해 Created/Modified/Deleted 이벤트를 합성하고, 동일한 PID 상관 경로를 태운다. 폴더당 초당 stat 8회로 리소스 예산에 영향 없음.
+  - 시뮬레이터는 카나리를 `truncate` 후 12 KiB로 **키우면서** 쓰고(크기 변화는 즉시 통지됨), `.locked` 생성·`.enc` 리네임까지 수행해 통지 경로와 폴링 경로를 모두 검증한다.
+- **재발 방지 주의사항**: Windows 파일 통지는 "빠르다"고 가정하지 않는다. 열린 파일·대량 변경·버퍼 오버플로(`bytes == 0`)를 모두 전제로 설계하고, 통지 기반 탐지와 폴링 기반 탐지를 항상 함께 둔다.
+
+### [KH-012] PowerShell 5.1 스모크에서 프로세스 `Suspended` 입증 패턴
+- **작성일**: 2026-12-11
+- **관련 크레이트/파일**: `scripts/ci-smoke-windows.ps1`
+- **태그**: `#tooling` `#vm-test`
+- **상황 / 증상**: `Get-Process`에는 "Suspended" 상태가 없고, `Win32_Thread` WMI 조회는 환경에 따라 없거나 부정확할 수 있어 "동결되었는가?"를 스크립트로 증명하기 어려움.
+- **원인**: Win32 API의 스레드 상태(`ThreadState=Wait`, `ThreadWaitReason=Suspended`)는 WMI/`THREADENTRY32`로 안정적으로 노출되지 않는다.
+- **검증된 해결책**:
+  - 시뮬레이터는 동결을 기다리는 동안 **의도적으로 CPU를 태우는 스핀 루프**를 돈다. 스크립트는 `Get-Process -Id <pid>`의 `TotalProcessorTime`을 1.5초 간격으로 두 번 읽어 **델타가 0이면 동결**, 0보다 크면 미동결로 판정한다(CI 실측 `delta 0s`).
+  - 보조 근거: ① 프로세스가 살아 있음(`HasExited == $false`), ② `incident.json`의 `frozen=true`/`terminated=false`, ③ 서비스 로그의 `msg="suspended"`, ④ (정보용) `Get-CimInstance Win32_Thread -Filter "ProcessHandle='<pid>'"`의 `ThreadState=5 & ThreadWaitReason=5` 개수(실측 4/4).
+  - 판정 불가 시 즉시 실패시키지 말고 위 근거를 모두 로그에 남긴 뒤 조합으로 판단한다.
+- **재발 방지 주의사항**: "종료되지 않음"과 "동결됨"은 다른 주장이다. 둘을 각각 별도 assertion으로 검사하고, `TerminateProcess` 미사용은 `incident.json`의 `terminated=false`로 증명한다.
+
+### [KH-013] 동결 프로세스 덤프에서 시뮬레이터 AES 키를 100% 회복하는 패턴
+- **작성일**: 2026-12-11
+- **관련 크레이트/파일**: `crates/blackwall-sim/src/scenario.rs`, `crates/blackwall-svc/src/dumper.rs`, `crates/blackwall-svc/src/artifacts.rs`
+- **태그**: `#security` `#performance`
+- **상황 / 증상**: "동결된 프로세스 RAM에서 키를 복원한다"를 CI에서 재현·검증해야 하는데, 키가 스택·레지스터·최적화로 사라지거나 덤프 필터에서 빠지면 결과가 비결정적이 된다.
+- **원인**: `MEM_PRIVATE | PAGE_READWRITE`만 덤프하므로, 키가 매핑 이미지/공유 섹션에 있거나 컴파일러가 미사용 버퍼를 제거하면 복원 불가.
+- **검증된 해결책**:
+  - 시뮬레이터는 고정 32바이트 키를 `expand_key_with(key, AesVariant::Aes256)`로 확장해 **4 KiB `Vec<u8>`(힙, 64바이트 오프셋)** 에 넣고 `black_box(&*buffer)`로 매 루프마다 참조해 최적화 제거를 막는다. 4 KiB 힙 할당은 `MEM_PRIVATE | PAGE_READWRITE`에 정확히 놓인다.
+  - 덤프는 `VirtualQueryEx`로 `State=MEM_COMMIT && Type=MEM_PRIVATE && (Protect&0xFF) ∈ {PAGE_READWRITE, PAGE_WRITECOPY}`만, 64 KiB `ReadProcessMemory` 청크로 순차 기록한다(CI 실측 9개 영역 / 288~292 KiB / 1 ms).
+  - 스캔은 `blackwall_core::key_scanner::scan_file`(1 MiB 청크 + 255B 오버랩)로 수행하고, `key_candidates.json`에 `offset·variant·key_len·schedule_len·key_hex`를 남긴다(CI 실측 offset 223893, `AES-256`, hex 일치).
+  - 스모크 스크립트는 시뮬레이터 stdout/`blackwall_sim_scenario.json`의 `expected_aes256_key_hex`와 `key_candidates.json`의 `key_hex`를 **문자열 비교**해 복원을 확정한다.
+- **재발 방지 주의사항**: 덤프 크기 상한(`--max-dump-mb`)과 후보 상한(32)을 유지하고, "키 후보"는 확정 키가 아님을 사용자 안내에서 단정하지 않는다(KH-007).
