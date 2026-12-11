@@ -23,7 +23,7 @@
 //! The returned [`EventVerdict`] is what the caller logs and what the CI smoke script
 //! greps for, so every decision is observable.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -144,6 +144,19 @@ pub struct FrozenRecord {
     pub quarantine_dir: Option<PathBuf>,
 }
 
+/// What this session already decided about one process.
+///
+/// Windows delivers the directory notifications buffered for a process's open file
+/// handles only when those handles are closed, i.e. usually *after* the process was
+/// suspended or terminated (KH-011). Remembering the decision here means such a burst is
+/// answered with `AlreadyFrozen` instead of starting a second response against a process
+/// that no longer exists (KH-019).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HandledProcess {
+    /// Image path resolved at decision time (empty when it could not be read).
+    image_path: String,
+}
+
 /// Result of executing one explicit [`UserAction`].
 ///
 /// `detail` is a compact, greppable trace of what the OS layer reported
@@ -175,6 +188,7 @@ pub struct Runtime<C: ProcessControl, N: NetworkIsolator> {
     filter: Box<dyn FastPathFilter>,
     protected: HashSet<u32>,
     frozen: HashSet<u32>,
+    handled: HashMap<u32, HandledProcess>,
     records: Vec<FrozenRecord>,
     alerts: Vec<AlertEvent>,
     actions: Vec<ActionOutcome>,
@@ -204,6 +218,7 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
             filter,
             protected,
             frozen: HashSet::new(),
+            handled: HashMap::new(),
             records: Vec::new(),
             alerts: Vec::new(),
             actions: Vec::new(),
@@ -300,8 +315,18 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
             };
         }
 
-        if self.frozen.contains(&pid.as_u32()) {
-            return EventVerdict::AlreadyFrozen { pid: pid.as_u32() };
+        // One decision per process: without this, a process whose suspend failed (already
+        // gone, or a leftover notification burst from a terminated process) would re-run
+        // the whole response on every further event and pile up empty records (KH-019).
+        if let Some(entry) = self.handled.get(&pid.as_u32()) {
+            let recycled = !entry.image_path.is_empty()
+                && !image_path.as_os_str().is_empty()
+                && entry.image_path != image_path.display().to_string();
+            if !recycled {
+                return EventVerdict::AlreadyFrozen { pid: pid.as_u32() };
+            }
+            // The PID now belongs to a different image: treat it as a new suspect.
+            self.handled.remove(&pid.as_u32());
         }
 
         let alert = self.build_alert(&root, &snapshot, event, now_ms);
@@ -331,16 +356,24 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
 
         if response.fully_frozen {
             self.frozen.insert(pid.as_u32());
+            // Only a process that is really suspended is listed by the tray: a failed
+            // suspend means nothing is frozen and the user has nothing to decide.
+            self.records.push(FrozenRecord {
+                pid: pid.as_u32(),
+                group_id: alert.group_id,
+                image_path: alert.image_path.clone(),
+                score: alert.score,
+                frozen_at_ms: now_ms,
+                dump_path: response.dump.as_ref().map(|dump| dump.path.clone()),
+                quarantine_dir: response.quarantine_dir.clone(),
+            });
         }
-        self.records.push(FrozenRecord {
-            pid: pid.as_u32(),
-            group_id: alert.group_id,
-            image_path: alert.image_path.clone(),
-            score: alert.score,
-            frozen_at_ms: now_ms,
-            dump_path: response.dump.as_ref().map(|dump| dump.path.clone()),
-            quarantine_dir: response.quarantine_dir.clone(),
-        });
+        self.handled.insert(
+            pid.as_u32(),
+            HandledProcess {
+                image_path: alert.image_path.clone(),
+            },
+        );
         self.alerts.push(alert.clone());
 
         EventVerdict::Frozen(Box::new(DetectionOutcome {
@@ -486,8 +519,10 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
 
         // The decision ends the freeze as far as this session is concerned, whatever the
         // OS said: leaving the PID in `frozen` would report a stale entry to the tray and
-        // block a later freeze of a restarted process.
+        // block a later freeze of a restarted process. The `handled` entry is dropped too,
+        // so the same process is frozen again if it tampers with a decoy once more.
         self.frozen.remove(&pid);
+        self.handled.remove(&pid);
         self.forget_record(pid);
         self.handled_alerts = self.handled_alerts.saturating_add(1);
 
@@ -546,8 +581,16 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
             }
         }
 
+        // Keep a marker for the dead PID: Windows delivers the directory notifications
+        // still buffered for the process's open handles *after* it is gone, and those
+        // events must not be mistaken for a new suspect (KH-019).
+        let image_path = self
+            .record_for(pid)
+            .map(|record| record.image_path.clone())
+            .unwrap_or_default();
         self.frozen.remove(&pid);
         self.forget_record(pid);
+        self.handled.insert(pid, HandledProcess { image_path });
         self.handled_alerts = self.handled_alerts.saturating_add(1);
 
         ActionOutcome {
@@ -1113,6 +1156,104 @@ mod tests {
                 .host_isolated
         );
         assert_eq!(runtime.actions().len(), 2);
+    }
+
+    #[test]
+    fn late_notifications_from_a_terminated_process_are_ignored() {
+        // Windows defers directory notifications for open handles, so a burst arrives after
+        // the process is terminated. It must not start a second response (KH-019).
+        let mut runtime = runtime_with_image(777, "late");
+        let verdict = runtime.on_file_event(&canary_event(777), 1_000);
+        assert!(matches!(verdict, EventVerdict::Frozen(_)));
+        assert_eq!(runtime.frozen_records().len(), 1);
+
+        let terminate = UserAction::Terminate {
+            pid: 777,
+            group_id: Some(777),
+        };
+        assert!(runtime.dispatch(&terminate, 2_000).accepted);
+        assert!(runtime.frozen_records().is_empty());
+
+        for at in [2_100, 2_110, 2_120] {
+            assert_eq!(
+                runtime.on_file_event(&canary_event(777), at),
+                EventVerdict::AlreadyFrozen { pid: 777 },
+                "a dead process must not be frozen again"
+            );
+        }
+        assert!(
+            runtime.frozen_records().is_empty(),
+            "no phantom records for the terminated pid"
+        );
+        assert_eq!(runtime.alerts().len(), 1);
+    }
+
+    #[test]
+    fn a_pid_reused_by_a_different_image_is_detected_again() {
+        let mut runtime = runtime_with_image(888, "reuse");
+        assert!(matches!(
+            runtime.on_file_event(&canary_event(888), 1_000),
+            EventVerdict::Frozen(_)
+        ));
+        let terminate = UserAction::Terminate {
+            pid: 888,
+            group_id: Some(888),
+        };
+        assert!(runtime.dispatch(&terminate, 2_000).accepted);
+
+        // The same PID is now a different executable: it must be scored again.
+        let dir = std::env::temp_dir().join(format!(
+            "bw_runtime_reuse_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let other = dir.join("other.exe");
+        std::fs::write(&other, b"MZ-other").expect("image");
+        runtime
+            .control()
+            .set_tree(vec![ProcessInfo::root(888, other.clone(), 9)]);
+
+        let verdict = runtime.on_file_event(&canary_event(888), 3_000);
+        let EventVerdict::Frozen(outcome) = verdict else {
+            panic!("a recycled pid with a new image must be frozen, got {verdict:?}");
+        };
+        assert!(
+            outcome.alert.image_path.ends_with("other.exe"),
+            "{}",
+            outcome.alert.image_path
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_failed_suspend_is_attempted_only_once_per_process() {
+        let log = CallLog::new();
+        let control = MockProcessControl::with_log(log.clone());
+        control.fail_suspend_for(555);
+        let isolator = MockNetworkIsolator::with_log(log.clone());
+        let mut runtime = runtime(control, isolator);
+
+        assert!(matches!(
+            runtime.on_file_event(&canary_event(555), 1_000),
+            EventVerdict::Frozen(_)
+        ));
+        assert_eq!(runtime.alerts().len(), 1, "the detection is still reported");
+        assert_eq!(runtime.frozen_records().len(), 0, "nothing is frozen");
+
+        let calls_after_first = log.calls().len();
+        assert_eq!(
+            runtime.on_file_event(&canary_event(555), 1_100),
+            EventVerdict::AlreadyFrozen { pid: 555 }
+        );
+        assert_eq!(
+            log.calls().len(),
+            calls_after_first,
+            "no second suspend/isolate/dump sequence for a process that is gone"
+        );
     }
 
     #[test]

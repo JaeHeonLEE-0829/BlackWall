@@ -37,6 +37,7 @@
 | [KH-016](#kh-016-wfp-호스트-격리의-루프백dhcp-예외는-permit-가중치로-이긴다) | WFP 호스트 격리의 루프백/DHCP 예외는 permit 가중치로 이긴다 | `crates/blackwall-svc/src/wfp.rs` | `#wfp`, `#windows-api`, `#security` | 2026-12-11 |
 | [KH-017](#kh-017-헤드리스-트레이-cli로-무인-ci에서-ipc-제어-경로-검증) | 헤드리스 트레이 CLI로 무인 CI에서 IPC 제어 경로 검증 | `crates/blackwall-tray/src/main.rs`, `scripts/ci-smoke-windows.ps1` | `#tooling`, `#vm-test`, `#ui` | 2026-12-11 |
 | [KH-018](#kh-018-원-요청-파이프-서버의-인스턴스-공백과-클라이언트-재시도) | 원-요청 파이프 서버의 인스턴스 공백과 클라이언트 재시도 | `crates/blackwall-svc/src/pipe_server.rs`, `crates/blackwall-tray/src/pipe_client.rs` | `#windows-api`, `#tooling`, `#vm-test` | 2026-12-11 |
+| [KH-019](#kh-019-지연된-파일-통지가-끝난-프로세스를-다시-동결하는-루프와-그-방지) | 지연된 파일 통지가 끝난 프로세스를 다시 동결하는 루프와 그 방지 | `crates/blackwall-svc/src/runtime.rs` | `#security`, `#windows-api`, `#performance` | 2026-12-11 |
 
 ---
 
@@ -283,3 +284,18 @@
   - **클라이언트**: `CreateFileW` 실패 시 `WaitNamedPipeW(100ms)` + 25 ms sleep으로 최대 12회 재시도하고, 마지막 오류 문자열을 메시지에 남긴다. 최악의 경우(서비스 다운) 약 0.4초 안에 "unreachable"로 끝난다.
   - **스모크**: `--status`는 3초까지 폴링해 확인하고(250 ms 간격), `Invoke-Tray`는 종료 코드 3(미도달)일 때 300 ms 간격으로 1~2회 더 시도한다. 상태 확인을 "한 번의 왕복"에 걸지 않는다.
 - **재발 방지 주의사항**: 커스텀 IPC를 "연결 1회 = 요청 1건"으로 설계하면 **이름이 비는 창**이 생긴다는 것을 전제해야 한다. 클라이언트에는 반드시 유한 재시도를 넣고, 테스트는 단일 왕복 성공에 의존하지 않게 폴링으로 작성한다.
+
+### [KH-019] 지연된 파일 통지가 끝난 프로세스를 다시 동결하는 루프와 그 방지
+- **작성일**: 2026-12-11
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/runtime.rs`
+- **태그**: `#security` `#windows-api` `#performance`
+- **상황 / 증상**: CI 스모크에서 오탐 재개 후 시뮬레이터의 CPU 델타가 0으로 측정됐고, `--status`의 `frozen_processes`에 **같은 PID가 수십 개, `image_path`가 빈 문자열, 점수가 2200→2500으로 증가하는 유령 레코드**가 쌓여 있었다.
+- **원인**: 두 가지가 겹쳤다.
+  1. 동결 성공 여부(`fully_frozen`)만 `frozen` 집합에 기록했다. 그래서 **Suspend가 실패한 프로세스**(이미 종료된 프로세스 등)는 다음 이벤트마다 파이프라인을 다시 돌려 레코드를 계속 추가했다.
+  2. 시뮬레이터가 잡고 있던 카나리 핸들이 프로세스 종료와 함께 닫히면서 **지연돼 있던 `ReadDirectoryChangesW` 통지가 한꺼번에 도착**(KH-011)하고, 2초 버스트 캐시(KH-009)가 이를 이미 죽은 PID에 귀속시켰다. 그 PID는 `terminate`로 `frozen`에서 지워진 상태라 "새 위협"으로 보였다. 프로세스가 없으니 이미지 경로는 비어 있고, allowlist 경로 매칭도 빈 경로로는 성립하지 않는다.
+- **검증된 해결책**:
+  - `handled: HashMap<u32, HandledProcess { image_path }>`로 **한 프로세스당 한 번만 대응**한다. 동결 성공·실패와 무관하게 기록하고, 이미 있으면 `AlreadyFrozen`으로 즉시 반환한다.
+  - `false_positive_resume`은 이 항목을 **지운다**(다시 잘못하면 재동결 가능). `terminate`는 **남긴다**(죽은 PID의 지연 통지를 무시).
+  - PID 재사용은 이미지 경로가 **둘 다 비어 있지 않고 다를 때** 새 프로세스로 간주해 다시 평가한다.
+  - `frozen_processes`(트레이 표시)에는 **실제로 동결된 프로세스만** 넣는다. Suspend 실패는 알림(`alerts`)과 로그로만 남긴다.
+- **재발 방지 주의사항**: "대응을 시도했다"와 "동결에 성공했다"는 다른 상태다. 성공 플래그 하나로 중복 대응을 막으면, 실패한 대상이 무한 재시도 루프를 만든다. 지연 통지(KH-011)와 결합하면 **이미 끝난 사건이 새 사건처럼 보이는** 전형적인 패턴이므로, 대응 이력은 반드시 PID 단위로 남긴다.

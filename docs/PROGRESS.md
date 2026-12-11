@@ -67,7 +67,7 @@
 | `core/ipc.rs` (확장) | `IpcMessage::ActionResult`, `UserAction::name/target_pid/is_host_action`, `PROTOCOL_VERSION` 1→2 | 3(신규) |
 | `scripts/ci-smoke-windows.ps1` (확장) | 기존 동결·덤프·키 복원 검사 유지 + 트레이 바이너리 빌드 확인, `--status`/`--print-menu`/오탐 재개(재개·화이트리스트 4중 검증)/`terminate`/호스트 격리(루프백 TCP 유지) 검증 | - |
 
-> 총 **205개 단위 테스트**(Linux: core 74 + svc 84 + sim 21 + tray 26). Windows 네이티브는 `#[cfg(windows)]` 코드의 테스트(서비스 2 + 트레이 3)가 더해져 **210개**.
+> 총 **208개 단위 테스트**(Linux: core 74 + svc 87 + sim 21 + tray 26). Windows 네이티브는 `#[cfg(windows)]` 코드의 테스트(서비스 2 + 트레이 3)가 더해져 **213개**.
 
 ---
 
@@ -104,7 +104,7 @@
   - `cargo fmt --all -- --check`: PASS
   - `cargo clippy --workspace --all-targets -- -D warnings`: PASS
   - `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings`: PASS (트레이 Win32 코드 포함)
-  - `cargo test --workspace`: PASS (**205 passed, 0 failed**; core 74 + svc 84 + sim 21 + tray 26). Windows 네이티브는 `service.rs` 2개 + `tray_win.rs` 3개가 더해져 **210 passed**(core 74 + svc 86 + sim 21 + tray 29)
+  - `cargo test --workspace`: PASS (**208 passed, 0 failed**; core 74 + svc 87 + sim 21 + tray 26). Windows 네이티브는 `service.rs` 2개 + `tray_win.rs` 3개가 더해져 **213 passed**(core 74 + svc 89 + sim 21 + tray 29)
   - `cargo check --workspace --target x86_64-pc-windows-msvc`: PASS
 - **실검증 결과 (Tier 2, `windows-latest` 네이티브)** — Run `48728576544` (`4a0740f`, https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48728576544) — 두 job 모두 **첫 시도 PASS**:
 
@@ -140,7 +140,10 @@
   2. 유휴 60초 `blackwall-svc` + `blackwall-tray` 합산 Working Set `< 25MB` 실측
   3. DHCP 예외 필터 실측(CI 러너에는 DHCP 클라이언트가 없음) — 루프백 예외는 CI에서 실측 완료
   4. Session 0 서비스 DACL 강화 후 비관리자 토큰으로 `Terminate` 시도가 `elevation_required`로 거부되는지 실기 확인
-- **신규 등록 노하우**: `KH-014`(tray-icon+muda Win32 메시지 루프·id 고정 문제), `KH-015`(IPC 제어 액션 토큰 승격 인가·`ActionResult`·protocol v2), `KH-016`(WFP 루프백/DHCP permit 가중치), `KH-017`(헤드리스 트레이 CLI로 CI IPC 검증)
+- **Tier 2에서 발견·수정한 결함 (수정 커밋 포함)**:
+  1. **IPC 인스턴스 공백**(`KH-018`): disconnnect→다음 `CreateNamedPipeW` 사이에 파이프 이름이 사라져 요청 1건이 "서비스 미도달"로 오판 → 다음 인스턴스를 서비스 **전에** arm하고, 클라이언트는 최대 12회 재시도, 스모크는 상태를 폴링.
+  2. **끝난 프로세스 재동결 루프**(`KH-019`): Suspend 실패를 `frozen`에 기록하지 않아 지연 통지(KH-011)가 죽은 PID에 도착할 때마다 대응이 반복되고 `image_path=""` 유령 레코드가 수십 개 쌓이며 오탐 재개 후 CPU가 0으로 측정됨 → `handled` 맵으로 PID당 1회 대응, resume은 항목 삭제(재동결 허용), terminate는 유지(지연 통지 무시), `frozen_processes`에는 실제 동결분만 기록.
+- **신규 등록 노하우**: `KH-014`(tray-icon+muda Win32 메시지 루프·id 고정 문제), `KH-015`(IPC 제어 액션 토큰 승격 인가·`ActionResult`·protocol v2), `KH-016`(WFP 루프백/DHCP permit 가중치), `KH-017`(헤드리스 트레이 CLI로 CI IPC 검증), `KH-018`(원-요청 파이프 서버 인스턴스 공백), `KH-019`(지연 통지·실패 동결 재시도 루프)
 
 ### [2026-12-11 15:16 KST] `bb11dca` — Phase 1 Milestone 2: `blackwall-svc` · `blackwall-sim` · Windows 스모크 CI
 
