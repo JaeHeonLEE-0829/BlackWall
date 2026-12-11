@@ -1,0 +1,21 @@
+[package]
+name = "blackwall-svc"
+description = "BlackWall Windows Session 0 defence service (canary watcher, freezer, dumper, WFP, IPC)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+blackwall-core = { path = "../blackwall-core" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true }
+windows-service = { workspace = true }
+
+[[bin]]
+name = "blackwall-svc"
+path = "src/main.rs"

@@ -1,0 +1,708 @@
+//! Detection runtime: file event → score → suspend → isolate → dump → artifacts.
+//!
+//! The runtime is platform independent. It is generic over the [`ProcessControl`] and
+//! [`NetworkIsolator`] implementations, so the same logic that runs on Windows against
+//! `NtSuspendProcess` / WFP is executed on Linux against the in-memory mocks
+//! (`cargo test -p blackwall-svc`).
+//!
+//! Responsibilities, in order:
+//!
+//! 1. **Fast path** — ignore anything that is not a canary event, that has no attributed
+//!    PID, that belongs to a protected process (BlackWall itself, kernel, system
+//!    binaries) or that the whitelist filter vouches for.
+//! 2. **Scoring** — feed [`Signal::CanaryModify`] (+100) into the 10-second sliding
+//!    window of [`BehavioralScorer`].
+//! 3. **Response** — hand a `Critical` alert to [`DefenderPipeline`], which suspends the
+//!    process tree, blocks its outbound traffic and writes `fast_rw_dump.bin`. Nothing
+//!    is ever terminated.
+//! 4. **Forensics** — write `incident.json` and `key_candidates.json` next to the dump.
+//!
+//! The returned [`EventVerdict`] is what the caller logs and what the CI smoke script
+//! greps for, so every decision is observable.
+
+use std::collections::HashSet;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use blackwall_core::canary;
+use blackwall_core::ipc::{AlertEvent, FrozenProcess, SignalHit, StatusSnapshot};
+use blackwall_core::pipeline::{DefenderPipeline, ResponseOutcome, FAST_DUMP_FILE};
+use blackwall_core::scorer::{BehavioralScorer, Severity, Signal};
+use blackwall_core::traits::{
+    FileEvent, IsolationState, NetworkIsolator, OsError, ProcessControl, ProcessId, ProcessInfo,
+};
+
+use crate::artifacts::{self, ArtifactReport};
+
+/// Maximum depth used when walking the process tree of a suspect.
+pub const MAX_TREE_DEPTH: u8 = 8;
+/// PIDs that are never suspended: the idle and system processes.
+pub const MIN_PROTECTED_PID: u32 = 4;
+
+/// A filter that can veto a process before the scorer runs (whitelist, signatures, ...).
+pub trait FastPathFilter: Send + Sync {
+    /// Returns a short reason when `pid`/`image` should be ignored.
+    fn skip_reason(&self, pid: ProcessId, image: &Path) -> Option<&'static str>;
+}
+
+/// Filter that never skips (tests, environments without signature checking).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoFastPathFilter;
+
+impl FastPathFilter for NoFastPathFilter {
+    fn skip_reason(&self, _pid: ProcessId, _image: &Path) -> Option<&'static str> {
+        None
+    }
+}
+
+/// Configuration of the detection runtime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeConfig {
+    /// Quarantine root; every incident gets `<epoch_ms>_<pid>` below it.
+    pub quarantine_root: PathBuf,
+    /// Per-process dump cap in bytes.
+    pub max_dump_bytes: u64,
+    /// Extra PIDs that must never be suspended (on top of 0/4 and the service itself).
+    pub protected_pids: Vec<u32>,
+}
+
+impl RuntimeConfig {
+    /// Defaults with an explicit quarantine root.
+    pub fn new(quarantine_root: impl Into<PathBuf>) -> Self {
+        Self {
+            quarantine_root: quarantine_root.into(),
+            max_dump_bytes: 128 * 1024 * 1024,
+            protected_pids: Vec::new(),
+        }
+    }
+}
+
+/// What the runtime decided about one file event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EventVerdict {
+    /// Event was not interesting; the reason is stable and loggable.
+    Ignored(&'static str),
+    /// Score reached the suspicious band; the process is being watched.
+    Suspicious {
+        /// Process.
+        pid: u32,
+        /// Accumulated score.
+        score: u32,
+    },
+    /// The process was already frozen earlier in this session.
+    AlreadyFrozen {
+        /// Process.
+        pid: u32,
+    },
+    /// Critical score: the response ran.
+    Frozen(Box<DetectionOutcome>),
+}
+
+/// Everything that happened for one critical detection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectionOutcome {
+    /// Alert that triggered the response.
+    pub alert: AlertEvent,
+    /// Response steps (suspend → isolate → dump).
+    pub response: ResponseOutcome,
+    /// `incident.json` / `key_candidates.json` when they were written.
+    pub artifacts: Option<ArtifactReport>,
+    /// Error raised while writing the artifacts, if any (the response itself succeeded).
+    pub artifact_error: Option<String>,
+    /// Detection → response latency in milliseconds.
+    pub latency_ms: u64,
+}
+
+impl DetectionOutcome {
+    /// Quarantine directory holding this incident.
+    pub fn quarantine_dir(&self) -> Option<&Path> {
+        self.response.quarantine_dir.as_deref()
+    }
+}
+
+/// One process frozen by this session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrozenRecord {
+    /// PID.
+    pub pid: u32,
+    /// Group the score belongs to.
+    pub group_id: u64,
+    /// Executable path.
+    pub image_path: String,
+    /// Score at freeze time.
+    pub score: u32,
+    /// Freeze time, Unix epoch milliseconds.
+    pub frozen_at_ms: u64,
+    /// Dump path, when written.
+    pub dump_path: Option<PathBuf>,
+    /// Quarantine directory, when written.
+    pub quarantine_dir: Option<PathBuf>,
+}
+
+/// Detection runtime.
+pub struct Runtime<C: ProcessControl, N: NetworkIsolator> {
+    pipeline: DefenderPipeline<C, N>,
+    scorer: BehavioralScorer,
+    filter: Box<dyn FastPathFilter>,
+    protected: HashSet<u32>,
+    frozen: HashSet<u32>,
+    records: Vec<FrozenRecord>,
+    alerts: Vec<AlertEvent>,
+    ignored: u64,
+}
+
+impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
+    /// Builds a runtime around already-constructed OS layers.
+    pub fn new(
+        config: RuntimeConfig,
+        control: C,
+        isolator: N,
+        filter: Box<dyn FastPathFilter>,
+    ) -> Self {
+        let mut protected: HashSet<u32> = config.protected_pids.iter().copied().collect();
+        protected.insert(0);
+        protected.insert(MIN_PROTECTED_PID);
+        protected.insert(std::process::id());
+
+        let scorer = BehavioralScorer::new();
+        let pipeline = DefenderPipeline::new(control, isolator, config.quarantine_root);
+        Self {
+            pipeline,
+            scorer,
+            filter,
+            protected,
+            frozen: HashSet::new(),
+            records: Vec::new(),
+            alerts: Vec::new(),
+            ignored: 0,
+        }
+    }
+
+    /// Adds a PID that must never be suspended.
+    pub fn protect(&mut self, pid: u32) {
+        self.protected.insert(pid);
+    }
+
+    /// Access to the process layer (used by the pipe server to resume a false positive).
+    pub fn control(&self) -> &C {
+        self.pipeline.control()
+    }
+
+    /// Access to the network layer.
+    pub fn isolator(&self) -> &N {
+        self.pipeline.isolator()
+    }
+
+    /// Processes frozen so far.
+    pub fn frozen_records(&self) -> &[FrozenRecord] {
+        &self.records
+    }
+
+    /// Alerts raised so far.
+    pub fn alerts(&self) -> &[AlertEvent] {
+        &self.alerts
+    }
+
+    /// Number of events that were ignored (fast-path statistics).
+    pub fn ignored_events(&self) -> u64 {
+        self.ignored
+    }
+
+    /// Current score of a process, if it is being tracked.
+    pub fn score(&self, pid: u32, now_ms: u64) -> u32 {
+        self.scorer.score(pid, now_ms)
+    }
+
+    /// Handles one file-system event.
+    ///
+    /// `now_ms` is a monotonic millisecond clock owned by the caller; using one clock for
+    /// the whole process keeps the 10-second window and the report timestamps consistent.
+    pub fn on_file_event(&mut self, event: &FileEvent, now_ms: u64) -> EventVerdict {
+        if !is_canary_event(event) {
+            self.ignored += 1;
+            return EventVerdict::Ignored("not_a_canary");
+        }
+
+        let Some(pid) = event.pid else {
+            self.ignored += 1;
+            return EventVerdict::Ignored("unattributed");
+        };
+
+        if self.protected.contains(&pid.as_u32()) {
+            return EventVerdict::Ignored("protected_process");
+        }
+
+        let root = self.describe_process(pid, now_ms);
+        let image_path = root.image_path.clone();
+
+        if let Some(reason) = self.filter.skip_reason(pid, &image_path) {
+            return EventVerdict::Ignored(reason);
+        }
+
+        let snapshot = self
+            .scorer
+            .record_for_pid(pid.as_u32(), Signal::CanaryModify, now_ms);
+
+        if snapshot.severity != Severity::Critical {
+            return EventVerdict::Suspicious {
+                pid: pid.as_u32(),
+                score: snapshot.score,
+            };
+        }
+
+        if self.frozen.contains(&pid.as_u32()) {
+            return EventVerdict::AlreadyFrozen { pid: pid.as_u32() };
+        }
+
+        let alert = self.build_alert(&root, &snapshot, event, now_ms);
+        let started = std::time::Instant::now();
+        let response = self.pipeline.respond(&alert);
+        let latency_ms = started.elapsed().as_millis() as u64;
+
+        let mut artifacts = None;
+        let mut artifact_error = None;
+        if let Some(dir) = &response.quarantine_dir {
+            let mut reported = alert.clone();
+            reported.frozen = response.fully_frozen;
+            match artifacts::write_quarantine_artifacts(
+                dir, &reported, &response, latency_ms, now_ms,
+            ) {
+                Ok(report) => artifacts = Some(report),
+                Err(err) => artifact_error = Some(err.to_string()),
+            }
+        }
+
+        let mut alert = alert;
+        alert.frozen = response.fully_frozen;
+        alert.quarantine_dir = response
+            .quarantine_dir
+            .as_ref()
+            .map(|dir| dir.display().to_string());
+
+        if response.fully_frozen {
+            self.frozen.insert(pid.as_u32());
+        }
+        self.records.push(FrozenRecord {
+            pid: pid.as_u32(),
+            group_id: alert.group_id,
+            image_path: alert.image_path.clone(),
+            score: alert.score,
+            frozen_at_ms: now_ms,
+            dump_path: response.dump.as_ref().map(|dump| dump.path.clone()),
+            quarantine_dir: response.quarantine_dir.clone(),
+        });
+        self.alerts.push(alert.clone());
+
+        EventVerdict::Frozen(Box::new(DetectionOutcome {
+            alert,
+            response,
+            artifacts,
+            artifact_error,
+            latency_ms,
+        }))
+    }
+
+    /// Builds a status snapshot for the tray / pipe server.
+    pub fn status_snapshot(
+        &self,
+        service_version: &str,
+        uptime_secs: u64,
+        watched_directories: &[PathBuf],
+        now_ms: u64,
+    ) -> StatusSnapshot {
+        StatusSnapshot {
+            protocol_version: blackwall_core::ipc::PROTOCOL_VERSION,
+            service_version: service_version.to_string(),
+            protected: true,
+            host_isolated: matches!(
+                self.pipeline.isolator().isolation_state(),
+                IsolationState::HostIsolated
+            ),
+            uptime_secs,
+            frozen_processes: self
+                .records
+                .iter()
+                .map(|record| FrozenProcess {
+                    pid: record.pid,
+                    group_id: record.group_id,
+                    image_path: record.image_path.clone(),
+                    score: record.score,
+                    frozen_at_ms: record.frozen_at_ms,
+                    dump_path: record
+                        .dump_path
+                        .as_ref()
+                        .map(|path| path.display().to_string()),
+                })
+                .collect(),
+            active_alerts: self.alerts.len() as u32,
+            watched_directories: watched_directories
+                .iter()
+                .map(|dir| dir.display().to_string())
+                .collect(),
+            captured_at_ms: now_ms,
+        }
+    }
+
+    /// Resumes every process this session froze and lifts per-process network blocks.
+    ///
+    /// Called on shutdown so a service restart never leaves a process suspended. Returns
+    /// the PIDs that were resumed.
+    pub fn shutdown(&mut self) -> Vec<u32> {
+        let pids: Vec<u32> = self.frozen.iter().copied().collect();
+        let mut resumed = Vec::new();
+        for pid in &pids {
+            let process = ProcessId(*pid);
+            if self.pipeline.control().resume(process).is_ok() {
+                resumed.push(*pid);
+            }
+            let _ = self.pipeline.isolator().unblock_process(process);
+        }
+        self.frozen.clear();
+        resumed
+    }
+
+    fn describe_process(&self, pid: ProcessId, _now_ms: u64) -> ProcessInfo {
+        match self.pipeline.control().process_tree(pid, 0) {
+            Ok(tree) => tree
+                .into_iter()
+                .find(|info| info.pid == pid)
+                .unwrap_or_else(|| ProcessInfo::root(pid.as_u32(), String::new(), 0)),
+            Err(err) => {
+                let _: OsError = err;
+                ProcessInfo::root(pid.as_u32(), String::new(), 0)
+            }
+        }
+    }
+
+    fn build_alert(
+        &self,
+        root: &ProcessInfo,
+        snapshot: &blackwall_core::scorer::ScoreSnapshot,
+        event: &FileEvent,
+        now_ms: u64,
+    ) -> AlertEvent {
+        let image_path = root.image_path.display().to_string();
+        let sha256 = if root.image_path.is_file() {
+            sha256_file(&root.image_path)
+        } else {
+            None
+        };
+
+        let signals = snapshot
+            .contributions
+            .iter()
+            .map(|contribution| {
+                SignalHit::new(contribution.signal, contribution.occurrences, event.at_ms)
+            })
+            .collect();
+
+        AlertEvent {
+            event_id: format!("{now_ms}-{}", root.pid.as_u32()),
+            pid: root.pid.as_u32(),
+            group_id: snapshot.group.as_u64(),
+            image_path,
+            command_line: root.command_line.clone(),
+            sha256,
+            score: snapshot.score,
+            severity: snapshot.severity,
+            signals,
+            detected_at_ms: now_ms,
+            quarantine_dir: None,
+            frozen: false,
+        }
+    }
+}
+
+/// `true` when the event touches a canary file (current or previous name).
+fn is_canary_event(event: &FileEvent) -> bool {
+    canary::is_canary_path(&event.path)
+        || event
+            .old_path
+            .as_deref()
+            .is_some_and(canary::is_canary_path)
+}
+
+/// SHA-256 of a file, read in bounded chunks (never the whole file at once).
+pub fn sha256_file(path: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer).ok()?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    Some(out)
+}
+
+/// Name of the fast dump file the responder writes (re-exported for tooling).
+pub const FAST_DUMP_NAME: &str = FAST_DUMP_FILE;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blackwall_core::traits::FileAction;
+    use blackwall_core::traits::{CallLog, MockNetworkIsolator, MockProcessControl, PlatformCall};
+
+    struct SkipSigned;
+
+    impl FastPathFilter for SkipSigned {
+        fn skip_reason(&self, _pid: ProcessId, image: &Path) -> Option<&'static str> {
+            if image.file_name().is_some_and(|name| name == "signed.exe") {
+                Some("authenticode_signed")
+            } else {
+                None
+            }
+        }
+    }
+
+    fn canary_event(pid: u32) -> FileEvent {
+        FileEvent {
+            path: PathBuf::from("sandbox/!00_bw_canary_01.docx"),
+            action: FileAction::Modified,
+            at_ms: 1_000,
+            pid: Some(ProcessId(pid)),
+            old_path: None,
+        }
+    }
+
+    /// Unique quarantine root per test: the responder names folders by
+    /// `<epoch_ms>_<pid>`, and tests reuse the same synthetic values.
+    fn quarantine_root(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "bw_runtime_{}_{}_{}",
+            std::process::id(),
+            name,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("quarantine root");
+        dir
+    }
+
+    fn runtime(
+        control: MockProcessControl,
+        isolator: MockNetworkIsolator,
+    ) -> Runtime<MockProcessControl, MockNetworkIsolator> {
+        let config = RuntimeConfig::new(quarantine_root("default"));
+        Runtime::new(config, control, isolator, Box::new(NoFastPathFilter))
+    }
+
+    #[test]
+    fn canary_event_freezes_isolates_and_dumps_without_terminating() {
+        let log = CallLog::new();
+        let control = MockProcessControl::with_log(log.clone());
+        control
+            .tree
+            .borrow_mut()
+            .push(ProcessInfo::root(4242, "sandbox/sim.exe", 1));
+        let isolator = MockNetworkIsolator::with_log(log.clone());
+        let mut runtime = runtime(control, isolator);
+
+        let verdict = runtime.on_file_event(&canary_event(4242), 1_000);
+        let EventVerdict::Frozen(outcome) = verdict else {
+            panic!("expected a freeze, got {verdict:?}");
+        };
+
+        assert!(outcome.alert.frozen);
+        assert_eq!(outcome.alert.pid, 4242);
+        assert_eq!(outcome.alert.score, 100);
+        assert!(outcome.response.fully_frozen);
+        assert_eq!(outcome.latency_ms, 0);
+        assert!(outcome.artifacts.is_some(), "artifacts must be written");
+
+        let calls = log.calls();
+        assert_eq!(
+            calls,
+            vec![
+                PlatformCall::Suspend(ProcessId(4242)),
+                PlatformCall::BlockProcess(ProcessId(4242)),
+                PlatformCall::Dump(ProcessId(4242)),
+            ]
+        );
+        assert!(!calls
+            .iter()
+            .any(|call| matches!(call, PlatformCall::Terminate(_))));
+
+        assert_eq!(runtime.frozen_records().len(), 1);
+        assert_eq!(runtime.alerts().len(), 1);
+    }
+
+    #[test]
+    fn non_canary_and_unattributed_events_are_ignored() {
+        let log = CallLog::new();
+        let control = MockProcessControl::with_log(log.clone());
+        let isolator = MockNetworkIsolator::with_log(log.clone());
+        let mut runtime = runtime(control, isolator);
+
+        let mut event = canary_event(9);
+        event.path = PathBuf::from("sandbox/report.docx");
+        assert_eq!(
+            runtime.on_file_event(&event, 1),
+            EventVerdict::Ignored("not_a_canary")
+        );
+
+        let mut event = canary_event(9);
+        event.pid = None;
+        assert_eq!(
+            runtime.on_file_event(&event, 2),
+            EventVerdict::Ignored("unattributed")
+        );
+
+        assert!(log.calls().is_empty());
+        assert_eq!(runtime.ignored_events(), 2);
+    }
+
+    #[test]
+    fn renamed_canary_is_detected_through_the_old_path() {
+        let log = CallLog::new();
+        let control = MockProcessControl::with_log(log.clone());
+        let isolator = MockNetworkIsolator::with_log(log.clone());
+        let mut runtime = runtime(control, isolator);
+
+        let event = FileEvent {
+            path: PathBuf::from("sandbox/!00_bw_canary_01.docx.locked"),
+            action: FileAction::Renamed,
+            at_ms: 10,
+            pid: Some(ProcessId(11)),
+            old_path: Some(PathBuf::from("sandbox/!00_bw_canary_01.docx")),
+        };
+        assert!(matches!(
+            runtime.on_file_event(&event, 11),
+            EventVerdict::Frozen(_)
+        ));
+    }
+
+    #[test]
+    fn protected_pids_are_never_suspended() {
+        let log = CallLog::new();
+        let control = MockProcessControl::with_log(log.clone());
+        let isolator = MockNetworkIsolator::with_log(log.clone());
+        let mut runtime = runtime(control, isolator);
+
+        for pid in [0u32, 4, std::process::id()] {
+            assert_eq!(
+                runtime.on_file_event(&canary_event(pid), 1),
+                EventVerdict::Ignored("protected_process")
+            );
+        }
+        runtime.protect(1234);
+        assert_eq!(
+            runtime.on_file_event(&canary_event(1234), 2),
+            EventVerdict::Ignored("protected_process")
+        );
+        assert!(log.calls().is_empty());
+    }
+
+    #[test]
+    fn fast_path_filter_can_veto_a_process() {
+        let log = CallLog::new();
+        let control = MockProcessControl::with_log(log.clone());
+        control
+            .tree
+            .borrow_mut()
+            .push(ProcessInfo::root(77, "tools/signed.exe", 1));
+        let isolator = MockNetworkIsolator::with_log(log.clone());
+        let config = RuntimeConfig::new(quarantine_root("filter"));
+        let mut runtime = Runtime::new(config, control, isolator, Box::new(SkipSigned));
+
+        assert_eq!(
+            runtime.on_file_event(&canary_event(77), 1),
+            EventVerdict::Ignored("authenticode_signed")
+        );
+        assert!(log.calls().is_empty());
+    }
+
+    #[test]
+    fn a_second_event_from_the_same_pid_reports_already_frozen() {
+        let log = CallLog::new();
+        let control = MockProcessControl::with_log(log.clone());
+        let isolator = MockNetworkIsolator::with_log(log.clone());
+        let mut runtime = runtime(control, isolator);
+
+        assert!(matches!(
+            runtime.on_file_event(&canary_event(4242), 1_000),
+            EventVerdict::Frozen(_)
+        ));
+        assert_eq!(
+            runtime.on_file_event(&canary_event(4242), 1_100),
+            EventVerdict::AlreadyFrozen { pid: 4242 }
+        );
+        // Only one suspend/isolate/dump sequence was issued.
+        assert_eq!(log.calls().len(), 3);
+    }
+
+    #[test]
+    fn shutting_down_resumes_every_frozen_process() {
+        let log = CallLog::new();
+        let control = MockProcessControl::with_log(log.clone());
+        let isolator = MockNetworkIsolator::with_log(log.clone());
+        let mut runtime = runtime(control, isolator);
+
+        runtime.on_file_event(&canary_event(4242), 1_000);
+        let resumed = runtime.shutdown();
+
+        assert_eq!(resumed, vec![4242]);
+        let calls = log.calls();
+        assert_eq!(
+            &calls[calls.len() - 2..],
+            &[
+                PlatformCall::Resume(ProcessId(4242)),
+                PlatformCall::UnblockProcess(ProcessId(4242)),
+            ]
+        );
+    }
+
+    #[test]
+    fn status_snapshot_lists_frozen_processes() {
+        let log = CallLog::new();
+        let control = MockProcessControl::with_log(log.clone());
+        let isolator = MockNetworkIsolator::with_log(log.clone());
+        let mut runtime = runtime(control, isolator);
+
+        runtime.on_file_event(&canary_event(4242), 1_000);
+        let status = runtime.status_snapshot(
+            "0.1.0",
+            3,
+            &[PathBuf::from("C:\\BlackWallSandbox_CI")],
+            1_100,
+        );
+
+        assert!(status.protected);
+        assert_eq!(status.active_alerts, 1);
+        assert_eq!(status.frozen_processes.len(), 1);
+        assert_eq!(status.frozen_processes[0].pid, 4242);
+        assert_eq!(
+            status.watched_directories,
+            vec!["C:\\BlackWallSandbox_CI".to_string()]
+        );
+        assert_eq!(
+            status.protocol_version,
+            blackwall_core::ipc::PROTOCOL_VERSION
+        );
+    }
+
+    #[test]
+    fn sha256_of_a_file_is_the_standard_digest() {
+        let dir = std::env::temp_dir().join(format!("bw_runtime_sha_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("abc.bin");
+        std::fs::write(&path, b"abc").expect("write");
+        assert_eq!(
+            sha256_file(&path).expect("digest"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

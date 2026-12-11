@@ -1,0 +1,551 @@
+//! Quarantine artifacts: `incident.json` and `key_candidates.json`.
+//!
+//! After a critical detection the responder writes a fast memory dump
+//! (`fast_rw_dump.bin`) into a per-incident quarantine folder. This module completes the
+//! forensic bundle:
+//!
+//! * `key_candidates.json` — every AES-128/192/256 round-key schedule the
+//!   [`blackwall_core::key_scanner`] finds inside the dump, with absolute offset,
+//!   variant and the recovered raw key in hex (KH-007),
+//! * `incident.json` — who was frozen, why, how much memory was captured, which PIDs were
+//!   suspended, how long the response took and that nothing was terminated.
+//!
+//! Everything here is platform independent: the Windows dumper only has to produce the
+//! dump file, which keeps the whole artifact path testable on Linux.
+
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use blackwall_core::ipc::{AlertEvent, SignalHit};
+use blackwall_core::key_scanner::{self, AesVariant};
+use blackwall_core::pipeline::{ResponseOutcome, ResponseStep};
+use blackwall_core::traits::DumpReport;
+
+/// Incident report file name.
+pub const INCIDENT_FILE: &str = "incident.json";
+/// Key candidate file name (kept identical to the core constant).
+pub const KEY_CANDIDATES_FILE: &str = key_scanner::KEY_CANDIDATES_FILE;
+/// Version of the artifact schema below.
+pub const SCHEMA_VERSION: u32 = 1;
+/// Upper bound on reported key candidates per incident.
+pub const MAX_KEY_CANDIDATES: usize = 32;
+
+/// One recovered AES key schedule.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KeyCandidate {
+    /// Byte offset inside `fast_rw_dump.bin`.
+    pub offset: u64,
+    /// `AES-128`, `AES-192` or `AES-256`.
+    pub variant: String,
+    /// Raw key length in bytes.
+    pub key_len: usize,
+    /// Expanded schedule length in bytes.
+    pub schedule_len: usize,
+    /// Recovered raw key, lower-case hex.
+    pub key_hex: String,
+}
+
+/// Contents of `key_candidates.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KeyCandidatesDocument {
+    /// Schema version.
+    pub schema_version: u32,
+    /// Process the dump belongs to.
+    pub pid: u32,
+    /// Dump file that was scanned.
+    pub dump_path: String,
+    /// Dump size in bytes.
+    pub dump_bytes: u64,
+    /// When the scan finished, Unix epoch milliseconds.
+    pub scanned_at_ms: u64,
+    /// Number of candidates in `candidates`.
+    pub candidate_count: usize,
+    /// `true` when the scan stopped at [`MAX_KEY_CANDIDATES`].
+    pub truncated: bool,
+    /// Recovery error, when the dump could not be scanned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_error: Option<String>,
+    /// Candidates, ordered by offset.
+    pub candidates: Vec<KeyCandidate>,
+}
+
+/// Dump summary embedded in `incident.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DumpSection {
+    /// `fast_rw_dump.bin` path.
+    pub path: String,
+    /// Bytes captured.
+    pub bytes_written: u64,
+    /// `MEM_PRIVATE | PAGE_READWRITE` regions captured.
+    pub regions: u32,
+    /// Wall-clock dump cost.
+    pub elapsed_ms: u64,
+    /// Whether this was the optional full minidump.
+    pub full_dump: bool,
+}
+
+/// Key-scan summary embedded in `incident.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KeyScanSection {
+    /// `key_candidates.json` path.
+    pub path: String,
+    /// Number of recovered schedules.
+    pub candidate_count: usize,
+    /// `true` when the cap was hit.
+    pub truncated: bool,
+}
+
+/// Contents of `incident.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IncidentDocument {
+    /// Schema version.
+    pub schema_version: u32,
+    /// Alert id (`<epoch_ms>-<pid>`).
+    pub event_id: String,
+    /// Frozen process.
+    pub pid: u32,
+    /// Process group the score belongs to.
+    pub group_id: u64,
+    /// Executable path.
+    pub image_path: String,
+    /// Command line, when readable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_line: Option<String>,
+    /// SHA-256 of the executable, when computed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// Score that triggered the response.
+    pub score: u32,
+    /// `critical` (the only severity that reaches this code path).
+    pub severity: String,
+    /// Signals that contributed to the score.
+    pub signals: Vec<SignalHit>,
+    /// Detection time, Unix epoch milliseconds.
+    pub detected_at_ms: u64,
+    /// Report generation time, Unix epoch milliseconds.
+    pub generated_at_ms: u64,
+    /// `true` when the root process is suspended.
+    pub frozen: bool,
+    /// PIDs suspended as part of the response.
+    pub suspended_pids: Vec<u32>,
+    /// Always `false`: the responder never calls `TerminateProcess`.
+    pub terminated: bool,
+    /// Detection → undefined-response latency in milliseconds.
+    pub latency_ms: u64,
+    /// Quarantine directory holding this report.
+    pub quarantine_dir: String,
+    /// Dump summary, when a dump was written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dump: Option<DumpSection>,
+    /// Key-scan summary, when the dump was scanned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_scan: Option<KeyScanSection>,
+    /// Ordered response steps (`suspend:4242:ok`, `isolate:4242:ok`, ...).
+    pub response_steps: Vec<String>,
+    /// Non-fatal errors collected during the response.
+    pub errors: Vec<String>,
+}
+
+/// Result of writing the bundle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactReport {
+    /// Quarantine directory.
+    pub directory: PathBuf,
+    /// `incident.json` path.
+    pub incident_path: PathBuf,
+    /// `key_candidates.json` path.
+    pub key_candidates_path: PathBuf,
+    /// Dump size in bytes (0 when no dump).
+    pub dump_bytes: u64,
+    /// Recovered key schedules.
+    pub candidate_count: usize,
+    /// `true` when the candidate list hit the cap.
+    pub truncated: bool,
+}
+
+impl ArtifactReport {
+    /// Recovered candidates are the interesting part of a successful response.
+    pub fn has_candidates(&self) -> bool {
+        self.candidate_count > 0
+    }
+}
+
+/// Renders one response step as `stage:pid:ok|fail`.
+pub fn describe_step(step: &ResponseStep) -> String {
+    match step {
+        ResponseStep::TreeDiscovered { pids } => format!("tree:{pids:?}"),
+        ResponseStep::Suspend { pid, ok } => format!("suspend:{pid}:{}", ok_word(*ok)),
+        ResponseStep::IsolateNetwork { pid, ok } => format!("isolate:{pid}:{}", ok_word(*ok)),
+        ResponseStep::Dump { pid, path, bytes } => {
+            format!("dump:{pid}:{bytes}:{}", path.display())
+        }
+        ResponseStep::DumpSkipped { pid, reason } => format!("dump_skipped:{pid}:{reason}"),
+        ResponseStep::Failed { stage, detail } => format!("failed:{stage}:{detail}"),
+    }
+}
+
+fn ok_word(ok: bool) -> &'static str {
+    if ok {
+        "ok"
+    } else {
+        "fail"
+    }
+}
+
+/// Writes `key_candidates.json` and `incident.json` into `directory`.
+///
+/// The dump is scanned with the core key scanner; a missing or unreadable dump does not
+/// abort the report — the incident is still written and the failure is recorded.
+pub fn write_quarantine_artifacts(
+    directory: &Path,
+    alert: &AlertEvent,
+    outcome: &ResponseOutcome,
+    latency_ms: u64,
+    now_ms: u64,
+) -> io::Result<ArtifactReport> {
+    std::fs::create_dir_all(directory)?;
+
+    let dump_section = outcome.dump.as_ref().map(dump_section);
+    let dump_path = outcome
+        .dump
+        .as_ref()
+        .map(|dump| dump.path.clone())
+        .unwrap_or_else(|| directory.join("fast_rw_dump.bin"));
+
+    let (candidates, truncated, scan_error) = scan_dump(&dump_path);
+    let key_document = KeyCandidatesDocument {
+        schema_version: SCHEMA_VERSION,
+        pid: alert.pid,
+        dump_path: dump_path.display().to_string(),
+        dump_bytes: outcome.dump.as_ref().map_or(0, |dump| dump.bytes_written),
+        scanned_at_ms: now_ms,
+        candidate_count: candidates.len(),
+        truncated,
+        scan_error: scan_error.clone(),
+        candidates: candidates.clone(),
+    };
+
+    let key_candidates_path = directory.join(KEY_CANDIDATES_FILE);
+    write_json(&key_candidates_path, &key_document)?;
+
+    let key_scan = if scan_error.is_none() {
+        Some(KeyScanSection {
+            path: key_candidates_path.display().to_string(),
+            candidate_count: candidates.len(),
+            truncated,
+        })
+    } else {
+        None
+    };
+
+    let mut errors = outcome.errors.clone();
+    if let Some(err) = &scan_error {
+        errors.push(format!("key_scan: {err}"));
+    }
+
+    let incident = IncidentDocument {
+        schema_version: SCHEMA_VERSION,
+        event_id: alert.event_id.clone(),
+        pid: alert.pid,
+        group_id: alert.group_id,
+        image_path: alert.image_path.clone(),
+        command_line: alert.command_line.clone(),
+        sha256: alert.sha256.clone(),
+        score: alert.score,
+        severity: alert.severity.to_string(),
+        signals: alert.signals.clone(),
+        detected_at_ms: alert.detected_at_ms,
+        generated_at_ms: now_ms,
+        frozen: outcome.fully_frozen,
+        suspended_pids: outcome.suspended_pids(),
+        terminated: false,
+        latency_ms,
+        quarantine_dir: directory.display().to_string(),
+        dump: dump_section,
+        key_scan,
+        response_steps: outcome.steps.iter().map(describe_step).collect(),
+        errors,
+    };
+
+    let incident_path = directory.join(INCIDENT_FILE);
+    write_json(&incident_path, &incident)?;
+
+    Ok(ArtifactReport {
+        directory: directory.to_path_buf(),
+        incident_path,
+        key_candidates_path,
+        dump_bytes: outcome.dump.as_ref().map_or(0, |dump| dump.bytes_written),
+        candidate_count: candidates.len(),
+        truncated,
+    })
+}
+
+fn dump_section(dump: &DumpReport) -> DumpSection {
+    DumpSection {
+        path: dump.path.display().to_string(),
+        bytes_written: dump.bytes_written,
+        regions: dump.regions,
+        elapsed_ms: dump.elapsed_ms,
+        full_dump: dump.full_dump,
+    }
+}
+
+/// Scans the dump for AES key schedules.
+fn scan_dump(path: &Path) -> (Vec<KeyCandidate>, bool, Option<String>) {
+    if !path.is_file() {
+        return (
+            Vec::new(),
+            false,
+            Some(format!("dump not found: {}", path.display())),
+        );
+    }
+
+    match key_scanner::scan_file(path, MAX_KEY_CANDIDATES + 1) {
+        Ok(hits) => {
+            let truncated = hits.len() > MAX_KEY_CANDIDATES;
+            let candidates = hits
+                .into_iter()
+                .take(MAX_KEY_CANDIDATES)
+                .map(|hit| KeyCandidate {
+                    offset: hit.offset as u64,
+                    variant: hit.variant.name().to_string(),
+                    key_len: hit.variant.key_len(),
+                    schedule_len: hit.variant.schedule_len(),
+                    key_hex: hit.key_hex(),
+                })
+                .collect();
+            (candidates, truncated, None)
+        }
+        Err(err) => (Vec::new(), false, Some(err.to_string())),
+    }
+}
+
+fn write_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(value)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    let temporary = path.with_extension("json.partial");
+    std::fs::write(&temporary, &bytes)?;
+    std::fs::rename(&temporary, path)?;
+    Ok(())
+}
+
+/// `true` when `variant` names a supported AES variant (used by tests and tooling).
+pub fn is_supported_variant(name: &str) -> bool {
+    AesVariant::ALL
+        .iter()
+        .any(|variant| variant.name().eq_ignore_ascii_case(name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blackwall_core::key_scanner::expand_key_with;
+    use blackwall_core::scorer::{Severity, Signal};
+    use blackwall_core::traits::ProcessId;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "bw_svc_artifacts_{}_{}_{}",
+            std::process::id(),
+            name,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    fn key() -> [u8; 32] {
+        let mut key = [0u8; 32];
+        for (index, byte) in key.iter_mut().enumerate() {
+            *byte = 0xA0u8.wrapping_add(index as u8 * 7);
+        }
+        key
+    }
+
+    fn alert(pid: u32) -> AlertEvent {
+        AlertEvent {
+            event_id: format!("1765000000000-{pid}"),
+            pid,
+            group_id: u64::from(pid),
+            image_path: r"C:\BlackWallSandbox_CI\blackwall-sim.exe".to_string(),
+            command_line: Some(
+                r"C:\BlackWallSandbox_CI\blackwall-sim.exe --target-dir C:\BlackWallSandbox_CI"
+                    .to_string(),
+            ),
+            sha256: None,
+            score: 100,
+            severity: Severity::Critical,
+            signals: vec![SignalHit::new(Signal::CanaryModify, 1, 1_765_000_000_000)],
+            detected_at_ms: 1_765_000_000_500,
+            quarantine_dir: None,
+            frozen: true,
+        }
+    }
+
+    fn outcome(dump_path: PathBuf, bytes: u64) -> ResponseOutcome {
+        ResponseOutcome {
+            steps: vec![
+                ResponseStep::TreeDiscovered { pids: vec![4242] },
+                ResponseStep::Suspend {
+                    pid: 4242,
+                    ok: true,
+                },
+                ResponseStep::IsolateNetwork {
+                    pid: 4242,
+                    ok: true,
+                },
+                ResponseStep::Dump {
+                    pid: 4242,
+                    path: dump_path.clone(),
+                    bytes,
+                },
+            ],
+            fully_frozen: true,
+            dump: Some(DumpReport {
+                pid: ProcessId(4242),
+                path: dump_path,
+                bytes_written: bytes,
+                regions: 7,
+                elapsed_ms: 4,
+                full_dump: false,
+            }),
+            quarantine_dir: None,
+            errors: Vec::new(),
+        }
+    }
+
+    /// Writes a dump that holds an AES-256 schedule at a non-zero offset.
+    fn write_dump(path: &Path, seed: &[u8; 32]) -> u64 {
+        let schedule = expand_key_with(seed, AesVariant::Aes256);
+        let mut bytes = vec![0u8; 1024];
+        bytes.extend_from_slice(b"BWKEY");
+        bytes.extend_from_slice(&schedule);
+        bytes.extend(std::iter::repeat_n(0x5Au8, 2048));
+        std::fs::write(path, &bytes).expect("dump");
+        bytes.len() as u64
+    }
+
+    #[test]
+    fn artifacts_recover_the_planted_key() {
+        let dir = temp_dir("recover");
+        let dump = dir.join("fast_rw_dump.bin");
+        let bytes = write_dump(&dump, &key());
+
+        let report = write_quarantine_artifacts(
+            &dir,
+            &alert(4242),
+            &outcome(dump.clone(), bytes),
+            12,
+            1_765_000_001_000,
+        )
+        .expect("artifacts");
+
+        assert_eq!(report.candidate_count, 1);
+        assert!(report.has_candidates());
+        assert_eq!(report.dump_bytes, bytes);
+
+        let keys: KeyCandidatesDocument =
+            serde_json::from_slice(&std::fs::read(&report.key_candidates_path).expect("json"))
+                .expect("parse keys");
+        assert_eq!(keys.schema_version, SCHEMA_VERSION);
+        assert_eq!(keys.pid, 4242);
+        assert_eq!(keys.candidate_count, 1);
+        assert_eq!(keys.candidates[0].variant, "AES-256");
+        assert_eq!(keys.candidates[0].key_len, 32);
+        assert_eq!(keys.candidates[0].schedule_len, 240);
+        assert_eq!(keys.candidates[0].offset, 1024 + 5);
+        assert_eq!(
+            keys.candidates[0].key_hex,
+            blackwall_core::key_scanner::ScheduleHit {
+                offset: 0,
+                variant: AesVariant::Aes256,
+                key: key().to_vec(),
+            }
+            .key_hex()
+        );
+
+        let incident: IncidentDocument =
+            serde_json::from_slice(&std::fs::read(&report.incident_path).expect("json"))
+                .expect("parse incident");
+        assert_eq!(incident.pid, 4242);
+        assert_eq!(incident.severity, "critical");
+        assert!(incident.frozen);
+        assert!(!incident.terminated);
+        assert_eq!(incident.suspended_pids, vec![4242]);
+        assert_eq!(incident.latency_ms, 12);
+        assert!(incident.key_scan.is_some());
+        assert!(incident
+            .response_steps
+            .iter()
+            .any(|step| step == "suspend:4242:ok"));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn missing_dump_still_writes_both_documents() {
+        let dir = temp_dir("nodump");
+        let missing = dir.join("fast_rw_dump.bin");
+
+        let report = write_quarantine_artifacts(&dir, &alert(7), &outcome(missing, 0), 0, 1)
+            .expect("artifacts");
+
+        assert_eq!(report.candidate_count, 0);
+        assert!(!report.has_candidates());
+
+        let keys: KeyCandidatesDocument =
+            serde_json::from_slice(&std::fs::read(&report.key_candidates_path).expect("json"))
+                .expect("parse keys");
+        assert!(keys.scan_error.is_some());
+
+        let incident: IncidentDocument =
+            serde_json::from_slice(&std::fs::read(&report.incident_path).expect("json"))
+                .expect("parse incident");
+        assert!(incident.key_scan.is_none());
+        assert!(incident.errors.iter().any(|err| err.contains("key_scan")));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn every_step_kind_has_a_stable_encoding() {
+        assert_eq!(
+            describe_step(&ResponseStep::TreeDiscovered { pids: vec![1, 2] }),
+            "tree:[1, 2]"
+        );
+        assert_eq!(
+            describe_step(&ResponseStep::Suspend { pid: 3, ok: false }),
+            "suspend:3:fail"
+        );
+        assert_eq!(
+            describe_step(&ResponseStep::IsolateNetwork { pid: 3, ok: true }),
+            "isolate:3:ok"
+        );
+        assert_eq!(
+            describe_step(&ResponseStep::DumpSkipped {
+                pid: 3,
+                reason: "still running"
+            }),
+            "dump_skipped:3:still running"
+        );
+        assert_eq!(
+            describe_step(&ResponseStep::Failed {
+                stage: "dump",
+                detail: "denied".to_string()
+            }),
+            "failed:dump:denied"
+        );
+    }
+
+    #[test]
+    fn variant_names_are_recognized() {
+        assert!(is_supported_variant("AES-256"));
+        assert!(is_supported_variant("aes-128"));
+        assert!(!is_supported_variant("DES"));
+    }
+}

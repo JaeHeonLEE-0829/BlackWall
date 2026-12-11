@@ -1,0 +1,452 @@
+<#
+.SYNOPSIS
+    BlackWall Windows smoke verification: canary write -> freeze -> dump -> key recovery.
+
+.DESCRIPTION
+    End-to-end check of the Phase 1 defence pipeline on a real Windows host, without any
+    malicious code:
+
+      1. starts `blackwall-svc.exe --console` against a throwaway sandbox directory and a
+         temp quarantine directory (the service deploys the four canary decoys),
+      2. runs `blackwall-sim.exe --target-dir <sandbox>`, which plants a known dummy
+         AES-256 key schedule in RAM, overwrites the decoys and then keeps burning CPU,
+      3. verifies that the simulator was *suspended* (still alive, CPU time frozen) rather
+         than terminated,
+      4. verifies `fast_rw_dump.bin`, `incident.json` and `key_candidates.json`, including
+         that `key_candidates.json` contains the AES-256 key the simulator planted,
+      5. cleans up both processes and the sandbox and writes a summary into `ci-artifacts/`.
+
+    PowerShell 5.1 compatible by design (KH-004): no `&&`, no `??`, no ternary, explicit
+    `-Encoding utf8`, and every native call checked through `$LASTEXITCODE`.
+
+.PARAMETER SandboxDir
+    Throwaway directory the simulator is allowed to touch. Must be created by this script;
+    its name must contain 'BlackWallSandbox' (the simulator refuses anything unsafe).
+
+.PARAMETER Configuration
+    Cargo profile the binaries were built with: `release` (CI) or `debug`.
+
+.PARAMETER TimeoutSec
+    How long the service stays up, and the simulator deadline (seconds).
+
+.EXAMPLE
+    & .\scripts\ci-smoke-windows.ps1 -SandboxDir "C:\BlackWallSandbox_CI"
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true)]
+    [string]$SandboxDir,
+
+    [ValidateSet("debug", "release")]
+    [string]$Configuration = "release",
+
+    [int]$TimeoutSec = 90,
+    [int]$StartupTimeoutSec = 30,
+    [int]$FreezeTimeoutSec = 35
+)
+
+$ErrorActionPreference = "Stop"
+
+# ---------------------------------------------------------------- paths and helpers
+
+$scriptRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+$repoRoot = Split-Path -Parent $scriptRoot
+$binDir = Join-Path $repoRoot (Join-Path "target" $Configuration)
+$svcExe = Join-Path $binDir "blackwall-svc.exe"
+$simExe = Join-Path $binDir "blackwall-sim.exe"
+$artifactsDir = Join-Path $repoRoot "ci-artifacts"
+$stamp = Get-Date -Format "yyyyMMdd_HHmmss"
+
+if (-not (Test-Path $artifactsDir)) {
+    New-Item -ItemType Directory -Path $artifactsDir -Force | Out-Null
+}
+
+$summaryPath = Join-Path $artifactsDir ("smoke-" + $stamp + ".log")
+$svcLog = Join-Path $artifactsDir ("svc-" + $stamp + ".log")
+$svcOut = Join-Path $artifactsDir ("svc-stdout-" + $stamp + ".log")
+$svcErr = Join-Path $artifactsDir ("svc-stderr-" + $stamp + ".log")
+$simOut = Join-Path $artifactsDir ("sim-stdout-" + $stamp + ".log")
+$simErr = Join-Path $artifactsDir ("sim-stderr-" + $stamp + ".log")
+$quarantineDir = Join-Path $env:TEMP ("BlackWallQuarantine_CI_" + $stamp)
+
+$script:svcProcess = $null
+$script:simProcess = $null
+$script:failures = 0
+
+function Write-Summary {
+    param([string]$Message)
+    Write-Host $Message
+    Add-Content -Path $summaryPath -Value $Message -Encoding utf8
+}
+
+function Write-Failure {
+    param([string]$Message)
+    $script:failures = $script:failures + 1
+    Write-Summary ("[smoke] FAIL: " + $Message)
+}
+
+function Assert-True {
+    param([bool]$Condition, [string]$Message)
+    if (-not $Condition) {
+        Write-Failure $Message
+        return $false
+    }
+    Write-Summary ("[smoke] PASS: " + $Message)
+    return $true
+}
+
+function Show-LogTail {
+    param([string]$Path, [int]$Lines = 40)
+    if (Test-Path $Path) {
+        Write-Summary ("[smoke] ----- tail of " + $Path + " -----")
+        $tail = Get-Content -Path $Path -Tail $Lines -ErrorAction SilentlyContinue
+        foreach ($line in $tail) {
+            Write-Summary ("[smoke] | " + $line)
+        }
+    }
+}
+
+function Stop-TrackedProcess {
+    param($Process)
+    if ($null -eq $Process) { return }
+    try {
+        if (-not $Process.HasExited) {
+            Stop-Process -Id $Process.Id -Force -ErrorAction SilentlyContinue
+            Write-Summary ("[smoke] stopped process id=" + $Process.Id)
+        }
+    } catch {
+        Write-Summary ("[smoke] could not stop process id=" + $Process.Id + ": " + $_.Exception.Message)
+    }
+}
+
+function Remove-DirectoryWithRetry {
+    param([string]$Path, [int]$Attempts = 4)
+    if (-not (Test-Path $Path)) { return }
+    for ($i = 1; $i -le $Attempts; $i++) {
+        try {
+            Remove-Item -Path $Path -Recurse -Force -ErrorAction Stop
+            Write-Summary ("[smoke] removed " + $Path)
+            return
+        } catch {
+            Write-Summary ("[smoke] remove attempt " + $i + " failed for " + $Path + ": " + $_.Exception.Message)
+            Start-Sleep -Milliseconds 500
+        }
+    }
+    Write-Summary ("[smoke] WARNING: could not fully remove " + $Path)
+}
+
+function Get-ProcessCpuSeconds {
+    param([int]$ProcessId)
+    $process = Get-Process -Id $ProcessId -ErrorAction Stop
+    return $process.TotalProcessorTime.TotalSeconds
+}
+
+function Measure-CpuDelta {
+    param([int]$ProcessId, [double]$Seconds)
+    $before = Get-ProcessCpuSeconds -ProcessId $ProcessId
+    Start-Sleep -Milliseconds ([int]($Seconds * 1000))
+    $after = Get-ProcessCpuSeconds -ProcessId $ProcessId
+    return [math]::Round(($after - $before), 3)
+}
+
+function Get-SuspendedThreadInfo {
+    # Informational only: a suspended process has every thread in Wait/Suspended.
+    param([int]$ProcessId)
+    try {
+        $threads = Get-CimInstance -ClassName Win32_Thread -Filter ("ProcessHandle='" + $ProcessId + "'") -ErrorAction Stop
+        if ($null -eq $threads) { return "wmi_unavailable" }
+        $list = @($threads)
+        if ($list.Count -eq 0) { return "no_threads_reported" }
+        $suspended = @($list | Where-Object { $_.ThreadState -eq 5 -and $_.ThreadWaitReason -eq 5 })
+        return ("threads=" + $list.Count + " wait_suspended=" + $suspended.Count)
+    } catch {
+        return ("wmi_error: " + $_.Exception.Message)
+    }
+}
+
+function Get-JsonField {
+    param($Document, [string]$Name)
+    if ($null -eq $Document) { return $null }
+    $property = $Document.PSObject.Properties[$Name]
+    if ($null -eq $property) { return $null }
+    return $property.Value
+}
+
+# ---------------------------------------------------------------- main
+
+try {
+    Write-Summary ("[smoke] BlackWall Windows smoke verification")
+    Write-Summary ("[smoke] repo=" + $repoRoot + " configuration=" + $Configuration)
+    Write-Summary ("[smoke] sandbox=" + $SandboxDir)
+    Write-Summary ("[smoke] quarantine=" + $quarantineDir)
+    Write-Summary ("[smoke] summary=" + $summaryPath)
+
+    if (-not (Test-Path $svcExe)) {
+        throw ("service binary not found: " + $svcExe + " (run 'cargo build --workspace --release' first)")
+    }
+    if (-not (Test-Path $simExe)) {
+        throw ("simulator binary not found: " + $simExe + " (run 'cargo build --workspace --release' first)")
+    }
+
+    # 1. Fresh sandbox and quarantine directory.
+    Remove-DirectoryWithRetry -Path $SandboxDir
+    New-Item -ItemType Directory -Path $SandboxDir -Force | Out-Null
+    New-Item -ItemType Directory -Path $quarantineDir -Force | Out-Null
+
+    # 2. Start the service in console mode.
+    $svcArgs = @(
+        "--console",
+        "--watch-dir", $SandboxDir,
+        "--quarantine-dir", $quarantineDir,
+        "--max-seconds", ([string]$TimeoutSec),
+        "--log-file", $svcLog,
+        "--verbose",
+        "--max-dump-mb", "64"
+    )
+    Write-Summary ("[smoke] starting service: " + $svcExe + " " + ($svcArgs -join " "))
+    $script:svcProcess = Start-Process -FilePath $svcExe -ArgumentList $svcArgs -PassThru -NoNewWindow -RedirectStandardOutput $svcOut -RedirectStandardError $svcErr
+    if ($null -eq $script:svcProcess) {
+        throw "failed to start blackwall-svc"
+    }
+    Write-Summary ("[smoke] service pid=" + $script:svcProcess.Id)
+
+    # 3. Wait for the watcher to be armed.
+    $readyDeadline = (Get-Date).AddSeconds($StartupTimeoutSec)
+    $ready = $false
+    $watchStarted = $false
+    while ((Get-Date) -lt $readyDeadline) {
+        if ($script:svcProcess.HasExited) {
+            throw ("service exited during start-up with code " + $script:svcProcess.ExitCode)
+        }
+        if (Test-Path $svcLog) {
+            $logText = Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue
+            if ($null -ne $logText) {
+                if ($logText.Contains('msg="ready"')) { $ready = $true }
+                if ($logText.Contains('msg="watch_started"')) { $watchStarted = $true }
+            }
+        }
+        if ($ready -and $watchStarted) { break }
+        Start-Sleep -Milliseconds 250
+    }
+    if (-not (Assert-True -Condition $ready -Message "service reported ready")) {
+        Show-LogTail -Path $svcLog
+        throw "service never became ready"
+    }
+    if (-not (Assert-True -Condition $watchStarted -Message "directory watcher armed")) {
+        Show-LogTail -Path $svcLog
+        throw "watcher never started"
+    }
+
+    # 4. Canary decoys must exist before the simulator runs.
+    $canaryNames = @("!00_bw_canary_01.docx", "!00_bw_canary_02.xlsx", "zzz_bw_canary_03.pdf", "zzz_bw_canary_04.txt")
+    $canariesPresent = $true
+    foreach ($name in $canaryNames) {
+        $canaryPath = Join-Path $SandboxDir $name
+        if (-not (Test-Path $canaryPath)) {
+            $canariesPresent = $false
+            Write-Failure ("missing canary decoy: " + $canaryPath)
+        }
+    }
+    Assert-True -Condition $canariesPresent -Message "service deployed the four canary decoys" | Out-Null
+
+    # Give ReadDirectoryChangesW a moment to be processing notifications.
+    Start-Sleep -Milliseconds 600
+
+    # 5. Launch the simulator.
+    $simArgs = @(
+        "--target-dir", $SandboxDir,
+        "--run-seconds", ([string]$TimeoutSec),
+        "--rewrites", "12"
+    )
+    Write-Summary ("[smoke] starting simulator: " + $simExe + " " + ($simArgs -join " "))
+    $simStart = Get-Date
+    $script:simProcess = Start-Process -FilePath $simExe -ArgumentList $simArgs -PassThru -NoNewWindow -RedirectStandardOutput $simOut -RedirectStandardError $simErr
+    if ($null -eq $script:simProcess) {
+        throw "failed to start blackwall-sim"
+    }
+    $simPid = $script:simProcess.Id
+    Write-Summary ("[smoke] simulator pid=" + $simPid)
+
+    # 6. Wait for the service to report a suspension.
+    $freezeDeadline = (Get-Date).AddSeconds($FreezeTimeoutSec)
+    $freezeEvidence = $null
+    while ((Get-Date) -lt $freezeDeadline) {
+        if ($script:simProcess.HasExited) {
+            Show-LogTail -Path $simOut
+            Show-LogTail -Path $svcLog
+            throw ("simulator exited before being suspended (exit code " + $script:simProcess.ExitCode + ")")
+        }
+        if (Test-Path $svcLog) {
+            $logText = Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue
+            if ($null -ne $logText -and $logText.Contains('msg="suspended"')) {
+                $freezeEvidence = "service_log"
+                break
+            }
+        }
+        Start-Sleep -Milliseconds 250
+    }
+
+    if (-not $freezeEvidence) {
+        Show-LogTail -Path $svcLog
+        Show-LogTail -Path $simOut
+        throw ("service never reported a suspension within " + $FreezeTimeoutSec + "s")
+    }
+    $freezeLatencyMs = [int](((Get-Date) - $simStart).TotalMilliseconds)
+    Write-Summary ("[smoke] suspension observed after " + $freezeLatencyMs + " ms (wall clock, includes process start-up)")
+
+    # 7. Physical proof: alive and no longer consuming CPU (the simulator spins).
+    $alive = -not $script:simProcess.HasExited
+    Assert-True -Condition $alive -Message "simulator is still alive (suspended, not terminated)" | Out-Null
+
+    $cpuDelta = -1.0
+    if ($alive) {
+        $cpuDelta = Measure-CpuDelta -ProcessId $simPid -Seconds 1.5
+        Write-Summary ("[smoke] simulator CPU delta over 1.5s: " + $cpuDelta + " s")
+        Assert-True -Condition ($cpuDelta -le 0.05) -Message ("simulator CPU time is frozen (delta " + $cpuDelta + "s)") | Out-Null
+        $threadInfo = Get-SuspendedThreadInfo -ProcessId $simPid
+        Write-Summary ("[smoke] thread state (informational): " + $threadInfo)
+    }
+
+    # 8. Quarantine artifacts.
+    $incidentPath = $null
+    $keyCandidatesPath = $null
+    $dumpPath = $null
+
+    if (Test-Path $quarantineDir) {
+        $folders = @(Get-ChildItem -Path $quarantineDir -Directory -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
+        if ($folders.Count -gt 0) {
+            $latest = $folders[0]
+            Write-Summary ("[smoke] quarantine folder: " + $latest.FullName)
+            $candidateIncident = Join-Path $latest.FullName "incident.json"
+            $candidateKeys = Join-Path $latest.FullName "key_candidates.json"
+            $candidateDump = Join-Path $latest.FullName "fast_rw_dump.bin"
+            if (Test-Path $candidateIncident) { $incidentPath = $candidateIncident }
+            if (Test-Path $candidateKeys) { $keyCandidatesPath = $candidateKeys }
+            if (Test-Path $candidateDump) { $dumpPath = $candidateDump }
+        }
+    }
+
+    Assert-True -Condition ($null -ne $incidentPath) -Message "incident.json written" | Out-Null
+    Assert-True -Condition ($null -ne $keyCandidatesPath) -Message "key_candidates.json written" | Out-Null
+    Assert-True -Condition ($null -ne $dumpPath) -Message "fast_rw_dump.bin written" | Out-Null
+
+    $dumpBytes = 0
+    if ($null -ne $dumpPath) {
+        $dumpBytes = (Get-Item $dumpPath).Length
+        Write-Summary ("[smoke] fast_rw_dump.bin size: " + $dumpBytes + " bytes")
+        Assert-True -Condition ($dumpBytes -gt 0) -Message "memory dump is not empty" | Out-Null
+    }
+
+    # 9. incident.json contents.
+    if ($null -ne $incidentPath) {
+        $incident = Get-Content -Path $incidentPath -Raw | ConvertFrom-Json
+        $incidentPid = Get-JsonField -Document $incident -Name "pid"
+        $incidentFrozen = Get-JsonField -Document $incident -Name "frozen"
+        $incidentTerminated = Get-JsonField -Document $incident -Name "terminated"
+        $incidentScore = Get-JsonField -Document $incident -Name "score"
+        $incidentLatency = Get-JsonField -Document $incident -Name "latency_ms"
+        $incidentImage = Get-JsonField -Document $incident -Name "image_path"
+        $suspendedPids = Get-JsonField -Document $incident -Name "suspended_pids"
+
+        Write-Summary ("[smoke] incident: pid=" + $incidentPid + " score=" + $incidentScore + " frozen=" + $incidentFrozen + " terminated=" + $incidentTerminated + " latency_ms=" + $incidentLatency)
+        Write-Summary ("[smoke] incident image_path=" + $incidentImage + " suspended_pids=" + ($suspendedPids -join ","))
+        Assert-True -Condition ($incidentPid -eq $simPid) -Message ("incident pid matches the simulator pid (" + $simPid + ")") | Out-Null
+        Assert-True -Condition ($incidentFrozen -eq $true) -Message "incident reports frozen=true" | Out-Null
+        Assert-True -Condition ($incidentTerminated -eq $false) -Message "incident reports terminated=false (no TerminateProcess)" | Out-Null
+        Assert-True -Condition ($incidentScore -ge 100) -Message ("incident score is critical (" + $incidentScore + ")") | Out-Null
+
+        $incidentCopy = Join-Path $artifactsDir ("incident-" + $stamp + ".json")
+        Copy-Item -Path $incidentPath -Destination $incidentCopy -Force
+        Write-Summary ("[smoke] copied incident to " + $incidentCopy)
+    }
+
+    # 10. key_candidates.json must contain the key the simulator planted.
+    $expectedKey = $null
+    if (Test-Path $simOut) {
+        $simText = Get-Content -Path $simOut -Raw -ErrorAction SilentlyContinue
+        if ($null -ne $simText) {
+            $match = [regex]::Match($simText, "expected_aes256_key_hex=([0-9a-f]{64})")
+            if ($match.Success) { $expectedKey = $match.Groups[1].Value }
+        }
+    }
+    if ($null -eq $expectedKey) {
+        $scenarioPath = Join-Path $SandboxDir "blackwall_sim_scenario.json"
+        if (Test-Path $scenarioPath) {
+            $scenario = Get-Content -Path $scenarioPath -Raw | ConvertFrom-Json
+            $expectedKey = Get-JsonField -Document $scenario -Name "expected_aes256_key_hex"
+        }
+    }
+    Assert-True -Condition ($null -ne $expectedKey) -Message "simulator reported the planted AES-256 key" | Out-Null
+    if ($null -ne $expectedKey) {
+        Write-Summary ("[smoke] expected AES-256 key: " + $expectedKey)
+    }
+
+    if ($null -ne $keyCandidatesPath) {
+        $keyDocument = Get-Content -Path $keyCandidatesPath -Raw | ConvertFrom-Json
+        $candidates = @($keyDocument.candidates)
+        $candidateCount = Get-JsonField -Document $keyDocument -Name "candidate_count"
+        Write-Summary ("[smoke] key candidates: " + $candidateCount + " (" + $candidates.Count + " entries)")
+
+        $foundKey = $false
+        $foundVariant = $false
+        if ($null -ne $expectedKey) {
+            foreach ($candidate in $candidates) {
+                $hex = Get-JsonField -Document $candidate -Name "key_hex"
+                $variant = Get-JsonField -Document $candidate -Name "variant"
+                if ($null -ne $hex -and $hex.ToLower() -eq $expectedKey.ToLower()) {
+                    $foundKey = $true
+                    $foundVariant = ($variant -eq "AES-256")
+                    Write-Summary ("[smoke] recovered key at offset " + (Get-JsonField -Document $candidate -Name "offset") + " variant=" + $variant)
+                }
+            }
+        }
+        Assert-True -Condition ($candidates.Count -gt 0) -Message "at least one key schedule was recovered from the dump" | Out-Null
+        Assert-True -Condition $foundKey -Message "key_candidates.json contains the planted AES-256 key" | Out-Null
+        Assert-True -Condition $foundVariant -Message "recovered schedule is labelled AES-256" | Out-Null
+
+        $keysCopy = Join-Path $artifactsDir ("key-candidates-" + $stamp + ".json")
+        Copy-Item -Path $keyCandidatesPath -Destination $keysCopy -Force
+        Write-Summary ("[smoke] copied key candidates to " + $keysCopy)
+    }
+
+    # 11. Attribution method used by the watcher, for the record.
+    if (Test-Path $svcLog) {
+        $svcText = Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue
+        if ($null -ne $svcText) {
+            $attributionMatch = [regex]::Match($svcText, 'attribution=([a-z_]+)')
+            if ($attributionMatch.Success) {
+                Write-Summary ("[smoke] PID attribution method: " + $attributionMatch.Groups[1].Value)
+            }
+            $detectionMatch = [regex]::Match($svcText, 'image_path=(\S+)')
+            if ($detectionMatch.Success) {
+                Write-Summary ("[smoke] detected image: " + $detectionMatch.Groups[1].Value)
+            }
+        }
+    }
+}
+catch {
+    Write-Failure ($_.Exception.Message)
+    Show-LogTail -Path $svcLog
+    Show-LogTail -Path $simOut
+    Show-LogTail -Path $simErr
+    Show-LogTail -Path $svcErr
+}
+finally {
+    Stop-TrackedProcess -Process $script:simProcess
+    Stop-TrackedProcess -Process $script:svcProcess
+    Start-Sleep -Milliseconds 300
+    Remove-DirectoryWithRetry -Path $SandboxDir
+    Remove-DirectoryWithRetry -Path $quarantineDir
+
+    if ($script:failures -eq 0) {
+        Write-Summary "[smoke] RESULT: PASS - canary detection, suspension, dump and key recovery verified"
+    } else {
+        Write-Summary ("[smoke] RESULT: FAIL - " + $script:failures + " assertion(s) failed")
+    }
+    Write-Summary ("[smoke] summary written to " + $summaryPath)
+}
+
+if ($script:failures -ne 0) {
+    exit 1
+}
+exit 0

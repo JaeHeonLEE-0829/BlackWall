@@ -1,0 +1,16 @@
+[package]
+name = "blackwall-sim"
+description = "Harmless ransomware behaviour simulator for BlackWall end-to-end tests (guarded --target-dir only)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+blackwall-core = { path = "../blackwall-core" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[[bin]]
+name = "blackwall-sim"
+path = "src/main.rs"
