@@ -10,7 +10,7 @@
 | :--- | :--- |
 | **현재 Phase** | Phase 1 진행 중 — Milestone 1(`blackwall-core` 코어 + Windows CI) 완료 |
 | **에이전트 상태** | `ACTIVE` (가능한 상태: `ACTIVE` / `WAITING_QUOTA_RESET` / `BLOCKED`) |
-| **마지막 완료 커밋** | `1a8854e` `feat(core): scaffold Cargo workspace and implement blackwall-core Milestone 1` |
+| **마지막 완료 커밋** | `84e079f` `docs(progress): record Milestone 1 completion and add KH-006..008 know-how` (기능 커밋 `1a8854e`) |
 | **현재 진행 중 작업** | 없음 (작업 트리 `CLEAN` 확인 후 다음 착수) |
 | **다음 예정 작업** | `blackwall-svc` (Session 0 서비스 골격, `watcher.rs` 카나리 감시, `freezer.rs`, `pipe_server.rs`) + `blackwall-sim`(`--target-dir` 가드) 및 `scripts/ci-smoke-windows.ps1` 스모크 스크립트 작성 → windows-ci.yml Tier 2 재검증 |
 | **마지막 업데이트 (KST)** | `2026-12-11 14:35 KST` |
@@ -71,7 +71,7 @@
   - `cargo clippy --workspace --target x86_64-pc-windows-msvc -- -D warnings`: PASS
   - `cargo test -p blackwall-core`: PASS (71 passed, 0 failed)
   - `cargo check --workspace --target x86_64-pc-windows-msvc`: PASS
-- **실검증 결과 (Tier 2)**: `.github/workflows/windows-ci.yml` `linux-cross-check` / `windows-build-and-test` 결과는 커밋 푸시 후 갱신(아래 "CI 검증 이력" 참조)
+- **실검증 결과 (Tier 2)**: `.github/workflows/windows-ci.yml` Run `48721298060` — `linux-cross-check` PASS(71 passed), `windows-build-and-test` PASS(71 passed, `clippy -D warnings`·`cargo build --release` 포함)
 - **UI / 실행 화면 캡처**: 해당 없음(코어 라이브러리 단계) — 트레이 UI는 Milestone 2에서 `[PENDING_WINDOWS_UI_CAPTURE]`
 - **신규 등록 노하우**: `KH-006` (C 링커 없는 Linux 컨테이너에서 `zig cc` 링커 대체), `KH-007` (AES 키 스케줄 스캔 설계), `KH-008` (IPC JSON 프레임 스키마 설계)
 
@@ -79,7 +79,7 @@
 
 | 커밋 | Run URL | `linux-cross-check` | `windows-build-and-test` | 비고 |
 | :--- | :--- | :---: | :---: | :--- |
-| `1a8854e` | (푸시 후 기록) | - | - | 최초 워크스페이스 활성화로 두 잡 모두 실제 Rust 검증 수행 |
+| `84e079f` | https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48721298060 | PASS (71 tests) | PASS (71 tests, clippy/release 포함) | `linux-cross-check` 05:31:23–05:31:58Z(약 35s), `windows-build-and-test` 05:31:23–05:32:27Z(약 64s). 스모크 스크립트 미존재로 skip |
 
 ---
 
