@@ -337,3 +337,7 @@
   - 스모크는 자식 프로세스를 `Start-Process -PassThru` + `$child.WaitForExit(15000)`로 기다리고, 초과 시 `Stop-Process`로 정리한 뒤 실패 처리한다. 결과는 stdout/stderr 파일에서 읽는다.
   - 서비스 쪽은 인스턴스를 미리 arm해 두어(KH-018) 응답 지연 자체를 줄인다.
 - **재발 방지 주의사항**: IPC 클라이언트·테스트 하네스에서 **블로킹 `ReadFile`/`& exe` 조합을 쓰지 않는다**. 모든 상대 I/O는 데드라인을 가져야 하고, 실패는 "행"이 아니라 "타임아웃 오류"로 드러나야 한다.
+
+#### [KH-022 보강] overlapped 파이프 I/O에서 반드시 지킬 두 가지
+- `ERROR_IO_PENDING`은 **HRESULT**로 온다: windows-rs의 `Error::code()`는 `HRESULT_FROM_WIN32(997)` = `0x800703E5`이므로 `err.code().0 != 997` 비교는 항상 참이 되어 정상 완료를 오류로 만든다. `windows::Win32::Foundation::ERROR_IO_PENDING.to_hresult()`와 비교해야 한다(이 실수로 CI 스모크가 `ReadFile: Overlapped I/O operation is in progress. (0x800703E5)`로 전 항목 실패했다).
+- 수동 리셋 이벤트를 재사용한다면 연산 **전에** `ResetEvent`를 호출한다. 그러지 않으면 이전 완료 신호 때문에 `WaitForSingleObject`가 즉시 반환하고 `GetOverlappedResult(..., false)`가 `ERROR_IO_INCOMPLETE`를 낸다.

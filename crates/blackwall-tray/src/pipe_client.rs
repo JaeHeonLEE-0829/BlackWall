@@ -164,13 +164,15 @@ pub use windows_impl::WindowsPipeTransport;
 mod windows_impl {
     use blackwall_core::ipc::{IpcMessage, PIPE_NAME};
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_IO_PENDING, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED,
         FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING,
     };
     use windows::Win32::System::Pipes::WaitNamedPipeW;
-    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+    use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
     use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
 
     use super::{read_reply, PipeTransport, TransportError};
@@ -303,13 +305,19 @@ mod windows_impl {
                 hEvent: self.event.0,
                 ..Default::default()
             };
+            // The event is manual-reset and reused: clear the previous completion first,
+            // otherwise the wait would return before this operation has finished.
+            // SAFETY: our own event handle.
+            unsafe {
+                let _ = ResetEvent(self.event.0);
+            }
             // SAFETY: our own frame buffer, a valid overlapped structure with our event.
             let started =
                 unsafe { WriteFile(self.handle.0, Some(&frame), None, Some(&mut overlapped)) };
             if let Err(err) = &started {
-                // ERROR_IO_PENDING is the normal answer for an overlapped pipe write.
-                const ERROR_IO_PENDING_CODE: i32 = 997;
-                if err.code().0 != ERROR_IO_PENDING_CODE {
+                // ERROR_IO_PENDING is the normal answer for an overlapped operation: the
+                // HRESULT is HRESULT_FROM_WIN32(997), not the raw 997 (KH-022).
+                if err.code() != ERROR_IO_PENDING.to_hresult() {
                     return Err(TransportError::Io(format!("WriteFile: {err}")));
                 }
             }
@@ -327,13 +335,16 @@ mod windows_impl {
                     hEvent: self.event.0,
                     ..Default::default()
                 };
+                // SAFETY: our own event handle; see the write path above.
+                unsafe {
+                    let _ = ResetEvent(self.event.0);
+                }
                 // SAFETY: chunk is a live buffer and the overlapped structure owns our event.
                 let started = unsafe {
                     ReadFile(self.handle.0, Some(chunk), None, Some(&mut read_overlapped))
                 };
                 if let Err(err) = &started {
-                    const ERROR_IO_PENDING_CODE: i32 = 997;
-                    if err.code().0 != ERROR_IO_PENDING_CODE {
+                    if err.code() != ERROR_IO_PENDING.to_hresult() {
                         return Err(TransportError::Io(format!("ReadFile: {err}")));
                     }
                 }
