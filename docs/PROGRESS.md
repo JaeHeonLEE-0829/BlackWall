@@ -10,7 +10,7 @@
 | :--- | :--- |
 | **현재 Phase** | Phase 1 완료(Milestone 1~3) → **Phase 2 진행 중**: Milestone 1(`blackwall-intel`) 완료, **Milestone 2(ETW 커널 텔레메트리 · `KilledProcessCanary` 디코이 워치독 · On-demand `egui` 대시보드) 완료** |
 | **에이전트 상태** | `ACTIVE` (가능한 상태: `ACTIVE` / `WAITING_QUOTA_RESET` / `BLOCKED`) |
-| **마지막 완료 커밋** | `d65f54c` `fix(tray,smoke): read-only tray commands fail with exit 3 when the snapshot is missing` (`main` 최신, Tier 2 PASS). Phase 2 M2 코드: `3d86715` · `bb19893` · `d65f54c` |
+| **마지막 완료 커밋** | `e503cd4` `docs(progress): record Phase 2 Milestone 2 with the Tier 1/Tier 2 evidence` (`main` 최신, Tier 2 PASS). Phase 2 M2 코드: `3d86715` · `bb19893` · `d65f54c` |
 | **현재 진행 중 작업** | 없음 (작업 트리 `CLEAN`) |
 | **다음 예정 작업** | Phase 2 Milestone 3: ① WiX v4/v5 `.msi` 원클릭 인스톨러 + 클린 Win11 VM 설치·재부팅 후 무인 가동 ② 실 TLS 전송(`rustls`, KH-024 대안) ③ `Kernel-File` `Write`(id 16) 이벤트가 실기에서 도달하는지 확인(KH-027, 현재 CI는 `Delete`/`RenamePath` 경로로 확인) ④ 유휴 60초 RAM 실측(디코이 1개 포함) ⑤ Session 0 서비스 DACL·실사용자 폴더 카나리(Phase 1 잔여) |
 | **마지막 업데이트 (KST)** | `2026-12-11 18:55 KST` |
@@ -119,7 +119,7 @@
 | **도달 한도 유형** | `-` (`Daily` / `Weekly` / `Both`) |
 | **추정 사용률 (%)** | `-` |
 | **다음 초기화 예정 시각 (KST)** | `-` |
-| **안전 커밋 해시 (`main`)** | `d65f54c` (Phase 2 Milestone 2 코드 — Tier 1·Tier 2 모두 PASS; `3d86715`·`bb19893` 포함) |
+| **안전 커밋 해시 (`main`)** | `e503cd4` (Phase 2 Milestone 2 코드+문서 — Tier 1·Tier 2 모두 PASS; `3d86715`·`bb19893`·`d65f54c` 포함) |
 | **작업 트리 청결 여부** | `CLEAN` |
 | **재개 시 첫 번째 실행 지시** | `1) AGENTS.md, docs/PROGRESS.md, docs/KNOWHOW.md(KH-024~030) 읽기 -> 2) Tier 1(cargo fmt/clippy/test host+msvc, C 컴파일러 없는 msvc check) 재실행 -> 3) Phase 2 Milestone 3: WiX MSI 인스톨러 또는 실 TLS 전송부터 착수` |
 
@@ -178,6 +178,7 @@
 | `3d86715` | [48751618919](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48751618919) | PASS | PASS | 기능 1차 구현 전 항목 PASS(스모크 35초, 디코이 2860→교체 1216, `watchdog_kill_attempt` 동결) |
 | `bb19893` | [48755522565](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48755522565) | PASS | FAIL | 스모크 8건 실패: 파이프 재-arm 창에서 `--print-menu`가 끊김 메뉴를 exit 0으로 출력 + 10초 통계 어서션 |
 | `d65f54c` | [48757074057](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48757074057) | PASS | PASS | **최종**: Windows **384 tests**, ETW 카나리 쓰기·디코이 동결(3ms)·대시보드·전 Phase 1 회귀 전부 PASS, 5분 52초 |
+| `e503cd4` | [48758241049](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48758241049) | PASS | PASS | 문서 커밋(코드 무변경) — 두 잡 모두 PASS, 6분 |
 
 - **UI / 실행 화면 캡처**: 대시보드 **창 실물은 데스크톱 세션이 있는 Windows 실기에서만 캡처 가능** → `[PENDING_WINDOWS_UI_CAPTURE]`. 대신 ① 헤드리스 `--print-dashboard` 덤프(실제 뷰 모델) ② Windows CI Run URL ③ 레이아웃 다이어그램으로 대체:
 
