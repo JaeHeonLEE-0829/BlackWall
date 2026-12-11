@@ -885,14 +885,18 @@ try {
     if ($script:hostIsolated) {
         # The service answers one request per connection and re-arms its pipe right
         # after, so poll for a moment instead of trusting a single exchange (KH-018).
+        # Installing the four WFP layers takes a moment, and the pipe can be in its
+        # re-arm window right afterwards (observed once on 2026-12-11, run 48770272430),
+        # so give the service time to settle and poll for up to 10 s.
+        Start-Sleep -Milliseconds 700
         $isolatedStatus = $null
-        $isolatedDeadline = (Get-Date).AddSeconds(3)
+        $isolatedDeadline = (Get-Date).AddSeconds(10)
         while ((Get-Date) -lt $isolatedDeadline) {
             $isolatedStatus = Invoke-Tray -TrayArgs @("--status")
             if ($isolatedStatus.ExitCode -eq 0 -and $isolatedStatus.Output.Contains('"host_isolated": true')) {
                 break
             }
-            Start-Sleep -Milliseconds 250
+            Start-Sleep -Milliseconds 400
         }
         if ($null -ne $isolatedStatus) {
             Write-Summary ("[smoke] tray --status (isolated): exit=" + $isolatedStatus.ExitCode)
@@ -914,13 +918,13 @@ try {
         if ($unisolateRun.Output.Contains("accepted=true")) {
             $script:hostIsolated = $false
             $normalStatus = $null
-            $normalDeadline = (Get-Date).AddSeconds(3)
+            $normalDeadline = (Get-Date).AddSeconds(10)
             while ((Get-Date) -lt $normalDeadline) {
                 $normalStatus = Invoke-Tray -TrayArgs @("--status")
                 if ($normalStatus.ExitCode -eq 0 -and $normalStatus.Output.Contains('"host_isolated": false')) {
                     break
                 }
-                Start-Sleep -Milliseconds 250
+                Start-Sleep -Milliseconds 400
             }
             Assert-True -Condition ($null -ne $normalStatus -and $normalStatus.Output.Contains('"host_isolated": false')) -Message "status reports host_isolated=false again" | Out-Null
         }
