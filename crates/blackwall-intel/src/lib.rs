@@ -336,14 +336,28 @@ impl IntelIndex {
         Ok((hit, false))
     }
 
+    /// Rebuilds the filter from the live rows (after a feed sync or a purge).
+    pub fn rebuild_bloom(&mut self, now: i64) -> Result<usize, IntelError> {
+        let live = self.db.all_hashes(now)?;
+        if live.len() > self.bloom.bit_len() as usize {
+            // The feed outgrew the sizing: re-derive the geometry so the false-positive rate
+            // stays at the configured 0.1 % instead of degrading silently.
+            let capacity = (live.len() + live.len() / 2).max(1_024);
+            self.bloom = BloomFilter::with_capacity(capacity, 0.001);
+        } else {
+            self.bloom.clear();
+        }
+        for sha in &live {
+            self.bloom.insert(sha);
+        }
+        Ok(live.len())
+    }
+
     /// Drops expired hashes from the store and refreshes the filter.
     pub fn purge_expired(&mut self, now: i64) -> Result<usize, IntelError> {
         let removed = self.db.purge_expired_hashes(now)?;
         if removed > 0 {
-            self.bloom.clear();
-            for sha in self.db.all_hashes(now)? {
-                self.bloom.insert(&sha);
-            }
+            self.rebuild_bloom(now)?;
         }
         Ok(removed)
     }

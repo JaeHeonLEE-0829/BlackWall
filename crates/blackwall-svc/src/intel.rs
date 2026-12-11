@@ -138,6 +138,26 @@ impl IntelService {
         scanner.index().db().record_incident(incident)
     }
 
+    /// Runs one Tier 1 sync and folds the new digests into the Bloom filter.
+    ///
+    /// The filter is the fast path, so it must be updated in the same call that commits the
+    /// new hashes; otherwise a freshly synced IOC would still cost a SQLite lookup (or, worse,
+    /// be missed until the next restart).
+    pub fn sync_tier1<T: blackwall_intel::HttpTransport>(
+        &self,
+        client: &blackwall_intel::AbuseChClient<T>,
+        now: i64,
+    ) -> Result<blackwall_intel::Tier1Report, IntelError> {
+        let mut scanner = self.scanner.lock().map_err(|_| {
+            IntelError::Db("intel scanner mutex poisoned by a panicking worker".to_string())
+        })?;
+        let report = client.sync_tier1(scanner.index().db(), now)?;
+        if !report.new_hashes.is_empty() {
+            scanner.index_mut().rebuild_bloom(now)?;
+        }
+        Ok(report)
+    }
+
     /// Most recent incidents, newest first (tray timeline / diagnostics).
     pub fn recent_incidents(
         &self,
@@ -218,6 +238,44 @@ mod tests {
         assert!(service
             .insert_hash_hex("not-a-digest", "X", "local", 1)
             .is_err());
+    }
+
+    #[test]
+    fn a_tier1_sync_folds_new_digests_into_the_bloom_filter() {
+        use blackwall_intel::{AbuseChClient, HttpResponse, MockTransport};
+
+        let service = IntelService::in_memory(0);
+        // The feed entry pins the digest of a file we then evaluate.
+        let dir = temp_dir("sync");
+        let image = dir.join("sample.exe");
+        std::fs::write(&image, b"MZ a synced sample").expect("image");
+        let sha = blackwall_intel::sha256_file(&image).expect("digest");
+
+        let body = format!(
+            r#"{{"schema":1,"hashes":[{{"sha256":"{}","family":"LockBit"}}]}}"#,
+            blackwall_intel::hex_encode(&sha)
+        );
+        let client = AbuseChClient::new(MockTransport::new(vec![HttpResponse::ok(
+            body.into_bytes(),
+        )]))
+        .with_tier1_url("https://example.test/feed");
+
+        let report = service.sync_tier1(&client, 10).expect("sync");
+        assert_eq!(report.hashes_inserted, 1);
+        assert_eq!(service.ioc_count(), 1);
+
+        // The filter knows the digest without a SQLite lookup being needed to find it.
+        let answer = service
+            .evaluate(&image, blackwall_intel::ScanDepth::Fast, 11)
+            .expect("evaluate");
+        assert!(
+            !answer.bloom_negative,
+            "the synced IOC must be in the filter"
+        );
+        assert_eq!(answer.db_lookups, 1);
+        assert!(answer.verdict.is_match());
+        assert_eq!(service.stats().db_lookups, 1);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

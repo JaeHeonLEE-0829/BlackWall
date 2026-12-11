@@ -42,6 +42,9 @@
 | [KH-021](#kh-021-powershell-스모크에서-멈추지-않는-프로브wmi소켓-금지) | PowerShell 스모크에서 멈추지 않는 프로브(WMI·소켓) 금지 | `scripts/ci-smoke-windows.ps1` | `#vm-test`, `#tooling` | 2026-12-11 |
 | [KH-022](#kh-022-파이프-io에-반드시-데드라인을-둘-것-overlapped--이벤트-대기) | 파이프 I/O에 반드시 데드라인을 둘 것 (overlapped + 이벤트 대기) | `crates/blackwall-tray/src/pipe_client.rs` | `#windows-api`, `#tooling` | 2026-12-11 |
 | [KH-023](#kh-023-지연-중복-통지--약한-pid-귀속이-ci-러너-프로세스를-동결한-사건-오탐-동결의-실제-경로) | 지연 중복 통지 + 약한 PID 귀속이 CI 러너 프로세스를 동결한 사건 | `crates/blackwall-svc/src/watcher.rs` | `#security`, `#windows-api`, `#vm-test` | 2026-12-11 |
+| [KH-024](#kh-024-windows-타깃-cargo-check가-있는-ci에서-c-의존성sqlite-bundledring은-쓸-수-없다) | Windows 타깃 `cargo check`가 있는 CI에서 C 의존성(SQLite bundled/ring)은 쓸 수 없다 | `crates/blackwall-intel/Cargo.toml`, `.github/workflows/windows-ci.yml` | `#tooling`, `#rust`, `#updater` | 2026-12-11 |
+| [KH-025](#kh-025-yara-x-1x는-wasmtime을-항상-포함한다-빌드-비용과-최소-기능-조합) | `yara-x` 1.x는 wasmtime을 항상 포함한다 — 빌드 비용과 최소 기능 조합 | `crates/blackwall-intel/src/yara_engine.rs` | `#rust`, `#performance`, `#tooling` | 2026-12-11 |
+| [KH-026](#kh-026-서명-업데이터의-검증-순서와-원자-스왑) | 서명 업데이터의 검증 순서와 원자 스왑 | `crates/blackwall-intel/src/updater.rs` | `#updater`, `#security` | 2026-12-11 |
 
 ---
 
@@ -358,3 +361,47 @@
 - **재발 방지 주의사항**: "누가 썼는가"에 대한 추측(I/O 카운터·최근 프로세스)은 **단독으로 사람의 프로그램을 멈출 근거가 못 된다**. 특히 백그라운드 자동화(CI 러너, 인덱서, 빌드)는 항상 디스크를 많이 쓰므로, 확인적 증거(핸들 소유)나 반복 관측 없이 동결하면 시스템 전체를 멈춘다. 교훈적으로 이 사건은 제품의 "오탐은 즉시 복구 가능해야 한다"는 목표가 실제로 얼마나 중요한지를 보여준다 — 그리고 테스트 환경에서도 오탐이 나면 그 환경 자체가 죽는다.
 
 > **정정(KH-021·KH-022의 원인 설명 보강)**: 위 두 항목에서 다룬 "스모크 단계가 멈췄다"의 실제 주원인은 이 항목이다(러너 워커 동결 → 러너 하트비트 상실 → 잡 취소). 시간 상한이 없는 프로브(WMI·`AcceptTcpClient`)와 스모크의 `& exe` 호출도 실제로 위험하므로 수정은 유효하지만, 그것만으로는 원인이 해결되지 않았다는 점을 기록해 둔다.
+
+### [KH-024] Windows 타깃 `cargo check`가 있는 CI에서 C 의존성(SQLite `bundled`/`ring`)은 쓸 수 없다
+- **작성일**: 2026-12-11
+- **관련 크레이트/파일**: `crates/blackwall-intel/Cargo.toml`, `.github/workflows/windows-ci.yml`
+- **태그**: `#tooling` `#rust` `#updater`
+- **상황 / 증상**: 새 `blackwall-intel`에 `rusqlite = { features = ["bundled"] }`를 넣고 푸시하자 `linux-cross-check` 잡이 `cargo check --workspace --target x86_64-pc-windows-msvc` 단계에서 100초 만에 실패했다: `error: failed to run custom build command for libsqlite3-sys v0.41.0 ... cc-rs: failed to find tool "lib.exe"`.
+- **원인**: `cargo check --target <triple>`은 링크를 하지 않지만 **의존성 build script는 실행**하고, `libsqlite3-sys`의 build script는 그 자리에서 C amalgamation을 **타깃용으로** 컴파일한다. ubuntu 러너에는 MSVC 툴체인이 없으므로 msvc 타깃용 C 컴파일은 원천적으로 불가능하다. cc-rs는 msvc 타깃에서 `cl.exe`/`lib.exe`를 찾고, 없으면 호스트 `cc`로 대체하지 않는다(`--target=x86_64-pc-windows-msvc`를 gcc에 넘기면 그대로 실패). 이 저장소는 GitHub App 토큰에 `workflows` 권한이 없어 워크플로를 고칠 수도 없다(KH-021).
+- **검증된 해결책**:
+  - rusqlite를 **타깃별 의존성**으로 나눈다:
+    `[target.'cfg(not(windows))'.dependencies] rusqlite = { version = "0.30", features = ["bundled"] }`
+    `[target.'cfg(windows)'.dependencies] rusqlite = { version = "0.30", features = ["winsqlite3"] }`
+    → Windows 트리플에서는 Windows 내장 `winsqlite3.dll`에 링크하므로 **C 컴파일이 0건**이고, 크로스체크가 MSVC 툴체인 없이 통과한다. Windows 네이티브 빌드도 빨라진다.
+  - 로컬에서 CI와 같은 조건 재현: `env -u CC -u AR cargo check --workspace --target x86_64-pc-windows-msvc`(C 컴파일러가 하나도 없는 상태) — 이게 통과해야 CI도 통과한다.
+  - 부작용: Windows에서는 OS 제공 SQLite 버전(Windows 10 1903+ ≈ 3.28+)을 쓰므로 `ON CONFLICT DO UPDATE`(3.24+)까지만 안전하게 가정한다. `rusqlite` 0.31+에서 `winsqlite3` 기능이 제거되었으므로 상향 시 대안(순수 Rust SQLite 또는 워크플로 수정)이 필요하다.
+  - **TLS도 같은 이유로 못 넣는다**: `reqwest`/`ureq`는 `rustls`→`ring`(C/asm)을 끌고 오고, ring은 msvc 타깃용으로 크로스 컴파일되지 않는다. 그래서 이번 마일스톤은 `HttpTransport` 트레이트(요청 3필드: url/If-None-Match/Auth-Key, 응답 status/ETag/body)로 HTTP 의미론을 고정하고, 실제 TLS 전송 구현은 인스톨러 단계로 미뤘다. 테스트는 `MockTransport`(정확한 요청 기록)와 `FsTransport`(디렉터리를 릴리스 서버처럼 서빙, ETag/304 동일 동작)로 네트워크 없이 전 구간을 검증한다.
+- **재발 방지 주의사항**: 이 워크스페이스에 의존성을 추가할 때는 **항상 `cargo check --target x86_64-pc-windows-msvc`를 C 컴파일러 없이** 먼저 돌려 본다. `cc`, `bindgen`, `nasm`, `ring`, `openssl-sys`, `libsqlite3-sys(bundled)`가 보이면 그 전에 타깃 분리를 생각한다.
+
+### [KH-025] `yara-x` 1.x는 wasmtime을 항상 포함한다 — 빌드 비용과 최소 기능 조합
+- **작성일**: 2026-12-11
+- **관련 크레이트/파일**: `crates/blackwall-intel/src/yara_engine.rs`, `Cargo.toml`
+- **태그**: `#rust` `#performance` `#tooling`
+- **상황 / 증상**: `yara-x`를 넣자 로컬 4 GB 컨테이너에서 `rustc-LLVM ERROR: out of memory (Allocation failed)`로 `cranelift-codegen` 컴파일이 죽었고, `wasmtime`의 build script는 `src/runtime/vm/helpers.c`를 cc-rs로 컴파일하려다 `failed to find tool "ar"`로 실패했다.
+- **원인**: `yara-x` 1.x는 WASM 기반 모듈 시스템 때문에 `wasmtime`(+`cranelift`)을 **비선택 의존성**으로 항상 포함한다. 디버그 프로파일의 `debuginfo=2`가 cranelift의 거대한 코드 생성과 겹치면 3 GB 이상을 쓴다. cc-rs는 `CC`/`AR`을 요구한다(로컬 컨테이너에는 둘 다 없다, KH-006).
+- **검증된 해결책**:
+  - `CARGO_PROFILE_DEV_DEBUG=0`(+`CARGO_PROFILE_TEST_DEBUG=0`)과 `CARGO_BUILD_JOBS=1~2`로 메모리 사용을 절반 이하로 줄이면 4 GB에서도 컴파일된다(캐시가 있으므로 300초 제한을 여러 번 나눠 실행).
+  - `AR`은 `zig ar` 래퍼, `CC`는 cc-rs가 넘기는 `--target=x86_64-unknown-linux-gnu`를 zig 트리플(`-target x86_64-linux-gnu`)로 바꿔 주는 래퍼를 쓴다(zig의 clang은 Rust 트리플을 파싱하지 못한다).
+  - 기능은 `default-features = false, features = ["constant-folding", "exact-atoms", "fast-regexp"]`로 최소화했다. 사전 생성된 protobuf 코드(`src/modules/protos/generated`)가 크레이트에 포함되어 있어 `protoc`이 필요 없고, `default-modules`(pe/elf/macho/crx…)를 끄면 컴파일 시간과 바이너리 크기가 크게 줄어든다. 기본 번들 룰은 `import`를 쓰지 않으므로 기능 손실이 없다.
+  - API: `Compiler::new()` → `add_source()` → `build() -> Rules`; `Scanner::new(&rules)`는 `&mut`가 필요하므로 **스캔마다 새 Scanner를 만든다**(컴파일 1회·스캔 다수). `Rules`는 `Send + Sync`라 `Arc`로 공유 가능(테스트로 고정). 파일 스캔은 `use_mmap(false)`로 서비스 주소 공간을 지킨다.
+  - 타임아웃은 `set_timeout(2s)` — 악성/병리적 룰이 대응 파이프라인을 붙잡지 못하게 한다.
+- **재발 방지 주의사항**: Windows CI에서 `yara-x`+`wasmtime`은 콜드 캐시 기준 수 분이 걸린다(스모크 포함 10분 내외). 잡 타임아웃을 짧게 잡지 말고, 룰 번들 교체 시 `YaraEngine::validate_source`(스테이징 dry-run)를 반드시 먼저 통과시킨다.
+
+### [KH-026] 서명 업데이터의 검증 순서와 원자 스왑
+- **작성일**: 2026-12-11
+- **관련 크레이트/파일**: `crates/blackwall-intel/src/updater.rs`
+- **태그**: `#updater` `#security`
+- **상황 / 증상**: "변조된 해시 또는 잘못된 Ed25519 서명을 가진 패키지를 거부하고 기존 상태를 그대로 유지"를 테스트로 증명해야 했다. 서명 대상이 매니페스트인지 룰 파일인지, 파싱 후 재직렬화한 JSON에 서명을 검증하면 안 되는 이유를 코드로 고정해야 했다.
+- **원인**: JSON을 파싱해 다시 직렬화하면 키 순서·공백이 달라져 서명이 깨진다. 또 매니페스트가 `rules_sha256`/`rules_size`를 고정하지 않으면 "서명은 유효하지만 다른 룰"을 넣을 수 있다.
+- **검증된 해결책**:
+  - **서명 대상은 "서버가 준 매니페스트 원문 바이트"**다(`UpdateCheck.manifest_bytes`). `apply`는 이 바이트를 그대로 `verify_strict`에 넣고, 파싱된 구조체는 표시/검증에만 쓴다.
+  - 매니페스트가 룰 번들의 `sha256`과 `size`를 **고정**한다. 적용 순서: ① signature asset 수신 → ② `verify_strict`(실패 시 즉시 중단) → ③ 룰 번들 수신 → ④ size 비교(먼저, 거대 응답 해시 비용 회피) → ⑤ SHA-256 비교 → ⑥ 스테이징 기록 → ⑦ `yara-x` 컴파일 dry-run → ⑧ `active → active.bak-<ts>` rename 후 `staging/version → active` rename(실패 시 백업 복원).
+  - 자산 이름은 **파일명만** 허용: `/`, `\`, `:`(ADS), `..`, 선행 `.`, 비-`.yar` 확장자를 거부하고 버전 문자열도 `[A-Za-z0-9._-]`로 제한한다.
+  - 테스트는 "거부 후 active 디렉터리 스냅샷(경로→바이트)이 동일"을 비교한다. 백업 디렉터리가 생기지 않았는지도 함께 확인해 "검증 전에 상태를 건드리지 않음"을 증명한다.
+  - `verify_strict`를 쓴다(작은 차수 키/비정규 서명 거부). 공개키는 32바이트 hex로 주입한다.
+- **재발 방지 주의사항**: 서명 검증을 "다운로드 성공 후"로 미루지 말 것. 실패 경로에서 스테이징 디렉터리를 반드시 지우고, 스왑 전에는 active를 절대 수정하지 않는다(서비스가 룰 없이 뜨는 상태를 만들지 않는다).
