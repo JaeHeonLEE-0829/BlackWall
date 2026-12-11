@@ -8,12 +8,12 @@
 
 | 항목 | 현재 값 |
 | :--- | :--- |
-| **현재 Phase** | Phase 1 진행 중 — Milestone 1(`blackwall-core`) + Milestone 2(`blackwall-svc`·`blackwall-sim`·Windows 스모크 CI) + **Milestone 3(`blackwall-tray`·오탐 재개/종료 실행·WFP 루프백/DHCP 예외) 완료** |
+| **현재 Phase** | Phase 1 완료(Milestone 1~3) → **Phase 2 진행 중**: Milestone 1(`blackwall-intel` — Bloom Filter·SQLite WAL·`yara-x`·Abuse.ch 2-Tier·SHA-256/Ed25519 서명 업데이터 + `blackwall-svc` 연동) 완료 |
 | **에이전트 상태** | `ACTIVE` (가능한 상태: `ACTIVE` / `WAITING_QUOTA_RESET` / `BLOCKED`) |
-| **마지막 완료 커밋** | `b83d41c` `fix(watcher): never re-report a canary change, and never trust one weak PID guess` (기능 `4a0740f` → 수정 `ef54585` … `b83d41c`) |
+| **마지막 완료 커밋** | `1e03063` `feat(svc): wire the Bloom -> SQLite -> yara-x gate into the detection runtime` (+ `868304d`·`de06741`·`3d56edf`·`4628f69`; Phase 2 M1 코드. 이 문서 커밋이 `main`의 최신) |
 | **현재 진행 중 작업** | 없음 (작업 트리 `CLEAN`) |
-| **다음 예정 작업** | Phase 1 잔여 DoD(유휴 60초 RAM `< 25MB` 실측, Session 0 서비스 ACL 강화, 실제 사용자 폴더 카나리 배치) → Phase 2(ETW 정확 PID·yara-x·인텔리전스·MSI). **우선순위 제안**: Phase 2 ETW(커널 제공 PID)로 넘어가면 KH-023의 약한 귀속 문제 자체가 사라진다 |
-| **마지막 업데이트 (KST)** | `2026-12-11 15:16 KST` |
+| **다음 예정 작업** | Phase 2 Milestone 2: ① `ferrisetw` ETW 소비자(`Microsoft-Windows-Kernel-File`/`Kernel-Process`의 커널 제공 PID → `Runtime::on_signal`/`on_binary` 직결, KH-023의 약한 귀속 문제 제거) ② `watchdog.rs` KilledProcessCanary 디코이 상호 감시 ③ 실 TLS 전송(`rustls`) 도입(워크플로 수정 또는 순수 Rust 대안 필요, KH-024) ④ WiX MSI + 클린 Win11 VM 1클릭 설치. **Phase 1 잔여**: 유휴 60초 RAM `< 25MB` 실측, Session 0 ACL, 실사용자 폴더 카나리 |
+| **마지막 업데이트 (KST)** | `2026-12-11 17:50 KST` |
 
 ### Milestone 1 완료 요약 (`crates/blackwall-core`)
 
@@ -70,6 +70,24 @@
 
 > 총 **213개 단위 테스트**(Linux: core 74 + svc 92 + sim 21 + tray 26). Windows 네이티브는 `#[cfg(windows)]` 코드의 테스트(서비스 2 + 트레이 3)가 더해져 **218개**.
 
+### Phase 2 Milestone 1 완료 요약 (`crates/blackwall-intel`, `blackwall-svc` 연동)
+
+| 모듈 | 구현 내용 | 단위 테스트 |
+| :--- | :--- | :---: |
+| `intel/bloom.rs` | 용량·오탐률(fp) 기반 자동 사이징(`m=-n·ln p/(ln2)²`, `k=(m/n)ln2`, 1..=24), FNV-1a 2스트림 + SplitMix64 더블 해싱, 무할당 `contains()`, **거짓 음성 없음 보장**(10k 전수 검증), 500k IOC ≈ 0.9MB, 기하 결정성·clear | 9 |
+| `intel/db.rs` | `rusqlite` WAL 스토어: TDD 3.3.A 스키마 6테이블(`ioc_hashes`는 **32바이트 BLOB PK**, `ioc_network`, `yara_bundles`, `whitelist`, `incidents`, `sync_meta`) + `synchronous=NORMAL`·`cache_size=-2000`·`temp_store=MEMORY`·`mmap_size=0`, upsert(첫 목격 보존·신뢰도 상향), 만료 필터/정리, 6개월 네트워크 만료, ETag 저장, 손상 BLOB 거부 | 14 |
+| `intel/yara_engine.rs` | `yara-x` 래퍼: 네임스페이스별 컴파일 1회 → 스캔마다 새 `Scanner`, 2초 하드 타임아웃, `use_mmap(false)`, 스테이징 dry-run(`validate_source`), **합성(무해) 내장 룰 3종**(랜섬노트 문구·복구 무력화 명령·테스트 마커) | 12 |
+| `intel/abusech.rs` | Tier 1: 공개 스냅샷 `If-None-Match`(304 → 쓰기 0건) → `ioc_hashes`/`ioc_network` upsert → 만료 정리 → ETag 저장. Tier 2: `AuthKey`(Debug 마스킹, 길이/공백 검증) + `SecretStore` 트레이트 + `#[cfg(windows)] DpapiSecretStore`(`CryptProtectData`, 사용자 스코프), MalwareBazaar `get_info`·ThreatFox `search_ioc` 파싱 | 16 |
+| `intel/transport.rs` | 3필드 HTTP 추상화(`url`/`If-None-Match`/`Auth-Key`, 응답 status·ETag·body). `MockTransport`(요청 기록·시크릿 마스킹 검증), `FsTransport`(디렉터리를 릴리스 서버처럼 서빙, ETag/304 동일 동작) | 7 |
+| `intel/updater.rs` | 매니페스트 check(ETag) → **서빙된 매니페스트 바이트에 대한 Ed25519 `verify_strict`** → 룰 번들 size→SHA-256 검증 → 스테이징 기록 → `yara-x` dry-run → `active→.bak` 후 원자 스왑(실패 시 롤백). 자산 이름 경로 이탈(`..`·`/`·`:`·선행 `.`)·크기 상한(32MB) 거부, 적용 감사 `applied.json` | 14 |
+| `intel/scanner.rs` | Bloom→SQLite→`yara-x` 사다리와 **결정별 비용 보고**(`db_lookups`/`yara_scanned`). Fast는 Bloom 음성이면 끝(디스크 I/O 0), Deep(Score≥60)은 digest 미지여도 룰 스캔. 카운터는 원자적 | 7 |
+| `svc/intel.rs` | `IntelService`: `<data-dir>/blackwall_intel.db` 오픈 실패 시 **인메모리 폴백**(탐지 경로 유지), `evaluate`/`insert_hash_hex`/`record_incident`/`recent_incidents`, **Tier 1 sync 시 Bloom 델타 반영**(`rebuild_bloom`, 피드 증가 시 기하 재계산) | 6 |
+| `svc/runtime.rs` (확장) | `Score≥60` 심층 평가 → 일치 시 `ThreatIntelOrYaraMatch`(+100)로 Critical 승격. 동결 파이프라인을 `respond_critical`로 단일화(카나리·인텔 동일 경로, PID당 1회), 신규 진입점 `on_signal`(ETW 신호) · `on_binary`(프로세스 시작/수동 스캔), `EventVerdict::Watched`, `IntelVerdict`. 응답 완료 시 `incidents` 기록 | 12(+6) |
+| `svc/cli.rs`·`config.rs`·`main.rs` (확장) | `--intel-dir`(기본 `%ProgramData%\BlackWall\intel`), 기동 로그에 `intel_iocs`/`intel_rules`/`intel_memory_only` | 3(+2) |
+
+> 총 **314개 단위 테스트**(Linux: core 74 + intel 89 + svc 104 + sim 21 + tray 26). Windows 네이티브는 `#[cfg(windows)]` 코드의 테스트(서비스 2 + 트레이 3)가 더해져 **319개**.
+> Phase 2 DoD 대응: "정상 바이너리에 대해 디스크 I/O 없이 Negative"(Bloom 음성 = SQLite 조회 0, 테스트로 고정), "변조 해시/잘못된 Ed25519 서명 거부 + 기존 상태 유지"(active 디렉터리 바이트 스냅샷 비교), "Abuse.ch Tier 1 무키 + Tier 2 Auth-Key"(둘 다 모의 전송으로 검증).
+
 ---
 
 ## 2. 한도(Quota) 안전 대기 체크포인트
@@ -83,15 +101,77 @@
 | **도달 한도 유형** | `-` (`Daily` / `Weekly` / `Both`) |
 | **추정 사용률 (%)** | `-` |
 | **다음 초기화 예정 시각 (KST)** | `-` |
-| **안전 커밋 해시 (`main`)** | `b83d41c` (Tier 1·Tier 2 모두 통과, Tier 2는 3회 반복 실행 PASS) |
+| **안전 커밋 해시 (`main`)** | `1e03063` (Phase 2 Milestone 1 코드 — Tier 1·Tier 2 모두 통과; 이후 `3d56edf`·`4628f69`·문서 커밋) |
 | **작업 트리 청결 여부** | `CLEAN` |
-| **재개 시 첫 번째 실행 지시** | `1) AGENTS.md, docs/PROGRESS.md, docs/KNOWHOW.md 읽기 -> 2) Tier 1(cargo fmt/test/clippy, msvc check) 재실행 -> 3) Phase 1 잔여 DoD(유휴 RAM 실측·서비스 ACL·실사용자 폴더 카나리) 착수` |
+| **재개 시 첫 번째 실행 지시** | `1) AGENTS.md, docs/PROGRESS.md, docs/KNOWHOW.md(KH-024~026) 읽기 -> 2) Tier 1(cargo fmt/test/clippy host+msvc, C 컴파일러 없는 msvc check) 재실행 -> 3) Phase 2 Milestone 2: ferrisetw ETW 소비자(커널 PID)부터 착수` |
 
 ---
 
 ## 3. 누적 커밋 및 UI·실검증 보고 아카이브
 
 > 기능 구현 → 코드검증 → 실검증 완료 시마다 아래 형식으로 최상단에 최신 커밋 보고를 누적 기록하십시오. UI 스크린샷은 반드시 `docs/reports/screenshots/YYYYMMDD_<slug>.png`에 저장·커밋한 뒤 상대 경로로 첨부합니다.
+
+### [2026-12-11 17:45 KST] `1e03063` — Phase 2 Milestone 1: `blackwall-intel` (Bloom Filter · SQLite WAL · `yara-x` · Abuse.ch 2-Tier · SHA-256/Ed25519 서명 업데이터)
+
+- **Phase / 마일스톤**: Phase 2 - Milestone 1 (글로벌 위협 인텔리전스 DB + `yara-x` 스캐너 + 2-Tier Abuse.ch 동기화 + 서명 업데이터 + `blackwall-svc` Slow-Path 연동)
+- **주요 변경점**:
+  - `crates/blackwall-intel` (신규): `bloom.rs`(fp 기반 사이징·더블 해싱·무할당 조회·거짓 음성 0), `db.rs`(rusqlite WAL, TDD 3.3.A 스키마 6테이블, 2MB 페이지 캐시, 32바이트 BLOB PK), `yara_engine.rs`(컴파일 1회·스캔 다수, 2초 타임아웃, `use_mmap(false)`, 스테이징 dry-run, 합성 내장 룰 3종), `abusech.rs`(Tier 1 ETag/304 + Tier 2 `Auth-Key`(DPAPI `#[cfg(windows)]`) + 6개월 만료 정리), `transport.rs`(3필드 HTTP 추상화 + Mock/FS 전송), `updater.rs`(매니페스트 ETag → Ed25519 `verify_strict`(서빙 원문 바이트) → size/SHA-256 → 스테이징 → `yara-x` dry-run → 원자 스왑 + 백업/롤백), `scanner.rs`(Bloom→SQLite→`yara-x` 사다리 + 결정별 `db_lookups` 보고)
+  - `crates/blackwall-svc`: `intel.rs`(IntelService, DB 오픈 실패 시 인메모리 폴백, Tier 1 sync 시 Bloom 델타 반영, `incidents` 기록), `runtime.rs`(`Score≥60` 심층 평가 → `ThreatIntelOrYaraMatch`(+100) Critical 승격, 동결 파이프라인 `respond_critical` 단일화, `on_signal`/`on_binary` 신규 진입점, `EventVerdict::Watched`·`IntelVerdict`), `cli/config/main`(`--intel-dir`, 기동 로그에 IOC/룰 수)
+  - `Cargo.toml`: `rusqlite 0.30`을 **타깃별**로 분리(Linux/macOS `bundled`, Windows `winsqlite3`), `yara-x 1.25`(default-features off, `constant-folding`/`exact-atoms`/`fast-regexp`), `ed25519-dalek 2`
+- **코드 검증 결과 (Tier 1, Linux 로컬)**:
+  - `cargo fmt --all -- --check`: PASS
+  - `cargo clippy --workspace --all-targets -- -D warnings`: PASS
+  - `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings`: PASS (DPAPI `unsafe` 블록 포함)
+  - `cargo test --workspace`: PASS (**314 passed, 0 failed**; core 74 + intel 89 + svc 104 + sim 21 + tray 26)
+  - `cargo check --workspace --target x86_64-pc-windows-msvc`: PASS — **CC/AR을 비운 상태**(C 컴파일러 없음)에서도 통과
+- **실검증 결과 (Tier 2, `windows-latest` = Windows Server 2025)** — Run `48741965793` (https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48741965793), 커밋 `1e03063`, **두 잡 모두 PASS**:
+
+  | 항목 | 실측값 |
+  | :--- | :--- |
+  | `linux-cross-check` | PASS (fmt, msvc 크로스체크 — rusqlite가 `winsqlite3`로 링크되어 C 컴파일 0건, `cargo test -p blackwall-core` 74) |
+  | `windows-build-and-test` | PASS — fmt, clippy `-D warnings`, `cargo test --workspace` **318 passed**, `cargo build --workspace --release`, 스모크 전 항목 |
+  | Windows 테스트 분포 | core 74 / intel 89 / svc 105 / sim 21 / tray 29 |
+  | SQLite 실동작(Windows) | PASS — `winsqlite3.dll`로 `journal_mode=wal`, `cache_size=-2000` 확인(`db::tests::a_file_database_uses_wal_and_a_two_megabyte_page_cache`) |
+  | Phase 1 회귀 스모크 | PASS — 동결 지연 **5 ms**, dump **290,816 bytes**, `terminated=false`, 키 후보 AES-256 hex 일치, 오탐 재개/종료/호스트 격리/루프백 예외 전부 PASS |
+  | 신규 intel 경로(단위) | Windows에서도 `a_clean_binary_costs_zero_database_reads…`, `a_known_ioc_digest_escalates…`, `a_yara_match_on_a_suspicious_process…` 전부 PASS |
+
+  - CI 소요: `linux-cross-check` 약 2분 13초, `windows-build-and-test` 약 **17분 29초**(콜드 캐시에서 `wasmtime`+`cranelift` 컴파일과 LTO 릴리스 빌드가 대부분). 다음 실행부터 캐시로 단축되는지는 후속 확인 필요.
+
+#### Tier 2가 드러낸 결함과 수정
+
+| # | 증상 | 원인 | 수정 커밋 | 노하우 |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | `linux-cross-check`가 100초 만에 실패 (`libsqlite3-sys: failed to find tool "lib.exe"`) | `cargo check --target x86_64-pc-windows-msvc`도 build script를 실행하고, `rusqlite(bundled)`가 msvc용 C를 컴파일하려 함. 워크플로 수정 권한 없음(KH-021) | `de06741` (타깃별 `winsqlite3`/`bundled`) | KH-024 |
+| 2 | `windows-build-and-test` clippy 실패 (unused import 5건, `div_ceil`/`is_multiple_of`/무의미 `format!`, 미사용 테스트 헬퍼) | 로컬에서는 `cfg(windows)` 코드가 컴파일되지 않아 드러나지 않던 린트 | `de06741` | – |
+
+#### CI 검증 이력 (Tier 2 · `.github/workflows/windows-ci.yml`, Phase 2 Milestone 1)
+
+| 커밋 | Run URL | `linux-cross-check` | `windows-build-and-test` | 비고 |
+| :--- | :--- | :---: | :---: | :--- |
+| `868304d` | [48740552384](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48740552384) | FAIL | FAIL | 크로스체크가 msvc용 SQLite C 컴파일에서 실패(KH-024), Windows는 clippy 린트 실패 |
+| `1e03063` | [48741965793](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48741965793) | PASS | PASS | 전 항목 PASS (Windows 318 tests, 스모크 Phase 1 회귀 포함) |
+| `4628f69` | (아래 최종 run에 포함) | – | – | Tier 1 sync→Bloom 델타, 문서 링크 수정 |
+
+- **UI / 실행 화면 캡처**: 해당 없음(라이브러리·서비스 계층, 신규 화면 없음). 대신 결정 경로 다이어그램으로 대체:
+
+  ```text
+  파일 이벤트 → Fast-Path(카나리/서명/보호 PID) → 스코어러(10s 윈도우)
+     ├─ score < 60  ─ Normal/Watched (I/O 없음)
+     ├─ 60 ≤ score < 100 ─ Slow-Path: SHA-256 → Bloom
+     │     ├─ Bloom 음성 → Clean (SQLite 조회 0) [TDD 4.3]
+     │     ├─ Bloom 양성 → SQLite ioc_hashes → 적중 시 +100 → Critical
+     │     └─ 미적중 → yara-x (2s 타임아웃) → 룰 적중 시 +100 → Critical
+     └─ score ≥ 100 ─ respond_critical: Suspend(트리) → WFP 차단 → fast_rw_dump.bin
+                       → incident.json/key_candidates.json → SQLite incidents
+                       (TerminateProcess 없음, PID당 1회 응답)
+  ```
+- **`[PENDING_WINDOWS_HOST_VERIFY]` / `[PENDING]` 항목**:
+  1. **실 TLS 전송**: `HttpTransport`의 실제 구현(`rustls`/`ring`)은 msvc 교차 검증에서 C/asm 컴파일이 불가능해(KH-024) 이번 마일스톤에 넣지 못했다. 업데이터·Tier 1/Tier 2의 **검증 로직·HTTP 의미론은 전부 구현·테스트 완료**(모의 전송 + 오프라인 FS 전송). 다음 단계에서 ㉠ 워크플로 수정 권한 확보 후 `linux-cross-check`에서 intel 크레이트를 제외하거나, ㉡ 순수 Rust TLS 대안을 검토해야 한다.
+  2. **실 Abuse.ch 호출**: `Auth-Key` 없이 실 API를 호출하지 않았다(응답 스키마는 실제 payload 형태로 모의 검증).
+  3. **DPAPI 키 저장 실기 확인**: `DpapiSecretStore`는 msvc 타입체크까지만 확인. Windows 실기에서 저장→재기동→복호화 1회 확인 필요. `Auth-Key`는 절대 커밋·로그되지 않음(Debug 마스킹 테스트).
+  4. **YARA 룰 번들 배포**: `yara_bundles` 테이블과 `applied.json`은 준비됨. `YARA-Forge` 번들을 실제 릴리스 자산으로 올리는 파이프라인(서명 키 관리 포함)은 MSI 단계.
+  5. **실기 성능**: Bloom 50만 IOC 기준 RAM ≈ 0.9MB, 스캔 지연 실측은 Windows 실기에서 확인 필요(로컬 단위 테스트는 < 5ms).
+- **신규 등록 노하우**: `KH-024`(Windows 타깃 `cargo check` CI에서 C 의존성 불가 → `winsqlite3`/전송 추상화), `KH-025`(`yara-x`는 wasmtime 포함 — 메모리/AR·CC 래퍼, 최소 기능 조합), `KH-026`(서명 업데이터 검증 순서·원자 스왑)
 
 ### [2026-12-11 15:40 KST] `4a0740f` — Phase 1 Milestone 3: `blackwall-tray` · 오탐 재개/종료 실행 · WFP 루프백/DHCP 예외
 
