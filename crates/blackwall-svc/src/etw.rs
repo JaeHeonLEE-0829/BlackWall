@@ -57,6 +57,8 @@ pub const FILE_CREATE_ID: u16 = 12;
 pub const FILE_WRITE_ID: u16 = 16;
 /// `SetInformation` — rename/delete metadata; `InfoClass` says which.
 pub const FILE_SET_INFORMATION_ID: u16 = 17;
+/// `Close` — carries `FileObject`; used only to keep the object table warm.
+pub const FILE_CLOSE_ID: u16 = 14;
 /// `DeletePath`.
 pub const FILE_DELETE_PATH_ID: u16 = 26;
 /// `RenamePath`.
@@ -72,6 +74,15 @@ pub const KEYWORD_WRITE: u64 = 0x10;
 /// Keywords requested from `Microsoft-Windows-Kernel-File`: names, creates and writes.
 /// Reads are deliberately excluded — an indexer opening a decoy must not look like an attack.
 pub const KERNEL_FILE_KEYWORDS: u64 = KEYWORD_CREATE | KEYWORD_FILENAME | KEYWORD_WRITE;
+
+/// `GENERIC_WRITE`: the handle was opened with write access.
+pub const GENERIC_WRITE: u32 = 0x4000_0000;
+/// `FILE_WRITE_DATA`: data may be written at an offset.
+pub const FILE_WRITE_DATA: u32 = 0x0000_0002;
+/// `FILE_APPEND_DATA`: data may be appended.
+pub const FILE_APPEND_DATA: u32 = 0x0000_0004;
+/// Bits of `CreateOptions` that make a `Create` a *write* open rather than a read.
+pub const WRITE_ACCESS_MASK: u32 = GENERIC_WRITE | FILE_WRITE_DATA | FILE_APPEND_DATA;
 
 /// How long a kernel-provided PID stays usable for a directory notification (TDD: `< 50 ms`).
 pub const ATTRIBUTION_WINDOW_MS: u64 = 50;
@@ -163,6 +174,8 @@ pub struct RawFields {
     pub file_path: Option<String>,
     /// `FileObject` pointer, the only link between a `Write` and its name.
     pub file_object: Option<u64>,
+    /// `CreateOptions` of a `Create` record: tells a write open from a read open.
+    pub create_options: Option<u32>,
 }
 
 /// One decoded ETW record, as the platform layer hands it over.
@@ -208,7 +221,31 @@ pub enum KernelEvent {
         path: Option<PathBuf>,
         /// `FileObject` pointer when the event carries one.
         file_object: Option<u64>,
+        /// `CreateOptions` of a `Create` record (write access ⇒ a writer).
+        create_options: Option<u32>,
     },
+}
+
+/// `true` when the record's provider event id is one BlackWall consumes.
+///
+/// Real-time kernel traces are extremely noisy (a busy machine produces thousands of
+/// `Close`/`Read`/`SetInformation` records per second), so the id is checked *before* the
+/// schema is looked up. This also keeps the log honest: an unmapped id is silently dropped
+/// rather than reported once per event.
+pub fn is_consumed_event(provider: EtwProvider, event_id: u16) -> bool {
+    match provider {
+        EtwProvider::KernelProcess => matches!(event_id, PROCESS_START_ID | PROCESS_STOP_ID),
+        EtwProvider::KernelFile => matches!(
+            event_id,
+            FILE_CREATE_ID
+                | FILE_WRITE_ID
+                | FILE_NAME_CREATE_ID
+                | FILE_NAME_DELETE_ID
+                | FILE_DELETE_PATH_ID
+                | FILE_RENAME_PATH_ID
+        ),
+        EtwProvider::Other => false,
+    }
 }
 
 /// Turns one [`EtwRecord`] into a [`KernelEvent`].
@@ -217,6 +254,9 @@ pub enum KernelEvent {
 /// mapping is intentionally explicit: a wrong id would silently disable detection, so every
 /// consumed id is a named constant above.
 pub fn decode_record(record: &EtwRecord) -> Option<KernelEvent> {
+    if !is_consumed_event(record.provider, record.event_id) {
+        return None;
+    }
     match (record.provider, record.event_id) {
         (EtwProvider::KernelProcess, PROCESS_START_ID) => {
             let command_line = record.fields.command_line.clone().unwrap_or_default();
@@ -240,12 +280,14 @@ pub fn decode_record(record: &EtwRecord) -> Option<KernelEvent> {
             op: FileOp::Create,
             path: record.fields.file_name.clone().map(PathBuf::from),
             file_object: record.fields.file_object,
+            create_options: record.fields.create_options,
         }),
         (EtwProvider::KernelFile, FILE_WRITE_ID) => Some(KernelEvent::File {
             pid: record.header_pid,
             op: FileOp::Write,
             path: None,
             file_object: record.fields.file_object,
+            create_options: None,
         }),
         (EtwProvider::KernelFile, FILE_NAME_CREATE_ID)
         | (EtwProvider::KernelFile, FILE_NAME_DELETE_ID) => Some(KernelEvent::File {
@@ -257,6 +299,7 @@ pub fn decode_record(record: &EtwRecord) -> Option<KernelEvent> {
             },
             path: record.fields.file_name.clone().map(PathBuf::from),
             file_object: record.fields.file_object,
+            create_options: None,
         }),
         (EtwProvider::KernelFile, FILE_RENAME_PATH_ID) => Some(KernelEvent::File {
             pid: record.header_pid,
@@ -268,6 +311,7 @@ pub fn decode_record(record: &EtwRecord) -> Option<KernelEvent> {
                 .or_else(|| record.fields.file_name.clone())
                 .map(PathBuf::from),
             file_object: record.fields.file_object,
+            create_options: None,
         }),
         (EtwProvider::KernelFile, FILE_DELETE_PATH_ID) => Some(KernelEvent::File {
             pid: record.header_pid,
@@ -279,6 +323,7 @@ pub fn decode_record(record: &EtwRecord) -> Option<KernelEvent> {
                 .or_else(|| record.fields.file_name.clone())
                 .map(PathBuf::from),
             file_object: record.fields.file_object,
+            create_options: None,
         }),
         // `SetInformation` carries no name and only tells us a rename/delete *may* have
         // happened; the watcher and the path events already cover it.
@@ -872,11 +917,23 @@ impl EtwProcessor {
                 op,
                 path,
                 file_object,
+                create_options,
             } => {
                 // Keep the object table fresh; it is the only link from `Write` to a name.
                 if *op == FileOp::Create {
                     if let (Some(object), Some(path)) = (file_object, path) {
                         self.tracker.insert(*object, path.clone(), now_ms);
+                        // A `Create` alone is an open, not a modification — but an open that
+                        // asked for write access is the moment a writer announces itself.
+                        // Recording it here attributes the very next notification even when
+                        // the provider never delivers a separate `Write` record.
+                        if create_options.is_some_and(|options| options & WRITE_ACCESS_MASK != 0) {
+                            self.attributor.record(path, *pid, now_ms);
+                            return EtwOutcome::Attributed {
+                                pid: *pid,
+                                path: path.clone(),
+                            };
+                        }
                     }
                 }
                 let resolved = path.clone().or_else(|| {
@@ -1029,6 +1086,11 @@ pub mod windows_impl {
         if provider != expected {
             return None;
         }
+        // Drop the thousands of Close/Read/SetInformation records *before* paying for a
+        // schema lookup and a queue slot (KH-027).
+        if !super::is_consumed_event(provider, record.event_id()) {
+            return None;
+        }
 
         let schema = match schema_locator.event_schema(record) {
             Ok(schema) => schema,
@@ -1044,6 +1106,7 @@ pub mod windows_impl {
                 ..RawFields::default()
             },
             EtwProvider::KernelFile => RawFields {
+                create_options: parser.try_parse::<u32>("CreateOptions").ok(),
                 file_name: parser.try_parse::<String>("FileName").ok(),
                 file_path: parser
                     .try_parse::<String>("FilePath")
@@ -1261,6 +1324,7 @@ mod tests {
                     r"\Device\HarddiskVolume3\sandbox\!00_bw_canary_01.docx".to_string(),
                 ),
                 file_object: Some(0x1234),
+                create_options: Some(GENERIC_WRITE),
                 ..RawFields::default()
             },
         );
@@ -1273,6 +1337,7 @@ mod tests {
                     r"\Device\HarddiskVolume3\sandbox\!00_bw_canary_01.docx"
                 )),
                 file_object: Some(0x1234),
+                create_options: Some(GENERIC_WRITE),
             })
         );
 
@@ -1292,6 +1357,7 @@ mod tests {
                 op: FileOp::Write,
                 path: None,
                 file_object: Some(0x1234),
+                create_options: None,
             })
         );
 
@@ -1425,6 +1491,94 @@ mod tests {
             attributor.lookup(Path::new(r"C:\Users\me\Documents\report.docx"), 1_020),
             Some(5)
         );
+    }
+
+    #[test]
+    fn a_write_open_attributes_the_writer_immediately() {
+        let attributor = Arc::new(FileAttributor::new());
+        let recent = Arc::new(RecentProcessTable::new());
+        let mut processor = EtwProcessor::new(attributor.clone(), recent);
+
+        let create = etw_record(
+            EtwProvider::KernelFile,
+            FILE_CREATE_ID,
+            4242,
+            RawFields {
+                file_name: Some(
+                    r"\Device\HarddiskVolume3\BlackWallSandbox\!00_bw_canary_01.docx".to_string(),
+                ),
+                file_object: Some(0x77),
+                create_options: Some(GENERIC_WRITE),
+                ..RawFields::default()
+            },
+        );
+        let outcome = processor.on_record(&create, 1_000);
+        assert!(
+            matches!(outcome, EtwOutcome::Attributed { pid: 4242, .. }),
+            "a write open must be attributed, got {outcome:?}"
+        );
+        assert_eq!(
+            attributor.lookup(
+                Path::new(r"C:\BlackWallSandbox\!00_bw_canary_01.docx"),
+                1_010
+            ),
+            Some(4242)
+        );
+        // The open itself is still not scored as a modification (TDD 3.1.A): the caller
+        // only records the attribution, so a write open alone never freezes anyone.
+    }
+
+    #[test]
+    fn a_read_open_is_not_attributed() {
+        let attributor = Arc::new(FileAttributor::new());
+        let recent = Arc::new(RecentProcessTable::new());
+        let mut processor = EtwProcessor::new(attributor.clone(), recent);
+
+        let open = etw_record(
+            EtwProvider::KernelFile,
+            FILE_CREATE_ID,
+            77,
+            RawFields {
+                file_name: Some(r"\Device\HarddiskVolume3\docs\report.docx".to_string()),
+                file_object: Some(0x88),
+                create_options: Some(0x1), // FILE_READ_DATA only
+                ..RawFields::default()
+            },
+        );
+        assert_eq!(
+            processor.on_record(&open, 1_000),
+            EtwOutcome::Ignored("file_open")
+        );
+        assert!(
+            attributor.is_empty(),
+            "an indexer reading a decoy must never be attributed"
+        );
+    }
+
+    #[test]
+    fn only_consumed_event_ids_pass_the_gate() {
+        assert!(is_consumed_event(
+            EtwProvider::KernelProcess,
+            PROCESS_START_ID
+        ));
+        assert!(is_consumed_event(
+            EtwProvider::KernelProcess,
+            PROCESS_STOP_ID
+        ));
+        for id in [
+            FILE_CREATE_ID,
+            FILE_WRITE_ID,
+            FILE_NAME_CREATE_ID,
+            FILE_NAME_DELETE_ID,
+            FILE_DELETE_PATH_ID,
+            FILE_RENAME_PATH_ID,
+        ] {
+            assert!(is_consumed_event(EtwProvider::KernelFile, id), "id {id}");
+        }
+        for id in [FILE_CLOSE_ID, 15u16, 17, 18, 25, 30] {
+            assert!(!is_consumed_event(EtwProvider::KernelFile, id), "id {id}");
+        }
+        assert!(!is_consumed_event(EtwProvider::Other, 1));
     }
 
     #[test]

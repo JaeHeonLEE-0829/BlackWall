@@ -345,9 +345,11 @@ pub(crate) fn run_service_loop(options: &CliOptions, stop: Arc<AtomicBool>) -> u
     let mut etw_records = Vec::new();
     let mut stop_reason = "stop_requested";
     let mut last_watchdog_poll = Instant::now();
+    let mut last_etw_stats = Instant::now();
     let mut watchdog_kills = 0u64;
     let mut recovery_commands = 0u64;
     let mut etw_canary_writes = 0u64;
+    let mut etw_attributed = 0u64;
 
     while !stop.load(Ordering::SeqCst) {
         if let Some(max_seconds) = config.max_seconds {
@@ -378,11 +380,31 @@ pub(crate) fn run_service_loop(options: &CliOptions, stop: Arc<AtomicBool>) -> u
                     recovery: Some(_), ..
                 } => recovery_commands += 1,
                 EtwOutcome::CanaryTouched { .. } => etw_canary_writes += 1,
+                EtwOutcome::Attributed { .. } => etw_attributed += 1,
                 _ => {}
             }
             handle_etw_outcome(&logger, &state, &config, outcome, now);
         }
         etw_processor.prune(etw::now_ms());
+
+        // Observability for the ETW path: a wrong field name or a keyword mismatch shows up
+        // as "pushed but never attributed", which is invisible without a counter (KH-027).
+        if last_etw_stats.elapsed() >= Duration::from_secs(10) {
+            last_etw_stats = Instant::now();
+            logger.info(
+                "etw_stats",
+                &[
+                    ("pushed", etw_queue.pushed().to_string()),
+                    ("dropped", etw_queue.dropped().to_string()),
+                    ("attributed", etw_attributed.to_string()),
+                    ("canary_writes", etw_canary_writes.to_string()),
+                    (
+                        "tracked_objects",
+                        etw_processor.tracked_objects().to_string(),
+                    ),
+                ],
+            );
+        }
 
         // Decoy watchdog: a decoy that disappeared without being asked to was killed.
         if last_watchdog_poll.elapsed() >= Duration::from_millis(watchdog::WATCHDOG_POLL_MS) {
@@ -710,17 +732,10 @@ fn handle_etw_outcome(
             let verdict = state.on_file_event(&event, now);
             log_verdict(logger, &verdict);
         }
-        EtwOutcome::Attributed { .. } => {
-            if logger.is_verbose() {
-                // Only the count matters; the cache is what the watcher reads.
-                logger.info("etw_attributed", &[]);
-            }
-        }
-        EtwOutcome::Ignored(reason) => {
-            if logger.is_verbose() && reason != "process_stop" {
-                logger.info("etw_ignored", &[("reason", reason.to_string())]);
-            }
-        }
+        // `Attributed` and `Ignored` are the hot path: a kernel trace delivers thousands of
+        // records per second, so they are counted (see the shutdown counters) and never
+        // logged per event. Logging them once flooded a 30 s smoke run with 24k lines.
+        EtwOutcome::Attributed { .. } | EtwOutcome::Ignored(_) => {}
     }
 }
 

@@ -18,7 +18,12 @@
          `--print-menu`, then the user decisions `false-positive-resume` (the simulator must
          start running again and be allowlisted), `terminate` (must actually exit) and
          `host-isolate` / `host-unisolate` (loopback must keep working while isolated),
-      6. cleans up both processes, lifts any isolation and removes the sandbox, and writes
+      6. verifies the Phase 2 telemetry: the kernel ETW session, the `blackwall-wd-N.exe`
+         decoy watchdog and its registry, and `--print-dashboard`,
+      7. runs the simulator's watchdog scenario, which kills exactly one decoy from the
+         registry; the service must attribute the kill attempt and freeze the simulator, and
+         a replacement decoy must take the free id,
+      8. cleans up both processes, lifts any isolation and removes the sandbox, and writes
          a summary into `ci-artifacts/`.
 
     PowerShell 5.1 compatible by design (KH-004): no `&&`, no `??`, no ternary, explicit
@@ -777,6 +782,10 @@ try {
         if (Test-Path $svcLog) {
             $watchText = Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue
             if ($null -ne $watchText) {
+                $attributedMatch = [regex]::Match($watchText, 'msg="etw_stats" pushed=\d+ dropped=\d+ attributed=([1-9][0-9]*)')
+                Assert-True -Condition $attributedMatch.Success -Message "ETW attributed file activity to a kernel-provided pid" | Out-Null
+                $canaryMatch = [regex]::Match($watchText, 'msg="etw_stats" pushed=\d+ dropped=\d+ attributed=\d+ canary_writes=([1-9][0-9]*)')
+                Assert-True -Condition $canaryMatch.Success -Message "ETW reported a canary write with the exact pid" | Out-Null
                 Assert-True -Condition ($watchText.Contains('msg="watchdog_killed"')) -Message "service logged the decoy death" | Out-Null
                 Assert-True -Condition ($watchText.Contains('msg="watchdog_kill_attributed"')) -Message "service attributed the kill attempt to a process" | Out-Null
                 Assert-True -Condition ($watchText.Contains("watchdog_kill_attempt")) -Message "the freeze names the watchdog_kill_attempt signal" | Out-Null
@@ -842,7 +851,7 @@ finally {
     Remove-DirectoryWithRetry -Path $quarantineDir
 
     if ($script:failures -eq 0) {
-        Write-Summary "[smoke] RESULT: PASS - canary detection, suspension, dump, key recovery and the tray IPC actions (resume/terminate/host isolation) verified"
+        Write-Summary "[smoke] RESULT: PASS - canary detection, suspension, dump, key recovery, kernel ETW attribution, the decoy watchdog freeze, the dashboard view model and the tray IPC actions (resume/terminate/host isolation) verified"
     } else {
         Write-Summary ("[smoke] RESULT: FAIL - " + $script:failures + " assertion(s) failed")
     }
