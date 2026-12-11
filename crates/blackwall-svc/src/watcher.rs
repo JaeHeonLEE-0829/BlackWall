@@ -50,6 +50,13 @@ pub struct PlatformFsWatcher {
     logger: Option<std::sync::Arc<crate::logging::Logger>>,
     #[cfg(windows)]
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Canary files whose metadata is polled as a notification-independent backstop.
+    #[cfg(windows)]
+    canaries: Vec<PathBuf>,
+    #[cfg(windows)]
+    canary_state: std::collections::HashMap<PathBuf, Option<imp::CanaryMeta>>,
+    #[cfg(windows)]
+    last_integrity_scan: Option<std::time::Instant>,
 }
 
 impl Default for PlatformFsWatcher {
@@ -71,6 +78,9 @@ impl PlatformFsWatcher {
                 correlator: None,
                 logger: None,
                 stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                canaries: Vec::new(),
+                canary_state: std::collections::HashMap::new(),
+                last_integrity_scan: None,
             }
         }
 
@@ -104,6 +114,14 @@ impl FsWatcher for PlatformFsWatcher {
             }
             imp::start_watching(self, directory)?;
             self.directories.push(directory.to_path_buf());
+            for spec in blackwall_core::canary::default_set() {
+                let path = directory.join(spec.file_name());
+                if !self.canaries.iter().any(|known| known == &path) {
+                    self.canary_state
+                        .insert(path.clone(), imp::CanaryMeta::read(&path));
+                    self.canaries.push(path);
+                }
+            }
             Ok(())
         }
 
@@ -132,6 +150,7 @@ impl FsWatcher for PlatformFsWatcher {
                 out.push(event);
                 count += 1;
             }
+            count += self.scan_canary_integrity(out);
             Ok(count)
         }
 
@@ -164,6 +183,95 @@ impl PlatformFsWatcher {
         self.correlator = Some(correlator.clone());
         correlator
     }
+
+    /// Metadata poll over the decoys.
+    ///
+    /// `ReadDirectoryChangesW` defers notifications for files that are still open (a
+    /// ransomware sample keeps its handle), so a size/mtime change would only surface when
+    /// the attacker closes the file — usually after the whole folder is encrypted. Four
+    /// `metadata()` calls per protected folder per 500 ms are cheap enough to close that
+    /// gap and give the response a head start (KH-011).
+    fn scan_canary_integrity(&mut self, out: &mut Vec<FileEvent>) -> usize {
+        use blackwall_core::traits::FileAction;
+
+        const SCAN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
+        if self.canaries.is_empty() {
+            return 0;
+        }
+        if let Some(last) = self.last_integrity_scan {
+            if last.elapsed() < SCAN_INTERVAL {
+                return 0;
+            }
+        }
+        self.last_integrity_scan = Some(std::time::Instant::now());
+
+        let Some(correlator) = self.correlator.clone() else {
+            return 0;
+        };
+
+        let now = imp::now_ms();
+        let mut count = 0;
+
+        for path in &self.canaries {
+            let previous = self.canary_state.get(path).cloned().flatten();
+            let current = imp::CanaryMeta::read(path);
+            if previous == current {
+                continue;
+            }
+            self.canary_state.insert(path.clone(), current.clone());
+
+            let action = match (previous.is_some(), current.is_some()) {
+                (false, true) => FileAction::Created,
+                (true, false) => FileAction::Deleted,
+                _ => FileAction::Modified,
+            };
+
+            let (pid, method) = correlator.attribute(path);
+            if let Some(logger) = &self.logger {
+                logger.info(
+                    "canary_integrity_change",
+                    &[
+                        ("path", path.display().to_string()),
+                        (
+                            "action",
+                            match action {
+                                FileAction::Created => "created",
+                                FileAction::Modified => "modified",
+                                FileAction::Renamed => "renamed",
+                                FileAction::Deleted => "deleted",
+                            }
+                            .to_string(),
+                        ),
+                        (
+                            "size",
+                            current
+                                .as_ref()
+                                .map(|meta| meta.size.to_string())
+                                .unwrap_or_else(|| "-".to_string()),
+                        ),
+                        (
+                            "pid",
+                            pid.map(|pid| pid.to_string())
+                                .unwrap_or_else(|| "-".to_string()),
+                        ),
+                        ("attribution", method.to_string()),
+                    ],
+                );
+            }
+
+            out.push(FileEvent {
+                path: path.clone(),
+                action,
+                at_ms: now,
+                pid: pid.map(blackwall_core::ProcessId),
+                old_path: None,
+            });
+            count += 1;
+        }
+
+        count
+    }
 }
 
 #[cfg(windows)]
@@ -185,8 +293,8 @@ mod imp {
         FILE_ACTION_REMOVED, FILE_ACTION_RENAMED_NEW_NAME, FILE_ACTION_RENAMED_OLD_NAME,
         FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_ATTRIBUTES,
         FILE_NOTIFY_CHANGE_CREATION, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
-        FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_INFORMATION,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, OPEN_EXISTING,
     };
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
@@ -255,6 +363,30 @@ mod imp {
         }
     }
 
+    /// Metadata used by the canary integrity poll.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct CanaryMeta {
+        pub size: u64,
+        pub modified_ms: u128,
+    }
+
+    impl CanaryMeta {
+        /// Reads size and last-write time, or `None` when the file is gone.
+        pub fn read(path: &Path) -> Option<Self> {
+            let metadata = std::fs::metadata(path).ok()?;
+            let modified_ms = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .map(|duration| duration.as_millis())
+                .unwrap_or(0);
+            Some(Self {
+                size: metadata.len(),
+                modified_ms,
+            })
+        }
+    }
+
     #[derive(Debug, Clone)]
     struct IoSnapshot {
         at: Instant,
@@ -265,6 +397,8 @@ mod imp {
     #[derive(Debug)]
     pub struct Correlator {
         history: Mutex<VecDeque<IoSnapshot>>,
+        /// Last successful attribution, reused for bursts of the same actor.
+        recent: Mutex<Option<(Instant, u32, &'static str)>>,
         stop: AtomicBool,
         self_pid: u32,
         logger: Option<Arc<Logger>>,
@@ -275,6 +409,7 @@ mod imp {
         pub fn start(logger: Option<Arc<Logger>>) -> Arc<Self> {
             let correlator = Arc::new(Self {
                 history: Mutex::new(VecDeque::with_capacity(IO_HISTORY_LEN)),
+                recent: Mutex::new(None),
                 stop: AtomicBool::new(false),
                 self_pid: std::process::id(),
                 logger,
@@ -309,12 +444,36 @@ mod imp {
         }
 
         /// Returns the writer of `path`, if it can be attributed.
+        ///
+        /// Ransomware touches several decoys within milliseconds, so a successful
+        /// attribution is reused for a short burst instead of paying the full
+        /// Restart Manager round-trip for every notification.
         pub fn attribute(&self, path: &Path) -> (Option<u32>, &'static str) {
-            for attempt in 0..3 {
+            const BURST_REUSE: Duration = Duration::from_millis(2_000);
+
+            if let Ok(recent) = self.recent.lock() {
+                if let Some((at, pid, method)) = *recent {
+                    if at.elapsed() <= BURST_REUSE {
+                        return (Some(pid), method);
+                    }
+                }
+            }
+
+            let (pid, method) = self.attribute_slow(path);
+            if let Some(pid) = pid {
+                if let Ok(mut recent) = self.recent.lock() {
+                    *recent = Some((Instant::now(), pid, method));
+                }
+            }
+            (pid, method)
+        }
+
+        fn attribute_slow(&self, path: &Path) -> (Option<u32>, &'static str) {
+            for attempt in 0..2 {
                 if let Some(pid) = restart_manager_owner(path, self.self_pid) {
                     return (Some(pid), "restart_manager");
                 }
-                if attempt < 2 {
+                if attempt == 0 {
                     std::thread::sleep(Duration::from_millis(40));
                 }
             }
@@ -464,7 +623,7 @@ mod imp {
         out
     }
 
-    fn now_ms() -> u64 {
+    pub fn now_ms() -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_millis() as u64)
@@ -820,69 +979,96 @@ mod imp {
     }
 
     /// Walks the `FILE_NOTIFY_INFORMATION` chain in one notification buffer.
+    ///
+    /// The record is read with explicit byte offsets: `FILE_NOTIFY_INFORMATION` ends in a
+    /// flexible `WCHAR FileName[1]` array, so copying the struct by value would relocate
+    /// that array and turn every file name into garbage (KH-011).
     fn parse_notifications(buffer: &[u8], directory: &Path) -> Vec<FileEvent> {
+        /// `NextEntryOffset`, `Action`, `FileNameLength`.
+        const HEADER_BYTES: usize = 12;
+
         let mut events = Vec::new();
         let mut offset = 0usize;
         let mut pending_old_path: Option<PathBuf> = None;
         let at_ms = now_ms();
 
-        while offset + size_of::<FILE_NOTIFY_INFORMATION>() <= buffer.len() {
-            // SAFETY: the buffer comes from ReadDirectoryChangesW and is at least one
-            // header long at this offset; the struct is read unaligned on purpose.
-            let info: FILE_NOTIFY_INFORMATION = unsafe {
-                std::ptr::read_unaligned(
-                    buffer.as_ptr().add(offset) as *const FILE_NOTIFY_INFORMATION
-                )
-            };
+        while offset + HEADER_BYTES <= buffer.len() {
+            let next = u32::from_le_bytes(match buffer[offset..offset + 4].try_into() {
+                Ok(bytes) => bytes,
+                Err(_) => break,
+            }) as usize;
+            let action = u32::from_le_bytes(match buffer[offset + 4..offset + 8].try_into() {
+                Ok(bytes) => bytes,
+                Err(_) => break,
+            });
+            let name_bytes = u32::from_le_bytes(match buffer[offset + 8..offset + 12].try_into() {
+                Ok(bytes) => bytes,
+                Err(_) => break,
+            }) as usize;
 
-            let name_len = info.FileNameLength as usize / 2;
-            let name_slice =
-                unsafe { std::slice::from_raw_parts(info.FileName.as_ptr(), name_len) };
-            let name = String::from_utf16_lossy(name_slice);
+            let name_start = offset + HEADER_BYTES;
+            let name_end = name_start.saturating_add(name_bytes);
+            if name_end > buffer.len() {
+                break;
+            }
+
+            let name = utf16_lossy(&buffer[name_start..name_end]);
             let path = directory.join(&name);
 
-            match info.Action {
-                FILE_ACTION_ADDED => events.push(FileEvent {
+            if action == FILE_ACTION_ADDED.0 {
+                events.push(FileEvent {
                     path,
                     action: FileAction::Created,
                     at_ms,
                     pid: None,
                     old_path: None,
-                }),
-                FILE_ACTION_REMOVED => events.push(FileEvent {
+                });
+            } else if action == FILE_ACTION_REMOVED.0 {
+                events.push(FileEvent {
                     path,
                     action: FileAction::Deleted,
                     at_ms,
                     pid: None,
                     old_path: None,
-                }),
-                FILE_ACTION_MODIFIED => events.push(FileEvent {
+                });
+            } else if action == FILE_ACTION_MODIFIED.0 {
+                events.push(FileEvent {
                     path,
                     action: FileAction::Modified,
                     at_ms,
                     pid: None,
                     old_path: None,
-                }),
-                FILE_ACTION_RENAMED_OLD_NAME => pending_old_path = Some(path),
-                FILE_ACTION_RENAMED_NEW_NAME => {
-                    events.push(FileEvent {
-                        path,
-                        action: FileAction::Renamed,
-                        at_ms,
-                        pid: None,
-                        old_path: pending_old_path.take(),
-                    });
-                }
-                _ => {}
+                });
+            } else if action == FILE_ACTION_RENAMED_OLD_NAME.0 {
+                pending_old_path = Some(path);
+            } else if action == FILE_ACTION_RENAMED_NEW_NAME.0 {
+                events.push(FileEvent {
+                    path,
+                    action: FileAction::Renamed,
+                    at_ms,
+                    pid: None,
+                    old_path: pending_old_path.take(),
+                });
             }
 
-            if info.NextEntryOffset == 0 {
+            if next == 0 {
                 break;
             }
-            offset += info.NextEntryOffset as usize;
+            offset = offset.saturating_add(next);
         }
 
         events
+    }
+
+    /// Decodes the little-endian UTF-16 payload of one notification record.
+    fn utf16_lossy(bytes: &[u8]) -> String {
+        let units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .collect();
+        String::from_utf16_lossy(&units)
     }
 
     fn wide_to_string(buffer: &[u16]) -> String {

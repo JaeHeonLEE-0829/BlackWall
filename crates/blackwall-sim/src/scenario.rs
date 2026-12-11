@@ -42,7 +42,12 @@ pub const KEY_BUFFER_BYTES: usize = 4096;
 /// Offset of the schedule inside that allocation.
 pub const KEY_BUFFER_SCHEDULE_OFFSET: usize = 64;
 /// High-entropy payload written over each decoy file.
-pub const PAYLOAD_BYTES: usize = 8 * 1024;
+///
+/// Deliberately larger than the 8 KiB decoys (and the file is truncated first), so the
+/// overwrite *grows* the file: a size change is what `ReadDirectoryChangesW` reports
+/// promptly, whereas a same-size rewrite only updates the last-write timestamp, which
+/// NTFS defers until the handle is closed (KH-011).
+pub const PAYLOAD_BYTES: usize = 12 * 1024;
 /// Name of the scenario description file written into the sandbox.
 pub const SCENARIO_FILE: &str = "blackwall_sim_scenario.json";
 
@@ -201,6 +206,8 @@ pub struct AttackReport {
     pub modified: Vec<String>,
     /// Extra `.locked` twin the simulator created.
     pub locked_copy: Option<String>,
+    /// Decoy the simulator renamed to `.enc`.
+    pub renamed: Option<String>,
     /// Payload writes that succeeded.
     pub writes: u32,
     /// Socket error text (empty when the connection unexpectedly succeeded).
@@ -216,6 +223,7 @@ pub fn run_attack(
     specs: &[CanarySpec],
     rewrites: u32,
     pause: Duration,
+    keep_open: &mut Vec<File>,
 ) -> std::io::Result<AttackReport> {
     let mut report = AttackReport::default();
 
@@ -228,14 +236,33 @@ pub fn run_attack(
     let mut handles: Vec<(PathBuf, File)> = Vec::new();
     for (index, spec) in specs.iter().enumerate() {
         let path = ensure_canary(dir, *spec)?;
-        let mut file = OpenOptions::new().write(true).open(&path)?;
+        // Truncate first: 0 -> PAYLOAD_BYTES is a size change, which is reported at once.
+        let mut file = OpenOptions::new().write(true).truncate(true).open(&path)?;
         let body = payload(0x5DEE_CE66_D1CE_1234 ^ index as u64, PAYLOAD_BYTES);
-        file.seek(SeekFrom::Start(0))?;
         file.write_all(&body)?;
         file.flush()?;
         report.writes += 1;
         report.modified.push(path.display().to_string());
         handles.push((path, file));
+    }
+
+    // Extension change: a brand-new `.locked` file is a prompt create notification, and
+    // the overwritten decoy is still open, which is what the PID correlator needs.
+    for (index, (path, _file)) in handles.iter().enumerate() {
+        let locked = PathBuf::from(format!("{}.locked", path.display()));
+        let body = payload(0x1CEB_00C0_FFEE_1234 ^ index as u64, PAYLOAD_BYTES);
+        std::fs::write(&locked, &body)?;
+        report.writes += 1;
+        report.locked_copy = Some(locked.display().to_string());
+    }
+
+    // Rename the last decoy in place: renames are always reported, and the simulator keeps
+    // a handle on the renamed file, so the event can be attributed to this process.
+    if let Some((path, _file)) = handles.last() {
+        let renamed = PathBuf::from(format!("{}.enc", path.display()));
+        if std::fs::rename(path, &renamed).is_ok() {
+            report.renamed = Some(renamed.display().to_string());
+        }
     }
 
     for round in 0..rewrites.max(1) {
@@ -255,12 +282,10 @@ pub fn run_attack(
         std::thread::sleep(pause);
     }
 
-    // Emulate the extension-change step of a real ransomware run.
-    if let Some((path, _file)) = handles.first() {
-        let locked = PathBuf::from(format!("{}.locked", path.display()));
-        let body = payload(0x1CEB_00C0_FFEE_1234, PAYLOAD_BYTES);
-        std::fs::write(&locked, &body)?;
-        report.locked_copy = Some(locked.display().to_string());
+    // Hand the open handles back to the caller: keeping them open for the rest of the run
+    // is what lets Restart Manager attribute the write at any moment.
+    for (_path, file) in handles {
+        keep_open.push(file);
     }
 
     Ok(report)
@@ -269,11 +294,18 @@ pub fn run_attack(
 /// Spins until `deadline`, keeping the key schedule reachable.
 ///
 /// Returns `true` when the deadline passed (i.e. the process was never suspended).
-pub fn spin_until(deadline: Instant, planted: &PlantedKey, heartbeat: Option<Duration>) -> bool {
+pub fn spin_until(
+    deadline: Instant,
+    planted: &PlantedKey,
+    heartbeat: Option<Duration>,
+    keep_open: &[File],
+) -> bool {
     let mut next_beat = Instant::now() + heartbeat.unwrap_or(Duration::from_millis(500));
     let mut rounds: u64 = 0;
     while Instant::now() < deadline {
         rounds = rounds.wrapping_add(1);
+        // Keep the decoy handles open (and un-optimised away): Restart Manager needs them.
+        std::hint::black_box(keep_open.len());
         if let Some(schedule) = planted.touch() {
             std::hint::black_box(schedule.as_ptr());
         }
@@ -324,7 +356,7 @@ mod tests {
     }
 
     #[test]
-    fn attack_modifies_only_the_sandbox_decoys() {
+    fn attack_only_touches_the_sandbox_decoys_and_keeps_handles() {
         let dir = std::env::temp_dir().join(format!(
             "bw_sim_attack_{}_{}",
             std::process::id(),
@@ -335,26 +367,37 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("dir");
         let specs = default_set();
-        let report = run_attack(&dir, &specs[..1], 1, Duration::from_millis(0)).expect("attack");
+        let mut keep_open = Vec::new();
+        let report = run_attack(
+            &dir,
+            &specs[..1],
+            1,
+            Duration::from_millis(0),
+            &mut keep_open,
+        )
+        .expect("attack");
 
         assert_eq!(report.modified.len(), 1);
         assert!(report.locked_copy.is_some());
-        assert!(report.writes >= 2);
+        assert!(report.renamed.is_some());
+        assert!(report.writes >= 3);
+        assert_eq!(keep_open.len(), 1, "handle must stay open for attribution");
 
-        let canary = dir.join(specs[0].file_name());
-        let bytes = std::fs::read(&canary).expect("canary");
+        let renamed = report.renamed.expect("renamed path");
+        let bytes = std::fs::read(&renamed).expect("encrypted twin");
         assert_eq!(bytes.len(), PAYLOAD_BYTES);
         assert!(blackwall_core::entropy::shannon_entropy(&bytes) > 6.5);
 
-        let files: Vec<String> = std::fs::read_dir(&dir)
+        let mut files: Vec<String> = std::fs::read_dir(&dir)
             .expect("read_dir")
             .filter_map(|entry| entry.ok())
             .map(|entry| entry.file_name().to_string_lossy().to_string())
             .collect();
+        files.sort();
         assert_eq!(
             files.len(),
             2,
-            "sandbox must contain only the decoy and its twin: {files:?}"
+            "sandbox must contain only the encrypted decoy and its twin: {files:?}"
         );
         std::fs::remove_dir_all(&dir).ok();
     }

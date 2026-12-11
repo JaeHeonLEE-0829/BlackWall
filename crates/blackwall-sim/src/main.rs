@@ -150,17 +150,24 @@ fn run() -> Result<ExitCode, String> {
     })?;
     println!("[sim] scenario_file={}", report_path.display());
 
-    // 3. Overwrite the decoys (high-entropy payload, handle kept open between writes).
+    // 3. Overwrite the decoys. The handles stay open for the rest of the run so a
+    //    same-machine PID correlator can attribute the writes at any moment.
+    let mut open_handles: Vec<std::fs::File> = Vec::new();
     let attack = scenario::run_attack(
         &target,
         &specs,
         options.rewrites,
         Duration::from_millis(250),
+        &mut open_handles,
     )
     .map_err(|err| format!("sandbox write failed: {err}"))?;
     println!(
-        "[sim] phase=attack writes={} modified={:?} locked_copy={:?}",
-        attack.writes, attack.modified, attack.locked_copy
+        "[sim] phase=attack writes={} modified={:?} locked_copy={:?} renamed={:?} open_handles={}",
+        attack.writes,
+        attack.modified,
+        attack.locked_copy,
+        attack.renamed,
+        open_handles.len()
     );
     println!("[sim] socket_probe port=9 result={}", attack.socket_result);
 
@@ -170,7 +177,12 @@ fn run() -> Result<ExitCode, String> {
         "[sim] phase=spin deadline_s={} (waiting to be suspended)",
         options.run_seconds
     );
-    scenario::spin_until(deadline, &planted, Some(Duration::from_millis(500)));
+    scenario::spin_until(
+        deadline,
+        &planted,
+        Some(Duration::from_millis(500)),
+        &open_handles,
+    );
 
     println!("[sim] NOT_FROZEN: the scenario finished without being suspended");
     Ok(ExitCode::from(EXIT_NOT_FROZEN))
