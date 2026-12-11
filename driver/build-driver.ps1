@@ -77,33 +77,44 @@ $logPath = Join-Path $OutDir "build.log"
 
 $script:lines = @()
 
-# Write-Output (not Write-Host): the caller captures the success stream, so a SKIP
-# reason must travel with it. `Write-Host` writes to the information stream, which
-# `& script 2>&1 | Out-String` does not capture - a SKIP with no reason is exactly
-# what happened on the first CI run and it cost a whole iteration (KH-038).
+# IMPORTANT: progress must never go to the success stream. `Install-WdkNuGet`
+# returns a path, and a `Write-Output` inside it would turn that return value into
+# an array ("[driver] downloading https://…", "D:\…\c"), which then fails in
+# Join-Path with "Cannot find drive. A drive with the name '[driver] downloading
+# https' does not exist" - exactly what the third CI run reported. So: Write-Host
+# for humans, $script:lines for the log file (written even on SKIP/FAIL), and only
+# real return values on the pipeline.
 function Write-Step {
     param([string]$Message)
-    Write-Output ("[driver] " + $Message)
-    $script:lines += $Message
+    Write-Host ("[driver] " + $Message)
+    $script:lines += ("[driver] " + $Message)
 }
 
 function Write-Skip {
     param([string]$Message)
-    Write-Output ("[driver] SKIP: " + $Message)
+    Write-Host ("[driver] SKIP: " + $Message)
+    $script:lines += ("[driver] SKIP: " + $Message)
+    Save-Log
     exit 3
 }
 
 function Write-Fail {
     param([string]$Message)
-    Write-Output ("[driver] FAIL: " + $Message)
+    Write-Host ("[driver] FAIL: " + $Message)
+    $script:lines += ("[driver] FAIL: " + $Message)
+    Save-Log
     exit 1
 }
 
 function Save-Log {
-    if (-not (Test-Path $OutDir)) { return }
+    # The log file is the only place a SKIP/FAIL reason survives a redirected child
+    # process, so it is written even when the output directory does not exist yet.
+    if (-not (Test-Path $OutDir)) {
+        New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
+    }
     $encoded = ($script:lines -join [Environment]::NewLine)
     if (-not [string]::IsNullOrWhiteSpace($encoded)) {
-        Add-Content -Path $logPath -Value $encoded -Encoding utf8
+        Set-Content -Path $logPath -Value $encoded -Encoding utf8
     }
 }
 

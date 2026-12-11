@@ -559,14 +559,24 @@ impl FltPortHandle {
         )
     }
 
-    /// Closes the port and joins the reader thread.
+    /// Closes the port and waits (bounded) for the reader thread to finish.
+    ///
+    /// Closing the handle is what unblocks a pending `FilterGetMessage`, but the wait
+    /// is capped: a wedged driver must not turn a clean service shutdown into a hang,
+    /// and the process is about to exit anyway.
     pub fn stop(&mut self) {
+        use std::time::{Duration, Instant};
+
         self.stop.store(true, Ordering::SeqCst);
         self.port.close();
         if let Some(worker) = self.worker.take() {
-            // The reader unblocks as soon as the handle is closed; if it is wedged the
-            // process is exiting anyway, so a bounded wait is enough.
-            let _ = worker.join();
+            let deadline = Instant::now() + Duration::from_millis(2_000);
+            while !worker.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if worker.is_finished() {
+                let _ = worker.join();
+            }
         }
     }
 }
