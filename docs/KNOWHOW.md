@@ -41,6 +41,7 @@
 | [KH-020](#kh-020-재개되었는가를-cpu-시간으로-단정하지-말-것) | "재개되었는가"를 CPU 시간으로 단정하지 말 것 | `scripts/ci-smoke-windows.ps1` | `#vm-test`, `#tooling`, `#performance` | 2026-12-11 |
 | [KH-021](#kh-021-powershell-스모크에서-멈추지-않는-프로브wmi소켓-금지) | PowerShell 스모크에서 멈추지 않는 프로브(WMI·소켓) 금지 | `scripts/ci-smoke-windows.ps1` | `#vm-test`, `#tooling` | 2026-12-11 |
 | [KH-022](#kh-022-파이프-io에-반드시-데드라인을-둘-것-overlapped--이벤트-대기) | 파이프 I/O에 반드시 데드라인을 둘 것 (overlapped + 이벤트 대기) | `crates/blackwall-tray/src/pipe_client.rs` | `#windows-api`, `#tooling` | 2026-12-11 |
+| [KH-023](#kh-023-지연-중복-통지--약한-pid-귀속이-ci-러너-프로세스를-동결한-사건-오탐-동결의-실제-경로) | 지연 중복 통지 + 약한 PID 귀속이 CI 러너 프로세스를 동결한 사건 | `crates/blackwall-svc/src/watcher.rs` | `#security`, `#windows-api`, `#vm-test` | 2026-12-11 |
 
 ---
 
@@ -341,3 +342,19 @@
 #### [KH-022 보강] overlapped 파이프 I/O에서 반드시 지킬 두 가지
 - `ERROR_IO_PENDING`은 **HRESULT**로 온다: windows-rs의 `Error::code()`는 `HRESULT_FROM_WIN32(997)` = `0x800703E5`이므로 `err.code().0 != 997` 비교는 항상 참이 되어 정상 완료를 오류로 만든다. `windows::Win32::Foundation::ERROR_IO_PENDING.to_hresult()`와 비교해야 한다(이 실수로 CI 스모크가 `ReadFile: Overlapped I/O operation is in progress. (0x800703E5)`로 전 항목 실패했다).
 - 수동 리셋 이벤트를 재사용한다면 연산 **전에** `ResetEvent`를 호출한다. 그러지 않으면 이전 완료 신호 때문에 `WaitForSingleObject`가 즉시 반환하고 `GetOverlappedResult(..., false)`가 `ERROR_IO_INCOMPLETE`를 낸다.
+
+### [KH-023] 지연 중복 통지 + 약한 PID 귀속이 CI 러너 프로세스를 동결한 사건 (오탐 동결의 실제 경로)
+- **작성일**: 2026-12-11
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/watcher.rs`
+- **태그**: `#security` `#windows-api` `#performance` `#vm-test`
+- **상황 / 증상**: CI 잡이 스모크 단계에서 3분쯤 지나 "cancelled"로 끝나거나(재실행 2회 연속) 단계가 10분 넘게 멈췄다. 아티팩트를 열어 보니 서비스 로그에 `detection pid=2368 image_path=C:\actions-runner\...\Runner.Worker.exe` → `suspended pids=2368,1516`가 찍혀 있었다. **CI 러너 워커를 동결해서** 러너가 하트비트를 잃고 GitHub이 잡을 취소한 것이었다.
+- **원인**: 두 결함이 겹쳤다.
+  1. 카나리 무결성 폴러가 **이미 통지 경로가 보고한 변경을 다시 보고**했다. 시뮬레이터가 쓴 카나리의 mtime/size는 폴러의 기준값에 반영되지 않아, 폴러가 500 ms 뒤 같은 파일을 "modified"로 재보고했다(그 사이 유효한 탐지는 이미 완료).
+  2. 그 재보고의 PID 귀속이 `io_counter_delta`(약한 증거)였고, 당시 가장 많이 쓰고 있던 `Runner.Worker.exe`(로그 기록)가 후보 1위가 되어 **무고한 프로세스가 동결**됐다. 게다가 호스트 격리 중에는 `WinVerifyTrust`가 네트워크를 못 써서 서명 검증이 실패 → 서명 필터도 막지 못했다.
+- **검증된 해결책**:
+  - **폴러 기준값 동기화**: 통지(또는 이전 폴 이벤트)로 카나리 경로를 보고할 때마다 그 경로의 `CanaryMeta`를 다시 읽어 기준값을 갱신한다. 폴러는 *통지가 놓친* 변경만 보고한다.
+  - **약한 귀속 게이트(`WeakAttributionGate`)**: `restart_manager`(핸들 보유 = 확정)는 즉시 사용하고, `io_counter_delta`/`recent_process`는 **같은 PID가 서로 다른 두 번의 폴에서 지목**될 때만 인정한다. 한 폴에서 여러 카나리를 지목해도 1회로 센다(코릴레이터의 2초 버스트 캐시 때문에 같은 답이 반복되므로 이벤트가 아니라 폴 단위로 센다).
+  - 첫 약한 지목은 `canary_weak_attribution ... action=withheld`로 로그만 남기고 런타임에는 PID 없이 넘긴다(동결 안 함).
+- **재발 방지 주의사항**: "누가 썼는가"에 대한 추측(I/O 카운터·최근 프로세스)은 **단독으로 사람의 프로그램을 멈출 근거가 못 된다**. 특히 백그라운드 자동화(CI 러너, 인덱서, 빌드)는 항상 디스크를 많이 쓰므로, 확인적 증거(핸들 소유)나 반복 관측 없이 동결하면 시스템 전체를 멈춘다. 교훈적으로 이 사건은 제품의 "오탐은 즉시 복구 가능해야 한다"는 목표가 실제로 얼마나 중요한지를 보여준다 — 그리고 테스트 환경에서도 오탐이 나면 그 환경 자체가 죽는다.
+
+> **정정(KH-021·KH-022의 원인 설명 보강)**: 위 두 항목에서 다룬 "스모크 단계가 멈췄다"의 실제 주원인은 이 항목이다(러너 워커 동결 → 러너 하트비트 상실 → 잡 취소). 시간 상한이 없는 프로브(WMI·`AcceptTcpClient`)와 스모크의 `& exe` 호출도 실제로 위험하므로 수정은 유효하지만, 그것만으로는 원인이 해결되지 않았다는 점을 기록해 둔다.

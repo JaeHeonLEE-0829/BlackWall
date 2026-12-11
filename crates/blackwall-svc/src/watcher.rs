@@ -36,6 +36,60 @@ pub const IO_DELTA_MIN_BYTES: u64 = 4 * 1024;
 /// How old a process may be for the "recent process" fallback.
 pub const RECENT_PROCESS_WINDOW_MS: u64 = 180_000;
 
+/// Decides when weak PID evidence is strong enough to freeze a process.
+///
+/// `restart_manager` (the process holds a handle on the decoy right now) is accepted
+/// immediately. `io_counter_delta` and `recent_process` only rank candidates, and an
+/// innocent but busy process — a CI runner writing its logs, an indexer, a compiler — can
+/// win that ranking by coincidence; one such poll is therefore withheld, and only a *second
+/// poll* blaming the same PID is believed. A real encryptor sweeping a folder produces
+/// exactly that repetition (KH-023).
+#[derive(Debug, Default)]
+pub struct WeakAttributionGate {
+    hits: std::collections::HashMap<u32, (u64, u32)>,
+}
+
+impl WeakAttributionGate {
+    /// Number of separate polls required before weak evidence is accepted.
+    pub const REQUIRED_POLLS: u32 = 2;
+
+    /// Records one observation and reports whether it may be handed to the runtime.
+    pub fn accept(&mut self, pid: u32, method: &str, now_ms: u64) -> bool {
+        if is_conclusive_attribution(method) {
+            self.hits.remove(&pid);
+            return true;
+        }
+
+        // Count polls, not events: one poll blames the same PID for every decoy it looks
+        // at, and the correlator's 2 s burst cache repeats that answer without asking the
+        // OS again.
+        let entry = self.hits.entry(pid).or_insert((now_ms, 1));
+        if entry.0 != now_ms {
+            entry.0 = now_ms;
+            entry.1 = entry.1.saturating_add(1);
+        }
+        let polls = entry.1;
+        if polls >= Self::REQUIRED_POLLS {
+            self.hits.remove(&pid);
+            return true;
+        }
+        false
+    }
+
+    /// Polls that blamed `pid` so far (tests and logging).
+    pub fn polls_for(&self, pid: u32) -> u32 {
+        self.hits.get(&pid).map(|(_, count)| *count).unwrap_or(0)
+    }
+}
+
+/// `true` when `method` proves that the process touched the decoy right now.
+///
+/// Only a handle-based answer (`restart_manager`) is proof; the I/O-counter and
+/// recent-process rankings are guesses (KH-009, KH-023).
+pub fn is_conclusive_attribution(method: &str) -> bool {
+    method == "restart_manager"
+}
+
 /// File-system watcher used by the service.
 #[derive(Debug)]
 pub struct PlatformFsWatcher {
@@ -57,6 +111,9 @@ pub struct PlatformFsWatcher {
     canary_state: std::collections::HashMap<PathBuf, Option<imp::CanaryMeta>>,
     #[cfg(windows)]
     last_integrity_scan: Option<std::time::Instant>,
+    /// Withholds the first weak attribution for a PID (KH-023).
+    #[cfg(windows)]
+    gate: WeakAttributionGate,
 }
 
 impl Default for PlatformFsWatcher {
@@ -81,6 +138,7 @@ impl PlatformFsWatcher {
                 canaries: Vec::new(),
                 canary_state: std::collections::HashMap::new(),
                 last_integrity_scan: None,
+                gate: WeakAttributionGate::default(),
             }
         }
 
@@ -142,14 +200,28 @@ impl FsWatcher for PlatformFsWatcher {
     fn poll_events(&mut self, out: &mut Vec<FileEvent>) -> Result<usize, OsError> {
         #[cfg(windows)]
         {
-            let Some(receiver) = self.receiver.as_ref() else {
-                return Ok(0);
-            };
-            let mut count = 0;
-            while let Ok(event) = receiver.try_recv() {
-                out.push(event);
-                count += 1;
+            let mut drained: Vec<FileEvent> = Vec::new();
+            {
+                let Some(receiver) = self.receiver.as_ref() else {
+                    return Ok(0);
+                };
+                while let Ok(event) = receiver.try_recv() {
+                    drained.push(event);
+                }
             }
+
+            // The integrity poll must not report a change the notification already
+            // delivered: a stale second report would be attributed again, and the
+            // I/O-delta guess can blame an innocent writer (KH-023).
+            for event in &drained {
+                self.refresh_canary_baseline(&event.path);
+                if let Some(old) = &event.old_path {
+                    self.refresh_canary_baseline(old);
+                }
+            }
+
+            let mut count = drained.len();
+            out.append(&mut drained);
             count += self.scan_canary_integrity(out);
             Ok(count)
         }
@@ -175,6 +247,43 @@ impl FsWatcher for PlatformFsWatcher {
 
 #[cfg(windows)]
 impl PlatformFsWatcher {
+    /// Asks the gate whether this attribution may be handed to the runtime, and logs when
+    /// it is withheld.
+    fn confirm_weak_attribution(
+        &mut self,
+        path: &Path,
+        pid: Option<u32>,
+        method: &'static str,
+        now_ms: u64,
+    ) -> Option<u32> {
+        let pid = pid?;
+        if self.gate.accept(pid, method, now_ms) {
+            return Some(pid);
+        }
+
+        if let Some(logger) = &self.logger {
+            logger.warn(
+                "canary_weak_attribution",
+                &[
+                    ("path", path.display().to_string()),
+                    ("pid", pid.to_string()),
+                    ("attribution", method.to_string()),
+                    ("polls", self.gate.polls_for(pid).to_string()),
+                    ("action", "withheld".to_string()),
+                ],
+            );
+        }
+        None
+    }
+
+    /// Re-reads the baseline of `path` when it is one of the polled decoys.
+    fn refresh_canary_baseline(&mut self, path: &Path) {
+        if self.canaries.iter().any(|known| known == path) {
+            self.canary_state
+                .insert(path.to_path_buf(), imp::CanaryMeta::read(path));
+        }
+    }
+
     fn ensure_correlator(&mut self) -> std::sync::Arc<imp::Correlator> {
         if let Some(correlator) = &self.correlator {
             return correlator.clone();
@@ -213,7 +322,9 @@ impl PlatformFsWatcher {
         let now = imp::now_ms();
         let mut count = 0;
 
-        for path in &self.canaries {
+        // Cloned so the loop can call `&mut self` helpers (the list is 4 paths).
+        let canaries = self.canaries.clone();
+        for path in &canaries {
             let previous = self.canary_state.get(path).cloned().flatten();
             let current = imp::CanaryMeta::read(path);
             if previous == current {
@@ -228,6 +339,7 @@ impl PlatformFsWatcher {
             };
 
             let (pid, method) = correlator.attribute(path);
+            let pid = self.confirm_weak_attribution(path, pid, method, now);
             if let Some(logger) = &self.logger {
                 logger.info(
                     "canary_integrity_change",
@@ -1077,5 +1189,59 @@ mod imp {
             .position(|value| *value == 0)
             .unwrap_or(buffer.len());
         String::from_utf16_lossy(&buffer[..end])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_handle_based_attribution_is_conclusive() {
+        assert!(is_conclusive_attribution("restart_manager"));
+        assert!(!is_conclusive_attribution("io_counter_delta"));
+        assert!(!is_conclusive_attribution("recent_process"));
+        assert!(!is_conclusive_attribution("unattributed"));
+    }
+
+    #[test]
+    fn a_handle_based_attribution_is_used_at_once() {
+        let mut gate = WeakAttributionGate::default();
+        assert!(gate.accept(4242, "restart_manager", 1_000));
+        assert_eq!(gate.polls_for(4242), 0);
+    }
+
+    #[test]
+    fn one_weak_poll_is_withheld_and_a_second_poll_is_believed() {
+        let mut gate = WeakAttributionGate::default();
+        assert!(!gate.accept(2368, "io_counter_delta", 1_000), "first poll");
+        assert!(gate.accept(2368, "io_counter_delta", 2_000), "second poll");
+        // The window starts over once the evidence was accepted.
+        assert!(!gate.accept(2368, "io_counter_delta", 3_000));
+        assert_eq!(gate.polls_for(2368), 1);
+    }
+
+    #[test]
+    fn several_decoys_in_the_same_poll_count_as_one() {
+        let mut gate = WeakAttributionGate::default();
+        // One poll looks at four decoys and blames the same busy process for all of them.
+        assert!(!gate.accept(2368, "io_counter_delta", 5_000));
+        assert!(!gate.accept(2368, "io_counter_delta", 5_000));
+        assert!(!gate.accept(2368, "io_counter_delta", 5_000));
+        assert_eq!(gate.polls_for(2368), 1);
+        // A later poll makes it a pattern.
+        assert!(gate.accept(2368, "io_counter_delta", 5_500));
+    }
+
+    #[test]
+    fn the_gate_keeps_pids_apart() {
+        let mut gate = WeakAttributionGate::default();
+        assert!(!gate.accept(11, "recent_process", 100));
+        assert!(!gate.accept(22, "recent_process", 100));
+        assert_eq!(gate.polls_for(11), 1);
+        assert_eq!(gate.polls_for(22), 1);
+        // Each PID needs its own second poll.
+        assert!(gate.accept(11, "recent_process", 200));
+        assert!(gate.accept(22, "recent_process", 300));
     }
 }
