@@ -230,10 +230,10 @@ fn scan_error(error: yara_x::ScanError) -> IntelError {
 /// command line, a test marker) instead of a specific malware family. They are safe to
 /// ship and to use in tests, and they still exercise the whole compile → scan → match path.
 pub fn builtin_rules() -> Vec<YaraSource> {
-    let ransom_note = format!(
+    let ransom_note = String::from(
         r#"
 rule Synthetic_Ransom_Note_Phrase : synthetic ransom_note
-{{
+{
     meta:
         description = "Generic ransom note wording dropped next to encrypted files"
         severity = "high"
@@ -242,7 +242,7 @@ rule Synthetic_Ransom_Note_Phrase : synthetic ransom_note
         $pay = "send bitcoin to" ascii wide nocase
     condition:
         any of them
-}}"#
+}"#,
     );
 
     let test_marker = format!(

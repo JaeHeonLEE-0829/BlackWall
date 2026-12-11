@@ -18,7 +18,6 @@
 //! identical — that is the "reject the tampered package without modifying existing state"
 //! requirement of the Phase 2 DoD.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -439,8 +438,8 @@ impl<T: HttpTransport> Updater<T> {
 /// Snapshot of every file below `root` (path -> bytes), used by the tests to prove that a
 /// rejected update did not touch the active rule set.
 #[cfg(test)]
-fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
-    let mut out = BTreeMap::new();
+fn snapshot(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut out = std::collections::BTreeMap::new();
     let Ok(entries) = std::fs::read_dir(root) else {
         return out;
     };
@@ -544,16 +543,6 @@ rule Bundle_V2_Note { strings: $a = "all your documents are locked" ascii nocase
                 HttpResponse::ok(self.signature_hex.clone().into_bytes()),
                 HttpResponse::ok(self.rules.clone().into_bytes()),
             ]
-        }
-
-        fn check(&self, base: &str) -> UpdateCheck {
-            UpdateCheck {
-                manifest: self.manifest.clone(),
-                manifest_bytes: self.manifest_bytes.clone(),
-                etag: Some(self.etag.clone()),
-                rules_url: format!("{base}/{}", self.manifest.rules_asset),
-                signature_url: format!("{base}/{SIGNATURE_NAME}"),
-            }
         }
     }
 

@@ -15,12 +15,10 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 
-use crate::bloom::BloomFilter;
-use crate::db::{HashIoc, NetworkIoc, ThreatDb};
+use crate::db::{HashIoc, NetworkIoc};
 use crate::yara_engine::YaraEngine;
 use crate::{Answer, IntelError, IntelIndex, ScanDepth, ThreatVerdict};
 

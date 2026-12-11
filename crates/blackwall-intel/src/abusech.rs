@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::{HashIoc, NetworkIoc, SyncMeta, ThreatDb};
 use crate::transport::{HttpRequest, HttpTransport};
-use crate::{hex_decode, hex_encode, IntelError};
+use crate::{hex_encode, IntelError};
 
 /// Public Tier 1 feed (GitHub Releases "latest" asset of this repository).
 pub const TIER1_FEED_URL: &str =
@@ -499,7 +499,7 @@ mod dpapi {
         }
 
         fn protect(&self, plaintext: &[u8]) -> Result<Vec<u8>, IntelError> {
-            let mut input = CRYPT_INTEGER_BLOB {
+            let input = CRYPT_INTEGER_BLOB {
                 cbData: plaintext.len() as u32,
                 pbData: plaintext.as_ptr() as *mut u8,
             };
@@ -521,13 +521,12 @@ mod dpapi {
                 let cipher =
                     std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
                 LocalFree(HLOCAL(output.pbData as *mut core::ffi::c_void));
-                input.cbData = 0;
                 Ok(cipher)
             }
         }
 
         fn unprotect(&self, cipher: &[u8]) -> Result<Vec<u8>, IntelError> {
-            let mut input = CRYPT_INTEGER_BLOB {
+            let input = CRYPT_INTEGER_BLOB {
                 cbData: cipher.len() as u32,
                 pbData: cipher.as_ptr() as *mut u8,
             };
@@ -549,7 +548,6 @@ mod dpapi {
                 let plain =
                     std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
                 LocalFree(HLOCAL(output.pbData as *mut core::ffi::c_void));
-                input.cbData = 0;
                 Ok(plain)
             }
         }
@@ -933,7 +931,10 @@ mod tests {
     }
 
     #[test]
-    fn hex_decoding_helpers_agree_with_the_crate() {
-        assert_eq!(hex_decode("00ff").expect("decode"), vec![0x00, 0xff]);
+    fn hex_parsing_of_a_feed_digest_agrees_with_the_crate() {
+        assert_eq!(
+            crate::parse_sha256_hex(&"00".repeat(32)).expect("digest"),
+            [0u8; 32]
+        );
     }
 }

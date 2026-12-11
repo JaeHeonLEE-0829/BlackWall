@@ -49,7 +49,7 @@ impl BloomFilter {
     /// Builds a filter with explicit geometry (used when loading a persisted sizing).
     pub fn with_params(num_bits: u64, hash_count: u32, target_fp_rate: f64) -> Self {
         let num_bits = num_bits.max(BITS_PER_WORD);
-        let words = ((num_bits + BITS_PER_WORD - 1) / BITS_PER_WORD) as usize;
+        let words = num_bits.div_ceil(BITS_PER_WORD) as usize;
         Self {
             words: vec![0u64; words],
             num_bits,

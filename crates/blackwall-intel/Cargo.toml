@@ -10,11 +10,18 @@ repository.workspace = true
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
-rusqlite = { workspace = true }
 yara-x = { workspace = true }
 ed25519-dalek = { workspace = true }
 
+# SQLite: bundled C amalgamation on Linux/macOS (gcc is present on the CI runner and on
+# developer machines), the OS-provided `winsqlite3.dll` on Windows. The second half matters
+# for the `linux-cross-check` job: `cargo check --target x86_64-pc-windows-msvc` has no MSVC
+# C compiler, so any C build for the Windows triple fails there (KH-024).
+[target.'cfg(not(windows))'.dependencies]
+rusqlite = { version = "0.30", features = ["bundled"] }
+
 [target.'cfg(windows)'.dependencies]
+rusqlite = { version = "0.30", features = ["winsqlite3"] }
 windows = { workspace = true, features = [
   "Win32_Foundation",
   "Win32_Security_Cryptography",
