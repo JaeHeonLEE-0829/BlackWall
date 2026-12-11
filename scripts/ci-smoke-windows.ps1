@@ -27,9 +27,9 @@
          a summary into `ci-artifacts/`,
       9. statically validates the shipped automation before that: the PowerShell AST of
          every script under `scripts/` and `installer/`, the well-formedness of
-         `installer/*.wxs`, and (only when a WiX v4+ toolset happens to be installed) a real
-         `wix build` of the MSI. A missing toolset never fails the job, because
-         `windows-latest` does not ship WiX.
+         `installer/*.wxs`, and a real `wix build` of the MSI (the WiX v5 toolset is
+         installed on demand through `dotnet tool install`; a runner that cannot obtain it
+         offline is reported as SKIP, never as a failure).
 
     PowerShell 5.1 compatible by design (KH-004): no `&&`, no `??`, no ternary, explicit
     `-Encoding utf8`, and every native call checked through `$LASTEXITCODE`.
@@ -57,7 +57,10 @@ param(
 
     [int]$TimeoutSec = 150,
     [int]$StartupTimeoutSec = 30,
-    [int]$FreezeTimeoutSec = 35
+    [int]$FreezeTimeoutSec = 35,
+
+    # Do not try to install the WiX toolset (offline / minimal runners).
+    [switch]$SkipMsiBuild
 )
 
 $ErrorActionPreference = "Stop"
@@ -311,6 +314,27 @@ function Resolve-WixExe {
     return ""
 }
 
+function Install-WixToolset {
+    # Installs the WiX v5 command line tool once per runner via the dotnet tool cache.
+    # Returns "" when the toolchain cannot be obtained (no dotnet or no network), which the
+    # caller reports as SKIP: an offline runner must not fail the job.
+    $dotnet = Get-Command dotnet -ErrorAction SilentlyContinue
+    if ($null -eq $dotnet) {
+        Write-Summary "[smoke] wix: dotnet not found, cannot install the toolset"
+        return ""
+    }
+    Write-Summary "[smoke] wix: installing 'dotnet tool install --global wix --version 5.*'"
+    $installOutput = (& $dotnet.Source tool install --global wix --version "5.*" 2>&1 | Out-String)
+    foreach ($line in ($installOutput -split "`r?`n")) {
+        if (-not [string]::IsNullOrWhiteSpace($line)) { Write-Summary ("[smoke] | " + $line) }
+    }
+    if ($LASTEXITCODE -ne 0) {
+        Write-Summary ("[smoke] wix: 'dotnet tool install' failed with exit " + $LASTEXITCODE)
+        return ""
+    }
+    return (Resolve-WixExe)
+}
+
 function Invoke-StaticChecks {
     # 1. PowerShell AST for every script that ships in the repository.
     $scriptFiles = @()
@@ -358,10 +382,15 @@ function Invoke-StaticChecks {
         Assert-True -Condition $wellFormed -Message ("WiX source is well-formed XML: " + $detail) | Out-Null
     }
 
-    # 3. A real `wix build` only when WiX v4+ is installed; absent toolset is a SKIP.
+    # 3. A real `wix build`, so the installer is compiled and not only eyeballed. The
+    #    toolset is installed on demand; a runner that cannot obtain it (offline) or that
+    #    lacks the util extension is a SKIP, never a failure.
     $wixPath = Resolve-WixExe
+    if ([string]::IsNullOrWhiteSpace($wixPath) -and -not $SkipMsiBuild) {
+        $wixPath = Install-WixToolset
+    }
     if ([string]::IsNullOrWhiteSpace($wixPath)) {
-        Write-Summary "[smoke] SKIP wix build: WiX Toolset not installed on this runner (XML well-formedness was checked instead)"
+        Write-Summary "[smoke] SKIP wix build: WiX Toolset is not available on this runner (XML well-formedness was checked instead)"
         return
     }
     $wixVersion = (& $wixPath --version 2>&1 | Out-String).Trim()
@@ -374,13 +403,18 @@ function Invoke-StaticChecks {
     }
     Write-Summary ("[smoke] wix " + $wixVersion + " found at " + $wixPath + "; building the MSI")
 
-    # The MSI authoring needs the util extension (util:ServiceConfig). Without a cached copy
-    # and without network the build cannot run, so that is a SKIP, not a failure.
+    # The MSI authoring needs the util extension (util:ServiceConfig). Pin it to the same
+    # version as the toolset: an unversioned add would fetch the newest major, which an
+    # older toolset refuses to load.
+    $toolsetVersion = $wixVersion.Split("+")[0]
     $extensionList = (& $wixPath extension list -g 2>&1 | Out-String)
     if (-not ($extensionList -match "Util")) {
-        & $wixPath extension add -g WixToolset.Util.wixext | Out-Null
+        $extensionSpec = "WixToolset.Util.wixext/" + $toolsetVersion
+        Write-Summary ("[smoke] wix extension add -g " + $extensionSpec)
+        & $wixPath extension add -g $extensionSpec | Out-Null
         if ($LASTEXITCODE -ne 0) {
-            Write-Summary "[smoke] SKIP wix build: WixToolset.Util.wixext is not available offline"
+            Write-Summary "                "
+            Write-Summary "[smoke] SKIP wix build: WixToolset.Util.wixext is not available (offline runner)"
             return
         }
     }
