@@ -38,6 +38,7 @@
 | [KH-017](#kh-017-헤드리스-트레이-cli로-무인-ci에서-ipc-제어-경로-검증) | 헤드리스 트레이 CLI로 무인 CI에서 IPC 제어 경로 검증 | `crates/blackwall-tray/src/main.rs`, `scripts/ci-smoke-windows.ps1` | `#tooling`, `#vm-test`, `#ui` | 2026-12-11 |
 | [KH-018](#kh-018-원-요청-파이프-서버의-인스턴스-공백과-클라이언트-재시도) | 원-요청 파이프 서버의 인스턴스 공백과 클라이언트 재시도 | `crates/blackwall-svc/src/pipe_server.rs`, `crates/blackwall-tray/src/pipe_client.rs` | `#windows-api`, `#tooling`, `#vm-test` | 2026-12-11 |
 | [KH-019](#kh-019-지연된-파일-통지가-끝난-프로세스를-다시-동결하는-루프와-그-방지) | 지연된 파일 통지가 끝난 프로세스를 다시 동결하는 루프와 그 방지 | `crates/blackwall-svc/src/runtime.rs` | `#security`, `#windows-api`, `#performance` | 2026-12-11 |
+| [KH-020](#kh-020-재개되었는가를-cpu-시간으로-단정하지-말-것) | "재개되었는가"를 CPU 시간으로 단정하지 말 것 | `scripts/ci-smoke-windows.ps1` | `#vm-test`, `#tooling`, `#performance` | 2026-12-11 |
 
 ---
 
@@ -299,3 +300,14 @@
   - PID 재사용은 이미지 경로가 **둘 다 비어 있지 않고 다를 때** 새 프로세스로 간주해 다시 평가한다.
   - `frozen_processes`(트레이 표시)에는 **실제로 동결된 프로세스만** 넣는다. Suspend 실패는 알림(`alerts`)과 로그로만 남긴다.
 - **재발 방지 주의사항**: "대응을 시도했다"와 "동결에 성공했다"는 다른 상태다. 성공 플래그 하나로 중복 대응을 막으면, 실패한 대상이 무한 재시도 루프를 만든다. 지연 통지(KH-011)와 결합하면 **이미 끝난 사건이 새 사건처럼 보이는** 전형적인 패턴이므로, 대응 이력은 반드시 PID 단위로 남긴다.
+
+### [KH-020] "재개되었는가"를 CPU 시간으로 단정하지 말 것
+- **작성일**: 2026-12-11
+- **관련 크레이트/파일**: `scripts/ci-smoke-windows.ps1`, `crates/blackwall-sim/src/scenario.rs`
+- **태그**: `#vm-test` `#tooling` `#performance`
+- **상황 / 증상**: 오탐 재개 검증에서 `Get-Process.TotalProcessorTime` 델타가 간헐적으로 0으로 나와 실패했다. 서비스 로그는 `resume:…:ok`였고 재동결 흔적(`detection`)도 없었다.
+- **원인**: 시뮬레이터는 동결되기 전에 카나리 12회 덮어쓰기를 250 ms 간격으로 수행한다. 동결이 공격 도중에 걸리면 재개 후 **남은 쓰기 작업**을 이어서 하느라 대부분 sleep 상태가 되고, 1.5초 CPU 델타는 실제로 거의 0이 된다(스핀 단계에 들어가기 전). 즉 측정 구간의 동작이 CPU를 태우지 않았다.
+- **검증된 해결책**:
+  - 재개 증거를 **두 신호의 OR**로 판정한다: ① 동일 구간 CPU 델타 > 0, ② 샌드박스 카나리 중 하나 이상의 `LastWriteTimeUtc` 변화. 샌드박스를 쓰는 프로세스는 시뮬레이터뿐이므로 ②는 실행 재개의 직접 증거다.
+  - 참고 정보로 재개 후 스레드 상태(`Win32_Thread` Wait/Suspended 개수)를 로그에 남긴다(KH-012).
+- **재발 방지 주의사항**: "프로세스가 동작 중"이라는 주장은 **그 프로세스만 만들 수 있는 관측 가능한 부작용**(파일 쓰기, 소켓 연결, 로그 출력)으로 증명한다. 스케줄링·sleep 패턴에 의존하는 CPU 시간은 보조 지표로만 쓴다.

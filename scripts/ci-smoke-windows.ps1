@@ -527,9 +527,34 @@ try {
     Start-Sleep -Milliseconds 600
     Assert-True -Condition (-not $script:simProcess.HasExited) -Message "the resumed simulator is still running" | Out-Null
     if (-not $script:simProcess.HasExited) {
+        # Proving "it runs again" by CPU time alone is unreliable: the simulator spends
+        # most of its remaining attack time sleeping between rewrites, so a 1.5 s window
+        # can legitimately show ~0 s. The sandbox is written by nobody else, so a decoy
+        # that changes (or CPU time that grows) proves the process is executing again.
+        $beforeMtimes = @{}
+        foreach ($name in $canaryNames) {
+            $canaryPath = Join-Path $SandboxDir $name
+            if (Test-Path $canaryPath) {
+                $beforeMtimes[$name] = (Get-Item $canaryPath).LastWriteTimeUtc
+            }
+        }
+
         $resumeCpu = Measure-CpuDelta -ProcessId $simPid -Seconds 1.5
-        Write-Summary ("[smoke] simulator CPU delta over 1.5s after resume: " + $resumeCpu + " s")
-        Assert-True -Condition ($resumeCpu -gt 0) -Message ("the simulator is executing again (delta " + $resumeCpu + "s)") | Out-Null
+
+        $changedDecoys = 0
+        foreach ($name in $canaryNames) {
+            $canaryPath = Join-Path $SandboxDir $name
+            if (-not (Test-Path $canaryPath)) { continue }
+            $before = $null
+            if ($beforeMtimes.ContainsKey($name)) { $before = $beforeMtimes[$name] }
+            $after = (Get-Item $canaryPath).LastWriteTimeUtc
+            if ($null -eq $before -or $after -ne $before) { $changedDecoys = $changedDecoys + 1 }
+        }
+
+        Write-Summary ("[smoke] after resume: CPU delta over 1.5s = " + $resumeCpu + " s, decoys written in the same window = " + $changedDecoys)
+        $threadInfoAfterResume = Get-SuspendedThreadInfo -ProcessId $simPid
+        Write-Summary ("[smoke] thread state after resume (informational): " + $threadInfoAfterResume)
+        Assert-True -Condition (($resumeCpu -gt 0) -or ($changedDecoys -gt 0)) -Message ("the simulator is executing again (cpu " + $resumeCpu + "s, " + $changedDecoys + " decoy(s) written)") | Out-Null
     }
 
     Assert-True -Condition (Test-Path $allowlistPath) -Message ("allowlist written: " + $allowlistPath) | Out-Null
