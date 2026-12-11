@@ -24,6 +24,9 @@
 | [KH-003](#kh-003-상시-ram-25mb-미만-유지를-위한-on-demand-ui와-12kb-샘플링) | 상시 RAM 25MB 미만 유지를 위한 On-Demand UI와 12KB 샘플링 | `blackwall-core`, `blackwall-tray` | `#performance`, `#ui` | 2026-12-11 |
 | [KH-004](#kh-004-windows-powershell-51-자동화-스크립트-주의사항) | Windows PowerShell 5.1 자동화 스크립트 주의사항 | `scripts/vm-test` | `#tooling`, `#vm-test` | 2026-12-11 |
 | [KH-005](#kh-005-linux-에이전트rust-미설치-환경에서-windows-타깃-rust-프로젝트-검증-전략) | Linux 에이전트(Rust 미설치) 환경에서 Windows 타깃 Rust 프로젝트 검증 전략 | `scripts/setup-linux-dev.sh`, `.github/workflows` | `#tooling`, `#rust`, `#vm-test` | 2026-12-11 |
+| [KH-006](#kh-006-c-링커가-없는-linux-컨테이너에서-zig-cc로-rust-링커-대체) | C 링커가 없는 Linux 컨테이너에서 `zig cc`로 Rust 링커 대체 | `Cargo.toml`, 로컬 빌드 | `#tooling`, `#rust` | 2026-12-11 |
+| [KH-007](#kh-007-aes-키-스케줄-일관성-스캔-설계와-덤프-청크-스캔) | AES 키 스케줄 일관성 스캔 설계와 덤프 청크 스캔 | `crates/blackwall-core/src/key_scanner.rs` | `#security`, `#performance` | 2026-12-11 |
+| [KH-008](#kh-008-named-pipe-json-프레임스키마-하위-호환-설계) | Named Pipe JSON 프레임/스키마 하위 호환 설계 | `crates/blackwall-core/src/ipc.rs` | `#windows-api`, `#rust` | 2026-12-11 |
 
 ---
 
@@ -101,3 +104,42 @@
   3. Windows 전용 API는 `trait` + `#[cfg(windows)]` / Mock으로 분리해 `blackwall-core`가 Linux에서도 `cargo test`를 통과하도록 유지한다.
 - **재발 방지 주의사항**: `.gitattributes`로 `*.sh`는 반드시 `LF` 줄바꿈을 강제하고, Linux에서 실행 불가한 Win32 UI 캡처는 개발을 멈추는 대신 `[PENDING_WINDOWS_UI_CAPTURE]`로 표시하고 CI 결과를 보고한다.
 
+
+### [KH-006] C 링커가 없는 Linux 컨테이너에서 `zig cc`로 Rust 링커 대체
+- **작성일**: 2026-12-11
+- **관련 크레이트/파일**: `Cargo.toml`, `crates/blackwall-core` (로컬 Tier 1 검증 환경)
+- **태그**: `#tooling` `#rust`
+- **상황 / 증상**: `bash scripts/setup-linux-dev.sh`가 exit 0(rustc 1.100.1, `x86_64-pc-windows-msvc` 타깃 추가 성공)으로 끝났는데도 `cargo build`/`cargo test`가 `linker 'cc' not found`로 실패. `rust-lld`를 `-C linker`로 지정하면 `unable to find library -lgcc_s / -lc`로 실패했고, 링커가 필요 없는 줄 알았던 `cargo check --target x86_64-pc-windows-msvc`도 `proc-macro2`, `serde_derive` 등 호스트 빌드 스크립트 링크 단계에서 실패했다.
+- **원인**: 컨테이너에 gcc/clang/ld와 glibc 개발 파일(`crt1.o`, `libc.so`)이 없음. `x86_64-unknown-linux-gnu` 타깃은 시스템 glibc 개발 파일을 요구하고, musl 타깃은 self-contained이지만 **호스트용 빌드 스크립트·proc-macro는 항상 host gnu 타깃으로 링크**되기 때문에 musl 전환만으로는 해결되지 않는다.
+- **검증된 해결책**:
+  1. zig 공식 tarball(`zig-x86_64-linux-0.17.1.tar.xz`, 약 57MB)을 리포지토리 밖(`/workspace/.toolchain`)에 내려받아 압축 해제하고, `zig cc "$@"`를 실행하는 wrapper 스크립트를 만든다.
+  2. 전역 `RUSTFLAGS="-C linker=..."` 대신 **호스트 타깃에만** 링커를 지정한다:
+     `export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=/workspace/.toolchain/bin/zigcc`
+     이러면 `cargo test -p blackwall-core`가 링크·실행까지 통과하고, 같은 환경에서 `cargo check`/`cargo clippy --target x86_64-pc-windows-msvc`도 호스트 빌드 스크립트만 링크하므로 정상 통과한다.
+  3. `ZIG_GLOBAL_CACHE_DIR`를 쓰기 가능한 경로(예: `/workspace/.toolchain/zig-cache`)로 지정해 권한 문제를 피한다.
+- **재발 방지 주의사항**: 이 우회 설정은 **에이전트 로컬 환경 전용**이므로 `.cargo/config.toml`이나 `Cargo.toml`의 `[target.*] linker`로 커밋하지 않는다(CI 러너에는 정상 `cc`/MSVC가 있음). 전역 `RUSTFLAGS`로 링커를 바꾸면 msvc 타깃 check까지 오염되므로 반드시 타깃별 env를 쓴다.
+
+### [KH-007] AES 키 스케줄 일관성 스캔 설계와 덤프 청크 스캔
+- **작성일**: 2026-12-11
+- **관련 크레이트/파일**: `crates/blackwall-core/src/key_scanner.rs`
+- **태그**: `#security` `#performance`
+- **상황 / 증상**: 동결된 프로세스 RAM에서 AES 키를 찾을 때 "16/32바이트 고엔트로피 영역"만으로는 오탐이 많고, 바이트 오프셋마다 240바이트 라운드 키 관계를 전수 검사하면 수 MB 덤프에서도 비용이 커진다. 또한 키 스케줄이 청크 경계에 걸치면 놓친다.
+- **원인**: AES 확장 키는 `W[i] = W[i-Nk] ⊕ SubWord(RotWord(W[i-1])) ⊕ Rcon`(Nk=4/6/8, i%Nk==4인 AES-256은 SubWord만) 관계를 만족하는 매우 구조적인 배열이라 전체 검사는 강력하지만, 매 오프셋에서 전수 검사하면 낭비가 크다.
+- **검증된 해결책**:
+  - **사전 필터**: 오프셋마다 첫 번째 파생 워드 `W[Nk]` 관계(4바이트)만 먼저 확인해 후보를 1/2^32로 줄이고, 통과한 후보만 전체 라운드 키를 검증한다.
+  - **variant 우선순위**: AES-256(240B) → AES-192(208B) → AES-128(176B) 순으로 검사하고 오프셋당 1개만 보고한다(같은 위치에서 짧은 variant가 우연히 성립하는 것 방지).
+  - **청크 스캔**: 1 MiB 청크 + 255바이트(최장 스케줄−1) 오버랩, `base_offset` 누적, 이미 보고한 절대 오프셋 이하 중복은 버린다.
+  - **테스트 벡터**: FIPS-197 A.1~A.3 확장 결과(176/208/240B 전체)를 사용하고, 키 `000102…` + 평문 `00112233…`의 암호문(`69c4e0d8…`, `dda97ca4…`, `8ea2b7ca…`)으로 확장 로직을 교차 검증했다.
+- **재발 방지 주의사항**: 스캔 결과는 "키일 확률이 매우 높은 후보"이며 100% 확정은 아니다. `key_candidates.json`에는 오프셋·variant·원시 키 hex를 함께 남기고, 사용자 복구 안내 시 단정 표현을 피한다.
+
+### [KH-008] Named Pipe JSON 프레임/스키마 하위 호환 설계
+- **작성일**: 2026-12-11
+- **관련 크레이트/파일**: `crates/blackwall-core/src/ipc.rs`
+- **태그**: `#windows-api` `#rust`
+- **상황 / 증상**: `\\.\pipe\BlackWallIPC`로 서비스↔트레이가 주고받는 메시지에 구조체(Alert/Status)와 단위 variant(HostUnisolate)가 섞여 있고, 서비스와 트레이 버전이 어긋날 수 있다. serde의 internally tagged enum(`#[serde(tag="type")]`)에 문자열로 직렬화되는 unit variant를 넣으면 직렬화 단계에서 실패한다.
+- **원인**: internally tagged 표현은 payload가 map/struct여야 하므로 unit variant·newtype(String)과 호환되지 않는다. 또한 필드 추가/누락 시 구버전 파서가 깨진다.
+- **검증된 해결책**:
+  - 엔벨로프는 **adjacently tagged** `#[serde(tag = "type", content = "payload", rename_all = "snake_case")]`로 두어 `{"type":"alert","payload":{…}}` / `{"type":"user_action","payload":{"action":"host_unisolate"}}` 형태를 만든다. `UserAction`은 별도로 `#[serde(tag="action")]`를 쓴다.
+  - 선택 필드는 `#[serde(default, skip_serializing_if = "Option::is_none")]`, 신규 필드는 `#[serde(default)]`(+ 필요 시 `default = "함수"`)로 추가해 구버전과 상호 호환한다.
+  - 프레임은 4바이트 리틀엔디언 길이 프리픽스 + UTF-8 JSON, 최대 1 MiB. 스트림 리더는 부분 프레임을 `Ok(None)`으로 돌려받아 계속 읽고, 초과 길이는 즉시 오류로 끊는다.
+- **재발 방지 주의사항**: 메시지 스키마를 바꿀 때는 반드시 `PROTOCOL_VERSION`을 올리고, serde 왕복·미지 action 거부·부분 프레임 테스트를 함께 갱신한다.
