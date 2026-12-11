@@ -1,7 +1,9 @@
 # Rust build artifacts
 /target/
 **/*.rs.bk
-Cargo.lock
+# Cargo.lock IS tracked: BlackWall ships binaries, and CI must build exactly the versions
+# that were verified (an unpinned transitive dependency broke both CI jobs on 2026-12-11,
+# KH-035). Update it deliberately with `cargo update`, never by ignoring it.
 
 # Windows Kernel Driver / C++ build artifacts
 driver/**/x64/
