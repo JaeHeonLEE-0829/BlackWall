@@ -260,8 +260,11 @@ OB_PREOP_CALLBACK_STATUS BwProcessPreOperation(
         return OB_PREOP_SUCCESS;
     }
     /* Belt and braces: the registration names the object type, but a future
-       registration sharing this callback must not treat a file object as a process. */
-    if (OperationInformation->ObjectType != PsProcessType) {
+       registration sharing this callback must not treat a file object as a process.
+       `PsProcessType`/`PsThreadType` are pointers to the type object, so the field
+       (an OBJECT_TYPE) is compared against the dereferenced value - writing
+       `!= PsProcessType` compiles with C4047 and compares the wrong thing. */
+    if (OperationInformation->ObjectType != *PsProcessType) {
         return OB_PREOP_SUCCESS;
     }
 
@@ -298,7 +301,7 @@ OB_PREOP_CALLBACK_STATUS BwThreadPreOperation(
     if (OperationInformation == NULL || OperationInformation->Object == NULL) {
         return OB_PREOP_SUCCESS;
     }
-    if (OperationInformation->ObjectType != PsThreadType) {
+    if (OperationInformation->ObjectType != *PsThreadType) {
         return OB_PREOP_SUCCESS;
     }
 

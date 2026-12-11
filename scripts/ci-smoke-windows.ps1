@@ -80,6 +80,7 @@ $binDir = Join-Path $repoRoot (Join-Path "target" $Configuration)
 $svcExe = Join-Path $binDir "blackwall-svc.exe"
 $simExe = Join-Path $binDir "blackwall-sim.exe"
 $trayExe = Join-Path $binDir "blackwall-tray.exe"
+$installerDir = Join-Path $repoRoot "installer"
 $artifactsDir = Join-Path $repoRoot "ci-artifacts"
 $stamp = Get-Date -Format "yyyyMMdd_HHmmss"
 
@@ -355,7 +356,6 @@ function Invoke-StaticChecks {
     if (Test-Path $vmTestDir) {
         $scriptFiles += @(Get-ChildItem -Path $vmTestDir -Filter "*.ps1" -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
     }
-    $installerDir = Join-Path $repoRoot "installer"
     if (Test-Path $installerDir) {
         $scriptFiles += @(Get-ChildItem -Path $installerDir -Filter "*.ps1" -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
     }
