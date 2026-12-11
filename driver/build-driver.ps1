@@ -422,16 +422,21 @@ foreach ($object in @("blackwall_flt.obj", "blackwall_policy.obj", "blackwall_co
 
 $commandFile = Join-Path $OutDir "build.cmd"
 $clLine = "cl " + ($clArgs -join " ")
-Write-Step ("command: " + $clLine)
+Write-Step ("cl: " + $clLine)
+Write-Step ("link: " + $linkLine)
 $linkLine = "link " + ($linkArgs -join " ")
+# Each step's exit code is echoed with a marker instead of relying on the batch's own
+# exit code: cmd reports 1 for a batch that "failed" somewhere, and the ninth CI run
+# produced a linked blackwall_flt.sys while still reporting 1, which cannot be
+# attributed to cl or link. The markers say exactly which step failed.
 $commandLines = @(
     "@echo off",
     ("call `"" + $vcvars + "`" x64"),
-    "if errorlevel 1 exit /b 2",
+    "echo BW_STEP_VCVARS=%ERRORLEVEL%",
     $clLine,
-    "if errorlevel 1 exit /b 3",
+    "echo BW_STEP_CL=%ERRORLEVEL%",
     $linkLine,
-    "if errorlevel 1 exit /b 4",
+    "echo BW_STEP_LINK=%ERRORLEVEL%",
     "exit /b 0"
 )
 Set-Content -Path $commandFile -Value $commandLines -Encoding ascii
@@ -445,12 +450,26 @@ foreach ($line in ($output -split "`r?`n")) {
         $script:lines += $line
     }
 }
-if ($buildExit -ne 0) {
-    Save-Log
-    Write-Fail ("cl/link failed with exit " + $buildExit + " (see " + $logPath + ")")
-}
+$clCode = -1
+$linkCode = -1
+$clMatch = [regex]::Match($output, "BW_STEP_CL=(\d+)")
+if ($clMatch.Success) { $clCode = [int]$clMatch.Groups[1].Value }
+$linkMatch = [regex]::Match($output, "BW_STEP_LINK=(\d+)")
+if ($linkMatch.Success) { $linkCode = [int]$linkMatch.Groups[1].Value }
 
 $driverPath = Join-Path $OutDir "blackwall_flt.sys"
+if ($clCode -ne 0) {
+    Save-Log
+    Write-Fail ("cl failed with exit " + $clCode + " (see " + $logPath + ")")
+}
+if ($linkCode -ne 0) {
+    Save-Log
+    Write-Fail ("link failed with exit " + $linkCode + " (see " + $logPath + ")")
+}
+if ($clCode -lt 0 -or $linkCode -lt 0) {
+    Save-Log
+    Write-Fail ("the build steps did not report their exit codes (markers missing; batch exit " + $buildExit + ")")
+}
 if (-not (Test-Path $driverPath)) {
     Save-Log
     Write-Fail "link succeeded but blackwall_flt.sys is missing"
