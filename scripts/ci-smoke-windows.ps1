@@ -834,7 +834,18 @@ try {
     }
 
     # 12. Tray headless client: status snapshot and the rendered context menu.
-    $statusRun = Invoke-Tray -TrayArgs @("--status")
+    #
+    #    The freeze that just happened owns the service for a while (suspend, WFP install,
+    #    dump, key scan) and the pipe server re-arms one request at a time (KH-018), so the
+    #    first status exchange can land in that window. Same remedy as the isolation case
+    #    (KH-036): settle, then poll for up to ~10 s instead of trusting one exchange.
+    Start-Sleep -Milliseconds 700
+    $statusRun = $null
+    for ($statusAttempt = 1; $statusAttempt -le 6; $statusAttempt++) {
+        $statusRun = Invoke-Tray -TrayArgs @("--status")
+        if ($statusRun.ExitCode -eq 0) { break }
+        Start-Sleep -Milliseconds 700
+    }
     Assert-True -Condition ($statusRun.ExitCode -eq 0) -Message ("blackwall-tray --status exited 0 (got " + $statusRun.ExitCode + ")") | Out-Null
     Assert-True -Condition ($statusRun.Output.Contains('"frozen_processes"')) -Message "tray --status returned a status snapshot" | Out-Null
     Assert-True -Condition ($statusRun.Output.Contains([string]$simPid)) -Message ("tray --status lists the frozen pid " + $simPid) | Out-Null

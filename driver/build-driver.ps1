@@ -327,7 +327,10 @@ if (-not (Test-Path (Join-Path $kmDir "fltKernel.h"))) {
 #   <WDK nuget>\c\Lib\<version>\km\x64      or
 #   <Windows Kits>\10\Lib\<version>\km\x64
 $versionName = Split-Path -Leaf (Split-Path -Parent $kmDir)
-$rootAboveInclude = Split-Path -Parent (Split-Path -Parent $kmDir)
+# kmDir = <root>\Include\<version>\km  ->  three parents take us to <root>, whose
+# sibling "Lib\<version>\km\x64" holds fltMgr.lib. Two parents landed on "Include",
+# which has no Lib (sixth CI run).
+$rootAboveInclude = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $kmDir))
 $libRoot = Join-Path $rootAboveInclude "Lib"
 Write-Step ("km headers = " + $kmDir)
 Write-Step ("include version = " + $versionName)
