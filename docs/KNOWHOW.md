@@ -54,6 +54,7 @@
 | [KH-033](#kh-033-linux-작업-환경의-powershell-스크립트는-ci-첫-스텝의-ast-파서로-검증한다) | Linux 작업 환경의 PowerShell 스크립트는 CI 첫 스텝의 AST 파서로 검증한다 | `scripts/ci-smoke-windows.ps1`, `scripts/vm-test/run-e2e.ps1` | `#tooling`, `#vm-test` | 2026-12-11 |
 | [KH-034](#kh-034-설치형session-0-서비스와-파이프라인-e2e는-분리해서-검증한다) | 설치형(Session 0) 서비스와 파이프라인 E2E는 분리해서 검증한다 | `scripts/vm-test/run-e2e.ps1`, `installer/BlackWall.wxs` | `#vm-test`, `#windows-api`, `#tooling` | 2026-12-11 |
 | [KH-035](#kh-035-cargolock을-gitignore에-두면-ci가-어느-날-갑자기-깨진다) | `Cargo.lock`을 `.gitignore`에 두면 CI가 어느 날 갑자기 깨진다 | `.gitignore`, `Cargo.lock`, `.github/workflows/windows-ci.yml` | `#tooling`, `#rust` | 2026-12-11 |
+| [KH-036](#kh-036-wfp-호스트-격리-직후의-파이프-재-arm-창은-3초-폴링으로-부족하다) | WFP 호스트 격리 직후의 파이프 재-arm 창은 3초 폴링으로 부족하다 | `scripts/ci-smoke-windows.ps1`, `crates/blackwall-svc/src/pipe_server.rs` | `#vm-test`, `#tooling`, `#wfp` | 2026-12-11 |
 
 ---
 
@@ -532,3 +533,14 @@
   - 의존성 업데이트는 의도적으로 `cargo update -p <crate>` 후 Tier 1+Tier 2로 검증해 커밋한다. 잠금 파일은 "검증된 그래프"의 기록이다.
   - CI 워크플로에 `--locked`를 넣는 것이 이상적이지만, 워크플로 수정 권한이 없을 때도(KH-021) 잠금 파일이 추적되면 cargo가 함부로 재해석하지 않는다.
 - **재발 방지 주의사항**: "어제까지 통과했는데 코드를 안 바꿨는데 깨졌다"면 의존성 재해석을 먼저 의심하라. 로컬과 CI가 같은 `Cargo.lock`을 쓰는지(`git ls-files Cargo.lock`) 확인하는 것이 첫 진단이다. GUI 스택(`eframe`→`ab_glyph`→`owned_ttf_parser`)처럼 얕은 추상화 사이의 private 필드 접근은 upstream patch 릴리스만으로도 깨진다.
+
+### [KH-036] WFP 호스트 격리 직후의 파이프 재-arm 창은 3초 폴링으로 부족하다
+- **작성일**: 2026-12-11
+- **관련 크레이트/파일**: `scripts/ci-smoke-windows.ps1`, `crates/blackwall-svc/src/pipe_server.rs`, `crates/blackwall-svc/src/wfp.rs`
+- **태그**: `#vm-test` `#tooling` `#wfp`
+- **상황 / 증상**: 문서만 바꾼 커밋(Run `48770272430`, 바이너리는 직전 3회 Run과 동일)에서 `tray --action host-isolate`가 `accepted=true`·`host_isolate:ok`로 성공한 직후의 `tray --status`가 **연속 두 번 exit 3**(서비스 미도달)을 돌려주며 `status reports host_isolated=true`가 실패했다. 그 다음 교환(루프백 검사 이후)에서는 정상이었고, unisolate와 이후 status도 모두 PASS였다.
+- **원인**: 서비스는 연결 1건당 요청 1개를 처리하고 다음 인스턴스를 서비스한다(KH-018). `host_isolate`는 WFP 레이어 4개(연결·수신·permit)를 순서대로 설치하며 응답하는데, 설치가 끝난 직후가 정확히 파이프 재-arm 창이다. 스모크의 폴링 창은 3초였고 `Invoke-Tray` 한 번이 exit 3에서 내부 재시도(3회, 15초 데드라인)를 돌기 때문에 실제로는 **두 번의 교환**밖에 시도되지 않았다.
+- **검증된 해결책**:
+  - 격리 성공 후 **700ms settle**을 주고, 폴링 창을 **10초**로 늘린다(같은 어서션 유지). 수정 후 Run `48771572848`에서 `tray --status (isolated): exit=0`·`PASS: status reports host_isolated=true`로 첫 교환에 통과했다.
+  - "상태가 결국 반영된다"는 주장과 "상태가 즉시 반영된다"는 주장을 분리한다. 전자는 폴링으로 검증하고, 후자를 요구하려면 서비스 쪽에서 액션 완료 시점을 IPC로 알려야 한다.
+- **재발 방지 주의사항**: 격리·해제처럼 WFP 필터를 대량으로 만지는 액션 직후의 IPC 검사는 **넉넉한 폴링 + settle**을 기본으로 두라. 3초짜리 창은 빠른 러너에서만 통과하는 테스트를 만든다.

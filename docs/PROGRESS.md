@@ -10,7 +10,7 @@
 | :--- | :--- |
 | **현재 Phase** | Phase 1 완료(Milestone 1~3) → **Phase 2 진행 중**: Milestone 1(`blackwall-intel`) 완료, Milestone 2(ETW 커널 텔레메트리 · `KilledProcessCanary` 디코이 워치독 · On-demand `egui` 대시보드) 완료, **Milestone 3(WiX 원클릭 MSI · VM E2E 스크립트 · 정적 CI 검증) 완료** |
 | **에이전트 상태** | `ACTIVE` (가능한 상태: `ACTIVE` / `WAITING_QUOTA_RESET` / `BLOCKED`) |
-| **마지막 완료 커밋** | `8c5c1dd` `docs(progress): record Phase 2 Milestone 3 …` (`main` 최신, 두 잡 PASS). M3 코드: `7640bba`(인스톨러+E2E+정적 검증) · `907f05b`(Cargo.lock) · `de072ae`(CI MSI 빌드, Run `48768135702`) |
+| **마지막 완료 커밋** | `9bf4ca1` `test(smoke): give the isolated status poll room after WFP host isolation` (`main` 최신, 두 잡 PASS — MSI 4,182,016 bytes 재빌드). M3 코드: `7640bba` · `907f05b` · `de072ae` · `8c5c1dd`(문서) |
 | **현재 진행 중 작업** | 없음 (작업 트리 `CLEAN`) |
 | **다음 예정 작업** | Phase 2 남은 항목: ① 실 TLS 전송(`rustls`, KH-024 대안) ② `Kernel-File` `Write`(id 16) 실기 도달 확인(KH-027) ③ 유휴 60초 RAM 실측(서비스+트레이+디코이) ④ Session 0 서비스 DACL 강화·실사용자 폴더 카나리(설치형에서 감시 폴더가 `Protected`인 한계) ⑤ 클린 Win11 VM에서 `.msi` 1클릭 설치 → 실제 재부팅 후 무인 가동 확인 |
 | **마지막 업데이트 (KST)** | `2026-12-11 20:00 KST` |
@@ -131,7 +131,7 @@
 | **도달 한도 유형** | `-` (`Daily` / `Weekly` / `Both`) |
 | **추정 사용률 (%)** | `-` |
 | **다음 초기화 예정 시각 (KST)** | `-` |
-| **안전 커밋 해시 (`main`)** | `8c5c1dd` (Phase 2 Milestone 3 문서까지 — 두 잡 PASS; 코드 `7640bba`·`907f05b`·`de072ae`) |
+| **안전 커밋 해시 (`main`)** | `9bf4ca1` (Phase 2 Milestone 3 — 두 잡 PASS; 코드 `7640bba`·`907f05b`·`de072ae`) |
 | **작업 트리 청결 여부** | `CLEAN` |
 | **재개 시 첫 번째 실행 지시** | `1) AGENTS.md, docs/PROGRESS.md, docs/KNOWHOW.md(KH-024~035) 읽기 -> 2) Tier 1(cargo fmt/clippy/test host+msvc, C 컴파일러 없는 msvc check) 재실행 -> 3) Phase 2 잔여: 실 TLS 전송 또는 클린 Win11 VM에서 run-e2e.ps1 -MsiPath 실행부터 착수` |
 
@@ -181,6 +181,7 @@
 | :--- | :--- | :--- | :--- | :--- |
 | 1 | 두 잡 모두 `ab_glyph 0.2.32` 컴파일 실패 — `field 'face' of struct PreParsedSubtables is private` (Run `48766574392`) | `.gitignore`에 `Cargo.lock`이 있어 CI가 매 빌드마다 최신 의존성을 재해석했고, 그 사이 `owned_ttf_parser 0.25.2`가 릴리스되어 `ab_glyph 0.2.32`와 비호환 | `907f05b` (`Cargo.lock` 추적, `owned_ttf_parser 0.25.1` 고정) | KH-035 |
 | 2 | `run-e2e.ps1`의 서비스 이름 가정이 코드와 불일치(`BlackWallSvc` vs `SERVICE_NAME="BlackWall"`) | 작업 지시서 기술과 코드 상수의 차이. 불일치 시 SCM 오류 1083으로 서비스가 즉시 종료 | `7640bba` (MSI는 `BlackWall`로 등록, E2E는 `-ServiceName`으로 둘 다 인식) | KH-031 |
+| 3 | 호스트 격리 직후 `tray --status`가 두 번 연속 exit 3 → `status reports host_isolated=true` 2건 실패 (Run `48770272430`, **동일 바이너리의 문서 커밋** — 직전 3회 Run은 PASS) | `host_isolate:ok` 직후 4개 WFP 레이어 설치가 끝나며 원-요청-파이프가 재-arm 창에 들어갔고, 3초 폴링으로는 두 번째 교환까지만 시도됐다(KH-018). 같은 어서션은 다음 교환들에서 모두 통과 | `9bf4ca1` (700ms settle + 10초 폴링으로 확대, 어서션 자체는 유지) | KH-036 |
 
 #### CI 검증 이력 (Tier 2 · `.github/workflows/windows-ci.yml`, Phase 2 Milestone 3)
 
@@ -189,7 +190,9 @@
 | `7640bba` | [48766574392](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48766574392) | FAIL | FAIL | `ab_glyph`/`owned_ttf_parser` 비호환 — 코드 무관, 무잠금(lock 미추적) 빌드의 시간폭탄(KH-035) |
 | `907f05b` | [48767099545](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48767099545) | PASS | PASS | `Cargo.lock` 추적 후 복귀 — Windows **384 tests**, 스모크 전 항목 PASS, 6분 (정적 검증 PASS, wix는 SKIP) |
 | `de072ae` | [48768135702](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48768135702) | PASS | PASS | **MSI 실제 빌드**(WiX 5.0.2, 4,182,016 bytes) + 384 tests + 스모크 전 항목, 5분 35초 |
-| `8c5c1dd` | [48769180429](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48769180429) | PASS | PASS | **최종 `main`**: 문서 커밋(코드 무변경). 두 잡 PASS, MSI 빌드 포함 스모크 전 항목 PASS(`[smoke] RESULT: PASS`) |
+| `8c5c1dd` | [48769180429](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48769180429) | PASS | PASS | 문서 커밋(코드 무변경) — MSI 빌드 포함 스모크 전 항목 PASS |
+| `84d5aee` | [48770272430](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48770272430) | PASS | FAIL | 문서 커밋. `host_isolated=true` 2건 실패 — WFP 격리 직후 파이프 재-arm 창(플레이크, KH-036) |
+| `9bf4ca1` | [48771572848](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48771572848) | PASS | PASS | **최종 `main`**: 700ms settle + 10초 폴링 후 `tray --status (isolated): exit=0`·`host_isolated=true` PASS, MSI 4,182,016 bytes 재빌드, `[smoke] RESULT: PASS`, 5분 44초 |
 
 - **UI / 실행 화면 캡처**: 인스톨러는 화면이 없으므로(무인 설치) 캡처 대상 없음. 대신 설치 후 파일/서비스 배치와 E2E 구간을 도식으로 기록:
 
@@ -220,7 +223,7 @@
   4. **ProgramData ACL**: TDD는 `Quarantine`/`Rules`/`Staging`을 SYSTEM 전용 ACL로 요구하지만, 이번 MSI는 폴더 생성까지만 한다(`util:PermissionEx` 미적용). 기본 ProgramData 상속 ACL 상태이므로 VM에서 `icacls`로 확인·강화 필요.
   5. **언인스톨 런타임 데이터 정책**: MSI 소유물(서비스·바이너리·Run 값·ARP·HKLM 값)은 제거되지만, `%ProgramData%\BlackWall`의 격리 덤프·디코이 사본은 남는다(의도). 삭제 정책은 제품 결정 필요.
   6. **서비스 DACL**(Phase 1 잔여): 일반 사용자가 `sc stop`/`taskkill`로 서비스를 멈출 수 있는지 확인 후 강화.
-- **신규 등록 노하우**: `KH-031`(MSI 서비스 이름 = `SERVICE_NAME`), `KH-032`(WiX v4/v5 authoring은 XSD로 검증·`util:ServiceConfig` 필수 속성), `KH-033`(PowerShell 스크립트를 CI 첫 스텝 AST로 검증), `KH-034`(설치형과 파이프라인 E2E 분리·유휴 RAM 샘플링), `KH-035`(`Cargo.lock` 미추적 = CI 시간폭탄)
+- **신규 등록 노하우**: `KH-031`(MSI 서비스 이름 = `SERVICE_NAME`), `KH-032`(WiX v4/v5 authoring은 XSD로 검증·`util:ServiceConfig` 필수 속성), `KH-033`(PowerShell 스크립트를 CI 첫 스텝 AST로 검증), `KH-034`(설치형과 파이프라인 E2E 분리·유휴 RAM 샘플링), `KH-035`(`Cargo.lock` 미추적 = CI 시간폭탄), `KH-036`(WFP 격리 직후 파이프 재-arm 창은 3초 폴링으로 부족)
 
 ### [2026-12-11 18:55 KST] `d65f54c` — Phase 2 Milestone 2: ETW 커널 텔레메트리 · `KilledProcessCanary` 디코이 워치독 · On-demand `egui` 대시보드
 
