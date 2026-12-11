@@ -42,6 +42,8 @@ pub struct CliOptions {
     pub watchdog_report_dir: Option<PathBuf>,
     /// Consume `Microsoft-Windows-Kernel-Process` / `-File` ETW telemetry.
     pub etw: bool,
+    /// Connect to the `blackwall_flt.sys` minifilter port when it is loaded.
+    pub flt: bool,
     /// Hash and scan every started binary (off: only suspicious processes are scanned).
     pub scan_process_starts: bool,
     /// Deploy the four canonical decoys into every watch directory at start-up.
@@ -76,6 +78,7 @@ impl Default for CliOptions {
             watchdog_count: crate::watchdog::DEFAULT_DECOYS,
             watchdog_report_dir: None,
             etw: true,
+            flt: true,
             scan_process_starts: false,
             deploy_canaries: true,
             max_seconds: None,
@@ -112,6 +115,7 @@ OPTIONS:
     --watchdog-report-dir <DIR>
                              TEST HARNESS ONLY: read simulated kill attempts from DIR.
     --no-etw                 Do not consume kernel ETW telemetry.
+    --no-flt                 Do not connect to the blackwall_flt.sys minifilter port.
     --scan-process-starts    Hash and scan every process start (off by default).
     --max-seconds <N>        Stop cleanly after N seconds.
     --tick-ms <N>            Event poll interval in milliseconds (default 50).
@@ -154,6 +158,7 @@ where
             "--decoy" => options.decoy = true,
             "--no-watchdog" => options.watchdog = false,
             "--no-etw" => options.etw = false,
+            "--no-flt" => options.flt = false,
             "--scan-process-starts" => options.scan_process_starts = true,
             "--decoy-id" => {
                 let value = parse_number(&flag, inline, &mut iter)?;

@@ -1,0 +1,103 @@
+;/*++
+  BlackWall minifilter -- blackwall_flt.inf
+
+  Minifilter INF for `blackwall_flt.sys` (FSFilter Activity Monitor, altitude
+  370030). Copies the driver into %windir%\system32\drivers, registers the
+  file-system service and creates the instance key FltMgr needs to attach at the
+  authored altitude.
+
+  Two install paths exist, deliberately:
+
+    * This INF - the packaged path. It requires a *signed* driver (WHQL /
+      attestation) because a boot-start file-system driver is loaded with DSE
+      active on a normal Windows 11 machine. The MSI will use it once the
+      signing pipeline of Phase 3 Milestone 2 exists.
+    * scripts/vm-test/driver-verify.ps1 - the test path used today: `sc.exe
+      create` + the two `Instances` registry values + `fltmc load`, which works
+      with a test-signed driver in a VM that has `bcdedit /set testsigning on`.
+
+  Both register the same service name, binary path, altitude and start type, so a
+  machine configured by the script behaves exactly like a machine configured by
+  the INF.
+--*/
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = ActivityMonitor
+ClassGuid   = {b86dff51-a31e-4bac-b3cf-e8cfe75c9fc2}
+Provider    = %ProviderString%
+DriverVer   = 12/11/2026,0.1.0.0
+CatalogFile = blackwall_flt.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir          = 12
+BlackWallFlt.DriverFiles = 12
+
+; ---------------------------------------------------------------- install
+
+[DefaultInstall]
+OptionDesc  = %ServiceDescription%
+CopyFiles   = BlackWallFlt.DriverFiles
+AddReg      = BlackWallFlt.AddRegistry
+
+[DefaultInstall.Services]
+AddService  = %ServiceName%,,BlackWallFlt.Service
+
+[DefaultInstall.NT]
+CopyFiles   = BlackWallFlt.DriverFiles
+AddReg      = BlackWallFlt.AddRegistry
+
+[DefaultInstall.NT.Services]
+AddService  = %ServiceName%,,BlackWallFlt.Service
+
+[BlackWallFlt.Service]
+DisplayName    = %ServiceDisplayName%
+Description    = %ServiceDescription%
+ServiceBinary  = %12%\blackwall_flt.sys
+ServiceType    = 2          ; SERVICE_FILE_SYSTEM_DRIVER
+StartType      = 0          ; SERVICE_BOOT_START: FltMgr attaches by altitude at boot
+ErrorControl   = 1          ; SERVICE_ERROR_NORMAL
+Dependencies   = FltMgr
+
+[BlackWallFlt.DriverFiles]
+blackwall_flt.sys
+
+; FltMgr reads Instances\DefaultInstance and the altitude from here. Without the
+; altitude the filter loads but never attaches to a volume.
+[BlackWallFlt.AddRegistry]
+HKR,,                                  "DefaultInstance", 0x00000000, "BlackWallFlt Instance"
+HKR,"Instances",                       "DefaultInstance", 0x00000000, "BlackWallFlt Instance"
+HKR,"Instances\BlackWallFlt Instance", "Altitude",        0x00000000, %ServiceAltitude%
+HKR,"Instances\BlackWallFlt Instance", "Flags",           0x00010001, 0
+
+; ---------------------------------------------------------------- remove
+
+[DefaultUninstall]
+DelFiles  = BlackWallFlt.DriverFiles
+DelReg    = BlackWallFlt.DeleteRegistry
+
+[DefaultUninstall.Services]
+DelService = %ServiceName%, 0x200   ; SPSVCINST_STOPSERVICE
+
+[BlackWallFlt.DeleteRegistry]
+HKR,,                                  "DefaultInstance"
+HKR,"Instances",                       "DefaultInstance"
+HKR,"Instances\BlackWallFlt Instance", "Altitude"
+HKR,"Instances\BlackWallFlt Instance", "Flags"
+
+; ---------------------------------------------------------------- source media
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+blackwall_flt.sys = 1
+
+[Strings]
+ProviderString      = "BlackWall Project"
+ServiceName         = "BlackWallFlt"
+ServiceDisplayName  = "BlackWall File Filter"
+ServiceDescription  = "BlackWall canary file minifilter: blocks the first write to a decoy and reports the exact writer PID"
+ServiceAltitude     = "370030"
+DiskName            = "BlackWall Driver Disk"

@@ -34,6 +34,7 @@ mod cli;
 mod config;
 mod dumper;
 mod etw;
+mod flt_port;
 mod freezer;
 mod intel;
 mod logging;
@@ -61,6 +62,7 @@ use allowlist::AllowlistStore;
 use cli::CliOptions;
 use config::ServiceConfig;
 use etw::{EtwOutcome, EtwProcessor};
+use flt_port::{FltPortHandle, KernelEventQueue, PolicyRequest, PortCounters};
 use intel::IntelService;
 use logging::Logger;
 use runtime::{DetectionOutcome, EventVerdict, IntelVerdict, Runtime, RuntimeConfig};
@@ -252,6 +254,44 @@ pub(crate) fn run_service_loop(options: &CliOptions, stop: Arc<AtomicBool>) -> u
         None
     };
 
+    // 3d. Phase 3 minifilter bridge. When `blackwall_flt.sys` is loaded it sees the write
+    //     before the bytes reach the disk and asks this service for a verdict, so the first
+    //     canary modification is refused instead of merely reported afterwards (TDD 6.3).
+    //     A missing driver is a normal state: the ETW + WFP + watcher path keeps working.
+    let flt_queue = Arc::new(KernelEventQueue::default());
+    let flt_counters = Arc::new(PortCounters::default());
+    let mut flt_bridge: Option<FltPortHandle> = None;
+    if !config.flt {
+        logger.info("flt_port_disabled", &[("reason", "--no-flt".to_string())]);
+    } else {
+        let request =
+            PolicyRequest::for_service(std::process::id(), flt_port::DEFAULT_VERDICT_TIMEOUT_MS);
+        match flt_port::start(&request, flt_queue.clone(), flt_counters.clone()) {
+            Ok(bridge) => {
+                logger.info(
+                    "flt_port_connected",
+                    &[
+                        ("port", flt_port::PORT_NAME.to_string()),
+                        ("patterns", request.patterns.join(",")),
+                        (
+                            "timeout_ms",
+                            flt_port::DEFAULT_VERDICT_TIMEOUT_MS.to_string(),
+                        ),
+                        ("mode", "pre_write_block".to_string()),
+                    ],
+                );
+                flt_bridge = Some(bridge);
+            }
+            Err(err) => logger.warn(
+                "flt_port_unavailable",
+                &[
+                    ("detail", err.to_string()),
+                    ("fallback", "etw+wfp+watcher".to_string()),
+                ],
+            ),
+        }
+    }
+
     // 4a. Decoy watchdogs (`KilledProcessCanary`).
     let watchdog_attributor = build_kill_attributor(&config, recent_processes.clone(), &logger);
     let mut watchdogs = WatchdogSupervisor::new();
@@ -324,6 +364,7 @@ pub(crate) fn run_service_loop(options: &CliOptions, stop: Arc<AtomicBool>) -> u
             ("intel_iocs", intel.ioc_count().to_string()),
             ("intel_rules", intel.rule_count().to_string()),
             ("intel_memory_only", intel.is_memory_only().to_string()),
+            ("flt_port", flt_bridge.is_some().to_string()),
             ("version", env!("CARGO_PKG_VERSION").to_string()),
             (
                 "platform_layers",
@@ -368,6 +409,35 @@ pub(crate) fn run_service_loop(options: &CliOptions, stop: Arc<AtomicBool>) -> u
             let verdict = state.on_file_event(&event, now_ms());
             log_verdict(&logger, &verdict);
         }
+
+        // Minifilter events: the kernel blocked the write and named the writer exactly, so
+        // this only has to score the signal and respond (freeze/dump/isolate).
+        flt_queue.drain(
+            |kernel_event, _queued_at| {
+                let now = now_ms();
+                let path = PathBuf::from(&kernel_event.path);
+                logger.warn(
+                    "flt_canary_blocked",
+                    &[
+                        ("pid", kernel_event.pid.to_string()),
+                        ("operation", kernel_event.operation.name().to_string()),
+                        ("path", kernel_event.path.clone()),
+                        ("decision_id", kernel_event.decision_id.to_string()),
+                        ("truncated", kernel_event.path_truncated().to_string()),
+                    ],
+                );
+                let event = FileEvent {
+                    path,
+                    action: kernel_event.operation.file_action(),
+                    at_ms: kernel_event.at_unix_ms,
+                    pid: Some(ProcessId(kernel_event.pid)),
+                    old_path: None,
+                };
+                let verdict = state.on_file_event(&event, now);
+                log_verdict(&logger, &verdict);
+            },
+            64,
+        );
 
         // ETW records: exact PIDs for file writes and command lines for recovery tampering.
         etw_records.clear();
@@ -438,6 +508,10 @@ pub(crate) fn run_service_loop(options: &CliOptions, stop: Arc<AtomicBool>) -> u
         // Publish an empty registry so tooling never sees a stale decoy PID.
         publish_decoys(&config, &watchdogs, &logger);
     }
+    if let Some(mut bridge) = flt_bridge.take() {
+        bridge.stop();
+        logger.info("flt_port_closed", &[("stats", bridge.summary())]);
+    }
     let resumed = state.shutdown();
     if let Some(pipe) = pipe {
         pipe.stop();
@@ -455,6 +529,14 @@ pub(crate) fn run_service_loop(options: &CliOptions, stop: Arc<AtomicBool>) -> u
             ("etw_canary_writes", etw_canary_writes.to_string()),
             ("recovery_disable_commands", recovery_commands.to_string()),
             ("watchdog_kills", watchdog_kills.to_string()),
+            (
+                "flt_events",
+                flt_counters.received.load(Ordering::Relaxed).to_string(),
+            ),
+            (
+                "flt_blocked",
+                flt_counters.blocked.load(Ordering::Relaxed).to_string(),
+            ),
         ],
     );
 

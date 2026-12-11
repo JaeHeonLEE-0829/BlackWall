@@ -42,6 +42,8 @@ pub struct ServiceConfig {
     pub watchdog_report_dir: Option<PathBuf>,
     /// Consume kernel ETW telemetry.
     pub etw: bool,
+    /// Connect to the `blackwall_flt.sys` minifilter port when the driver is loaded.
+    pub flt: bool,
     /// Hash and scan every started binary.
     pub scan_process_starts: bool,
     /// This process is itself a decoy watchdog (`--decoy`).
@@ -102,6 +104,7 @@ impl ServiceConfig {
             watchdog_count: options.watchdog_count.clamp(1, crate::watchdog::MAX_DECOYS),
             watchdog_report_dir: options.watchdog_report_dir.clone(),
             etw: options.etw,
+            flt: options.flt,
             scan_process_starts: options.scan_process_starts,
             decoy: options.decoy,
             decoy_id: options.decoy_id.max(1),

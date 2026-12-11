@@ -26,10 +26,12 @@
       8. cleans up both processes, lifts any isolation and removes the sandbox, and writes
          a summary into `ci-artifacts/`,
       9. statically validates the shipped automation before that: the PowerShell AST of
-         every script under `scripts/` and `installer/`, the well-formedness of
-         `installer/*.wxs`, and a real `wix build` of the MSI (the WiX v5 toolset is
-         installed on demand through `dotnet tool install`; a runner that cannot obtain it
-         offline is reported as SKIP, never as a failure).
+         every script under `scripts/`, `installer/` and `driver/`, the well-formedness of
+         `installer/*.wxs`, a real `wix build` of the MSI (the WiX v5 toolset is installed
+         on demand through `dotnet tool install`; a runner that cannot obtain it offline
+         is reported as SKIP, never as a failure), and a real compile of the Phase 3
+         minifilter through `driver/build-driver.ps1` (WDK headers from NuGet, `cl`/`link`
+         from Visual Studio).
 
     PowerShell 5.1 compatible by design (KH-004): no `&&`, no `??`, no ternary, explicit
     `-Encoding utf8`, and every native call checked through `$LASTEXITCODE`.
@@ -348,6 +350,10 @@ function Invoke-StaticChecks {
     if (Test-Path $installerDir) {
         $scriptFiles += @(Get-ChildItem -Path $installerDir -Filter "*.ps1" -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
     }
+    $driverDir = Join-Path $repoRoot "driver"
+    if (Test-Path $driverDir) {
+        $scriptFiles += @(Get-ChildItem -Path $driverDir -Filter "*.ps1" -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+    }
     foreach ($scriptFile in $scriptFiles) {
         $parseErrors = Test-PowerShellSyntax -Path $scriptFile
         $detail = (Split-Path -Leaf $scriptFile)
@@ -446,6 +452,49 @@ function Invoke-StaticChecks {
     Assert-True -Condition ($msiBytes -gt 0) -Message ("BlackWall-Setup-x64.msi is not empty (" + $msiBytes + " bytes)") | Out-Null
 }
 
+function Invoke-DriverBuild {
+    # Phase 3: compile `blackwall_flt.sys` so the kernel sources are not shipped
+    # unverified. `windows-latest` (Windows Server 2025) intentionally does not carry
+    # the standalone WDK and its `km` headers (actions/runner-images #13071), so
+    # driver\build-driver.ps1 takes the km headers from the Microsoft.Windows.WDK.x64
+    # NuGet package and `shared`/`ucrt` from the installed Windows SDK, then drives
+    # cl.exe/link.exe directly.
+    #
+    # Exit code 3 means "no C++ toolset / no SDK / offline": that is a SKIP, never a
+    # failure, exactly like the WiX step (KH-032). A compilation error is exit 1 and
+    # a FAIL, which is the whole point of building here.
+    $buildScript = Join-Path $repoRoot "driver\build-driver.ps1"
+    if (-not (Test-Path $buildScript)) {
+        Write-Summary "[smoke] SKIP driver build: driver\build-driver.ps1 not found"
+        return
+    }
+    $driverOut = Join-Path $repoRoot "driver\build\release"
+    $buildOutput = (& $buildScript -Configuration release -OutDir $driverOut 2>&1 | Out-String)
+    $buildExit = $LASTEXITCODE
+    foreach ($line in ($buildOutput -split "`r?`n")) {
+        if (-not [string]::IsNullOrWhiteSpace($line)) { Write-Summary ("[smoke] | " + $line) }
+    }
+    if ($buildExit -eq 3) {
+        Write-Summary "[smoke] SKIP driver build: no C++ toolset or WDK headers on this runner (see above)"
+        return
+    }
+    Assert-True -Condition ($buildExit -eq 0) -Message ("blackwall_flt.sys builds (cl/link exit " + $buildExit + ")") | Out-Null
+    $sysPath = Join-Path $driverOut "blackwall_flt.sys"
+    $sysBytes = 0
+    if (Test-Path $sysPath) { $sysBytes = (Get-Item $sysPath).Length }
+    Assert-True -Condition ($sysBytes -gt 0) -Message ("blackwall_flt.sys is not empty (" + $sysBytes + " bytes)") | Out-Null
+    if ($sysBytes -gt 0) {
+        $infPath = Join-Path $driverOut "blackwall_flt.inf"
+        Assert-True -Condition (Test-Path $infPath) -Message "blackwall_flt.inf is next to the driver" | Out-Null
+        # Publish it with the run's artifacts so a VM run can install exactly the
+        # binary the pipeline compiled (the workflow uploads ci-artifacts/**).
+        Copy-Item -Path $sysPath -Destination (Join-Path $artifactsDir "blackwall_flt.sys") -Force -ErrorAction SilentlyContinue
+        if (Test-Path $infPath) {
+            Copy-Item -Path $infPath -Destination (Join-Path $artifactsDir "blackwall_flt.inf") -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 # ---------------------------------------------------------------- main
 
 try {
@@ -468,6 +517,10 @@ try {
 
     # 0. Static validation of the automation and the installer source (fast, no service).
     Invoke-StaticChecks
+
+    # 0b. Phase 3 kernel driver: compile blackwall_flt.sys (SKIP when the runner has no
+    #     toolchain, FAIL when the sources do not compile).
+    Invoke-DriverBuild
 
     # 1. Fresh sandbox and quarantine directory.
     Remove-DirectoryWithRetry -Path $SandboxDir

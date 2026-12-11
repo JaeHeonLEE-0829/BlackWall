@@ -1,0 +1,85 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  BlackWall minifilter - MSBuild project (WDK).
+
+  This is the project a developer opens on a Windows machine that has the WDK
+  and the "Windows Driver Kit Visual Studio Extension" installed. GitHub's
+  `windows-latest` image deliberately ships neither the standalone WDK nor its
+  `km` headers (actions/runner-images #13071), which is why CI builds the very
+  same sources with `driver/build-driver.ps1`: WDK headers from the
+  Microsoft.Windows.WDK.x64 NuGet package, Windows SDK `shared`/`ucrt` from the
+  VS installation, and `cl`/`link` driven directly. Both paths must produce a
+  driver that behaves identically; the script is what the pipeline verifies.
+-->
+<Project DefaultTargets="Build" ToolsVersion="Current" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64">
+      <Configuration>Debug</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{6C0F9A34-1B2D-4E5A-9C3B-0C5E1D8A7B21}</ProjectGuid>
+    <RootNamespace>blackwall_flt</RootNamespace>
+    <Keyword>WDM</Keyword>
+    <MinimumVisualStudioVersion>$(MinimumVisualStudioVersion)</MinimumVisualStudioVersion>
+    <WindowsTargetPlatformVersion>10.0.26100.0</WindowsTargetPlatformVersion>
+    <ConfigurationType>Driver</ConfigurationType>
+    <DriverType>WDM</DriverType>
+    <PlatformToolset>WindowsKernelModeDriver10.0</PlatformToolset>
+  </PropertyGroup>
+
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+
+  <PropertyGroup Condition="'$(Configuration)'=='Debug'" Label="Configuration">
+    <TargetVersion>Windows10</TargetVersion>
+    <UseDebugLibraries>true</UseDebugLibraries>
+    <ConfigurationType>Driver</ConfigurationType>
+    <DriverType>WDM</DriverType>
+    <PlatformToolset>WindowsKernelModeDriver10.0</PlatformToolset>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(Configuration)'=='Release'" Label="Configuration">
+    <TargetVersion>Windows10</TargetVersion>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <ConfigurationType>Driver</ConfigurationType>
+    <DriverType>WDM</DriverType>
+    <PlatformToolset>WindowsKernelModeDriver10.0</PlatformToolset>
+  </PropertyGroup>
+
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <WarningLevel>Level4</WarningLevel>
+      <TreatWarningAsError>false</TreatWarningAsError>
+      <!-- The driver runs at IRQLs where the CRT is not available. -->
+      <ExceptionHandling>false</ExceptionHandling>
+      <BufferSecurityCheck>false</BufferSecurityCheck>
+      <EnablePREfast>false</EnablePREfast>
+      <Optimization>MaxSpeed</Optimization>
+      <PreprocessorDefinitions>_WIN64;AMD64;NTDDI_VERSION=0x0A00000C;_WIN32_WINNT=0x0A00;_KERNEL_MODE=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <Link>
+      <AdditionalDependencies>$(DDK_LIB_PATH)\ntoskrnl.lib;$(DDK_LIB_PATH)\BufferOverflowK.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <EntryPointSymbol>DriverEntry</EntryPointSymbol>
+    </Link>
+  </ItemDefinitionGroup>
+
+  <ItemGroup>
+    <ClCompile Include="blackwall_comm.c" />
+    <ClCompile Include="blackwall_flt.c" />
+    <ClCompile Include="blackwall_policy.c" />
+    <ClCompile Include="blackwall_selfprotect.c" />
+    <ClInclude Include="blackwall_flt.h" />
+    <ClInclude Include="blackwall_protocol.h" />
+    <Inf Include="blackwall_flt.inf" />
+  </ItemGroup>
+
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

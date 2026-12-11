@@ -6,6 +6,8 @@
 # KH-035). Update it deliberately with `cargo update`, never by ignoring it.
 
 # Windows Kernel Driver / C++ build artifacts
+# (driver/build/ holds the cl.exe/link.exe output and the unpacked WDK nuget)
+/driver/build/
 driver/**/x64/
 driver/**/ARM64/
 driver/**/Debug/
@@ -13,6 +15,8 @@ driver/**/Release/
 *.sys
 *.pdb
 *.inf
+# ...except the authored minifilter INF, which is source, not build output.
+!driver/blackwall_flt/blackwall_flt.inf
 *.cat
 *.cer
 *.pfx

@@ -1,0 +1,383 @@
+<#
+.SYNOPSIS
+    Builds `blackwall_flt.sys` (the BlackWall minifilter) without a WDK install.
+
+.DESCRIPTION
+    The GitHub-hosted `windows-latest` image (Windows Server 2025) ships the Visual
+    Studio C++ toolset and the Windows SDK, but - by design, see
+    actions/runner-images #13071 - not the standalone Windows Driver Kit and its
+    `km` headers. Microsoft's recommended replacement is the WDK NuGet package,
+    which is exactly what this script uses:
+
+      1. find `vcvarsall.bat` through vswhere (the MSVC toolset),
+      2. find the `km` headers: the installed WDK if a developer has one, otherwise
+         download Microsoft.Windows.WDK.x64 from nuget.org and unpack it,
+      3. take `shared` and `ucrt` from the installed Windows SDK (the WDK package
+         only carries `km`; the SDK supplies the rest of the header tree),
+      4. compile the four C files with `cl.exe` and link with `link.exe`
+         (`/DRIVER /SUBSYSTEM:NATIVE /ENTRY:DriverEntry`, `ntoskrnl.lib` +
+         `fltMgr.lib`),
+      5. print the size and SHA-256 of the produced `blackwall_flt.sys`.
+
+    Exit codes, chosen so a pipeline can tell "cannot build here" from "broken":
+      0 = built, 3 = toolchain or headers absent (SKIP), 1 = compilation failed.
+
+    Everything is PowerShell 5.1 compatible (KH-004): no `&&`/`||`/ternaries,
+    native calls are followed by `$LASTEXITCODE`, and text files are written with
+    `-Encoding utf8`.
+
+.PARAMETER Configuration
+    `Release` (default) or `Debug`.
+
+.PARAMETER OutDir
+    Where `blackwall_flt.sys` and `blackwall_flt.inf` are placed. Defaults to
+    `driver\build\<Configuration>`.
+
+.PARAMETER WdkVersion
+    Force a specific Microsoft.Windows.WDK.x64 version. Default: the newest
+    published build whose major.minor.build matches the installed Windows SDK.
+
+.PARAMETER SkipNuGet
+    Never download anything: fail as SKIP when no installed WDK is found.
+
+.EXAMPLE
+    .\driver\build-driver.ps1
+    .\driver\build-driver.ps1 -Configuration Debug -OutDir C:\temp\bwdriver
+#>
+[CmdletBinding()]
+param(
+    [ValidateSet("debug", "release")]
+    [string]$Configuration = "release",
+
+    [string]$OutDir = "",
+
+    [string]$WdkVersion = "",
+
+    [switch]$SkipNuGet
+)
+
+$ErrorActionPreference = "Stop"
+
+$scriptRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+$repoRoot = Split-Path -Parent $scriptRoot
+$sourceDir = Join-Path $scriptRoot "blackwall_flt"
+$sources = @(
+    (Join-Path $sourceDir "blackwall_flt.c"),
+    (Join-Path $sourceDir "blackwall_policy.c"),
+    (Join-Path $sourceDir "blackwall_comm.c"),
+    (Join-Path $sourceDir "blackwall_selfprotect.c")
+)
+$infFile = Join-Path $sourceDir "blackwall_flt.inf"
+
+if ([string]::IsNullOrWhiteSpace($OutDir)) {
+    $OutDir = Join-Path $scriptRoot ("build\" + $Configuration)
+}
+$objDir = Join-Path $OutDir "obj"
+$logPath = Join-Path $OutDir "build.log"
+
+$script:lines = @()
+
+function Write-Step {
+    param([string]$Message)
+    Write-Host ("[driver] " + $Message)
+    $script:lines += $Message
+}
+
+function Write-Skip {
+    param([string]$Message)
+    Write-Host ("[driver] SKIP: " + $Message)
+    exit 3
+}
+
+function Write-Fail {
+    param([string]$Message)
+    Write-Host ("[driver] FAIL: " + $Message)
+    exit 1
+}
+
+function Save-Log {
+    if (-not (Test-Path $OutDir)) { return }
+    $encoded = ($script:lines -join [Environment]::NewLine)
+    if (-not [string]::IsNullOrWhiteSpace($encoded)) {
+        Add-Content -Path $logPath -Value $encoded -Encoding utf8
+    }
+}
+
+function Find-VsInstall {
+    # Returns the Visual Studio installation path that has the C++ toolset.
+    $programFilesX86 = ${env:ProgramFiles(x86)}
+    if ([string]::IsNullOrWhiteSpace($programFilesX86)) { return "" }
+    $vswhere = Join-Path $programFilesX86 "Microsoft Visual Studio\Installer\vswhere.exe"
+    if (-not (Test-Path $vswhere)) { return "" }
+    $paths = @(& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null)
+    foreach ($path in $paths) {
+        if (-not [string]::IsNullOrWhiteSpace($path) -and (Test-Path $path)) { return $path }
+    }
+    return ""
+}
+
+function Find-KitInclude {
+    # Returns installed "Windows Kits\10\Include" versions, newest first.
+    $programFilesX86 = ${env:ProgramFiles(x86)}
+    if ([string]::IsNullOrWhiteSpace($programFilesX86)) { return @() }
+    $includeRoot = Join-Path $programFilesX86 "Windows Kits\10\Include"
+    if (-not (Test-Path $includeRoot)) { return @() }
+    return @(Get-ChildItem -Path $includeRoot -Directory -ErrorAction SilentlyContinue |
+        Sort-Object Name -Descending | ForEach-Object { $_.FullName })
+}
+
+function Install-WdkNuGet {
+    # Downloads and unpacks Microsoft.Windows.WDK.x64; returns its `c` folder.
+    param([string]$PreferredVersion)
+
+    $cacheRoot = Join-Path $scriptRoot "build\.wdk"
+    $version = $PreferredVersion
+    if ([string]::IsNullOrWhiteSpace($version)) {
+        Write-Step "querying nuget.org for Microsoft.Windows.WDK.x64 versions"
+        $indexUrl = "https://api.nuget.org/v3-flatcontainer/microsoft.windows.wdk.x64/index.json"
+        try {
+            $index = Invoke-RestMethod -Uri $indexUrl -UseBasicParsing -TimeoutSec 60
+        } catch {
+            Write-Skip ("nuget.org is unreachable: " + $_.Exception.Message)
+        }
+        $candidates = @($index.versions | Where-Object { $_ -notmatch "preview|rtm|ge-release" })
+        if ($candidates.Count -eq 0) {
+            Write-Skip "Microsoft.Windows.WDK.x64 has no stable version on nuget.org"
+        }
+        $version = $candidates[$candidates.Count - 1]
+    }
+
+    $packageDir = Join-Path $cacheRoot $version
+    $wdkRoot = Join-Path $packageDir "c"
+    if (Test-Path (Join-Path $wdkRoot "Include")) {
+        Write-Step ("using cached WDK nuget " + $version)
+        return $wdkRoot
+    }
+
+    $nupkg = Join-Path $cacheRoot ("microsoft.windows.wdk.x64." + $version + ".nupkg")
+    $zip = Join-Path $cacheRoot ("microsoft.windows.wdk.x64." + $version + ".zip")
+    if (-not (Test-Path $packageDir)) {
+        New-Item -ItemType Directory -Path $packageDir -Force | Out-Null
+    }
+    if (-not (Test-Path $nupkg)) {
+        $url = "https://api.nuget.org/v3-flatcontainer/microsoft.windows.wdk.x64/" + $version + "/microsoft.windows.wdk.x64." + $version + ".nupkg"
+        Write-Step ("downloading " + $url)
+        try {
+            Invoke-WebRequest -Uri $url -OutFile $nupkg -UseBasicParsing -TimeoutSec 600
+        } catch {
+            Write-Skip ("WDK nuget download failed: " + $_.Exception.Message)
+        }
+    }
+    Copy-Item -Path $nupkg -Destination $zip -Force
+    Write-Step "unpacking the WDK nuget package"
+    Expand-Archive -Path $zip -DestinationPath $packageDir -Force 2>$null
+    if (-not (Test-Path (Join-Path $wdkRoot "Include"))) {
+        Write-Skip "the WDK nuget package did not contain an Include folder"
+    }
+    return $wdkRoot
+}
+
+# ---------------------------------------------------------------- toolchain
+
+if (-not (Test-Path $sources[0])) {
+    Write-Fail ("missing source: " + $sources[0])
+}
+
+$vsPath = Find-VsInstall
+if ([string]::IsNullOrWhiteSpace($vsPath)) {
+    Write-Skip "Visual Studio with the C++ toolset (cl.exe) is not installed"
+}
+$vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvarsall.bat"
+if (-not (Test-Path $vcvars)) {
+    Write-Skip ("vcvarsall.bat not found under " + $vsPath)
+}
+
+New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
+New-Item -ItemType Directory -Path $objDir -Force | Out-Null
+
+# ---------------------------------------------------------------- headers
+
+$kmDir = ""
+$sharedDir = ""
+$ucrtDir = ""
+$sdkVersions = Find-KitInclude
+
+# 1. A real WDK install (developer machine): km, shared and ucrt all from the kit.
+foreach ($versionDir in $sdkVersions) {
+    $candidate = Join-Path $versionDir "km\fltKernel.h"
+    if (Test-Path $candidate) {
+        $kmDir = Join-Path $versionDir "km"
+        $sharedDir = Join-Path $versionDir "shared"
+        $ucrtDir = Join-Path $versionDir "ucrt"
+        Write-Step ("using installed WDK headers from " + $versionDir)
+        break
+    }
+}
+
+# 2. No WDK install: km from NuGet, shared/ucrt from the Windows SDK.
+if ([string]::IsNullOrWhiteSpace($kmDir)) {
+    if ($SkipNuGet) {
+        Write-Skip "-SkipNuGet was set and no installed WDK headers were found"
+    }
+    $sdkVersionDir = ""
+    foreach ($versionDir in $sdkVersions) {
+        if (Test-Path (Join-Path $versionDir "shared\winnt.h")) {
+            $sdkVersionDir = $versionDir
+            break
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($sdkVersionDir)) {
+        Write-Skip "no Windows SDK (shared/ucrt headers) found under Windows Kits\10\Include"
+    }
+    $sdkIncludeVersion = Split-Path -Leaf $sdkVersionDir
+    Write-Step ("Windows SDK " + $sdkIncludeVersion + " found; WDK km headers come from nuget")
+
+    $packageVersion = $WdkVersion
+    if ([string]::IsNullOrWhiteSpace($packageVersion)) {
+        # Same major.minor.build as the SDK, so `km` and `shared` belong together.
+        $prefix = ($sdkIncludeVersion -replace "\.\d+$", "")
+        $indexUrl = "https://api.nuget.org/v3-flatcontainer/microsoft.windows.wdk.x64/index.json"
+        try {
+            $index = Invoke-RestMethod -Uri $indexUrl -UseBasicParsing -TimeoutSec 60
+            $matching = @($index.versions | Where-Object { $_ -like ($prefix + ".*") -and $_ -notmatch "preview|rtm|ge-release" })
+            if ($matching.Count -gt 0) { $packageVersion = $matching[$matching.Count - 1] }
+        } catch {
+            Write-Step ("could not query nuget.org (" + $_.Exception.Message + "); using the default WDK version")
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($packageVersion)) {
+        $packageVersion = "10.0.26100.2454"
+    }
+
+    $wdkRoot = Install-WdkNuGet -PreferredVersion $packageVersion
+    $kmCandidate = Join-Path $wdkRoot "Include\$sdkIncludeVersion\km\fltKernel.h"
+    if (-not (Test-Path $kmCandidate)) {
+        $kmCandidate = Get-ChildItem -Path (Join-Path $wdkRoot "Include") -Directory -ErrorAction SilentlyContinue |
+            Sort-Object Name -Descending | ForEach-Object { Join-Path $_.FullName "km\fltKernel.h" } |
+            Where-Object { Test-Path $_ } | Select-Object -First 1
+    }
+    if ([string]::IsNullOrWhiteSpace($kmCandidate) -or -not (Test-Path $kmCandidate)) {
+        Write-Skip "the WDK nuget package does not contain km\fltKernel.h"
+    }
+    $kmDir = Split-Path -Parent $kmCandidate
+    $sharedDir = Join-Path $sdkVersionDir "shared"
+    $ucrtDir = Join-Path $sdkVersionDir "ucrt"
+}
+
+if (-not (Test-Path (Join-Path $kmDir "fltKernel.h"))) {
+    Write-Fail ("fltKernel.h not found in " + $kmDir)
+}
+# The kernel linker libraries live in a parallel "Lib" tree: either
+#   <WDK nuget>\c\Lib\<version>\km\x64      or
+#   <Windows Kits>\10\Lib\<version>\km\x64
+$versionName = Split-Path -Leaf (Split-Path -Parent $kmDir)
+$rootAboveInclude = Split-Path -Parent (Split-Path -Parent $kmDir)
+$libRoot = Join-Path $rootAboveInclude "Lib"
+$kmLibX64 = ""
+if (Test-Path $libRoot) {
+    foreach ($candidate in @((Join-Path $libRoot ($versionName + "\km\x64")), (Join-Path $libRoot "km\x64"))) {
+        if (Test-Path (Join-Path $candidate "fltMgr.lib")) {
+            $kmLibX64 = $candidate
+            break
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($kmLibX64)) {
+        $found = Get-ChildItem -Path $libRoot -Recurse -Filter "fltMgr.lib" -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match "x64" } | Select-Object -First 1
+        if ($null -ne $found) { $kmLibX64 = $found.DirectoryName }
+    }
+}
+if ([string]::IsNullOrWhiteSpace($kmLibX64)) {
+    Write-Skip "fltMgr.lib (x64) not found in the WDK library tree; cannot link"
+}
+Write-Step ("km=" + $kmDir)
+Write-Step ("shared=" + $sharedDir)
+Write-Step ("ucrt=" + $ucrtDir)
+Write-Step ("lib=" + $kmLibX64)
+
+# ---------------------------------------------------------------- build
+
+$defines = @(
+    "/D_WIN64",
+    "/DAMD64",
+    "/DNTDDI_VERSION=0x0A00000C",
+    "/D_WIN32_WINNT=0x0A00",
+    "/D_KERNEL_MODE=1",
+    "/DDBG=0"
+)
+$includes = @(
+    ("/I" + '"' + $kmDir + '"'),
+    ("/I" + '"' + $sharedDir + '"'),
+    ("/I" + '"' + $ucrtDir + '"')
+)
+
+$clArgs = @("/nologo", "/c", "/W4", "/GS-", "/Oi", "/O2")
+$clArgs += $defines
+$clArgs += $includes
+$clArgs += ('/Fo"' + $objDir + '\\"')
+foreach ($source in $sources) {
+    $clArgs += ('"' + $source + '"')
+}
+
+$linkArgs = @(
+    "/nologo",
+    "/DRIVER",
+    "/SUBSYSTEM:NATIVE",
+    "/ENTRY:DriverEntry",
+    "/MACHINE:X64",
+    "/NODEFAULTLIB",
+    "/OPT:REF",
+    "/RELEASE",
+    ('/OUT:"' + (Join-Path $OutDir "blackwall_flt.sys") + '"'),
+    ('/LIBPATH:"' + $kmLibX64 + '"'),
+    "ntoskrnl.lib",
+    "fltMgr.lib",
+    "BufferOverflowK.lib"
+)
+foreach ($object in @("blackwall_flt.obj", "blackwall_policy.obj", "blackwall_comm.obj", "blackwall_selfprotect.obj")) {
+    $linkArgs += ('"' + (Join-Path $objDir $object) + '"')
+}
+
+$commandFile = Join-Path $OutDir "build.cmd"
+$clLine = "cl " + ($clArgs -join " ")
+$linkLine = "link " + ($linkArgs -join " ")
+$commandLines = @(
+    "@echo off",
+    ("call `"" + $vcvars + "`" x64"),
+    "if errorlevel 1 exit /b 2",
+    $clLine,
+    "if errorlevel 1 exit /b 3",
+    $linkLine,
+    "if errorlevel 1 exit /b 4",
+    "exit /b 0"
+)
+Set-Content -Path $commandFile -Value $commandLines -Encoding ascii
+
+Write-Step ("compiling 4 files with " + $Configuration)
+$output = (& $commandFile 2>&1 | Out-String)
+$buildExit = $LASTEXITCODE
+foreach ($line in ($output -split "`r?`n")) {
+    if (-not [string]::IsNullOrWhiteSpace($line)) {
+        Write-Host ("[driver] | " + $line)
+        $script:lines += $line
+    }
+}
+if ($buildExit -ne 0) {
+    Save-Log
+    Write-Fail ("cl/link failed with exit " + $buildExit + " (see " + $logPath + ")")
+}
+
+$driverPath = Join-Path $OutDir "blackwall_flt.sys"
+if (-not (Test-Path $driverPath)) {
+    Save-Log
+    Write-Fail "link succeeded but blackwall_flt.sys is missing"
+}
+Copy-Item -Path $infFile -Destination $OutDir -Force
+
+$size = (Get-Item $driverPath).Length
+$hash = (Get-FileHash -Path $driverPath -Algorithm SHA256).Hash.ToLower()
+Write-Step ("blackwall_flt.sys " + $size + " bytes sha256=" + $hash)
+Write-Step ("output " + $OutDir)
+Save-Log
+Write-Host "[driver] RESULT: PASS"
+exit 0

@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <Filter Include="Source Files">
+      <UniqueIdentifier>{2A7B5C41-9D3E-4F60-8B15-7C9E2D4A3F10}</UniqueIdentifier>
+      <Extensions>c;h</Extensions>
+    </Filter>
+    <Filter Include="Driver Files">
+      <UniqueIdentifier>{4E1C8B72-5A6D-4C39-9F28-1B7D3E6C0A54}</UniqueIdentifier>
+      <Extensions>inf</Extensions>
+    </Filter>
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="blackwall_flt.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="blackwall_policy.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="blackwall_comm.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="blackwall_selfprotect.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClInclude Include="blackwall_flt.h">
+      <Filter>Source Files</Filter>
+    </ClInclude>
+    <ClInclude Include="blackwall_protocol.h">
+      <Filter>Source Files</Filter>
+    </ClInclude>
+    <Inf Include="blackwall_flt.inf">
+      <Filter>Driver Files</Filter>
+    </Inf>
+  </ItemGroup>
+</Project>

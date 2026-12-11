@@ -55,6 +55,12 @@
 | [KH-034](#kh-034-설치형session-0-서비스와-파이프라인-e2e는-분리해서-검증한다) | 설치형(Session 0) 서비스와 파이프라인 E2E는 분리해서 검증한다 | `scripts/vm-test/run-e2e.ps1`, `installer/BlackWall.wxs` | `#vm-test`, `#windows-api`, `#tooling` | 2026-12-11 |
 | [KH-035](#kh-035-cargolock을-gitignore에-두면-ci가-어느-날-갑자기-깨진다) | `Cargo.lock`을 `.gitignore`에 두면 CI가 어느 날 갑자기 깨진다 | `.gitignore`, `Cargo.lock`, `.github/workflows/windows-ci.yml` | `#tooling`, `#rust` | 2026-12-11 |
 | [KH-036](#kh-036-wfp-호스트-격리-직후의-파이프-재-arm-창은-3초-폴링으로-부족하다) | WFP 호스트 격리 직후의 파이프 재-arm 창은 3초 폴링으로 부족하다 | `scripts/ci-smoke-windows.ps1`, `crates/blackwall-svc/src/pipe_server.rs` | `#vm-test`, `#tooling`, `#wfp` | 2026-12-11 |
+| [KH-037](#kh-037-이-작업-환경의-검증-경계--linux만-있다-ci가-빌드하고-vm이-마지막-한-걸음을-증명한다) | 이 작업 환경의 검증 경계 — Linux만 있다: CI가 빌드하고 VM이 마지막 한 걸음을 증명한다 | `docs/PROGRESS.md`, `docs/TDD.md` | `#tooling`, `#vm-test`, `#kernel` | 2026-12-11 |
+| [KH-038](#kh-038-windows-latest에는-standalone-wdk가-없다-wdk-nuget--sdk-shareducrt로-커널-드라이버를-컴파일한다) | `windows-latest`에는 standalone WDK가 없다 — WDK NuGet + SDK `shared`/`ucrt`로 커널 드라이버를 컴파일한다 | `driver/build-driver.ps1`, `scripts/ci-smoke-windows.ps1` | `#kernel`, `#tooling`, `#vm-test` | 2026-12-11 |
+| [KH-039](#kh-039-fltmgr-통신-포트-프로토콜은-c_assert로-레이아웃을-고정하고-replylength의-의미를-확인한다) | FltMgr 통신 포트 프로토콜은 `C_ASSERT`로 레이아웃을 고정하고 `ReplyLength`의 의미를 확인한다 | `driver/blackwall_flt/blackwall_protocol.h`, `crates/blackwall-svc/src/flt_port.rs` | `#kernel`, `#windows-api`, `#rust` | 2026-12-11 |
+| [KH-040](#kh-040-미니필터-콜백의-irqlpaged-풀-규칙과-타임아웃-폴백은-데코이에만-fail-closed) | 미니필터 콜백의 IRQL/paged/풀 규칙과 타임아웃 폴백은 데코이에만 fail-closed | `driver/blackwall_flt/blackwall_comm.c`, `blackwall_flt.c` | `#kernel`, `#security`, `#performance` | 2026-12-11 |
+| [KH-041](#kh-041-obregistercallbacks로-서비스를-지킨다-단-scm은-예외이고-데코이는-보호하지-않는다) | `ObRegisterCallbacks`로 서비스를 지킨다 — 단 SCM은 예외이고 데코이는 보호하지 않는다 | `driver/blackwall_flt/blackwall_selfprotect.c` | `#kernel`, `#security` | 2026-12-11 |
+| [KH-042](#kh-042-프리-라이트-차단의-본체는-irp_mj_create-게이트다-write와-set_information은-보조이다) | 프리-라이트 차단의 본체는 `IRP_MJ_CREATE` 게이트다 — WRITE와 SET_INFORMATION은 보조이다 | `driver/blackwall_flt/blackwall_flt.c` | `#kernel`, `#security`, `#windows-api` | 2026-12-11 |
 
 ---
 
@@ -544,3 +550,94 @@
   - 격리 성공 후 **700ms settle**을 주고, 폴링 창을 **10초**로 늘린다(같은 어서션 유지). 수정 후 Run `48771572848`에서 `tray --status (isolated): exit=0`·`PASS: status reports host_isolated=true`로 첫 교환에 통과했다.
   - "상태가 결국 반영된다"는 주장과 "상태가 즉시 반영된다"는 주장을 분리한다. 전자는 폴링으로 검증하고, 후자를 요구하려면 서비스 쪽에서 액션 완료 시점을 IPC로 알려야 한다.
 - **재발 방지 주의사항**: 격리·해제처럼 WFP 필터를 대량으로 만지는 액션 직후의 IPC 검사는 **넉넉한 폴링 + settle**을 기본으로 두라. 3초짜리 창은 빠른 러너에서만 통과하는 테스트를 만든다.
+
+### [KH-037] 이 작업 환경의 검증 경계 — Linux만 있다: CI가 빌드하고 VM이 마지막 한 걸음을 증명한다
+- **작성일**: 2026-12-11
+- **관련 크레이트/파일**: `docs/PROGRESS.md`, `docs/TDD.md`, `.github/workflows/windows-ci.yml`
+- **태그**: `#tooling` `#vm-test` `#kernel`
+- **상황 / 증상**: Phase 3는 커널 드라이버를 다루는데, 개발 에이전트의 작업 공간에는 Windows가 없다(중첩 Windows 11 VM도 없다). "빌드가 통과했다"와 "드라이버가 실제 Windows 11에서 로드되어 파일 쓰기를 막았다"는 전혀 다른 주장인데, 이 둘을 뭉개면 사용자는 검증되지 않은 커널 코드를 자기 PC에서 처음 만나게 된다.
+- **원인**: 커널 드라이버 검증은 ① 컴파일(툴체인) ② 로드(테스트 서명 + 재부팅) ③ 동작(실제 I/O와 상호작용) ④ 서명(MS 파트너 센터)의 네 단계로 나뉘고, 이 환경은 ①만 직접 할 수 있다. ②~④는 물리/가상 Windows 호스트와 인증서가 필요하다.
+- **검증된 해결책(이번 마일스톤에서 확정한 분업)**:
+  - **에이전트가 하는 것**: Rust Tier 1(`fmt`/`clippy`/`test`, Windows 타깃 `cargo check`), 프로토콜 단위 테스트, PowerShell AST 검사, 그리고 **CI에서의 실제 드라이버 컴파일**(KH-038).
+  - **GitHub Actions `windows-latest`**: `cargo test --workspace`, `clippy -D warnings`, `cargo build --release`, MSI 실제 빌드(WiX), 스모크(E2E), **`blackwall_flt.sys` 실제 컴파일**. 즉 "빌드·테스트·패키징"은 모두 CI가 증명한다.
+  - **사용자의 Windows 11 VM이 하는 것**: `[PENDING_WINDOWS_HOST_VERIFY]` — `bcdedit /set testsigning on` → 재부팅 → `driver-verify.ps1`(설치·`fltmc load`·프리-라이트 차단·`taskkill` 차단·언로드) → Driver Verifier 스트레스 24시간 → MSI 설치 후 실제 재부팅 무인 가동 → 유휴 60초 RAM 실측.
+  - 문서에는 이 분업을 **PROGRESS 상단 표 + `[PENDING_WINDOWS_HOST_VERIFY]` 목록**으로 항상 함께 적는다. CI Run URL은 "무엇이 증명되었는지"의 증거로 붙이고, "실기에서 로드됨"의 증거로 쓰지 않는다.
+- **재발 방지 주의사항**: 커널 코드를 다루는 마일스톤에서는 ① 컴파일 성공 ② 로드 성공 ③ 동작 증명 ④ 서명을 **각각 다른 문장으로** 보고하라. 이 환경에서 ②~④를 "확인했다"고 쓰는 것은 거짓이다. 반대로 ①을 CI에서 실제로 돌리지 않고 "코드를 작성했다"로 끝내는 것도 피해야 한다(그래서 드라이버 빌드를 스모크 스크립트에 넣었다).
+
+### [KH-038] `windows-latest`에는 standalone WDK가 없다 — WDK NuGet + SDK `shared`/`ucrt`로 커널 드라이버를 컴파일한다
+- **작성일**: 2026-12-11
+- **관련 크레이트/파일**: `driver/build-driver.ps1`, `scripts/ci-smoke-windows.ps1`, `driver/blackwall_flt/blackwall_flt.vcxproj`
+- **태그**: `#kernel` `#tooling` `#vm-test`
+- **상황 / 증상**: Phase 3 드라이버를 CI에서 컴파일하려 했으나 `windows-latest`(Windows Server 2025)에는 WDK가 없다. `%ProgramFiles(x86)%\Windows Kits\10\Include\<ver>\km\fltKernel.h`가 존재하지 않고(`km` 헤더 0개), 이미지 매니페스트에 "Windows Driver Kit Visual Studio Extension"이 보여도 그것은 VS의 DriverKit 워크로드일 뿐 `km` 트리를 설치하지 않는다. `Cargo` 워크스페이스 검사만으로는 드라이버 소스가 한 번도 컴파일되지 않는다.
+- **원인**: GitHub는 2025년에 standalone WDK를 이미지에서 제거했고(`actions/runner-images` #13071), Microsoft의 권장 대체 경로는 **NuGet 패키지**(`Microsoft.Windows.WDK.x64`)다. 이 패키지는 `c/Include/<ver>/km`(헤더 642개, `crt` 포함)와 `c/Lib/<ver>/km/x64`(`fltMgr.lib`, `BufferOverflowK.lib`)만 담고 있고, `shared`/`ucrt` 헤더는 담고 있지 않다. 즉 `ntdef.h`·`guiddef.h`·`winnt.h`(→ `PROCESS_TERMINATE` 등)·`sal.h` 계열은 **설치된 Windows SDK**에서 와야 한다.
+- **검증된 해결책**:
+  1. `vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`로 VS 설치 경로를 찾고 `VC\Auxiliary\Build\vcvarsall.bat`를 호출한다(PATH에 `cl`/`link`를 넣는 유일하게 신뢰할 수 있는 방법).
+  2. `km` 헤더는 (a) 설치된 WDK가 있으면 그것을, 없으면 (b) `api.nuget.org/v3-flatcontainer/microsoft.windows.wdk.x64/index.json`에서 **SDK의 `Include` 버전과 같은 major.minor.build**의 안정 버전을 골라 `.nupkg`(≈111MB)를 받아 `Expand-Archive`로 푼다. `shared`/`ucrt`는 설치된 SDK에서 가져온다(같은 버전대라야 ABI가 맞는다).
+  3. 컴파일: `cl /c /W4 /GS- /Oi /O2 /D_WIN64 /DAMD64 /DNTDDI_VERSION=0x0A00000C /D_WIN32_WINNT=0x0A00 /D_KERNEL_MODE=1 /I<km> /I<shared> /I<ucrt> /Fo<obj>\ *.c`
+     - `NTDDI_VERSION=0x0A00000C`(NTDDI_WIN10_VB)를 반드시 준다. `Wd1`/`ExAllocatePool2`/`FileRenameInformationEx` 같은 최신 선언이 이 가드 뒤에 있다.
+     - `/GS-`로 스택 쿠키를 끄면 CRT 없이도 링크가 단순해진다.
+  4. 링크: `link /DRIVER /SUBSYSTEM:NATIVE /ENTRY:DriverEntry /MACHINE:X64 /NODEFAULTLIB /LIBPATH:<km\x64> ntoskrnl.lib fltMgr.lib BufferOverflowK.lib`
+  5. 종료 코드로 파이프라인이 "여기서는 못 만든다"와 "깨졌다"를 구분하게 한다: `0` 성공, `3` 툴체인/헤더 없음(SKIP), `1` 컴파일 실패(FAIL). WiX 단계(KH-032)와 같은 규약이다.
+- **재발 방지 주의사항**: ① 이 이미지에서 `msbuild <driver>.vcxproj`를 기대하지 말 것 — WDK VS 확장과 `km` 트리가 없으면 실패한다. `.vcxproj`는 WDK가 설치된 개발자 PC용으로 남겨 두고, CI는 `build-driver.ps1`(cl/link 직접 호출)을 쓴다. ② WDK NuGet의 `km`와 설치된 SDK의 `shared` 버전이 어긋나면 알 수 없는 구조체 크기 오류가 나므로 SDK 버전 접두사로 패키지를 고른다. ③ 드라이버 빌드는 네트워크(누겟)를 쓰므로 오프라인 러너에서는 SKIP으로 떨어져야 한다(절대 FAIL 아님).
+
+### [KH-039] FltMgr 통신 포트 프로토콜은 `C_ASSERT`로 레이아웃을 고정하고 `ReplyLength`의 의미를 확인한다
+- **작성일**: 2026-12-11
+- **관련 크레이트/파일**: `driver/blackwall_flt/blackwall_protocol.h`, `crates/blackwall-svc/src/flt_port.rs`
+- **태그**: `#kernel` `#windows-api` `#rust`
+- **상황 / 증상**: 커널과 유저모드가 같은 구조체를 각자 정의하면 필드 하나만 어긋나도 "조용히 다른 해석"이 된다(경로가 깨지거나 PID가 엉뚱해진다). 또 `FilterGetMessage`로 받은 버퍼의 **본문 길이를 어디서 얻는지**가 문서에 명확히 적혀 있지 않아, `ReplyLength`를 수신 길이로 오해하기 쉽다.
+- **원인**: `FILTER_MESSAGE_HEADER.ReplyLength`는 "**기대되는 응답**의 길이(응답 헤더 포함)"이지 수신 메시지의 길이가 아니다. 수신 본문 길이는 API가 알려주지 않으므로, 프로토콜이 고정 크기여야 안전하게 파싱할 수 있다. 또한 커널의 `ReplyBuffer`는 `FILTER_REPLY_HEADER` + 데이터를 **하나의 연속 구조체**로 두고 `ReplyLength = sizeof(구조체)`(패딩 포함)로 넘겨야 `STATUS_BUFFER_OVERFLOW`가 나지 않는다.
+- **검증된 해결책**:
+  - 모든 메시지를 **고정 크기**로 정의하고 각 필드 오프셋을 주석 표로 못박는다: `BW_EVENT`=560B(헤더 40B + `WCHAR[260]`), `BW_VERDICT`=16B, `BW_POLICY`=344B(24 + 4×32×2 + 16×4), `BW_POLICY_ACK`=24B.
+  - C 쪽은 `C_ASSERT(sizeof(BW_EVENT) == 560)`과 `C_ASSERT(FIELD_OFFSET(...) == n)`으로 **컴파일 타임에** 레이아웃을 고정한다. Rust 쪽은 같은 상수를 `layout_constants_match_the_c_header` 테스트로 고정하고, 테스트에서 **드라이버가 만들 바이트를 손으로 조립**해 디코더에 넣는다(자기 인코더와만 왕복하면 레이아웃 오류를 못 잡는다).
+  - 메시지마다 `Size`와 `ProtocolVersion`을 첫 두 필드로 두고, 디코더는 **읽기 전에** 둘을 검사한다(`BadSize`/`BadVersion`). 길이 필드(`PathChars`)는 상한(`260`)을 넘으면 거부한다.
+  - 커널→유저 이벤트는 `FltSendMessage(... , replyBuffer=&packet, replyLength=sizeof(packet), timeout)`로 보내고, 수신한 `replyLength >= offsetof(Verdict)+16`, `DecisionId` 일치, `Version` 일치를 모두 확인한 뒤에만 verdict를 채택한다. 하나라도 어긋나면 데코이 수정은 **차단**으로 처리하고 카운터만 올린다.
+  - 유저→커널 설정은 `FilterSendMessage`의 **출력 버퍼가 곧 응답**이다(`MessageNotifyCallback`의 `OutputBuffer`/`ReturnOutputBufferLength`). 별도의 응답 API가 필요 없다.
+- **재발 방지 주의사항**: 프로토콜을 바꿀 때는 ① `BW_PROTOCOL_VERSION` ② C_ASSERT ③ Rust 상수 테스트 ④ 드라이버/서비스 양쪽 로그의 버전 필드를 **한 커밋에서** 바꾼다. `FilterGetMessage` 버퍼는 반드시 정렬된 구조체(`#[repr(C)]` 헤더 + 본문)로 잡고, 매 호출 전에 0으로 초기화해 이전 메시지의 잔여 바이트를 읽지 않게 한다.
+
+### [KH-040] 미니필터 콜백의 IRQL/paged/풀 규칙과 타임아웃 폴백은 데코이에만 fail-closed
+- **작성일**: 2026-12-11
+- **관련 크레이트/파일**: `driver/blackwall_flt/blackwall_comm.c`, `driver/blackwall_flt/blackwall_flt.c`
+- **태그**: `#kernel` `#security` `#performance`
+- **상황 / 증상**: "프리-라이트 차단"은 유저모드 응답을 기다려야 하는데, 그 대기가 파일 시스템 스택 안에서 일어난다. 잘못하면 ① IRQL 위반으로 BSOD ② 서비스가 멈췄을 때 모든 I/O가 멈추는 교착 ③ 페이지 폴트로 인한 자기 잠금이 생긴다.
+- **원인**: `FltSendMessage`는 `IRQL <= APC_LEVEL`에서만 호출 가능하고 응답을 기다리는 동안 스레드를 블록한다. 콜백은 항상 PASSIVE라고 보장되지 않으며, 필터링 중인 볼륨의 페이지를 폴트하면 그 자체가 교착이다.
+- **검증된 해결책**:
+  - **PASSIVE 확인 후에만 대기**: `KeGetCurrentIrql() != PASSIVE_LEVEL`이면 이벤트를 보내지 않고 카운터(`IrqlSkips`)만 올리고 I/O를 통과시킨다. 추측으로 BSOD를 만들지 않는다.
+  - **코드/데이터 배치**: `DriverEntry`/`Unload`/통신 콜백은 `PAGED_CODE()` + `#pragma alloc_text(PAGE/INIT)`, 파일 pre/post 콜백과 그들이 부르는 함수는 **비페이징**. 정책 구조체와 메시지는 `ExAllocatePool2(POOL_FLAG_NON_PAGED, ...)`.
+  - **공유 상태**: 정책은 `KSPIN_LOCK` 하나로, 클라이언트 포트 포인터는 `InterlockedCompareExchangePointer`, 카운터는 `InterlockedIncrement`로만 만진다. post-op(≤ DISPATCH)은 카운터만 만진다.
+  - **폴백 정책을 데이터로 결정**: 서비스가 연결되지 않았으면 정책 자체가 없으므로 즉시 통과(설치되지 않은 것과 동일). 연결됐는데 응답이 없으면(`STATUS_TIMEOUT`) **데코이 수정만 차단**하고 카운터를 올린다. 데코이는 정상 프로그램이 절대 건드리지 않는 파일(`bw_canary_` 토큰)이므로 fail-closed의 오탐 비용이 0에 가깝고, 서비스가 멈춘 순간이 랜섬웨어의 창이 되지 않는다.
+  - **포트는 1개 연결만**: `FltCreateCommunicationPort(..., MaxConnections=1)` + `InterlockedCompareExchangePointer`로 두 번째 서비스를 거부한다. 포트 보안 서술자는 `FltBuildDefaultSecurityDescriptor(FLT_PORT_ALL_ACCESS)`로 SYSTEM/Administrators만 허용한다.
+  - **연결 해제 시 정책 무효화**: 서비스가 사라지면 `Enforce=0`으로 되돌린다(유저모드가 없는데 커널이 판단하지 않는다).
+  - **언로드 순서**: `ObUnRegisterCallbacks` → 통신 포트 닫기 → `FltUnregisterFilter` → 정책 해제. 역순이면 콜백이 해제된 상태를 만질 수 있다.
+- **재발 방지 주의사항**: "유저모드 대기"가 들어간 커널 경로는 항상 ① IRQL ② 타임아웃 ③ 서비스 부재 ④ 서비스 폭주(응답 지연) 네 경우를 각각 상수로 남겨라. 대기 시간은 임의로 늘리지 말고 정책 값(기본 500ms, 50~5000ms 클램프)으로만 바꾼다.
+
+### [KH-041] `ObRegisterCallbacks`로 서비스를 지킨다 — 단 SCM은 예외이고 데코이는 보호하지 않는다
+- **작성일**: 2026-12-11
+- **관련 크레이트/파일**: `driver/blackwall_flt/blackwall_selfprotect.c`, `crates/blackwall-svc/src/flt_port.rs`
+- **태그**: `#kernel` `#security`
+- **상황 / 증상**: TDD 6.4는 "`taskkill /F`로 서비스를 죽이지 못하게" 요구한다. 그런데 핸들 권한을 무조건 깎으면 ① SCM(`services.exe`)이 서비스를 멈출 수 없어 MSI 제거·재시작이 깨지고 ② 테스트 하네스가 콘솔 서비스를 정리하지 못하며 ③ 데코이를 보호하면 `KilledProcessCanary` 시나리오 D가 영원히 발동하지 않는다.
+- **원인**: `ObRegisterCallbacks`의 pre-op은 **모든** 핸들 생성/복제를 본다. 대상뿐 아니라 **요청자**와 **운영 경로**까지 고려하지 않으면 제품이 스스로를 잠근다. 덧붙여 보호 대상 PID를 커널에 하드코딩하면 서비스가 재시작될 때 낡은 PID가 남는다.
+- **검증된 해결책**:
+  - **보호 대상은 정책에서 온다**: 서비스가 `BW_POLICY.ProtectedPids`에 자기 PID를 넣어 보낸다(`PolicyRequest::for_service`). 재시작하면 새 PID로 다시 설정되고, 연결이 끊기면 목록이 비워져 보호도 사라진다(제품이 스스로를 영구히 잠그지 않는다).
+  - **예외 3종**: ① 대상 == 요청자(자기 자신) ② 요청자 이미지가 `services.exe`(SCM) ③ 대상이 System(PID 4). ②는 `PsGetProcessImageFileName`(헤더에 없어 `extern` 선언; ntoskrnl이 오래전부터 export)으로 **할당 없이** 비교한다.
+  - **깎는 권한**: `PROCESS_TERMINATE | PROCESS_VM_WRITE | PROCESS_VM_OPERATION | PROCESS_SUSPEND_RESUME | PROCESS_CREATE_THREAD | PROCESS_SET_INFORMATION | PROCESS_SET_QUOTA`.
+  - **제네릭 별칭 처리**: `MAXIMUM_ALLOWED`/`GENERIC_ALL`/`GENERIC_WRITE`/`GENERIC_READ`/`GENERIC_EXECUTE`는 나중에 구체 권한으로 매핑되므로, 해당 비트를 지우고 `PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE | READ_CONTROL`만 남긴다. 이걸 빼먹으면 `PROCESS_ALL_ACCESS` 요청이 그대로 통과해 보호가 무력화된다.
+  - **데코이는 보호하지 않는다**: 데코이의 죽음이 신호이므로, 보호하면 탐지가 사라진다.
+  - **등록 실패는 치명적이지 않다**: `ObRegisterCallbacks`가 실패해도 파일 필터는 계속 동작하고, `BW_POLICY_ACK.Flags`의 `BW_ACK_FLAG_SELF_PROTECTED` 비트로 서비스에 알린다(서비스 로그에 `self_protected=false`).
+  - 등록 Version은 `ObCallbackRegistrationVersion`인데 **WDK 10.0.26100 헤더에는 이 상수가 없다**. `#ifndef` 폴백으로 0을 정의한다(유일한 지원 값).
+- **재발 방지 주의사항**: 핸들 보호를 넣은 뒤에는 반드시 `sc stop`(성공해야 함)·`sc start`·MSI 제거·`taskkill /F`(실패해야 함)를 **한 세트로** 검증하라. `PsGetProcessImageFileName`은 문서화되지 않은 export이므로, 다른 방법(SID/토큰 검사)으로 대체 가능한지 여지를 남겨 두고 예외 판단은 한 함수에 모아 둔다.
+
+### [KH-042] 프리-라이트 차단의 본체는 `IRP_MJ_CREATE` 게이트다 — WRITE와 SET_INFORMATION은 보조이다
+- **작성일**: 2026-12-11
+- **관련 크레이트/파일**: `driver/blackwall_flt/blackwall_flt.c`
+- **태그**: `#kernel` `#security` `#windows-api`
+- **상황 / 증상**: "`IRP_MJ_WRITE` 프리-오퍼레이션에서 막으면 첫 쓰기도 막을 수 있다"는 기대와 달리, ① 쓰기 경로는 볼륨당 초당 수천 건이라 매번 정규화 이름 조회를 하면 성능 예산이 날아가고 ② `FILE_OBJECT->FileName`이 비어 있는 경우(이름 없이 연 핸들)에는 어떤 파일인지조차 알 수 없고 ③ 랜섬웨어의 첫 동작은 대개 **truncate를 포함한 쓰기 가능 오픈**(`CreateFile(GENERIC_WRITE)` → `SetEndOfFile`)이다.
+- **원인**: 파일 시스템의 쓰기 IRP에는 이름이 보장되지 않는다(이름은 `FILE_OBJECT`에 붙어 있고, 상대/ID 기반 오픈에서는 비어 있다). 반면 **쓰기 권한을 요청하는 create**는 공격의 시작점이고 빈도도 훨씬 낮으며, 여기서 거부하면 이후 어떤 쓰기도 일어날 수 없다.
+- **검증된 해결책**:
+  - **게이트는 CREATE**: `DesiredAccess & (FILE_WRITE_DATA|FILE_APPEND_DATA|FILE_WRITE_EA|FILE_WRITE_ATTRIBUTES|DELETE|WRITE_DAC|WRITE_OWNER|FILE_DELETE_CHILD|GENERIC_WRITE|GENERIC_ALL|MAXIMUM_ALLOWED)`이고 이름이 패턴과 맞으면 서비스에 verdict를 묻고 `STATUS_ACCESS_DENIED`로 완료한다(`FLT_PREOP_COMPLETE`).
+  - **저비용 1차 필터**: `FILE_OBJECT->FileName`(이미 메모리에 있는 이름)에 대해 대소문자 무시 부분 문자열 검사를 한다. 파일명 부분만 보고, 첫 글자 프리필터로 대부분의 위치를 한 번에 탈락시킨다. 여기서 걸리지 않으면 `FltGetFileNameInformation`을 **호출하지 않는다**.
+  - **빈 이름 처리**: CREATE는 정규화 이름 조회(느린 경로)로 넘어가고, WRITE/SET_INFORMATION은 건너뛰며 `NamelessWrites` 카운터를 올린다(핫 패스에 정규화 조회를 넣지 않는다). 이 한계는 README/PROGRESS에 명시한다.
+  - **SET_INFORMATION**: `FileRenameInformation`/`FileRenameInformationEx`는 rename, `FileDispositionInformation`/`FileDispositionInformationEx`는 delete로 매핑한다. 데코이를 `.locked`로 바꾸는 공격이 여기서 막힌다.
+  - **paging I/O 제외**: `FLTFL_OPERATION_REGISTRATION_SKIP_PAGING_IO`로 메모리 관리자가 쓰는 페이지 I/O는 보지 않는다(프로세스 핸들이 아니고, 보면 시스템 전체 지연만 늘어난다).
+  - **post-op은 검증된 호출에만**: pre-op이 `FLT_PREOP_SUCCESS_WITH_CALLBACK`을 돌려준 경우(=실제로 verdict를 물어 통과시킨 데코이 작업)에만 post-op이 돌아 최종 상태를 기록한다. 일반 I/O에는 추가 비용이 0이다.
+  - **파일명 매칭은 파일명 부분만**: `!00_bw_canary_01.docx.locked`도 매칭되어야 하므로 접미사 비교가 아니라 부분 문자열 비교를 쓴다.
+- **재발 방지 주의사항**: 커널 필터의 성능은 "핫 패스에 무엇을 넣지 않았는가"로 결정된다. 이름 조회·할당·로그·DB 접근은 **패턴이 이미 매칭된 뒤**에만. 새 오퍼레이션을 추가할 때는 그 오퍼레이션이 초당 몇 건인지 먼저 생각하고, 빈 `FILE_OBJECT->FileName` 케이스를 항상 상정하라.

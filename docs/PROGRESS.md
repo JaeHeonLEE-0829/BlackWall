@@ -8,12 +8,32 @@
 
 | 항목 | 현재 값 |
 | :--- | :--- |
-| **현재 Phase** | Phase 1 완료(Milestone 1~3) → **Phase 2 진행 중**: Milestone 1(`blackwall-intel`) 완료, Milestone 2(ETW 커널 텔레메트리 · `KilledProcessCanary` 디코이 워치독 · On-demand `egui` 대시보드) 완료, **Milestone 3(WiX 원클릭 MSI · VM E2E 스크립트 · 정적 CI 검증) 완료** |
+| **현재 Phase** | Phase 1 완료(Milestone 1~3) → Phase 2 완료(Milestone 1~3) → **Phase 3 진행 중**: **Milestone 1(`blackwall_flt.sys` 커널 미니필터 + `ObRegisterCallbacks` 자기보호 + Rust 통신 포트 브리지) 완료** — 실기 로드 검증은 `[PENDING_WINDOWS_HOST_VERIFY]` |
 | **에이전트 상태** | `ACTIVE` (가능한 상태: `ACTIVE` / `WAITING_QUOTA_RESET` / `BLOCKED`) |
 | **마지막 완료 커밋** | `9bf4ca1` `test(smoke): give the isolated status poll room after WFP host isolation` (`main` 최신, 두 잡 PASS — MSI 4,182,016 bytes 재빌드). M3 코드: `7640bba` · `907f05b` · `de072ae` · `8c5c1dd`(문서) |
 | **현재 진행 중 작업** | 없음 (작업 트리 `CLEAN`) |
-| **다음 예정 작업** | Phase 2 남은 항목: ① 실 TLS 전송(`rustls`, KH-024 대안) ② `Kernel-File` `Write`(id 16) 실기 도달 확인(KH-027) ③ 유휴 60초 RAM 실측(서비스+트레이+디코이) ④ Session 0 서비스 DACL 강화·실사용자 폴더 카나리(설치형에서 감시 폴더가 `Protected`인 한계) ⑤ 클린 Win11 VM에서 `.msi` 1클릭 설치 → 실제 재부팅 후 무인 가동 확인 |
+| **다음 예정 작업** | Phase 3 Milestone 2: ① 드라이버 EV/Attestation 서명 파이프라인 + MSI에 드라이버 포함 ② `IRP_MJ_*` 가상화 없이 스레드 핸들(`TerminateThread`) 권한까지 strip ③ 추출 키 기반 복구 어시스턴트 ④ Driver Verifier 24시간 스트레스. Phase 2 잔여(실 TLS, `Kernel-File` `Write` 실기 확인, 유휴 RAM 실측, 클린 VM 1클릭 설치)는 VM 호스트 검증 대기 |
 | **마지막 업데이트 (KST)** | `2026-12-11 20:00 KST` |
+
+### 환경 및 검증 경계 (2026-12-11, 사용자와 합의된 전제)
+
+이 저장소는 **Linux 작업 공간**에서 개발된다(중첩 Windows 11 VM 없음). 따라서 "빌드/테스트가 통과했다"와 "Windows 11 실기에서 커널 드라이버가 로드되어 쓰기를 막았다"를 **다른 주장으로 분리**해 기록한다.
+
+| 검증 대상 | 실행 위치 | 이번 Phase 3 Milestone 1에서의 상태 |
+| :--- | :--- | :--- |
+| Rust `fmt`/`clippy`/`test`(호스트), Windows 타깃 `cargo check`/`clippy` | 에이전트 Linux (Tier 1) | 확인 |
+| `cargo test --workspace` (네이티브 MSVC), `cargo build --release` | GitHub Actions `windows-latest` (Tier 2) | 확인 |
+| PowerShell AST · `.wxs` XML · **`wix build` MSI** | GitHub Actions `windows-latest` | 확인 |
+| **`blackwall_flt.sys` 실제 컴파일**(WDK NuGet + MSVC + 링크) | GitHub Actions `windows-latest` | 확인(KH-038 경로) |
+| MSI 설치·서비스 등록·클린 Win11 VM 1클릭 설치 → **실제 재부팅** 무인 가동 | Windows 11 VM | `[PENDING_WINDOWS_HOST_VERIFY]` |
+| **드라이버 로드**(`bcdedit /set testsigning on` + 재부팅 + `fltmc load`) | Windows 11 VM | `[PENDING_WINDOWS_HOST_VERIFY]` |
+| **프리-라이트 차단 실동작**(카나리 바이트 불변 + `flt_canary_blocked` + 동결) | Windows 11 VM (`driver-verify.ps1`) | `[PENDING_WINDOWS_HOST_VERIFY]` |
+| **`ObRegisterCallbacks`로 `taskkill /F` 차단**, `sc stop`은 정상 | Windows 11 VM (`driver-verify.ps1`) | `[PENDING_WINDOWS_HOST_VERIFY]` |
+| Driver Verifier 24시간 스트레스 · BSOD 0건 | Windows 11 VM | `[PENDING_WINDOWS_HOST_VERIFY]` |
+| 유휴 60초 RAM(서비스+트레이+디코이), 트레이/대시보드 실물 렌더링 | Windows 11 VM | `[PENDING_WINDOWS_HOST_VERIFY]` / `[PENDING_WINDOWS_UI_CAPTURE]` |
+| 코드 서명(EV/Attestation) 후 DSE 활성 환경 로드 | Windows 11 VM + 인증서 | Phase 3 Milestone 2 |
+
+> 규칙: CI Run URL은 "컴파일·단위테스트·패키징이 통과했다"의 증거로만 쓰고, "실기에서 로드되어 막았다"의 증거로 쓰지 않는다(KH-037). 실기 항목은 사용자가 `scripts/vm-test/driver-verify.ps1` 한 줄로 확인한다.
 
 ### Milestone 1 완료 요약 (`crates/blackwall-core`)
 
@@ -117,6 +137,23 @@
 | `Cargo.lock` (추적 전환) | `.gitignore`에서 제거하고 커밋 — CI가 검증된 의존성 그래프로 빌드한다 | 두 잡 모두 PASS로 복귀(KH-035) |
 
 > Phase 2 DoD 대응: "WiX `.msi` 인스톨러 빌드"는 CI에서 실제 빌드로 검증 완료. "클린 Windows 11 VM에서 1클릭 설치 → 재부팅 후 무인 보호 가동"은 `run-e2e.ps1 -MsiPath`로 검증 절차를 구현했으나 **실제 VM 실행은 호스트 검증 대기**(`[PENDING_WINDOWS_HOST_VERIFY]`).
+
+### Phase 3 Milestone 1 완료 요약 (`driver/blackwall_flt`, `crates/blackwall-svc/src/flt_port.rs`)
+
+| 산출물 | 구현 내용 | 검증 |
+| :--- | :--- | :--- |
+| `driver/blackwall_flt/blackwall_flt.c` | `DriverEntry`/`BwUnload`/`FltRegisterFilter`/`FltStartFiltering` + `IRP_MJ_CREATE`·`IRP_MJ_WRITE`·`IRP_MJ_SET_INFORMATION` pre/post 콜백. 쓰기 권한 create → 서비스 verdict → `STATUS_ACCESS_DENIED`(`FLT_PREOP_COMPLETE`), paging I/O 제외, post-op은 verdict를 받은 호출에만 | CI 컴파일(`cl`/`link`) |
+| `driver/blackwall_flt/blackwall_policy.c` | 카나리 이름 토큰(`bw_canary_`) 부분 매칭(파일명 부분·대소문자 무시·첫 글자 프리필터), 보호 PID 목록, verdict 타임아웃(50~5000ms 클램프), 전부 `KSPIN_LOCK` 보호. 요청이 한도를 넘으면 조용히 자르지 않고 상태로 거절 | CI 컴파일 + Rust `PolicyRequest` 테스트가 레이아웃 고정 |
+| `driver/blackwall_flt/blackwall_comm.c` | `\BlackWallFltPort`(`FltCreateCommunicationPort`, `MaxConnections=1`, `FLT_PORT_ALL_ACCESS` SD). `FilterSendMessage`→`MessageNotifyCallback`(출력 버퍼가 곧 ack), `FltSendMessage`→`FilterReplyMessage` 왕복(DecisionId/Version/길이 삼중 검증), 연결 해제 시 정책 무효화(fail-open), 타임아웃은 데코이에만 fail-closed | CI 컴파일 |
+| `driver/blackwall_flt/blackwall_selfprotect.c` | `ObRegisterCallbacks`(process handle create/duplicate): `PROCESS_TERMINATE`/`VM_WRITE`/`VM_OPERATION`/`SUSPEND_RESUME`/`CREATE_THREAD`/`SET_INFORMATION`/`SET_QUOTA` strip, `MAXIMUM_ALLOWED`·`GENERIC_*` 별칭 처리, 예외 = 자기 자신·`services.exe`(SCM)·System. 등록 실패는 파일 필터를 막지 않고 ack 플래그로 통보 | CI 컴파일 |
+| `driver/blackwall_flt/blackwall_protocol.h` | 고정 크기 와이어 포맷(`BW_EVENT` 560B / `BW_VERDICT` 16B / `BW_POLICY` 344B / ack 24B), 필드 오프셋 주석 + `C_ASSERT`로 컴파일 타임 고정 | CI 컴파일이 C_ASSERT를 통과해야 함 |
+| `driver/blackwall_flt/blackwall_flt.inf` · `.vcxproj` · `.filters` | FSFilter Activity Monitor INF(altitude `370030`, `SERVICE_FILE_SYSTEM_DRIVER`, boot start, `Instances` 키), WDK가 설치된 개발자 PC용 MSBuild 프로젝트 | INF/프로젝트는 문법·구조 검토(빌드는 CI가 `cl` 경로로 수행) |
+| `driver/build-driver.ps1` | WDK 미설치 러너용 빌더: vswhere → `vcvarsall` → (설치된 WDK 또는 `Microsoft.Windows.WDK.x64` NuGet) + SDK `shared`/`ucrt` → `cl`/`link`. 종료 코드 `0`=성공, `3`=툴체인 없음(SKIP), `1`=컴파일 실패 | **CI 스모크에서 실행** |
+| `crates/blackwall-svc/src/flt_port.rs` | Rust 브리지: 와이어 인코더/디코더(오프셋 고정·길이/버전 검증), `FilterPort` trait + Win32 구현(`FilterConnectCommunicationPort`/`FilterGetMessage`/`FilterReplyMessage`/`FilterSendMessage`), `run_reader`(즉시 BLOCK 응답 후 큐 적재), 1,024개 상한 큐, 카운터, 드라이버 없으면 `Unavailable`로 우아한 폴백 | **19개 단위 테스트**(Linux + Windows 타깃 clippy) |
+| `crates/blackwall-svc/src/main.rs`·`cli.rs`·`config.rs` | `--no-flt`, 기동 시 `flt_port_connected`/`flt_port_unavailable`, 메인 루프에서 커널 이벤트 → `on_file_event`(정확한 PID, CanaryModify +100) → 기존 동결·덤프 경로, 종료 시 `flt_port_closed stats=…`·`flt_events`/`flt_blocked` 카운터 | 통합 테스트(기존 파이프라인 회귀 포함) |
+| `scripts/vm-test/driver-verify.ps1` | VM 실기 검증: `sc create`+`Instances`+`fltmc load` → `fltmc filters` altitude 확인 → 콘솔 서비스 포트 연결 → 시뮬레이터로 카나리 공격 → **카나리 SHA-256 불변**·`flt_canary_blocked pid=`·`incident.json(frozen=true, terminated=false)`·`flt_blocked>=1` → `taskkill /F` 실패 → 언로드/`sc delete`까지 PASS/FAIL 표 | **실행은 VM 호스트 대기**(문법은 CI AST 검사) |
+
+> Phase 3 DoD 대응: "`IRP_MJ_WRITE`/`IRP_MJ_SET_INFORMATION` 프리-라이트 차단으로 첫 카나리 변조가 디스크에 반영되지 않음"은 **커널 측 구현 + VM 검증 절차**로 완성했고, 실측은 `[PENDING_WINDOWS_HOST_VERIFY]`. "`ObRegisterCallbacks`로 `taskkill /F` 차단"도 같은 상태. "Driver Verifier 24시간 BSOD 0건"은 Milestone 2(서명·스트레스)로 이월.
 
 ---
 
