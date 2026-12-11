@@ -437,17 +437,24 @@ mod imp {
         filter.numFilterConditions = 1;
         filter.filterCondition = &mut condition;
 
-        add_filter(handle, &filter)
+        add_filter(handle, &mut filter, "BlackWall process outbound block")
     }
 
     fn add_block_all_filter(handle: HANDLE, layer: GUID) -> Result<u64, OsError> {
-        let filter = base_filter(layer);
-        add_filter(handle, &filter)
+        let mut filter = base_filter(layer);
+        add_filter(handle, &mut filter, "BlackWall host isolation")
     }
 
-    fn add_filter(handle: HANDLE, filter: &FWPM_FILTER0) -> Result<u64, OsError> {
+    /// Adds one filter. `name` must be non-empty: WFP rejects a filter whose
+    /// `displayData.name` is null with FWP_E_NULL_DISPLAY_NAME (KH-010).
+    fn add_filter(handle: HANDLE, filter: &mut FWPM_FILTER0, name: &str) -> Result<u64, OsError> {
+        let mut wide: Vec<u16> = name.encode_utf16().collect();
+        wide.push(0);
+        filter.displayData.name = PWSTR(wide.as_ptr() as *mut u16);
+
         let mut id: u64 = 0;
-        // SAFETY: `filter` and its condition array stay alive for the whole call.
+        // SAFETY: `filter`, its condition array and the display name stay alive for the
+        // whole call.
         let status = unsafe { FwpmFilterAdd0(handle, filter, None, Some(&mut id)) };
         if status != 0 {
             return Err(OsError::new(
