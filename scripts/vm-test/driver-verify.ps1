@@ -223,12 +223,15 @@ function Unload-Filter {
 }
 
 function Get-FilterAltitude {
+    # `fltmc filters` prints: Filter Name | Num Instances | Altitude | Frame.
+    # The altitude is the third column, so the whole row is scanned for the first
+    # pure number (a filter that is loaded but attached to no volume still lists a
+    # row, and its altitude is what proves the attach).
     $output = (& fltmc filters 2>&1 | Out-String)
-    if (-not ($output -match ("(?m)^\s*" + $filterName + "\s"))) { return "" }
-    $line = ($output -split "`r?`n" | Where-Object { $_ -match ("^\s*" + $filterName + "\s") } | Select-Object -First 1)
+    $line = ($output -split "`r?`n" | Where-Object { $_ -match ("^\s*" + $filterName + "\b") } | Select-Object -First 1)
     if ($null -eq $line) { return "" }
-    $parts = @($line -split "\s+" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-    if ($parts.Count -ge 2) { return $parts[1] }
+    $numbers = @([regex]::Matches($line, "\b(\d+)\b") | ForEach-Object { $_.Groups[1].Value })
+    if ($numbers.Count -ge 2) { return $numbers[1] }
     return ""
 }
 
@@ -329,7 +332,11 @@ try {
     $attached = Wait-For -Condition { -not [string]::IsNullOrWhiteSpace((Get-FilterAltitude)) } -TimeoutSec $LoadTimeoutSec
     $reportedAltitude = ""
     if ($attached) { $reportedAltitude = Get-FilterAltitude }
-    Add-Check -Name "filter attached at altitude" -Condition ($attached -and ($reportedAltitude -eq $altitude)) -Detail ("altitude=" + $reportedAltitude) | Out-Null
+    $altitudeOk = $false
+    if ($attached) {
+        try { $altitudeOk = ([int]$reportedAltitude -eq [int]$altitude) } catch { $altitudeOk = $false }
+    }
+    Add-Check -Name "filter attached at altitude" -Condition $altitudeOk -Detail ("altitude=" + $reportedAltitude) | Out-Null
 
     if (-not $script:loaded) {
         Write-Line "[driver-verify] RESULT: FAIL (filter did not load: run 'fltmc load BlackWallFlt' by hand and check the System event log)"

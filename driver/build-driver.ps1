@@ -329,21 +329,35 @@ if (-not (Test-Path (Join-Path $kmDir "fltKernel.h"))) {
 $versionName = Split-Path -Leaf (Split-Path -Parent $kmDir)
 $rootAboveInclude = Split-Path -Parent (Split-Path -Parent $kmDir)
 $libRoot = Join-Path $rootAboveInclude "Lib"
+Write-Step ("km headers = " + $kmDir)
+Write-Step ("include version = " + $versionName)
+Write-Step ("library root = " + $libRoot + " (exists=" + (Test-Path $libRoot) + ")")
 $kmLibX64 = ""
 if (Test-Path $libRoot) {
     foreach ($candidate in @((Join-Path $libRoot ($versionName + "\km\x64")), (Join-Path $libRoot "km\x64"))) {
+        Write-Step ("  try lib " + $candidate + " (fltMgr=" + (Test-Path (Join-Path $candidate "fltMgr.lib")) + ")")
         if (Test-Path (Join-Path $candidate "fltMgr.lib")) {
             $kmLibX64 = $candidate
             break
         }
     }
-    if ([string]::IsNullOrWhiteSpace($kmLibX64)) {
-        $found = Get-ChildItem -Path $libRoot -Recurse -Filter "fltMgr.lib" -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -match "x64" } | Select-Object -First 1
-        if ($null -ne $found) { $kmLibX64 = $found.DirectoryName }
+}
+if ([string]::IsNullOrWhiteSpace($kmLibX64)) {
+    # The version folder inside the package need not match the include folder, so the
+    # last resort is a bounded search of the kit/package tree (a few thousand files).
+    $searchRoot = $rootAboveInclude
+    $found = Get-ChildItem -Path $searchRoot -Recurse -Filter "fltMgr.lib" -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -match "x64" } | Select-Object -First 1
+    if ($null -ne $found) {
+        $kmLibX64 = $found.DirectoryName
+        Write-Step ("  found fltMgr.lib under " + $searchRoot + ": " + $kmLibX64)
     }
 }
 if ([string]::IsNullOrWhiteSpace($kmLibX64)) {
+    Write-Step ("  no fltMgr.lib under " + $rootAboveInclude + "; directory listing:")
+    foreach ($entry in @(Get-ChildItem -Path $rootAboveInclude -Directory -ErrorAction SilentlyContinue)) {
+        Write-Step ("    " + $entry.Name)
+    }
     Write-Skip "fltMgr.lib (x64) not found in the WDK library tree; cannot link"
 }
 Write-Step ("km=" + $kmDir)
