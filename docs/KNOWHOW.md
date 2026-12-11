@@ -53,6 +53,7 @@
 | [KH-032](#kh-032-wix-v4v5-원클릭-msi는-스키마를-추측하지-말고-xsd로-검증하라) | WiX v4/v5 원클릭 MSI는 스키마를 추측하지 말고 XSD로 검증하라 | `installer/BlackWall.wxs`, `installer/build-msi.ps1` | `#tooling`, `#vm-test` | 2026-12-11 |
 | [KH-033](#kh-033-linux-작업-환경의-powershell-스크립트는-ci-첫-스텝의-ast-파서로-검증한다) | Linux 작업 환경의 PowerShell 스크립트는 CI 첫 스텝의 AST 파서로 검증한다 | `scripts/ci-smoke-windows.ps1`, `scripts/vm-test/run-e2e.ps1` | `#tooling`, `#vm-test` | 2026-12-11 |
 | [KH-034](#kh-034-설치형session-0-서비스와-파이프라인-e2e는-분리해서-검증한다) | 설치형(Session 0) 서비스와 파이프라인 E2E는 분리해서 검증한다 | `scripts/vm-test/run-e2e.ps1`, `installer/BlackWall.wxs` | `#vm-test`, `#windows-api`, `#tooling` | 2026-12-11 |
+| [KH-035](#kh-035-cargolock을-gitignore에-두면-ci가-어느-날-갑자기-깨진다) | `Cargo.lock`을 `.gitignore`에 두면 CI가 어느 날 갑자기 깨진다 | `.gitignore`, `Cargo.lock`, `.github/workflows/windows-ci.yml` | `#tooling`, `#rust` | 2026-12-11 |
 
 ---
 
@@ -519,3 +520,15 @@
   - **D 제거**: `msiexec /x` 후 서비스·바이너리·Run 값·ARP·`HKLM\SOFTWARE\BlackWall` 제거를 확인. 런타임 데이터(격리 덤프·디코이 사본)는 MSI 소유가 아니므로 지우지 않고 개수만 INFO로 남긴다.
   - **유휴 RAM**: 60초 대기 후 2초 간격 5회 샘플의 **최댓값**을 쓴다(최소값은 의미 없음). 디코이(`blackwall-wd-*`)는 서비스/트레이 25MB 예산 밖이므로 INFO로만 집계한다.
 - **재발 방지 주의사항**: 설치형에서 "동결이 안 된다"는 보고가 오면 먼저 감시 폴더가 `Protected`라는 사실을 확인할 것. 설치만 검증하려면 `-SkipConsolePipeline`, 파이프라인만 검증하려면 `-MsiPath` 없이 실행한다.
+
+### [KH-035] `Cargo.lock`을 `.gitignore`에 두면 CI가 어느 날 갑자기 깨진다
+- **작성일**: 2026-12-11
+- **관련 크레이트/파일**: `.gitignore`, `Cargo.lock`, `.github/workflows/windows-ci.yml`
+- **태그**: `#tooling` `#rust`
+- **상황 / 증상**: 2026-12-11 10:44Z 푸시(`7640bba`)에서 **두 잡이 동시에** 컴파일 실패했다. 오류는 `error[E0616]: field 'face' of struct 'PreParsedSubtables' is private` (`ab_glyph-0.2.32/src/ttfp.rs:160`). 코드는 변경 전과 동일했고 직전 `main` Run은 통과했었다.
+- **원인**: `.gitignore`에 `Cargo.lock`이 있어 **CI에는 잠금 파일이 없었다**. Cargo가 매 실행마다 "Locking 490 packages to highest compatible versions"로 새로 해석하고, 그 사이 `owned_ttf_parser 0.25.2`가 공개되면서 `ab_glyph 0.2.32`(private 필드 접근)와 비호환이 되었다. 로컬 빌드는 우연히 0.25.1이 든 `Cargo.lock`을 쓰고 있어 통과했다 — 즉 로컬과 CI가 다른 그래프를 빌드하고 있었다.
+- **검증된 해결책**:
+  - 애플리케이션/바이너리 워크스페이스는 `Cargo.lock`을 **커밋한다**. `.gitignore`에서 제거하고(`git add -f` 불필요) 기존 `main` 커밋 후 `cargo metadata --locked`로 잠금 파일이 manifest와 일치하는지 확인한다.
+  - 의존성 업데이트는 의도적으로 `cargo update -p <crate>` 후 Tier 1+Tier 2로 검증해 커밋한다. 잠금 파일은 "검증된 그래프"의 기록이다.
+  - CI 워크플로에 `--locked`를 넣는 것이 이상적이지만, 워크플로 수정 권한이 없을 때도(KH-021) 잠금 파일이 추적되면 cargo가 함부로 재해석하지 않는다.
+- **재발 방지 주의사항**: "어제까지 통과했는데 코드를 안 바꿨는데 깨졌다"면 의존성 재해석을 먼저 의심하라. 로컬과 CI가 같은 `Cargo.lock`을 쓰는지(`git ls-files Cargo.lock`) 확인하는 것이 첫 진단이다. GUI 스택(`eframe`→`ab_glyph`→`owned_ttf_parser`)처럼 얕은 추상화 사이의 private 필드 접근은 upstream patch 릴리스만으로도 깨진다.

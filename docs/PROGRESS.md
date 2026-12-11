@@ -8,12 +8,12 @@
 
 | 항목 | 현재 값 |
 | :--- | :--- |
-| **현재 Phase** | Phase 1 완료(Milestone 1~3) → **Phase 2 진행 중**: Milestone 1(`blackwall-intel`) 완료, **Milestone 2(ETW 커널 텔레메트리 · `KilledProcessCanary` 디코이 워치독 · On-demand `egui` 대시보드) 완료** |
+| **현재 Phase** | Phase 1 완료(Milestone 1~3) → **Phase 2 진행 중**: Milestone 1(`blackwall-intel`) 완료, Milestone 2(ETW 커널 텔레메트리 · `KilledProcessCanary` 디코이 워치독 · On-demand `egui` 대시보드) 완료, **Milestone 3(WiX 원클릭 MSI · VM E2E 스크립트 · 정적 CI 검증) 완료** |
 | **에이전트 상태** | `ACTIVE` (가능한 상태: `ACTIVE` / `WAITING_QUOTA_RESET` / `BLOCKED`) |
-| **마지막 완료 커밋** | `e503cd4` `docs(progress): record Phase 2 Milestone 2 with the Tier 1/Tier 2 evidence` (`main` 최신, Tier 2 PASS). Phase 2 M2 코드: `3d86715` · `bb19893` · `d65f54c` |
+| **마지막 완료 커밋** | `de072ae` `ci(smoke): compile the MSI in the Windows job` (`main` 최신, Tier 2 PASS — MSI 4,182,016 bytes 실제 빌드). M3 코드: `7640bba` · `907f05b` |
 | **현재 진행 중 작업** | 없음 (작업 트리 `CLEAN`) |
-| **다음 예정 작업** | Phase 2 Milestone 3: ① WiX v4/v5 `.msi` 원클릭 인스톨러 + 클린 Win11 VM 설치·재부팅 후 무인 가동 ② 실 TLS 전송(`rustls`, KH-024 대안) ③ `Kernel-File` `Write`(id 16) 이벤트가 실기에서 도달하는지 확인(KH-027, 현재 CI는 `Delete`/`RenamePath` 경로로 확인) ④ 유휴 60초 RAM 실측(디코이 1개 포함) ⑤ Session 0 서비스 DACL·실사용자 폴더 카나리(Phase 1 잔여) |
-| **마지막 업데이트 (KST)** | `2026-12-11 18:55 KST` |
+| **다음 예정 작업** | Phase 2 남은 항목: ① 실 TLS 전송(`rustls`, KH-024 대안) ② `Kernel-File` `Write`(id 16) 실기 도달 확인(KH-027) ③ 유휴 60초 RAM 실측(서비스+트레이+디코이) ④ Session 0 서비스 DACL 강화·실사용자 폴더 카나리(설치형에서 감시 폴더가 `Protected`인 한계) ⑤ 클린 Win11 VM에서 `.msi` 1클릭 설치 → 실제 재부팅 후 무인 가동 확인 |
+| **마지막 업데이트 (KST)** | `2026-12-11 20:00 KST` |
 
 ### Milestone 1 완료 요약 (`crates/blackwall-core`)
 
@@ -106,6 +106,18 @@
 > 총 **380개 단위 테스트**(Linux: core 79 + intel 89 + sim 26 + svc 150 + tray 36). Windows 네이티브는 `#[cfg(windows)]` 테스트가 더해져 **384개**(svc 152 + tray 38).
 > Phase 2 DoD 대응: "ETW로 `< 50ms` 내 정확한 PID 수신"(CI 스모크 `etw_canary_write pid=…` + 50ms 귀속 캐시 단위 테스트), "디코이 종료 시도 시 공격 프로세스 즉시 동결"(스모크에서 `watchdog_kill_attempt`로 3ms 만에 동결), "정상 카나리 읽기는 무시"(쓰기 권한 `Create`만 귀속, 읽기 오픈 테스트).
 
+### Phase 2 Milestone 3 완료 요약 (WiX 원클릭 MSI · VM E2E · 정적 CI 검증)
+
+| 산출물 | 구현 내용 | 검증 |
+| :--- | :--- | :--- |
+| `installer/BlackWall.wxs` | WiX v4/v5 per-machine MSI. `%ProgramFiles%\BlackWall`에 `blackwall-svc.exe`·`blackwall-tray.exe`; Session 0 서비스 `BlackWall`(`LocalSystem`, `Start="auto"`, `ServiceControl Start="install" Stop="both" Remove="uninstall" Wait="yes"`); `util:ServiceConfig`로 1·2·3차 실패 시 5초 후 재시작(카운터 1일 리셋); HKLM `...\CurrentVersion\Run`에 `BlackWallTray`; `%ProgramData%\BlackWall` 하위 `Quarantine`·`Intel`·`Protected`·`Staging`·`Rules`(폴더별 컴포넌트 + `RemoveFolder On="uninstall"` + `HKLM\SOFTWARE\BlackWall` 키패스); `MajorUpgrade AllowSameVersionUpgrades="yes"` + 다운그레이드 차단; `MediaTemplate EmbedCab` 단일 MSI | WiX v5.0.2로 **실제 빌드 PASS**(4,182,016 bytes, CI), 공식 v4 XSD 스키마 검증 PASS |
+| `installer/build-msi.ps1` | PS 5.1 빌드 도우미: cargo release 빌드 → `wix` 탐색(PATH·`%USERPROFILE%\.dotnet\tools`)·v4+ 확인 → Util 확장 버전 고정 추가 → `wix build -arch x64 -d SourceDir=… -o …` → MSI 존재·크기·SHA-256 출력, `-Validate`로 ICE | 문법 AST PASS(CI), 실행은 WiX 있는 Windows에서 |
+| `scripts/vm-test/run-e2e.ps1` | A 설치 검증(서비스 등록·Running·`StartType`·**`SessionId=0`**·Program Files 경로·`sc qfailure` 5000ms·ProgramData 5폴더·HKLM 값·Run 값·ARP·`Protected` 카나리 4종 실제 배포·`Restart-Service`·서비스 강제 종료 후 SCM 자동 재시작·`-PreviousMsiPath` 메이저 업그레이드 → ARP 1건) → C 런타임(콘솔 서비스로 동결·Suspended 증명·`fast_rw_dump.bin`/`incident.json`/`key_candidates.json`·트레이 IPC·디코이 시나리오 D·60초 유휴 RAM 최댓값) → D 제거(서비스·바이너리·Run 값·ARP·`HKLM\SOFTWARE\BlackWall`) → PASS/FAIL 표 + `.log` + `.json`, 실패 시 exit 1 | 문법 AST PASS(CI), 실행은 클린 Windows 11 VM에서(호스트 검증 대기) |
+| `scripts/ci-smoke-windows.ps1` (확장) | 스모크 **맨 앞**에 `Invoke-StaticChecks`: 저장소의 모든 `.ps1` AST 파싱, `installer/*.wxs` XML well-formedness, `dotnet tool install --global wix --version 5.*` + Util 확장(툴셋 버전 고정) 후 **실제 MSI 빌드**(툴셋을 못 받는 오프라인 러너는 SKIP, 빌드 실패는 FAIL) | CI에서 `wix build` exit 0, MSI 4,182,016 bytes |
+| `Cargo.lock` (추적 전환) | `.gitignore`에서 제거하고 커밋 — CI가 검증된 의존성 그래프로 빌드한다 | 두 잡 모두 PASS로 복귀(KH-035) |
+
+> Phase 2 DoD 대응: "WiX `.msi` 인스톨러 빌드"는 CI에서 실제 빌드로 검증 완료. "클린 Windows 11 VM에서 1클릭 설치 → 재부팅 후 무인 보호 가동"은 `run-e2e.ps1 -MsiPath`로 검증 절차를 구현했으나 **실제 VM 실행은 호스트 검증 대기**(`[PENDING_WINDOWS_HOST_VERIFY]`).
+
 ---
 
 ## 2. 한도(Quota) 안전 대기 체크포인트
@@ -119,15 +131,95 @@
 | **도달 한도 유형** | `-` (`Daily` / `Weekly` / `Both`) |
 | **추정 사용률 (%)** | `-` |
 | **다음 초기화 예정 시각 (KST)** | `-` |
-| **안전 커밋 해시 (`main`)** | `e503cd4` (Phase 2 Milestone 2 코드+문서 — Tier 1·Tier 2 모두 PASS; `3d86715`·`bb19893`·`d65f54c` 포함) |
+| **안전 커밋 해시 (`main`)** | `de072ae` (Phase 2 Milestone 3 — 인스톨러 빌드까지 포함해 Tier 1·Tier 2 모두 통과; `7640bba`·`907f05b` 포함) |
 | **작업 트리 청결 여부** | `CLEAN` |
-| **재개 시 첫 번째 실행 지시** | `1) AGENTS.md, docs/PROGRESS.md, docs/KNOWHOW.md(KH-024~030) 읽기 -> 2) Tier 1(cargo fmt/clippy/test host+msvc, C 컴파일러 없는 msvc check) 재실행 -> 3) Phase 2 Milestone 3: WiX MSI 인스톨러 또는 실 TLS 전송부터 착수` |
+| **재개 시 첫 번째 실행 지시** | `1) AGENTS.md, docs/PROGRESS.md, docs/KNOWHOW.md(KH-024~035) 읽기 -> 2) Tier 1(cargo fmt/clippy/test host+msvc, C 컴파일러 없는 msvc check) 재실행 -> 3) Phase 2 잔여: 실 TLS 전송 또는 클린 Win11 VM에서 run-e2e.ps1 -MsiPath 실행부터 착수` |
 
 ---
 
 ## 3. 누적 커밋 및 UI·실검증 보고 아카이브
 
 > 기능 구현 → 코드검증 → 실검증 완료 시마다 아래 형식으로 최상단에 최신 커밋 보고를 누적 기록하십시오. UI 스크린샷은 반드시 `docs/reports/screenshots/YYYYMMDD_<slug>.png`에 저장·커밋한 뒤 상대 경로로 첨부합니다.
+
+### [2026-12-11 20:00 KST] `de072ae` — Phase 2 Milestone 3: WiX 원클릭 MSI · VM E2E 스크립트 · 정적 CI 검증
+
+- **Phase / 마일스톤**: Phase 2 - Milestone 3 (원클릭 `.msi` 인스톨러, 클린 Windows VM E2E 검증 스크립트, CI 정적 검증)
+- **주요 변경점**:
+  - `installer/BlackWall.wxs` (신규): WiX v4/v5 per-machine 패키지. `%ProgramFiles%\BlackWall`에 `blackwall-svc.exe`·`blackwall-tray.exe`, Session 0 서비스 `BlackWall`(`LocalSystem`, auto-start), `<util:ServiceConfig FirstFailureActionType="restart" SecondFailureActionType="restart" ThirdFailureActionType="restart" RestartServiceDelayInSeconds="5" ResetPeriodInDays="1"/>`(크래시 자동 재시작), `ServiceControl Start="install" Stop="both" Remove="uninstall" Wait="yes"`, HKLM Run `BlackWallTray`, `%ProgramData%\BlackWall\{Quarantine,Intel,Protected,Staging,Rules}`(폴더별 컴포넌트·`CreateFolder`·`RemoveFolder On="uninstall"`·`HKLM\SOFTWARE\BlackWall` 키패스), `MajorUpgrade AllowSameVersionUpgrades="yes"` + `DowngradeErrorMessage`, `MediaTemplate EmbedCab="yes"`
+  - `installer/build-msi.ps1` (신규): PS 5.1 빌드 도우미(cargo 빌드 → `wix` v4+ 확인 → Util 확장 캐시 보충 → `wix build -arch x64` → MSI·SHA-256 확인, `-Validate`로 ICE, WiX 없으면 안내 후 exit 3)
+  - `scripts/vm-test/run-e2e.ps1` (신규): 설치(A)/런타임(C)/제거(D) 3구간 E2E. 3구간 모두 어서션 단위로 PASS/FAIL을 기록하고 `.log`+`.json` 리포트를 남긴다.
+  - `scripts/ci-smoke-windows.ps1` (확장): 스모크 맨 앞 `Invoke-StaticChecks` — 모든 `.ps1` AST 파싱, `installer/*.wxs` XML well-formedness, `dotnet tool install --global wix --version 5.*` + Util 확장(툴셋 버전 고정) 후 실제 MSI 빌드(오프라인 러너는 SKIP, 빌드 실패는 FAIL)
+  - `Cargo.lock` 추적 전환(`.gitignore`에서 제거), `.gitignore` 주석으로 이유 명시
+  - `docs/KNOWHOW.md`: `KH-031`~`KH-035`
+- **코드 검증 결과 (Tier 1, Linux 로컬)**:
+  - `cargo fmt --all -- --check`: PASS
+  - `cargo test --workspace`: PASS — **380 passed, 0 failed** (core 79 + intel 89 + sim 26 + svc 150 + tray 36; Linux 러너에서는 `#[cfg(windows)]` 테스트 제외)
+  - `cargo clippy --workspace --all-targets -- -D warnings`: PASS
+  - `cargo check --workspace --target x86_64-pc-windows-msvc`: PASS (호스트 링커를 `zigcc`, `CARGO_BUILD_JOBS=1`로 낮춰야 컨테이너 리소스 한도 안에서 통과 — KH-006)
+  - `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings`: PASS
+  - `.ps1` 구조 린트(괄호·따옴표·here-string·`&&`/`||`/`??`/비ASCII): 3개 스크립트 PASS
+  - `installer/BlackWall.wxs`를 **공식 WiX v4 XSD**(`wixtoolset/web` `src/xsd4/wix.xsd`+`util.xsd`, cross-import 로컬 고정)로 스키마 검증: PASS (이 검증으로 `MajorUpgrade/@Schedule` 삭제, `Win64`→`Bitness`, `util:ServiceConfig` 필수 속성 누락 3건을 사전 발견)
+- **실검증 결과 (Tier 2, `windows-latest` = Windows Server 2025)** — 최종 커밋 `de072ae` Run `48768135702` (https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48768135702), **두 잡 모두 PASS**:
+
+  | 항목 | 실측값 |
+  | :--- | :--- |
+  | `linux-cross-check` | PASS — fmt, msvc 크로스체크, `cargo test -p blackwall-core` **79**, 41초 |
+  | `windows-build-and-test` | PASS — fmt, clippy `-D warnings`, `cargo test --workspace` **384**, `cargo build --workspace --release`, 스모크 전 항목, **5분 35초** |
+  | Windows 테스트 분포 | core 79 / intel 89 / sim 26 / svc 152 / tray 38 |
+  | **정적 검증(PowerShell AST)** | PASS — `ci-smoke-windows.ps1`·`run-e2e.ps1`·`build-msi.ps1` 모두 파스 오류 0(러너의 실제 PowerShell 파서로 검사) |
+  | **WiX 소스 XML** | PASS — `BlackWall.wxs` well-formed |
+  | **`.msi` 실제 빌드** | PASS — `dotnet tool install --global wix --version 5.*` → **WiX 5.0.2**, `wix extension add -g WixToolset.Util.wixext/5.0.2`, `wix build -arch x64` **exit 0**, `BlackWall-Setup-x64.msi` **4,182,016 bytes** |
+  | 카나리 동결(회귀) | PASS — `suspension observed after 521 ms`(기동 포함 wall clock), `incident latency_ms=6`, dump **311,296 bytes**, `frozen=true`, `terminated=false`, 키 후보 AES-256 hex 일치 |
+  | 디코이 시나리오 D(회귀) | PASS — `[sim] phase=watchdog_kill decoy_pid=1684 … result=killed` → `PASS: the freeze names the watchdog_kill_attempt signal` |
+  | 트레이 IPC·대시보드(회귀) | PASS — `--status`(동결 PID 2640), `--print-menu`(resume 행), `--print-dashboard` |
+  | Phase 1 회귀 스모크 | PASS — 오탐 재개/종료/호스트 격리+루프백 유지 전 항목 |
+  | 스모크 최종 | `[smoke] RESULT: PASS` |
+
+#### Tier 2가 드러낸 결함과 수정 (이번 마일스톤에서 해결)
+
+| # | 증상 | 원인 | 수정 커밋 | 노하우 |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | 두 잡 모두 `ab_glyph 0.2.32` 컴파일 실패 — `field 'face' of struct PreParsedSubtables is private` (Run `48766574392`) | `.gitignore`에 `Cargo.lock`이 있어 CI가 매 빌드마다 최신 의존성을 재해석했고, 그 사이 `owned_ttf_parser 0.25.2`가 릴리스되어 `ab_glyph 0.2.32`와 비호환 | `907f05b` (`Cargo.lock` 추적, `owned_ttf_parser 0.25.1` 고정) | KH-035 |
+| 2 | `run-e2e.ps1`의 서비스 이름 가정이 코드와 불일치(`BlackWallSvc` vs `SERVICE_NAME="BlackWall"`) | 작업 지시서 기술과 코드 상수의 차이. 불일치 시 SCM 오류 1083으로 서비스가 즉시 종료 | `7640bba` (MSI는 `BlackWall`로 등록, E2E는 `-ServiceName`으로 둘 다 인식) | KH-031 |
+
+#### CI 검증 이력 (Tier 2 · `.github/workflows/windows-ci.yml`, Phase 2 Milestone 3)
+
+| 커밋 | Run URL | `linux-cross-check` | `windows-build-and-test` | 비고 |
+| :--- | :--- | :---: | :---: | :--- |
+| `7640bba` | [48766574392](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48766574392) | FAIL | FAIL | `ab_glyph`/`owned_ttf_parser` 비호환 — 코드 무관, 무잠금(lock 미추적) 빌드의 시간폭탄(KH-035) |
+| `907f05b` | [48767099545](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48767099545) | PASS | PASS | `Cargo.lock` 추적 후 복귀 — Windows **384 tests**, 스모크 전 항목 PASS, 6분 (정적 검증 PASS, wix는 SKIP) |
+| `de072ae` | [48768135702](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48768135702) | PASS | PASS | **최종**: CI에서 **MSI 실제 빌드**(WiX 5.0.2, 4,182,016 bytes) + 384 tests + 스모크 전 항목, 5분 35초 |
+
+- **UI / 실행 화면 캡처**: 인스톨러는 화면이 없으므로(무인 설치) 캡처 대상 없음. 대신 설치 후 파일/서비스 배치와 E2E 구간을 도식으로 기록:
+
+  ```text
+  BlackWall-Setup-x64.msi  (perMachine, MajorUpgrade)
+    ├─ %ProgramFiles%\BlackWall\blackwall-svc.exe   → 서비스 'BlackWall' (LocalSystem, auto, 재시작 5s)
+    ├─ %ProgramFiles%\BlackWall\blackwall-tray.exe  → HKLM\...\Run\BlackWallTray (로그온 자동 실행)
+    └─ %ProgramData%\BlackWall\{Quarantine,Intel,Protected,Staging,Rules}
+         └─ Protected: Session 0 서비스의 기본 감시 폴더(카나리 4종 자동 배치)
+
+  run-e2e.ps1
+    A 설치 → 서비스 Running·SessionId=0·StartType=Auto·sc qfailure 5000ms·폴더5·Run값·ARP
+              → Protected 카나리 4종(서비스 실동작) → Restart-Service → Stop-Process 후 SCM 재시작
+    C 런타임 → --console + C:\BlackWallSandbox → 동결(Suspended)·덤프·키 복원·시나리오 D·유휴 60s
+    D 제거   → msiexec /x → 서비스·바이너리·Run값·ARP·HKLM 값 제거 확인
+  ```
+
+  ```text
+  .\installer\build-msi.ps1                       # MSI 빌드(SHA-256 출력)
+  .\scripts\vm-test\run-e2e.ps1                   # 런타임 파이프라인만
+  .\scripts\vm-test\run-e2e.ps1 -MsiPath .\installer\dist\BlackWall-Setup-x64.msi   # 설치→보호→제거
+  ```
+
+- **`[PENDING_WINDOWS_HOST_VERIFY]` 항목** (클린 Windows 11 VM에서 사용자가 실행):
+  1. **1클릭 설치 → 실제 재부팅 → 무인 가동**: `run-e2e.ps1 -MsiPath`는 `Restart-Service`와 서비스 강제 종료로 SCM 재시작을 증명하지만, **실제 OS 재부팅** 후 auto-start 가동은 VM에서만 확인 가능.
+  2. **로그온 자동 실행 실물**: HKLM Run 값은 설치 후 검증했으나, 실제 사용자 로그온 시 트레이가 뜨는지는 대화형 세션에서 확인 필요(현재 트레이 Working Set 측정도 데스크톱이 없으면 SKIP).
+  3. **유휴 60초 RAM 실측**: `run-e2e.ps1`이 서비스/트레이 최대 Working Set을 재지만, 디코이 1개 포함 합산이 25MB 예산에 드는지는 VM 실측 필요(현재는 서비스+트레이 쌍만 예산, 디코이는 INFO).
+  4. **ProgramData ACL**: TDD는 `Quarantine`/`Rules`/`Staging`을 SYSTEM 전용 ACL로 요구하지만, 이번 MSI는 폴더 생성까지만 한다(`util:PermissionEx` 미적용). 기본 ProgramData 상속 ACL 상태이므로 VM에서 `icacls`로 확인·강화 필요.
+  5. **언인스톨 런타임 데이터 정책**: MSI 소유물(서비스·바이너리·Run 값·ARP·HKLM 값)은 제거되지만, `%ProgramData%\BlackWall`의 격리 덤프·디코이 사본은 남는다(의도). 삭제 정책은 제품 결정 필요.
+  6. **서비스 DACL**(Phase 1 잔여): 일반 사용자가 `sc stop`/`taskkill`로 서비스를 멈출 수 있는지 확인 후 강화.
+- **신규 등록 노하우**: `KH-031`(MSI 서비스 이름 = `SERVICE_NAME`), `KH-032`(WiX v4/v5 authoring은 XSD로 검증·`util:ServiceConfig` 필수 속성), `KH-033`(PowerShell 스크립트를 CI 첫 스텝 AST로 검증), `KH-034`(설치형과 파이프라인 E2E 분리·유휴 RAM 샘플링), `KH-035`(`Cargo.lock` 미추적 = CI 시간폭탄)
 
 ### [2026-12-11 18:55 KST] `d65f54c` — Phase 2 Milestone 2: ETW 커널 텔레메트리 · `KilledProcessCanary` 디코이 워치독 · On-demand `egui` 대시보드
 
