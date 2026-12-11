@@ -213,7 +213,7 @@ pub enum ThreatVerdict {
 }
 
 impl ThreatVerdict {
-    /// `true` for anything that must add [`blackwall_core::Signal::ThreatIntelOrYaraMatch`].
+    /// `true` for anything that must add `Signal::ThreatIntelOrYaraMatch` (+100) in the scorer.
     pub fn is_match(&self) -> bool {
         !matches!(self, Self::Clean)
     }
