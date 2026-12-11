@@ -193,7 +193,14 @@ function Invoke-Tray {
         $script:traySeq = $script:traySeq + 1
         $outPath = Join-Path $artifactsDir ("tray-" + $stamp + "-" + $script:traySeq + ".log")
         $errPath = $outPath + ".err"
-        $child = Start-Process -FilePath $trayExe -ArgumentList $TrayArgs -PassThru -NoNewWindow -RedirectStandardOutput $outPath -RedirectStandardError $errPath
+        # Start-Process joins -ArgumentList with spaces and does not quote, so an argument
+        # with a space (a --note) would be split into several arguments. Quote it here.
+        $quotedArgs = @()
+        foreach ($trayArg in $TrayArgs) {
+            if ($trayArg -match '\s') { $quotedArgs += ('"' + $trayArg + '"') } else { $quotedArgs += $trayArg }
+        }
+        $argLine = $quotedArgs -join " "
+        $child = Start-Process -FilePath $trayExe -ArgumentList $argLine -PassThru -NoNewWindow -RedirectStandardOutput $outPath -RedirectStandardError $errPath
         if ($null -eq $child) {
             $text = "failed to start blackwall-tray.exe"
             $code = 3
@@ -540,7 +547,7 @@ try {
     Assert-True -Condition ($menuRun.Output.Contains("id=host_toggle")) -Message "menu offers the host isolation toggle" | Out-Null
 
     # 13. False positive resume: NtResumeProcess + WFP unblock + allowlist, over the real pipe.
-    $resumeRun = Invoke-Tray -TrayArgs @("--action", "false-positive-resume", "--pid", [string]$simPid, "--note", "ci smoke false positive")
+    $resumeRun = Invoke-Tray -TrayArgs @("--action", "false-positive-resume", "--pid", [string]$simPid, "--note", "ci_smoke_false_positive")
     Write-Summary ("[smoke] tray --action false-positive-resume: exit=" + $resumeRun.ExitCode)
     foreach ($resumeLine in ($resumeRun.Output -split "`r?`n")) {
         if ($resumeLine.Trim().Length -gt 0) {
@@ -621,7 +628,7 @@ try {
     Assert-True -Condition ($script:simProcess.HasExited) -Message "the terminated simulator exited (explicit user decision)" | Out-Null
 
     # 15. Host isolation: blocks the network but must keep loopback and DHCP alive.
-    $isolateRun = Invoke-Tray -TrayArgs @("--action", "host-isolate", "--note", "ci smoke host isolation")
+    $isolateRun = Invoke-Tray -TrayArgs @("--action", "host-isolate", "--note", "ci_smoke_host_isolation")
     Write-Summary ("[smoke] tray --action host-isolate: exit=" + $isolateRun.ExitCode)
     foreach ($isolateLine in ($isolateRun.Output -split "`r?`n")) {
         if ($isolateLine.Trim().Length -gt 0) {
