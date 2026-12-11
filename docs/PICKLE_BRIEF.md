@@ -1,0 +1,125 @@
+# 에이전트 '피클(Pickle)' 전용 개발 브리핑 및 킥오프 가이드
+
+이 문서는 자율 코딩 에이전트 **피클(Pickle)**에게 `BlackWall` 저장소의 개발을 위임할 때 바로 전달할 수 있는 **실행 브리핑, 모노레포 구조, Phase별 완료 기준(DoD)**을 정리한 문서입니다.
+
+---
+
+## 1. 피클에게 그대로 전달할 킥오프 프롬프트 (복사/붙여넣기용)
+
+> 아래 블록 전체를 복사하여 피클에게 전달하면, 피클이 `AGENTS.md`와 `docs/TDD.md`를 읽고 Phase 1 MVP부터 순차 개발을 시작합니다.
+
+```text
+너는 개인용 경량 원클릭 랜섬웨어 방어 및 대응 시스템 'BlackWall(블랙월)'의 수석 엔지니어다.
+작업을 시작하기 전에 반드시 저장소 루트의 `AGENTS.md`, `docs/TDD.md`, `docs/PICKLE_BRIEF.md`를 먼저 읽고 전체 아키텍처와 불변 원칙을 파악하라.
+
+[핵심 원칙]
+1. Phase 1 ~ Phase 2는 순수 Rust 유저모드로 개발한다. (커널 드라이버는 Phase 3)
+2. 악성 행위 임계치(Score >= 100) 도달 시 절대 `TerminateProcess` 하지 말고 `NtSuspendProcess`로 프로세스 트리를 즉시 동결한 뒤 RAM 덤프(`fast_rw_dump.bin`)와 WFP 네트워크 격리를 수행하라.
+3. 상시 리소스 목표(유휴 CPU < 0.5%, 총 RAM < 25MB)를 지키기 위해 Fast/Medium/Slow 3단계 파이프라인, 12KB 샘플링 엔트로피, SQLite WAL + Bloom Filter, On-demand UI를 엄격히 준수하라.
+4. 호스트 PC 보호를 위해 실제 악성코드는 절대 사용하지 말고, `--target-dir` 안전 가드가 적용된 무해 시뮬레이터(`blackwall-sim`)로만 검증하라.
+
+[첫 번째 마일스톤: Phase 1 MVP 구현]
+`docs/PICKLE_BRIEF.md`의 권장 모노레포 구조대로 Cargo Workspace를 초기화하고, Phase 1 Definition of Done을 모두 충족할 때까지 구현·단위 테스트(`cargo test`)·시뮬레이터 검증을 완료한 뒤 보고하라.
+```
+
+---
+
+## 2. 권장 모노레포 디렉터리 구조
+
+피클이 Cargo Workspace를 초기화할 때 아래 크레이트 경계를 유지하면 플랫폼 독립 로직(`blackwall-core`)과 Windows 전용 OS 통합(`blackwall-svc`, `blackwall-tray`)이 깔끔하게 분리됩니다.
+
+```text
+BlackWall/
+├── Cargo.toml                        # [workspace] resolver = "2", members = ["crates/*"]
+├── crates/
+│   ├── blackwall-core/               # OS 비종속 코어 (크로스 플랫폼 단위 테스트 가능)
+│   │   └── src/
+│   │       ├── lib.rs
+│   │       ├── entropy.rs            # 3-청크(Head/Mid/Tail) 샘플링 Shannon Entropy
+│   │       ├── scorer.rs             # 10초 슬라이딩 윈도우 링 버퍼 & 가중치 스코어러
+│   │       ├── ipc.rs                # Named Pipe JSON/MsgPack 메시지 스키마
+│   │       ├── canary.rs             # 카나리 파일 명명 규칙/헤더 생성기 & 경로 매처
+│   │       └── key_scanner.rs        # AES-128/192/256 키 스케줄 일관성 검사기
+│   │
+│   ├── blackwall-intel/              # 위협 인텔리전스 DB & 서명 업데이터
+│   │   └── src/
+│   │       ├── lib.rs
+│   │       ├── bloom.rs              # 인메모리 Bloom Filter
+│   │       ├── db.rs                 # SQLite WAL 스키마 및 CRUD
+│   │       ├── yara_engine.rs        # Phase 2: yara-x 룰 컴파일/스캔 래퍼
+│   │       ├── abusech.rs            # Phase 2: MalwareBazaar/ThreatFox 2-Tier 동기화
+│   │       └── updater.rs            # Phase 2: GitHub Releases ETag + SHA256 + Ed25519
+│   │
+│   ├── blackwall-svc/                # Windows Session 0 방어 서비스 데몬
+│   │   └── src/
+│   │       ├── main.rs               # windows-service 엔트리포인트 + CLI --console 개발모드
+│   │       ├── watcher.rs            # ReadDirectoryChangesW / USN + Phase 2 ferrisetw
+│   │       ├── watchdog.rs           # Phase 2: KilledProcessCanary 디코이 상호 감시
+│   │       ├── whitelist.rs          # WinVerifyTrust Authenticode + SHA256 PID 캐시
+│   │       ├── freezer.rs            # NtSuspendProcess / NtResumeProcess & 트리 탐색
+│   │       ├── dumper.rs             # VirtualQueryEx(MEM_PRIVATE|RW) + MiniDumpWriteDump
+│   │       ├── wfp.rs                # WFP PID 아웃바운드 차단 & 호스트 전체 긴급 격리
+│   │       └── pipe_server.rs        # \\.\pipe\BlackWallIPC (SDDL ACL 적용)
+│   │
+│   ├── blackwall-tray/               # Session 1+ 경량 트레이 UI
+│   │   └── src/
+│   │       ├── main.rs               # tray-icon + Win32 메시지 루프 (평시 < 7MB)
+│   │       ├── pipe_client.rs        # Named Pipe 비동기/이벤트 클라이언트
+│   │       └── dashboard.rs          # Phase 2: On-demand egui 창 (닫히면 Drop)
+│   │
+│   └── blackwall-sim/                # 무해 랜섬웨어 행위 시뮬레이터 (테스트 전용)
+│       └── src/
+│           └── main.rs               # --target-dir 가드 + 카나리/엔트로피/키 버퍼/워치독 시나리오
+│
+├── driver/
+│   └── blackwall_flt/                # Phase 3: C/WDK FltMgr 미니필터 (.inf, .c, .h)
+├── installer/
+│   └── BlackWall.wxs                 # Phase 2: WiX v4/v5 원클릭 MSI 정의
+└── scripts/
+    └── vm-test/
+        └── run-e2e.ps1               # Phase 1~3 VM 스냅샷 자동화 검증 스크립트
+```
+
+---
+
+## 3. Phase별 완료 기준 (Definition of Done)
+
+### Phase 1: MVP 완료 기준
+- [ ] `cargo build --workspace` 경고 최소화 상태로 Windows x64 빌드 성공
+- [ ] `blackwall-core` 단위 테스트(`cargo test -p blackwall-core`) 전부 통과:
+  - 샘플링 엔트로피 계산 정확도(저엔트로피 텍스트 vs 랜덤 고엔트로피 바이트)
+  - 가중치 스코어러 10초 슬라이딩 윈도우 누적·감쇠 및 `Score >= 100` 트리거 검증
+  - AES 키 스케줄 스캐너가 실제 확장된 AES-128/256 키 배열을 정확히 탐지하는지 검증
+- [ ] `blackwall-svc --console` (또는 서비스 등록) 기동 시 지정된 테스트 폴더에 카나리 파일(`!00_bw_canary_*`, `zzz_bw_canary_*`) 자동 배치
+- [ ] `blackwall-sim --target-dir C:\BlackWallSandbox` 실행 시:
+  - `blackwall-sim` 프로세스가 종료되지 않고 **Suspended 상태**로 동결됨
+  - `%ProgramData%\BlackWall\Quarantine\<ts>_<pid>\`에 `fast_rw_dump.bin`, `incident.json`, `key_candidates.json` 생성됨
+  - WFP 필터에 의해 `blackwall-sim`의 로컬 테스트 소켓 아웃바운드 연결이 차단됨
+- [ ] `blackwall-tray`에서 동결 알림 수신 후 **"오탐: 재개"** 클릭 시 WFP 차단 해제 + `NtResumeProcess` 복구 동작 확인
+- [ ] 유휴 상태 60초 기준 `blackwall-svc` + `blackwall-tray` 합산 Working Set `< 25MB` 달성
+
+### Phase 2: 인텔리전스 · ETW · 원클릭 인스톨러 완료 기준
+- [ ] `ferrisetw`를 통해 파일 I/O 및 `vssadmin delete shadows`류 프로세스 생성 시 정확한 PID를 `< 50ms` 내 수신
+- [ ] `KilledProcessCanary` 방식의 디코이 워치독 종료 시도 시 공격 프로세스 즉시 동결
+- [ ] `yara-x` 스캐너 통합 및 SQLite + Bloom Filter가 정상 바이너리에 대해 디스크 I/O 없이 `Negative` 처리
+- [ ] Abuse.ch Tier 1(무키 공개 스냅샷) + Tier 2(DPAPI 암호화된 Auth-Key 실시간 대조) 동작 검증
+- [ ] 변조된 해시 또는 잘못된 Ed25519 서명을 가진 테스트 업데이트 패키지를 업데이터가 거부하고 기존 버전을 롤백 없이 유지함을 검증
+- [ ] WiX `.msi` 인스톨러를 클린 Windows 11 VM에 원클릭 설치 → 재부팅 후 로그인 없이도 Session 0 서비스 자동 가동 및 로그인 후 트레이 자동 실행 확인
+
+### Phase 3: 커널 미니필터 & 복구 고도화 완료 기준
+- [ ] `blackwall_flt.sys` (C/WDK) 빌드 및 VM(`testsigning on` + `Driver Verifier`) 로드 성공
+- [ ] `IRP_MJ_WRITE` / `IRP_MJ_SET_INFORMATION` 프리-라이트 차단으로 `blackwall-sim`의 첫 카나리 변조 쓰기 자체가 디스크에 반영되지 않고 차단됨 확인
+- [ ] `ObRegisterCallbacks`로 비권한 프로세스의 `blackwall-svc` 강제 종료(`taskkill /F`) 차단 확인
+- [ ] Driver Verifier 활성 상태에서 대량 I/O 스트레스 테스트 중 BSOD 0건 확인
+
+---
+
+## 4. 구현 시 핵심 주의사항 (피클 체크리스트)
+
+1. **`blackwall-sim` 안전 가드레일 필수 구현**:
+   - `--target-dir` 미지정 시 즉시 종료.
+   - 경로가 `C:\Windows`, `C:\Program Files`, `%USERPROFILE%\Desktop`, `%USERPROFILE%\Documents` 등 실제 시스템/사용자 경로이거나 루트 드라이브(`C:\`)인 경우 실행을 거부하고 오직 전용 샌드박스 폴더(예: 이름에 `BlackWallSandbox` 포함 또는 빈 테스트 폴더 마커 파일 존재)에서만 동작하도록 강제하라.
+2. **가상 키(Dummy Key) 테스트 패턴**:
+   - `blackwall-sim`의 시나리오 C는 실제 파일에 피해를 주지 않으면서, 메모리 상에 고정된 테스트용 AES-256 확장 키 스케줄 버퍼를 할당해 둔 뒤 샌드박스 더미 파일을 변조한다. 이를 통해 `dumper.rs` + `key_scanner.rs`가 동결된 프로세스 RAM에서 해당 테스트 키를 정확히 복원하는지 100% 재현 가능하게 검증할 수 있다.
+3. **IPC 권한 및 관리자 경계**:
+   - `\\.\pipe\BlackWallIPC`는 일반 사용자가 상태를 조회(Read-only)할 수는 있되, 보호 일시 중지·화이트리스트 영구 등록·동결 해제는 관리자 권한 토큰 검증을 거치도록 설계하라.

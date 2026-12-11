@@ -1,0 +1,49 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+Cargo.lock
+
+# Windows Kernel Driver / C++ build artifacts
+driver/**/x64/
+driver/**/ARM64/
+driver/**/Debug/
+driver/**/Release/
+*.sys
+*.pdb
+*.inf
+*.cat
+*.cer
+*.pfx
+*.pvk
+*.obj
+*.lib
+*.exp
+*.ilk
+
+# Installer outputs
+installer/**/bin/
+installer/**/obj/
+*.msi
+*.wixpdb
+
+# Runtime, database, forensic dumps & quarantine
+*.db
+*.db-wal
+*.db-shm
+*.dmp
+quarantine/
+logs/
+test-sandbox/
+
+# Secrets & local configuration
+.env
+.env.local
+config.local.toml
+*secret*
+*auth_key*
+
+# IDE & OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
