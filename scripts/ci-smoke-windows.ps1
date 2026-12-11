@@ -355,6 +355,18 @@ try {
         Assert-True -Condition ($incidentTerminated -eq $false) -Message "incident reports terminated=false (no TerminateProcess)" | Out-Null
         Assert-True -Condition ($incidentScore -ge 100) -Message ("incident score is critical (" + $incidentScore + ")") | Out-Null
 
+        # The responder must also have installed the WFP block for the frozen image.
+        $steps = @(Get-JsonField -Document $incident -Name "response_steps")
+        $isolateStep = "isolate:" + $simPid + ":ok"
+        $isolateOk = $false
+        foreach ($step in $steps) {
+            if ([string]$step -eq $isolateStep) { $isolateOk = $true }
+        }
+        Assert-True -Condition $isolateOk -Message "WFP blocked the simulator's outbound traffic" | Out-Null
+        foreach ($step in $steps) {
+            Write-Summary ("[smoke] response_step: " + $step)
+        }
+
         $incidentCopy = Join-Path $artifactsDir ("incident-" + $stamp + ".json")
         Copy-Item -Path $incidentPath -Destination $incidentCopy -Force
         Write-Summary ("[smoke] copied incident to " + $incidentCopy)

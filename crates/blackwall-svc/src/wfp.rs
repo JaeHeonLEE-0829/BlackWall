@@ -129,12 +129,12 @@ mod imp {
     use std::path::Path;
 
     use blackwall_core::traits::{IsolationState, OsError};
-    use windows::core::{GUID, PCWSTR};
+    use windows::core::{GUID, PCWSTR, PWSTR};
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
         FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterDeleteById0, FwpmFreeMemory0,
         FwpmGetAppIdFromFileName0, FwpmSubLayerAdd0, FWPM_ACTION0, FWPM_CONDITION_ALE_APP_ID,
-        FWPM_FILTER0, FWPM_FILTER_CONDITION0, FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+        FWPM_DISPLAY_DATA0, FWPM_FILTER0, FWPM_FILTER_CONDITION0, FWPM_LAYER_ALE_AUTH_CONNECT_V4,
         FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
         FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, FWPM_SESSION0, FWPM_SESSION_FLAG_DYNAMIC,
         FWPM_SUBLAYER0, FWP_ACTION_BLOCK, FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE, FWP_CONDITION_VALUE0,
@@ -349,13 +349,22 @@ mod imp {
     }
 
     fn add_sublayer(handle: HANDLE) -> Result<(), OsError> {
+        // WFP rejects a sub-layer without a display name with FWP_E_NULL_DISPLAY_NAME
+        // (0x80320023), which is exactly what the first CI smoke run hit (KH-010).
+        let mut name: Vec<u16> = "BlackWall".encode_utf16().collect();
+        name.push(0);
+
         let sublayer = FWPM_SUBLAYER0 {
             subLayerKey: SUBLAYER_KEY,
+            displayData: FWPM_DISPLAY_DATA0 {
+                name: PWSTR(name.as_ptr() as *mut u16),
+                description: PWSTR::null(),
+            },
             weight: 0x8000,
             ..Default::default()
         };
 
-        // SAFETY: live structure, no security descriptor.
+        // SAFETY: the display name outlives the call and the structure is fully initialised.
         let status = unsafe { FwpmSubLayerAdd0(handle, &sublayer, None) };
         if status != 0 && status != FWP_E_ALREADY_EXISTS {
             return Err(OsError::new("FwpmSubLayerAdd0", format!("{status:#x}")));
