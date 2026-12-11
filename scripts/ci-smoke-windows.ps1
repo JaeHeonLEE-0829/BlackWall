@@ -457,55 +457,45 @@ function Invoke-DriverBuild {
     # unverified. `windows-latest` (Windows Server 2025) intentionally does not carry
     # the standalone WDK and its `km` headers (actions/runner-images #13071), so
     # driver\build-driver.ps1 takes the km headers from the Microsoft.Windows.WDK.x64
-    # NuGet package and `shared` from the installed Windows SDK, then drives
+    # NuGet package and `shared`/`ucrt` from the installed Windows SDK, then drives
     # cl.exe/link.exe directly.
     #
-    # The builder runs as its own process (the same pattern as Invoke-Tray, KH-022):
-    # an exception inside it must not tear down the smoke run, its output must reach
-    # this log even when it fails half way, and every wait has a deadline (KH-021).
-    #
-    # Exit code 3 means "no C++ toolset / no SDK / offline": that is a SKIP, never a
-    # failure, exactly like the WiX step (KH-032). Anything else is a FAIL.
+    # The builder is called in-session: it exits 0 on success, 3 when the runner has no
+    # toolchain (SKIP, like the WiX step, KH-032) and 1 when it fails. It must NOT be
+    # wrapped in Start-Process with redirected streams: the builder's `cmd` grandchild
+    # inherits the pipes and WaitForExit then never returns even though the work is done
+    # (that cost the twelfth run a 25-minute stall). Its progress goes through
+    # Write-Host straight to the CI log, and build.log lands in ci-artifacts.
     $buildScript = Join-Path $repoRoot "driver\build-driver.ps1"
     if (-not (Test-Path $buildScript)) {
         Write-Summary "[smoke] SKIP driver build: driver\build-driver.ps1 not found"
         return
     }
     $driverOut = Join-Path $repoRoot "driver\build\release"
-    $buildLog = Join-Path $artifactsDir ("driver-build-" + $stamp + ".log")
-    $buildErr = $buildLog + ".err"
-    $psExe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
-    if (-not (Test-Path $psExe)) { $psExe = "powershell.exe" }
-    $arguments = @(
-        "-NoProfile",
-        "-ExecutionPolicy", "Bypass",
-        "-File", ('"' + $buildScript + '"'),
-        "-Configuration", "release",
-        "-OutDir", ('"' + $driverOut + '"')
-    ) -join " "
+    $buildLog = Join-Path $driverOut "build.log"
+    Write-Summary ("[smoke] driver build: " + $buildScript + " -> " + $driverOut)
 
-    $child = Start-Process -FilePath $psExe -ArgumentList $arguments -PassThru -NoNewWindow `
-        -RedirectStandardOutput $buildLog -RedirectStandardError $buildErr
-    $exited = $child.WaitForExit(900000)
-    if (-not $exited) {
-        Stop-Process -Id $child.Id -Force -ErrorAction SilentlyContinue
-        Assert-True -Condition $false -Message "driver build did not finish within 15 minutes (see $buildLog)" | Out-Null
-        return
+    $buildExit = 1
+    try {
+        & $buildScript -Configuration release -OutDir $driverOut
+        $buildExit = $LASTEXITCODE
+    } catch {
+        Write-Summary ("[smoke] driver build threw: " + $_.Exception.Message + " at " + $_.InvocationInfo.PositionMessage)
+        $buildExit = 1
     }
-    $buildExit = $child.ExitCode
 
-    foreach ($line in @(Get-Content -Path $buildLog -ErrorAction SilentlyContinue)) {
-        if (-not [string]::IsNullOrWhiteSpace($line)) { Write-Summary ("[smoke] | " + $line) }
-    }
-    foreach ($line in @(Get-Content -Path $buildErr -ErrorAction SilentlyContinue)) {
-        if (-not [string]::IsNullOrWhiteSpace($line)) { Write-Summary ("[smoke] | " + $line) }
+    if (Test-Path $buildLog) {
+        foreach ($line in @(Get-Content -Path $buildLog -ErrorAction SilentlyContinue)) {
+            if (-not [string]::IsNullOrWhiteSpace($line)) { Write-Summary ("[smoke] | " + $line) }
+        }
+        Copy-Item -Path $buildLog -Destination (Join-Path $artifactsDir ("driver-build-" + $stamp + ".log")) -Force -ErrorAction SilentlyContinue
     }
 
     if ($buildExit -eq 3) {
         Write-Summary "[smoke] SKIP driver build: no C++ toolset or WDK headers on this runner (reason above)"
         return
     }
-    Assert-True -Condition ($buildExit -eq 0) -Message ("blackwall_flt.sys builds (cl/link exit " + $buildExit + ")") | Out-Null
+    Assert-True -Condition ($buildExit -eq 0) -Message ("blackwall_flt.sys builds (builder exit " + $buildExit + ")") | Out-Null
     $sysPath = Join-Path $driverOut "blackwall_flt.sys"
     $sysBytes = 0
     if (Test-Path $sysPath) { $sysBytes = (Get-Item $sysPath).Length }
