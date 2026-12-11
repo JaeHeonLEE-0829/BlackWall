@@ -10,10 +10,10 @@
 | :--- | :--- |
 | **현재 Phase** | Phase 1 완료(Milestone 1~3) → Phase 2 완료(Milestone 1~3) → **Phase 3 진행 중**: **Milestone 1(`blackwall_flt.sys` 커널 미니필터 + `ObRegisterCallbacks` 자기보호 + Rust 통신 포트 브리지) 완료** — 실기 로드 검증은 `[PENDING_WINDOWS_HOST_VERIFY]` |
 | **에이전트 상태** | `ACTIVE` (가능한 상태: `ACTIVE` / `WAITING_QUOTA_RESET` / `BLOCKED`) |
-| **마지막 완료 커밋** | `7001ac8` `fix(ci): hash with the BCL instead of Get-FileHash` (Phase 3 M1 최종, 두 잡 PASS — 드라이버 컴파일 포함). 기능 커밋 `32d9263` + 수정 9건 | (`main` 최신, 두 잡 PASS — MSI 4,182,016 bytes 재빌드). M3 코드: `7640bba` · `907f05b` · `de072ae` · `8c5c1dd`(문서) |
+| **마지막 완료 커밋** | `9be7223` `fix(ci): call the driver builder in-session instead of a redirected child` — Phase 3 Milestone 1 최종(`main`), Run `48821334625` 두 잡 PASS(드라이버 `blackwall_flt.sys` 20,480B 컴파일 · MSI 4,182,016B). 기능 커밋 `32d9263` + 수정 10건 |
 | **현재 진행 중 작업** | 없음 (작업 트리 `CLEAN`) |
 | **다음 예정 작업** | Phase 3 Milestone 2: ① 드라이버 EV/Attestation 서명 파이프라인 + MSI에 드라이버 포함 ② `IRP_MJ_*` 가상화 없이 스레드 핸들(`TerminateThread`) 권한까지 strip ③ 추출 키 기반 복구 어시스턴트 ④ Driver Verifier 24시간 스트레스. Phase 2 잔여(실 TLS, `Kernel-File` `Write` 실기 확인, 유휴 RAM 실측, 클린 VM 1클릭 설치)는 VM 호스트 검증 대기 |
-| **마지막 업데이트 (KST)** | `2026-12-12 00:40 KST` |
+| **마지막 업데이트 (KST)** | `2026-12-12 01:40 KST` |
 
 ### 환경 및 검증 경계 (2026-12-11, 사용자와 합의된 전제)
 
@@ -168,7 +168,7 @@
 | **도달 한도 유형** | `-` (`Daily` / `Weekly` / `Both`) |
 | **추정 사용률 (%)** | `-` |
 | **다음 초기화 예정 시각 (KST)** | `-` |
-| **안전 커밋 해시 (`main`)** | `7001ac8` (Phase 3 Milestone 1 — 두 잡 PASS, `blackwall_flt.sys` 20,480B 컴파일 포함) |
+| **안전 커밋 해시 (`main`)** | `9be7223` (Phase 3 Milestone 1 — Run 48821334625 두 잡 PASS, `blackwall_flt.sys` 20,480B 컴파일 포함) |
 | **작업 트리 청결 여부** | `CLEAN` |
 | **재개 시 첫 번째 실행 지시** | `1) AGENTS.md, docs/PROGRESS.md, docs/KNOWHOW.md(KH-037~042) 읽기 -> 2) Tier 1(fmt/clippy/test host+msvc, C 컴파일러 없는 msvc check) 재실행 -> 3) Phase 3 Milestone 2: 드라이버 서명 파이프라인(EV/Attestation)·MSI 드라이버 포함부터 착수` |
 
@@ -178,7 +178,7 @@
 
 > 기능 구현 → 코드검증 → 실검증 완료 시마다 아래 형식으로 최상단에 최신 커밋 보고를 누적 기록하십시오. UI 스크린샷은 반드시 `docs/reports/screenshots/YYYYMMDD_<slug>.png`에 저장·커밋한 뒤 상대 경로로 첨부합니다.
 
-### [2026-12-12 00:40 KST] `7001ac8` — Phase 3 Milestone 1: `blackwall_flt.sys` 커널 미니필터 · 프리-라이트 차단 · `ObRegisterCallbacks` 자기보호
+### [2026-12-12 01:40 KST] `9be7223` — Phase 3 Milestone 1: `blackwall_flt.sys` 커널 미니필터 · 프리-라이트 차단 · `ObRegisterCallbacks` 자기보호
 
 - **Phase / 마일스톤**: Phase 3 - Milestone 1 (C/WDK 미니필터 `blackwall_flt.sys`, `\BlackWallFltPort` 통신 포트, Rust `filter-port` 브리지, 커널 자기보호, CI 실제 컴파일, VM 검증 스크립트)
 - **주요 변경점**:
@@ -202,14 +202,14 @@
   - `env -u CC -u AR cargo check --workspace --target x86_64-pc-windows-msvc`: PASS (C 컴파일러 없이)
   - `env -u CC -u AR cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings`: PASS (fltlib 바인딩 포함 Windows 전용 코드)
   - C 소스 구조 검사(중괄호/괄호 균형, 비ASCII 0, 심볼 정의·호출 대조): PASS
-- **실검증 결과 (Tier 2, `windows-latest` = Windows Server 2025)** — 최종 커밋 `7001ac8` Run [48813932755](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48813932755), **두 잡 모두 PASS** (총 8분 19초):
+- **실검증 결과 (Tier 2, `windows-latest` = Windows Server 2025)** — 최종 커밋 `9be7223` Run [48821334625](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48821334625) (attempt 2: 1차는 러너 측 취소), **두 잡 모두 PASS**:
 
   | 항목 | 실측값 |
   | :--- | :--- |
-  | `linux-cross-check` | PASS — fmt, msvc 크로스체크, `cargo test -p blackwall-core` **79**, 1분 11초 |
-  | `windows-build-and-test` | PASS — fmt, clippy `-D warnings`, `cargo test --workspace` **405**, `cargo build --workspace --release`, 스모크 전 항목 + **드라이버 컴파일**, 8분 16초 |
+  | `linux-cross-check` | PASS — fmt, msvc 크로스체크, `cargo test -p blackwall-core` **79**, 59초 |
+  | `windows-build-and-test` | PASS — fmt, clippy `-D warnings`, `cargo test --workspace` **405**, `cargo build --workspace --release`, 스모크 전 항목 + **드라이버 컴파일**, 10분 35초(WDK NuGet 111MB 내려받기 포함) |
   | Windows 테스트 분포 | core 79 / intel 89 / sim 26 / svc 173 / tray 38 |
-  | **`blackwall_flt.sys` 실제 컴파일** | PASS — VS 2026 + SDK 10.0.26100의 `cl`/`link`, WDK `km`는 NuGet `Microsoft.Windows.WDK.x64 10.0.26100.6584`에서, `cl` 4파일 exit 0 / `link` exit 0, **20,480 bytes**, sha256 `f66dc7c680281e1f95fd617b2d7a5df0c58c2214b122311d84e2dfdba0dc1fd3` |
+  | **`blackwall_flt.sys` 실제 컴파일** | PASS — VS 2026 + SDK 10.0.26100의 `cl`/`link`, WDK `km`는 NuGet `Microsoft.Windows.WDK.x64 10.0.26100.6584`에서, `cl` 4파일 `BW_STEP_CL=0` / `link` `BW_STEP_LINK=0`, **20,480 bytes**, sha256 `79cf3d5c060da3bae22d5fb054185bf5a478e9d83ac396ce5a49466dc10867b7`(PE 타임스탬프 때문에 빌드마다 달라짐) |
   | 드라이버 산출물 | `ci-artifacts/blackwall_flt.sys` + `.inf`로 업로드(VM에서 그대로 설치 가능) |
   | `.msi` 실제 빌드(회귀) | PASS — WiX 5.0.2, **4,182,016 bytes** |
   | 카나리 동결(회귀) | PASS — `incident latency_ms=9`, `frozen=true`, `terminated=false`, 키 후보 AES-256 hex 일치 |
@@ -230,6 +230,7 @@ tdef.h`가 `_M_AMD64`를 요구 | `b5f42e3` (`/D_M_AMD64=100 /D_AMD64_`) | KH-03
 | 7 | `.sys`는 만들어졌는데 빌드 실패로 판정 | 배치 파일의 종료 코드가 cl/link 결과를 반영하지 않음 | `055f260` (`BW_STEP_*` 마커) | KH-038 |
 | 8 | `Get-FileHash is not recognized` | 자식 PowerShell이 `Microsoft.PowerShell.Utility`를 자동 로드하지 않음 | `7001ac8` (BCL SHA-256) | KH-038 |
 | 9 | 동결 직후 `tray --status` 3연속 exit 3 | 동결·WFP·덤프 중 파이프 재-arm 창(KH-018) + 3초 폴링 | `6680118` (700ms settle + 6회 폴링) | KH-036 |
+| 10 | 드라이버 빌드가 끝났는데 스모크가 25분 멈춤 | `Start-Process -RedirectStandardOutput` 자식의 `cmd` 손자가 파이프를 물고 있어 `WaitForExit(ms)`가 반환되지 않음 | `9be7223` (in-session 호출 + `build.log` 아티팩트) | KH-038 |
 
 #### CI 검증 이력 (Tier 2 · `.github/workflows/windows-ci.yml`, Phase 3 Milestone 1)
 
@@ -247,7 +248,9 @@ tdef.h` 탐색 |
 | `b5f42e3` | [48802583084](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48802583084) | PASS | FAIL | `C2200 DriverEntry` |
 | `a9e10e7` | [48805222986](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48805222986) | PASS | FAIL | `.sys` 20,480B 생성, 배치 종료 코드 1 |
 | `055f260` | [48808020584](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48808020584) | PASS | FAIL | `Get-FileHash` 미인식 |
-| `7001ac8` | [48813932755](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48813932755) | PASS | **PASS** | **최종 `main`**: 드라이버 컴파일·링크 PASS(20,480B), MSI 4,182,016B, 스모크 전 항목, 8분 19초 |
+| `7001ac8` | [48813932755](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48813932755) | PASS | PASS | 드라이버 컴파일·링크 PASS(20,480B), MSI 4,182,016B, 스모크 전 항목, 8분 19초 |
+| `65c3cae` | 48816059049 (취소) | PASS | — | 문서 커밋. 드라이버는 PASS했으나 스모크가 `WaitForExit`에서 멈춰 취소(결함 #10) |
+| `9be7223` | [48821334625](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48821334625) | PASS | **PASS** | **최종 `main`**: attempt 1은 러너 측 취소, attempt 2에서 드라이버 컴파일·링크(20,480B)·MSI(4,182,016B)·스모크 전 항목 PASS, 10분 35초 |
 
 - **UI / 실행 화면 캡처**: 커널 드라이버에는 화면이 없다. 대신 ① CI Run URL ② 드라이버 빌드 로그(`[driver] RESULT: PASS`, sha256) ③ 판정 경로 도식으로 대체:
 

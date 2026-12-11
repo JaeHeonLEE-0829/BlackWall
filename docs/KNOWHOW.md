@@ -586,6 +586,7 @@
   4. **PowerShell 5.1의 `Expand-Archive -Force`는 .NET Core 전용 오버로드를 부른다**: `Cannot find an overload for "ExtractToDirectory" and the argument count: "3"`(4회차 CI). .NET Framework에는 2인자 오버로드만 있으므로 `Add-Type -AssemblyName System.IO.Compression.FileSystem` + `[System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $dir)`를 쓴다(대상 폴더는 미리 비워 둬야 한다).
   5. **`RTL_CONSTANT_STRING`은 초기화 전용이다**: `portName = RTL_CONSTANT_STRING(...)`처럼 대입에 쓰면 컴파일 오류다(초기자 리스트). 런타임에는 `RtlInitUnicodeString(&portName, L"...")`을 쓴다.
   6. **`wdm.h`에는 `PROCESS_TERMINATE` 같은 PROCESS_* 권한 비트가 없다**(2번 항목과 같은 이유).
+  7. **`Start-Process -RedirectStandardOutput` 자식의 `WaitForExit(ms)`는 손자 프로세스가 파이프를 물면 끝나지 않는다**: 빌드 스크립트를 그렇게 띄웠더니 빌드는 `RESULT: PASS`로 끝났는데도(`blackwall_flt.sys` 20,480B 생성) 스모크가 25분 동안 멈춰 잡을 취소해야 했다(`cmd` → `cl`/`link`가 상속한 핸들 때문). 진행 로그를 호스트로 보내는 스크립트라면 **in-session(`& script`)으로 호출**하고 결과는 종료 코드와 파일로 판정하라. 스트림을 파일로 리디렉션하는 자식은 "출력이 끝나기를 기다리는" API와 함께 쓰지 않는다.
 
 ### [KH-039] FltMgr 통신 포트 프로토콜은 `C_ASSERT`로 레이아웃을 고정하고 `ReplyLength`의 의미를 확인한다
 - **작성일**: 2026-12-11
