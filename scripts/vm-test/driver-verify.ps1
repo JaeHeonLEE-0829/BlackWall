@@ -25,6 +25,9 @@
          and the simulator is frozen, not terminated,
       4. `taskkill /F` against the service fails (ObRegisterCallbacks strips
          PROCESS_TERMINATE) while `sc stop` still works (the SCM is exempt),
+      4b. a thread handle opened on the service cannot suspend it (the same registration
+         strips THREAD_SUSPEND_RESUME/TERMINATE/SET_CONTEXT/SET_THREAD_TOKEN, Phase 3
+         Milestone 2), and the driver under test carries an Authenticode signature,
       5. cleanup: the filter unloads, the service key and driver file are removed.
 
     Nothing here needs the real user's files: everything happens in
@@ -292,6 +295,23 @@ try {
     Add-Check -Name "elevated prompt" -Condition (Test-Elevated) -Detail "driver install and fltmc need Administrator" | Out-Null
     Add-Check -Name "driver binary present" -Condition (Test-Path $driverSys) -Detail $driverSys | Out-Null
     Add-Check -Name "driver INF present" -Condition (Test-Path $driverInf) -Detail $driverInf | Out-Null
+
+    # A driver only loads when it is signed: with DSE active it needs WHQL/attestation, and
+    # with `testsigning on` it still needs a test signature. Failing here with the remedy is
+    # better than a mysterious 0x80070483 from `fltmc load` a few steps later.
+    $signStatus = "NotSigned"
+    $signSubject = ""
+    if (Test-Path $driverSys) {
+        try {
+            $signature = Get-AuthenticodeSignature -FilePath $driverSys
+            $signStatus = [string]$signature.Status
+            if ($null -ne $signature.SignerCertificate) { $signSubject = [string]$signature.SignerCertificate.Subject }
+        } catch {
+            $signStatus = "unreadable: " + $_.Exception.Message
+        }
+    }
+    Add-Check -Name "driver carries a signature" -Condition ($signStatus -ne "NotSigned") `
+        -Detail ("status=" + $signStatus + " signer=" + $signSubject + " (run driver\sign-driver.ps1 when this is NotSigned)") | Out-Null
     Add-Check -Name "service binary present" -Condition (Test-Path $ServiceExe) -Detail $ServiceExe | Out-Null
     Add-Check -Name "simulator present" -Condition (Test-Path $simExe) -Detail $simExe | Out-Null
 
@@ -411,6 +431,82 @@ try {
         $stillAlive = $null -ne (Get-Process -Id $script:svcProcess.Id -ErrorAction SilentlyContinue)
         Add-Check -Name "taskkill /F blocked by ObRegisterCallbacks" -Condition (($killCode -ne 0) -and $stillAlive) `
             -Detail ("exit=" + $killCode + " alive=" + $stillAlive + " " + $killOutput.Trim()) | Out-Null
+
+        # Phase 3 Milestone 2: the thread callback. ObRegisterCallbacks does not refuse the
+        # open, it hands back a handle with fewer rights, so the observable effect of
+        # stripping THREAD_SUSPEND_RESUME is that OpenThread succeeds and SuspendThread on
+        # the returned handle fails with ERROR_ACCESS_DENIED (5). Anything else - a handle
+        # we cannot get, or a suspend that actually works (which is resumed immediately) -
+        # means the thread rights were not stripped.
+        $threadProbeSource = @'
+using System;
+using System.Runtime.InteropServices;
+public static class BwThreadProbe {
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr OpenThread(uint desiredAccess, bool inheritHandle, uint threadId);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern uint SuspendThread(IntPtr hThread);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern uint ResumeThread(IntPtr hThread);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool CloseHandle(IntPtr handle);
+}
+'@
+        $probeType = $null
+        try {
+            Add-Type -TypeDefinition $threadProbeSource -ErrorAction Stop
+            $probeType = [BwThreadProbe]
+        } catch {
+            Add-Skip -Name "thread handle rights stripped (THREAD_SUSPEND_RESUME)" -Detail ("Add-Type failed: " + $_.Exception.Message)
+        }
+        if ($null -ne $probeType) {
+            $attempts = 0
+            $suspendDenied = 0
+            $suspendAllowed = 0
+            $threads = @()
+            try {
+                $script:svcProcess.Refresh()
+                $threads = @($script:svcProcess.Threads)
+            } catch {
+                Write-Line ("[driver-verify] could not enumerate service threads: " + $_.Exception.Message)
+            }
+            foreach ($thread in $threads) {
+                if ($attempts -ge 3) { break }
+                $handle = [IntPtr]::Zero
+                try {
+                    $handle = [BwThreadProbe]::OpenThread([uint32]2, $false, [uint32]$thread.Id)
+                } catch {
+                    continue
+                }
+                $attempts = $attempts + 1
+                if ($handle -eq [IntPtr]::Zero) {
+                    # The open itself was refused: the right is gone even earlier than expected.
+                    $suspendDenied = $suspendDenied + 1
+                    continue
+                }
+                $suspendResult = [BwThreadProbe]::SuspendThread($handle)
+                if ($suspendResult -eq [uint32]::MaxValue) {
+                    $errorCode = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+                    if ($errorCode -eq 5) {
+                        $suspendDenied = $suspendDenied + 1
+                    } else {
+                        $suspendAllowed = $suspendAllowed + 1
+                        Write-Line ("[driver-verify] SuspendThread failed with unexpected error " + $errorCode)
+                    }
+                } else {
+                    # It really suspended: undo that immediately and count it as a failure.
+                    [void][BwThreadProbe]::ResumeThread($handle)
+                    $suspendAllowed = $suspendAllowed + 1
+                }
+                [void][BwThreadProbe]::CloseHandle($handle)
+            }
+            if ($attempts -eq 0) {
+                Add-Skip -Name "thread handle rights stripped (THREAD_SUSPEND_RESUME)" -Detail "no service thread could be opened at all (already stronger than expected)"
+            } else {
+                Add-Check -Name "thread handle rights stripped (THREAD_SUSPEND_RESUME)" -Condition ($suspendAllowed -eq 0) `
+                    -Detail ("threads probed=" + $attempts + " suspend refused=" + $suspendDenied + " suspend succeeded=" + $suspendAllowed) | Out-Null
+            }
+        }
     }
 
     # ---- clean shutdown

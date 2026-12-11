@@ -79,6 +79,14 @@ pub const ACTION_ALLOW: u32 = 0;
 /// Verdict that makes the kernel fail the operation with `STATUS_ACCESS_DENIED`.
 pub const ACTION_BLOCK: u32 = 1;
 
+/// `BW_ACK_FLAG_SELF_PROTECTED`: the driver strips process handle rights on the
+/// protected PIDs (mirrors `blackwall_protocol.h`).
+pub const ACK_FLAG_SELF_PROTECTED: u32 = 0x4;
+/// `BW_ACK_FLAG_THREAD_PROTECTED`: the driver strips thread handle rights too, so
+/// `TerminateThread`/`SuspendThread`/`SetThreadContext` against the service fail as
+/// well as `TerminateProcess` (Phase 3 Milestone 2).
+pub const ACK_FLAG_THREAD_PROTECTED: u32 = 0x8;
+
 /// The file operation that triggered an event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileOperation {
@@ -274,6 +282,8 @@ pub struct PolicyAck {
     /// PIDs the driver now protects.
     pub active_pids: u32,
     /// Bit 0: enforcement on. Bit 1: the driver will block creates too.
+    /// Bit 2: process handle rights are stripped. Bit 3: thread handle rights are
+    /// stripped as well.
     pub flags: u32,
 }
 
@@ -307,6 +317,16 @@ impl PolicyAck {
     /// `true` when the driver is enforcing.
     pub fn enforcing(&self) -> bool {
         self.flags & 1 != 0
+    }
+
+    /// `true` when the kernel strips process handle rights on protected PIDs.
+    pub fn self_protected(&self) -> bool {
+        self.flags & ACK_FLAG_SELF_PROTECTED != 0
+    }
+
+    /// `true` when the kernel also strips thread handle rights on protected PIDs.
+    pub fn thread_protected(&self) -> bool {
+        self.flags & ACK_FLAG_THREAD_PROTECTED != 0
     }
 }
 
@@ -533,9 +553,21 @@ pub struct FltPortHandle {
     counters: Arc<PortCounters>,
     queue: Arc<KernelEventQueue>,
     worker: Option<std::thread::JoinHandle<()>>,
+    /// `BW_POLICY_ACK.Flags` as acknowledged when the policy was installed.
+    kernel_flags: u32,
 }
 
 impl FltPortHandle {
+    /// `true` when the kernel acknowledged stripping process handle rights.
+    pub fn self_protected(&self) -> bool {
+        self.kernel_flags & ACK_FLAG_SELF_PROTECTED != 0
+    }
+
+    /// `true` when the kernel acknowledged stripping thread handle rights too.
+    pub fn thread_protected(&self) -> bool {
+        self.kernel_flags & ACK_FLAG_THREAD_PROTECTED != 0
+    }
+
     /// Queue the detection loop drains.
     pub fn queue(&self) -> &Arc<KernelEventQueue> {
         &self.queue
@@ -672,6 +704,7 @@ pub fn start(
         counters,
         queue,
         worker: Some(worker),
+        kernel_flags: ack.flags,
     })
 }
 
@@ -1263,6 +1296,24 @@ mod tests {
         assert!(ack.is_ok());
         assert!(ack.enforcing());
         assert_eq!((ack.active_patterns, ack.active_pids), (1, 1));
+        // Flags 0x3 = enforcing + create blocking, without self-protection.
+        assert!(!ack.self_protected());
+        assert!(!ack.thread_protected());
+
+        // 0xD = enforcing + process protection + thread protection (Phase 3 M2).
+        let mut protected = bytes;
+        protected[20..24].copy_from_slice(&(0xDu32).to_le_bytes());
+        let ack = PolicyAck::decode(&protected).expect("ack");
+        assert!(ack.enforcing());
+        assert!(ack.self_protected());
+        assert!(ack.thread_protected());
+
+        // Process protection without thread protection is a partial driver (M1).
+        let mut process_only = bytes;
+        process_only[20..24].copy_from_slice(&(0x5u32).to_le_bytes());
+        let ack = PolicyAck::decode(&process_only).expect("ack");
+        assert!(ack.self_protected());
+        assert!(!ack.thread_protected());
 
         let mut rejected = bytes;
         rejected[8..12].copy_from_slice(&(0xC000_0023u32).to_le_bytes());

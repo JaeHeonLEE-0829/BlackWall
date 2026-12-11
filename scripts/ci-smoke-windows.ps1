@@ -26,12 +26,17 @@
       8. cleans up both processes, lifts any isolation and removes the sandbox, and writes
          a summary into `ci-artifacts/`,
       9. statically validates the shipped automation before that: the PowerShell AST of
-         every script under `scripts/`, `installer/` and `driver/`, the well-formedness of
-         `installer/*.wxs`, a real `wix build` of the MSI (the WiX v5 toolset is installed
-         on demand through `dotnet tool install`; a runner that cannot obtain it offline
-         is reported as SKIP, never as a failure), and a real compile of the Phase 3
-         minifilter through `driver/build-driver.ps1` (WDK headers from NuGet, `cl`/`link`
-         from Visual Studio).
+         every script under `scripts/`, `installer/` and `driver/`, and the well-formedness
+         of `installer/*.wxs`,
+     10. compiles the Phase 3 minifilter through `driver/build-driver.ps1` (WDK headers from
+         NuGet, `cl`/`link` from Visual Studio) and signs it through
+         `driver/sign-driver.ps1` (self-signed test certificate + `signtool sign /fd
+         sha256`; no `signtool.exe` on the runner is a SKIP), asserting that the result
+         carries an Authenticode signature,
+     11. last, builds the MSI with `wix` (v5 toolset installed on demand through `dotnet
+         tool install`; a runner that cannot obtain it offline is a SKIP, never a
+         failure) and passes `-d DriverDir`, so the installer stages the exact signed
+         `blackwall_flt.sys` this run produced.
 
     PowerShell 5.1 compatible by design (KH-004): no `&&`, no `??`, no ternary, explicit
     `-Encoding utf8`, and every native call checked through `$LASTEXITCODE`.
@@ -99,6 +104,10 @@ $script:simProcess = $null
 $script:hostIsolated = $false
 $script:traySeq = 0
 $script:failures = 0
+# Folder the driver build produced (and signing modified); empty when no driver was built.
+$script:driverStagingDir = ""
+$script:msiBytes = 0
+$script:msiDriverStaged = $false
 
 function Write-Summary {
     param([string]$Message)
@@ -388,9 +397,18 @@ function Invoke-StaticChecks {
         Assert-True -Condition $wellFormed -Message ("WiX source is well-formed XML: " + $detail) | Out-Null
     }
 
-    # 3. A real `wix build`, so the installer is compiled and not only eyeballed. The
-    #    toolset is installed on demand; a runner that cannot obtain it (offline) or that
-    #    lacks the util extension is a SKIP, never a failure.
+}
+
+function Invoke-MsiBuild {
+    # A real `wix build`, so the installer is compiled and not only eyeballed. The
+    # toolset is installed on demand; a runner that cannot obtain it (offline) or that
+    # lacks the util extension is a SKIP, never a failure (KH-032).
+    #
+    # This runs *after* the driver build and signing (Phase 3 Milestone 2), because the
+    # MSI stages the minifilter when -d DriverDir is given: packaging the signed binary
+    # is what makes the installed copy the one the pipeline proved.
+    param([string]$DriverDir = "")
+
     $wixPath = Resolve-WixExe
     if ([string]::IsNullOrWhiteSpace($wixPath) -and -not $SkipMsiBuild) {
         $wixPath = Install-WixToolset
@@ -419,7 +437,6 @@ function Invoke-StaticChecks {
         Write-Summary ("[smoke] wix extension add -g " + $extensionSpec)
         & $wixPath extension add -g $extensionSpec | Out-Null
         if ($LASTEXITCODE -ne 0) {
-            Write-Summary "                "
             Write-Summary "[smoke] SKIP wix build: WixToolset.Util.wixext is not available (offline runner)"
             return
         }
@@ -436,10 +453,24 @@ function Invoke-StaticChecks {
         "-arch", "x64",
         "-ext", "WixToolset.Util.wixext",
         "-d", ("SourceDir=" + $binDir),
-        "-d", "ProductVersion=0.1.0.0",
-        "-o", $msiOutput,
-        $wxsForBuild
+        "-d", "ProductVersion=0.1.0.0"
     )
+    $driverPackaged = $false
+    if (-not [string]::IsNullOrWhiteSpace($DriverDir)) {
+        $driverSysForMsi = Join-Path $DriverDir "blackwall_flt.sys"
+        $driverInfForMsi = Join-Path $DriverDir "blackwall_flt.inf"
+        if ((Test-Path $driverSysForMsi) -and (Test-Path $driverInfForMsi)) {
+            $buildArgs += @("-d", ("DriverDir=" + $DriverDir))
+            $driverPackaged = $true
+            $driverCatForMsi = Join-Path $DriverDir "blackwall_flt.cat"
+            if (Test-Path $driverCatForMsi) {
+                $buildArgs += @("-d", ("DriverCat=" + $driverCatForMsi))
+            }
+        }
+    }
+    $buildArgs += @("-o", $msiOutput, $wxsForBuild)
+    Write-Summary ("[smoke] driver staged in the MSI: " + $driverPackaged + " (" + $DriverDir + ")")
+
     $buildOutput = (& $wixPath @buildArgs 2>&1 | Out-String)
     $buildExit = $LASTEXITCODE
     if ($buildExit -ne 0) {
@@ -450,6 +481,8 @@ function Invoke-StaticChecks {
     $msiBytes = 0
     if (Test-Path $msiOutput) { $msiBytes = (Get-Item $msiOutput).Length }
     Assert-True -Condition ($msiBytes -gt 0) -Message ("BlackWall-Setup-x64.msi is not empty (" + $msiBytes + " bytes)") | Out-Null
+    $script:msiBytes = $msiBytes
+    $script:msiDriverStaged = $driverPackaged
 }
 
 function Invoke-DriverBuild {
@@ -503,12 +536,67 @@ function Invoke-DriverBuild {
     if ($sysBytes -gt 0) {
         $infPath = Join-Path $driverOut "blackwall_flt.inf"
         Assert-True -Condition (Test-Path $infPath) -Message "blackwall_flt.inf is next to the driver" | Out-Null
+
+        # Phase 3 Milestone 2: sign the driver. A test-signed driver is the only kind that
+        # load in `testsigning` mode before a WHQL/attestation signature exists, and the
+        # signature is also what lets the MSI's staged copy be installed by INF later.
+        # sign-driver.ps1 exits 3 when signtool.exe is absent (runner without the SDK), so
+        # the toolchain-absent case is a SKIP like the driver build itself.
+        $signedOk = $false
+        $signScript = Join-Path $repoRoot "driver\sign-driver.ps1"
+        if (-not (Test-Path $signScript)) {
+            Write-Summary "[smoke] SKIP driver signing: driver\sign-driver.ps1 not found"
+        } else {
+            $signExit = 1
+            try {
+                & $signScript -DriverDir $driverOut
+                $signExit = $LASTEXITCODE
+            } catch {
+                Write-Summary ("[smoke] driver signing threw: " + $_.Exception.Message + " at " + $_.InvocationInfo.PositionMessage)
+                $signExit = 1
+            }
+            $signLog = Join-Path $driverOut "sign.log"
+            if (Test-Path $signLog) {
+                Copy-Item -Path $signLog -Destination (Join-Path $artifactsDir ("driver-sign-" + $stamp + ".log")) -Force -ErrorAction SilentlyContinue
+            }
+            if ($signExit -eq 3) {
+                Write-Summary "[smoke] SKIP driver signing: signtool.exe or a certificate store is not available on this runner (reason in sign.log)"
+            } else {
+                Assert-True -Condition ($signExit -eq 0) -Message ("blackwall_flt.sys is signed and the signature verifies (signer exit " + $signExit + ")") | Out-Null
+                $signedOk = ($signExit -eq 0)
+            }
+        }
+
+        # Independent check with the OS API rather than the signer's own tool: the file
+        # must carry a signature now (a signed .sys is bigger than the raw PE by the
+        # embedded blob, and Get-AuthenticodeSignature reports a signer).
+        if ($signedOk) {
+            $signature = $null
+            try {
+                $signature = Get-AuthenticodeSignature -FilePath $sysPath
+            } catch {
+                Write-Summary ("[smoke] Get-AuthenticodeSignature failed: " + $_.Exception.Message)
+            }
+            $signerThumbprint = ""
+            if ($null -ne $signature -and $null -ne $signature.SignerCertificate) {
+                $signerThumbprint = [string]$signature.SignerCertificate.Thumbprint
+            }
+            Write-Summary ("[smoke] driver signature: status=" + [string]$signature.Status + " signer=" + $signerThumbprint)
+            Assert-True -Condition (-not [string]::IsNullOrWhiteSpace($signerThumbprint)) -Message ("the driver carries an Authenticode signature (thumbprint " + $signerThumbprint + ")") | Out-Null
+            Assert-True -Condition ([string]$signature.Status -ne "HashMismatch") -Message ("the driver signature is not a hash mismatch (" + [string]$signature.Status + ")") | Out-Null
+        }
+
         # Publish it with the run's artifacts so a VM run can install exactly the
-        # binary the pipeline compiled (the workflow uploads ci-artifacts/**).
+        # binary the pipeline compiled and signed (the workflow uploads ci-artifacts/**).
         Copy-Item -Path $sysPath -Destination (Join-Path $artifactsDir "blackwall_flt.sys") -Force -ErrorAction SilentlyContinue
         if (Test-Path $infPath) {
             Copy-Item -Path $infPath -Destination (Join-Path $artifactsDir "blackwall_flt.inf") -Force -ErrorAction SilentlyContinue
         }
+        $catPath = Join-Path $driverOut "blackwall_flt.cat"
+        if (Test-Path $catPath) {
+            Copy-Item -Path $catPath -Destination (Join-Path $artifactsDir "blackwall_flt.cat") -Force -ErrorAction SilentlyContinue
+        }
+        $script:driverStagingDir = $driverOut
     }
 }
 
@@ -535,9 +623,13 @@ try {
     # 0. Static validation of the automation and the installer source (fast, no service).
     Invoke-StaticChecks
 
-    # 0b. Phase 3 kernel driver: compile blackwall_flt.sys (SKIP when the runner has no
-    #     toolchain, FAIL when the sources do not compile).
+    # 0b. Phase 3 kernel driver: compile and sign blackwall_flt.sys (SKIP when the runner
+    #     has no toolchain, FAIL when the sources do not compile).
     Invoke-DriverBuild
+
+    # 0c. The installer, now that a signed driver may be staged into it. It runs after 0b
+    #     so the copy inside the MSI is the exact binary the pipeline compiled and signed.
+    Invoke-MsiBuild -DriverDir $script:driverStagingDir
 
     # 1. Fresh sandbox and quarantine directory.
     Remove-DirectoryWithRetry -Path $SandboxDir
@@ -1125,6 +1217,7 @@ finally {
     Remove-DirectoryWithRetry -Path $quarantineDir
 
     if ($script:failures -eq 0) {
+        Write-Summary ("[smoke] packaging: driver staged in the MSI=" + $script:msiDriverStaged + " msi_bytes=" + $script:msiBytes + " driver_dir=" + $script:driverStagingDir)
         Write-Summary "[smoke] RESULT: PASS - canary detection, suspension, dump, key recovery, kernel ETW attribution, the decoy watchdog freeze, the dashboard view model and the tray IPC actions (resume/terminate/host isolation) verified"
     } else {
         Write-Summary ("[smoke] RESULT: FAIL - " + $script:failures + " assertion(s) failed")

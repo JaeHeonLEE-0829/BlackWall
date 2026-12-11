@@ -29,11 +29,33 @@ service scores CanaryModify (+100) → suspend tree → WFP block → fast_rw_du
 | `blackwall_flt.c` | `DriverEntry`, unload, filter registration, the three pre/post callbacks |
 | `blackwall_policy.c` | enforcement policy: canary name tokens, protected PIDs, timeout (KSPIN_LOCK) |
 | `blackwall_comm.c` | `\BlackWallFltPort`: `FltCreateCommunicationPort`, policy message, verdict round-trip |
-| `blackwall_selfprotect.c` | `ObRegisterCallbacks`: strips `PROCESS_TERMINATE`/`VM_WRITE`/`SUSPEND_RESUME`/`CREATE_THREAD`/`SET_INFORMATION`/`SET_QUOTA`/`VM_OPERATION` |
+| `blackwall_selfprotect.c` | `ObRegisterCallbacks`: strips `PROCESS_TERMINATE`/`VM_WRITE`/`SUSPEND_RESUME`/`CREATE_THREAD`/`SET_INFORMATION`/`SET_QUOTA`/`VM_OPERATION` on the service's process **and** `THREAD_TERMINATE`/`SUSPEND_RESUME`/`SET_CONTEXT`/`SET_INFORMATION`/`SET_THREAD_TOKEN` on its threads |
 | `blackwall_protocol.h` | the wire format, frozen with `C_ASSERT`; mirrored by `crates/blackwall-svc/src/flt_port.rs` |
 | `blackwall_flt.inf` | minifilter INF (FSFilter Activity Monitor, altitude `370030`) |
 | `blackwall_flt.vcxproj` | the WDK/MSBuild project for a machine that has the WDK installed |
 | `../build-driver.ps1` | the build CI uses, and the one to use without a WDK install |
+| `../sign-driver.ps1` | signs the driver (self-signed test certificate or `-PfxPath`/`-CertThumbprint`), builds the catalog with `inf2cat` when present, verifies with `signtool verify /pa` |
+
+## Sign
+
+```powershell
+# Test path (VM with testsigning on): creates a self-signed Code Signing certificate,
+# trusts it in LocalMachine\Root/TrustedPublisher (needs elevation) and signs.
+.\driver\sign-driver.ps1
+
+# Release path: an EV/attestation certificate exported as PFX, with a timestamp.
+.\driver\sign-driver.ps1 -PfxPath C:\certs\blackwall.pfx -PfxPassword (Read-Host -AsSecureString) `
+    -TimestampUrl http://timestamp.digicert.com
+```
+
+Exit codes: `0` signed (a warning is printed when the chain is not trusted, which is
+the normal case for a test certificate), `3` no `signtool.exe` on this machine
+(SKIP), `2` bad input, `1` signing or verification failed.
+
+Add `-d DriverDir=<driver\build\release>` to `installer\build-msi.ps1` (or run that
+script, which detects the folder) to stage `blackwall_flt.sys`/`.inf`/`.cat` into
+`%ProgramFiles%\BlackWall\driver`. The MSI **stages** the files; registration stays
+with the INF (`DefaultInstall`) or, for a test-signed build, `driver-verify.ps1`.
 
 ## Build
 
@@ -105,19 +127,28 @@ Guaranteed once a service is connected:
   I/O counters, so the service never freezes an innocent process because of this
   path (KH-023);
 * `taskkill /F`/`TerminateProcess`/`NtSuspendProcess` against `blackwall-svc` fails
-  in kernel mode, while `sc stop` (SCM, `services.exe`) keeps working.
+  in kernel mode, while `sc stop` (SCM, `services.exe`) keeps working;
+* `TerminateThread`/`SuspendThread`/`SetThreadContext`/`SetThreadToken` against a
+  thread **of that process** fail the same way: the thread callback resolves the
+  owner with `IoThreadToProcess` and strips the matching thread rights (Phase 3
+  Milestone 2). `ObRegisterCallbacks` does not refuse the open, it hands back a
+  handle with fewer rights, so the observable effect is `SuspendThread` returning
+  `ERROR_ACCESS_DENIED`.
 
-Deliberately not covered in Milestone 1 (tracked in `docs/PROGRESS.md`):
+Deliberately not covered (tracked in `docs/PROGRESS.md`):
 
-* **thread** handles (`TerminateThread`, `SuspendThread`) are not stripped; only
-  process handles are. `ObRegisterCallbacks` would take a second operation entry.
+* **thread** handles are covered since Milestone 2 (see above); the remaining gap is
+  the process **token** (`OpenProcessToken` + `SetTokenInformation`) and
+  `DebugActiveProcess`, which need a debug/token callback rather than a handle one.
 * a canary opened **before** the filter applied its policy and then written through
   a name-less `FILE_OBJECT` (`IRP_MJ_WRITE` fast paths) is not intercepted; the
   create-time gate and the user-mode watcher cover the realistic cases.
 * no quarantine/copy-on-write, no per-volume policy, no driver-side signature or
   hash check - those are user-mode decisions by design.
-* no WHQL/attestation signing: the driver is test-signed only, which is why it is
-  not part of the MSI yet (Phase 3 Milestone 2 owns the signing pipeline).
+* no WHQL/attestation signing in this repository: the pipeline produces a **test**
+  signature (`driver/sign-driver.ps1`), which loads only with `testsigning on`. An
+  EV/attestation certificate is passed in with `-PfxPath`; the Microsoft Hardware
+  Dev Center submission itself stays a manual release step.
 * verified here: compilation and unit tests of both sides. **Loading it on a real
   Windows 11 VM with `testsigning on`, Driver Verifier enabled and the
   `driver-verify.ps1` assertions is `[PENDING_WINDOWS_HOST_VERIFY]`** - the

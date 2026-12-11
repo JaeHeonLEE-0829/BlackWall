@@ -436,8 +436,8 @@ foreach ($object in @("blackwall_flt.obj", "blackwall_policy.obj", "blackwall_co
 $commandFile = Join-Path $OutDir "build.cmd"
 $clLine = "cl " + ($clArgs -join " ")
 Write-Step ("cl: " + $clLine)
-Write-Step ("link: " + $linkLine)
 $linkLine = "link " + ($linkArgs -join " ")
+Write-Step ("link: " + $linkLine)
 # Each step's exit code is echoed with a marker instead of relying on the batch's own
 # exit code: cmd reports 1 for a batch that "failed" somewhere, and the ninth CI run
 # produced a linked blackwall_flt.sys while still reporting 1, which cannot be

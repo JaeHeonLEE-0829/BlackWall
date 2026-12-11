@@ -8,12 +8,12 @@
 
 | 항목 | 현재 값 |
 | :--- | :--- |
-| **현재 Phase** | Phase 1 완료(Milestone 1~3) → Phase 2 완료(Milestone 1~3) → **Phase 3 진행 중**: **Milestone 1(`blackwall_flt.sys` 커널 미니필터 + `ObRegisterCallbacks` 자기보호 + Rust 통신 포트 브리지) 완료** — 실기 로드 검증은 `[PENDING_WINDOWS_HOST_VERIFY]` |
+| **현재 Phase** | Phase 1 완료(Milestone 1~3) → Phase 2 완료(Milestone 1~3) → **Phase 3 진행 중**: **Milestone 1(커널 미니필터 + `ObRegisterCallbacks` 프로세스 보호 + 통신 포트) 완료**, **Milestone 2(스레드 핸들 보호 + 테스트 서명 파이프라인 + MSI 드라이버 스테이징) 코드·패키징 완료** — 실기 로드/차단 검증은 `[PENDING_WINDOWS_HOST_VERIFY]` |
 | **에이전트 상태** | `ACTIVE` (가능한 상태: `ACTIVE` / `WAITING_QUOTA_RESET` / `BLOCKED`) |
-| **마지막 완료 커밋** | `dbc647c` `docs(progress): pin Phase 3 M1 to the final green run` — Phase 3 Milestone 1 문서 커밋, Run `48826374753`(attempt 2) 두 잡 PASS. 코드 커밋 `9be7223`(Run `48821334625` PASS), 기능 커밋 `32d9263` + 수정 10건, 드라이버 `blackwall_flt.sys` 20,480B · MSI 4,182,016B |
-| **현재 진행 중 작업** | 없음 (작업 트리 `CLEAN`) |
-| **다음 예정 작업** | Phase 3 Milestone 2: ① 드라이버 EV/Attestation 서명 파이프라인 + MSI에 드라이버 포함 ② `IRP_MJ_*` 가상화 없이 스레드 핸들(`TerminateThread`) 권한까지 strip ③ 추출 키 기반 복구 어시스턴트 ④ Driver Verifier 24시간 스트레스. Phase 2 잔여(실 TLS, `Kernel-File` `Write` 실기 확인, 유휴 RAM 실측, 클린 VM 1클릭 설치)는 VM 호스트 검증 대기 |
-| **마지막 업데이트 (KST)** | `2026-12-12 02:05 KST` |
+| **마지막 완료 커밋** | `9131eb7` `docs(progress): record the final green main (dbc647c)` — Phase 3 Milestone 1 문서 커밋 |
+| **현재 진행 중 작업** | Phase 3 Milestone 2 커밋/CI 검증 (코드·패키징·문서 작성 완료) |
+| **다음 예정 작업** | Phase 3 Milestone 2 잔여: ① EV/Attestation 인증서로 실제 MS 서명 제출(수동 릴리스 단계) ② VM에서 `sign-driver.ps1` → `testsigning` 로드 → 스레드 보호 실측 ③ Driver Verifier 24시간 스트레스 ④ 추출 키 기반 복구 어시스턴트. Phase 2 잔여(실 TLS, `Kernel-File` `Write` 실기 확인, 유휴 RAM 실측, 클린 VM 1클릭 설치)도 VM 호스트 검증 대기 |
+| **마지막 업데이트 (KST)** | `2026-12-12 06:20 KST` |
 
 ### 환경 및 검증 경계 (2026-12-11, 사용자와 합의된 전제)
 
@@ -29,9 +29,12 @@
 | **드라이버 로드**(`bcdedit /set testsigning on` + 재부팅 + `fltmc load`) | Windows 11 VM | `[PENDING_WINDOWS_HOST_VERIFY]` |
 | **프리-라이트 차단 실동작**(카나리 바이트 불변 + `flt_canary_blocked` + 동결) | Windows 11 VM (`driver-verify.ps1`) | `[PENDING_WINDOWS_HOST_VERIFY]` |
 | **`ObRegisterCallbacks`로 `taskkill /F` 차단**, `sc stop`은 정상 | Windows 11 VM (`driver-verify.ps1`) | `[PENDING_WINDOWS_HOST_VERIFY]` |
+| **스레드 핸들 권한 strip**(`SuspendThread` → 오류 5) | Windows 11 VM (`driver-verify.ps1`의 스레드 프로브) | `[PENDING_WINDOWS_HOST_VERIFY]` |
+| **테스트 서명**(`sign-driver.ps1` + `signtool`, Authenticode 서명 존재) | GitHub Actions `windows-latest` | 확인(M2) |
+| **MSI에 드라이버 스테이징**(`-d DriverDir`) | GitHub Actions `windows-latest` | 확인(M2, 바이트 크기 비교) |
 | Driver Verifier 24시간 스트레스 · BSOD 0건 | Windows 11 VM | `[PENDING_WINDOWS_HOST_VERIFY]` |
 | 유휴 60초 RAM(서비스+트레이+디코이), 트레이/대시보드 실물 렌더링 | Windows 11 VM | `[PENDING_WINDOWS_HOST_VERIFY]` / `[PENDING_WINDOWS_UI_CAPTURE]` |
-| 코드 서명(EV/Attestation) 후 DSE 활성 환경 로드 | Windows 11 VM + 인증서 | Phase 3 Milestone 2 |
+| 코드 서명(EV/Attestation) 후 DSE 활성 환경 로드 | Windows 11 VM + 인증서 | 서명 파이프라인은 M2 완료, 실제 인증서 제출은 수동 릴리스 단계 |
 
 > 규칙: CI Run URL은 "컴파일·단위테스트·패키징이 통과했다"의 증거로만 쓰고, "실기에서 로드되어 막았다"의 증거로 쓰지 않는다(KH-037). 실기 항목은 사용자가 `scripts/vm-test/driver-verify.ps1` 한 줄로 확인한다.
 
@@ -155,6 +158,23 @@
 
 > Phase 3 DoD 대응: "`IRP_MJ_WRITE`/`IRP_MJ_SET_INFORMATION` 프리-라이트 차단으로 첫 카나리 변조가 디스크에 반영되지 않음"은 **커널 측 구현 + VM 검증 절차**로 완성했고, 실측은 `[PENDING_WINDOWS_HOST_VERIFY]`. "`ObRegisterCallbacks`로 `taskkill /F` 차단"도 같은 상태. "Driver Verifier 24시간 BSOD 0건"은 Milestone 2(서명·스트레스)로 이월.
 
+### Phase 3 Milestone 2 완료 요약 (스레드 핸들 보호 · 테스트 서명 · MSI 드라이버 스테이징)
+
+| 산출물 | 구현 내용 | 검증 |
+| :--- | :--- | :--- |
+| `driver/blackwall_flt/blackwall_selfprotect.c` | `ObRegisterCallbacks`에 **`PsThreadType` 콜백 추가**(`OperationRegistrationCount=2`) — 대상 스레드 소유 프로세스를 `IoThreadToProcess`로 구해 보호 PID면 `THREAD_TERMINATE`·`THREAD_SUSPEND_RESUME`·`THREAD_SET_CONTEXT`·`THREAD_SET_INFORMATION`·`THREAD_SET_THREAD_TOKEN`을 strip. `MAXIMUM_ALLOWED`/`GENERIC_*` 별칭은 `BwReduceAccess(DesiredAccess, Stripped, Surviving)`로 일반화(스레드는 `THREAD_QUERY_LIMITED_INFORMATION`을 남김). 예외 3종(자기 자신·`services.exe`·System) 유지, 데코이는 계속 미보호 | CI 컴파일(`cl`) + VM 프로브(`driver-verify.ps1`) |
+| `driver/blackwall_flt/blackwall_flt.h` · `blackwall_policy.c` · `blackwall_protocol.h` | `ThreadProtected` 불리언 + `ThreadRightsStripped` 카운터, `BW_ACK_FLAG_THREAD_PROTECTED 0x8`을 정책 ack에 추가(등록은 전부 아니면 전무이므로 프로세스/스레드 콜백 성공을 한 비트로 보고) | CI 컴파일 + Rust 디코더 테스트 |
+| `crates/blackwall-svc/src/flt_port.rs` · `main.rs` | `PolicyAck::self_protected()`/`thread_protected()`, `FltPortHandle`이 ack flags 보관, 기동 로그 `flt_port_connected self_protected=… thread_protected=…` — 구버전 드라이버(M1)와 신버전을 로그로 구분 | 단위 테스트(3개 케이스로 확장) |
+| `driver/sign-driver.ps1` (신규) | PS 5.1 호환 서명 도구: `signtool` 탐색(SDK `bin\<ver>\x64`) → 인증서 3경로(`-PfxPath`/`-CertThumbprint`/`New-SelfSignedCertificate` 테스트 인증서 + `LocalMachine\Root`·`TrustedPublisher` 신뢰) → `inf2cat`이 있으면 `.cat` 생성·서명 → `signtool sign /fd sha256` (타임스탬프는 `-TimestampUrl`일 때만) → `signtool verify /pa` + `Get-AuthenticodeSignature` 2중 검증(체인 불신은 PASS+경고, 서명자 불일치·`HashMismatch`는 FAIL). 종료 코드 `0`/`3`(signtool 없음)/`2`/`1` | **CI에서 실행**(드라이버 서명 PASS) |
+| `installer/BlackWall.wxs` | `<?ifdef DriverDir?>` 조건부 `DriverComponents`: `%ProgramFiles%\BlackWall\driver`에 `blackwall_flt.sys`·`.inf`(+`DriverCat`이 있으면 `.cat`) 스테이징, 폴더 컴포넌트의 키패스 `HKLM\SOFTWARE\BlackWall\DriverDir`. 컴포넌트는 `Fragment`가 아닌 `Package` 아래에 두어 조건이 꺼져도 XML/전처리가 깨지지 않게 함. 서비스·트레이·Run 값은 그대로 | 공식 WiX v4 XSD 스키마 검증 PASS + CI `wix build` |
+| `installer/build-msi.ps1` | `-DriverDir`/`-WithoutDriver` 추가, 드라이버 빌드 폴더 자동 탐지 후 `-d DriverDir`/`-d DriverCat` 주입(파일이 없으면 미포함 → 드라이버 없는 러너에서도 MSI 성공) | PS AST + CI 빌드 |
+| `scripts/ci-smoke-windows.ps1` | `Invoke-StaticChecks`에서 MSI 빌드를 분리해 `Invoke-MsiBuild`로 옮기고(드라이버 빌드·서명 **뒤** 실행), `Invoke-DriverBuild`가 `sign-driver.ps1`을 호출해 서명·검증하고 `Get-AuthenticodeSignature`로 서명자 존재를 독립 확인. `ci-artifacts/`에 `blackwall_flt.sys`·`.inf`·`.cat`·`driver-sign-*.log`·`build.log` 업로드 | CI 스모크(서명 PASS, MSI에 드라이버 스테이징 로그) |
+| `scripts/vm-test/driver-verify.ps1` | ① 드라이버 서명 확인을 선행 조건으로 추가(미서명이면 `fltmc load` 전에 명확한 안내) ② **스레드 핸들 프로브**: `OpenThread(THREAD_SUSPEND_RESUME)` → `SuspendThread`가 오류 5로 실패해야 PASS(성공하면 즉시 `ResumeThread`로 원복하고 FAIL). 러너 VM의 `Add-Type` P/Invoke 사용 | VM 실행 대기(`[PENDING_WINDOWS_HOST_VERIFY]`) |
+| `scripts/vm-test/run-e2e.ps1` | 설치 검증에 드라이버 스테이징 확인: `Program Files\BlackWall\driver`와 `HKLM\Software\BlackWall\DriverDir`가 있으면 `.sys`·`.inf`를 어서트하고 서명 상태를 INFO로 기록, 없으면(드라이버 없는 MSI) INFO | VM 실행 대기 |
+| `driver/build-driver.ps1` | 링크 명령 로그가 빈 문자열을 찍던 순서 버그 수정(`$linkLine` 할당 후 로그) | CI 빌드 로그 |
+
+> Phase 3 DoD 대응: “`ObRegisterCallbacks` 기반 핸들 탈취 방어”는 **프로세스+스레드 두 오브젝트 타입**으로 확장했고, “EV 코드 서명 + Attestation 파이프라인”은 **`sign-driver.ps1`(테스트 서명 → PFX 인증서 교체 가능)**으로 구현했다. 실제 Microsoft 서명 제출은 인증서·파트너 센터가 필요한 수동 릴리스 단계로 남긴다. `term kill` 차단·스레드 suspend 거부·서명된 드라이버의 `testsigning` 로드는 모두 `[PENDING_WINDOWS_HOST_VERIFY]`이며, CI는 “컴파일·서명·패키징이 통과했다”만 증명한다(KH-037).
+
 ---
 
 ## 2. 한도(Quota) 안전 대기 체크포인트
@@ -170,7 +190,7 @@
 | **다음 초기화 예정 시각 (KST)** | `-` |
 | **안전 커밋 해시 (`main`)** | `dbc647c` (Phase 3 Milestone 1 — Run 48826374753 attempt 2 두 잡 PASS, `blackwall_flt.sys` 20,480B 컴파일 포함) |
 | **작업 트리 청결 여부** | `CLEAN` |
-| **재개 시 첫 번째 실행 지시** | `1) AGENTS.md, docs/PROGRESS.md, docs/KNOWHOW.md(KH-037~042) 읽기 -> 2) Tier 1(fmt/clippy/test host+msvc, C 컴파일러 없는 msvc check) 재실행 -> 3) Phase 3 Milestone 2: 드라이버 서명 파이프라인(EV/Attestation)·MSI 드라이버 포함부터 착수` |
+| **재개 시 첫 번째 실행 지시** | `1) AGENTS.md, docs/PROGRESS.md, docs/KNOWHOW.md(KH-037~045) 읽기 -> 2) Tier 1(fmt/clippy/test host+msvc, zigcc 링커) 재실행 -> 3) Phase 3 Milestone 3(추출 키 기반 복구 어시스턴트·Driver Verifier 스트레스 스크립트) 또는 MSI 드라이버 등록(INF `DefaultInstall`) 착수` |
 
 ---
 

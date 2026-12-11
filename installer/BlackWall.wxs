@@ -32,6 +32,17 @@
   `crates/blackwall-svc/src/service.rs`'s `SERVICE_NAME` ("BlackWall"). `windows-service`
   dispatches on the name the SCM passes, so a mismatch (for example registering
   "BlackWallSvc") makes the service fail with error 1083.
+
+  Driver packaging (Phase 3 Milestone 2): when `-d DriverDir=<folder>` is passed, the
+  minifilter package (`blackwall_flt.sys`, `blackwall_flt.inf` and, with
+  `-d DriverCat=<file>`, the signed catalog) is installed into
+  `%ProgramFiles%\BlackWall\driver`. Without the define the MSI is built exactly as
+  before, which is what keeps `wix build` working on a machine where the kernel driver
+  was not compiled (Linux CI, offline runner). The files are *staged*, not registered:
+  copying them is all an MSI should do, and the file-system service registration is the
+  INF's job (`DefaultInstall`) once the driver carries a WHQL/attestation signature.
+  Until then `scripts/vm-test/driver-verify.ps1` registers the test-signed driver in the
+  VM (`sc create` + `Instances` + `fltmc load`).
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
@@ -59,7 +70,12 @@
     <Property Id="ARPHELPLINK" Value="https://github.com/JaeHeonLEE-0829/BlackWall" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
-      <Directory Id="INSTALLFOLDER" Name="BlackWall" />
+      <Directory Id="INSTALLFOLDER" Name="BlackWall">
+        <!-- Staging folder for the Phase 3 minifilter. It is declared unconditionally (a
+             Directory with no component creates nothing), so the MSI builds the same way
+             with and without -d DriverDir. -->
+        <Directory Id="DriverFolder" Name="driver" />
+      </Directory>
     </StandardDirectory>
 
     <StandardDirectory Id="CommonAppDataFolder">
@@ -76,7 +92,50 @@
       <ComponentGroupRef Id="ServiceComponents" />
       <ComponentGroupRef Id="TrayComponents" />
       <ComponentGroupRef Id="DataFolderComponents" />
+      <?ifdef DriverDir?>
+      <ComponentGroupRef Id="DriverComponents" />
+      <?endif?>
     </Feature>
+
+    <!-- Phase 3 minifilter staging (not registration): packaged only when the build was
+         given -d DriverDir=..., so a runner without a compiler still builds a valid MSI.
+         `DriverFolderComponent` owns the folder and publishes HKLM\SOFTWARE\BlackWall\DriverDir
+         as its key path, which is what run-e2e.ps1 checks after installing. -->
+    <?ifdef DriverDir?>
+    <ComponentGroup Id="DriverComponents">
+      <Component Id="DriverFolderComponent" Guid="*" Directory="DriverFolder" Bitness="always64">
+        <CreateFolder />
+        <RemoveFolder Id="RemoveDriverFolder" On="uninstall" />
+        <RegistryValue Id="DriverFolderRegistry"
+                       Root="HKLM"
+                       Key="SOFTWARE\BlackWall"
+                       Name="DriverDir"
+                       Type="string"
+                       Value="[DriverFolder]"
+                       KeyPath="yes" />
+      </Component>
+
+      <Component Id="DriverSysComponent" Guid="*" Directory="DriverFolder" Bitness="always64">
+        <File Id="BlackWallFltSys"
+              Source="$(var.DriverDir)\blackwall_flt.sys"
+              KeyPath="yes" />
+      </Component>
+
+      <Component Id="DriverInfComponent" Guid="*" Directory="DriverFolder" Bitness="always64">
+        <File Id="BlackWallFltInf"
+              Source="$(var.DriverDir)\blackwall_flt.inf"
+              KeyPath="yes" />
+      </Component>
+
+      <?ifdef DriverCat?>
+      <Component Id="DriverCatComponent" Guid="*" Directory="DriverFolder" Bitness="always64">
+        <File Id="BlackWallFltCat"
+              Source="$(var.DriverCat)"
+              KeyPath="yes" />
+      </Component>
+      <?endif?>
+    </ComponentGroup>
+    <?endif?>
   </Package>
 
   <Fragment>

@@ -9,6 +9,9 @@
 
       1. locates the release binaries (`blackwall-svc.exe`, `blackwall-tray.exe`) and builds
          them with cargo unless `-NoCargo` is given,
+      1b. picks up the Phase 3 minifilter (`driver\build\<Configuration>`) and passes
+         `-d DriverDir=...` (`-d DriverCat=...` when the signed catalog exists) so the MSI
+         stages `blackwall_flt.sys`/`.inf`/`.cat` in `%ProgramFiles%\BlackWall\driver`,
       2. finds `wix.exe` (PATH or %USERPROFILE%\.dotnet\tools) and refuses anything older
          than v4,
       3. makes sure the `WixToolset.Util.wixext` extension is cached, because
@@ -57,6 +60,13 @@ param(
 
     # Run `wix msi validate` after the build.
     [switch]$Validate,
+
+    # Folder holding the built minifilter (blackwall_flt.sys/.inf/.cat), passed to the
+    # authoring as -d DriverDir. Default: <repo>\driver\build\<Configuration>.
+    [string]$DriverDir = "",
+
+    # Never package the driver, even when a build exists.
+    [switch]$WithoutDriver,
 
     # Path to wix.exe when it is not on PATH.
     [string]$WixExe = ""
@@ -136,6 +146,36 @@ if ($missing.Count -gt 0) {
     }
 }
 
+# ---------------------------------------------------------------- driver
+
+# The MSI stages the minifilter only when it was actually built: `wix build` fails on a
+# missing $(var.DriverDir)\blackwall_flt.sys, and a runner without a C++ toolchain must
+# still produce a valid MSI (KH-032/038 convention: absent toolchain = SKIP, not FAIL).
+$driverDefines = @()
+$driverSys = ""
+$driverCat = ""
+if ($WithoutDriver) {
+    Write-Step "driver      : excluded (-WithoutDriver)"
+} else {
+    if ([string]::IsNullOrWhiteSpace($DriverDir)) {
+        $DriverDir = Join-Path $repoRoot (Join-Path "driver\build" $Configuration)
+    }
+    $driverSys = Join-Path $DriverDir "blackwall_flt.sys"
+    $driverInf = Join-Path $DriverDir "blackwall_flt.inf"
+    if ((Test-Path $driverSys) -and (Test-Path $driverInf)) {
+        $driverDefines += @("-d", ("DriverDir=" + $DriverDir))
+        $driverCat = Join-Path $DriverDir "blackwall_flt.cat"
+        if (Test-Path $driverCat) {
+            $driverDefines += @("-d", ("DriverCat=" + $driverCat))
+            Write-Step ("driver      : " + $DriverDir + " (+ catalog)")
+        } else {
+            Write-Step ("driver      : " + $DriverDir + " (no catalog; run driver\sign-driver.ps1 to create one)")
+        }
+    } else {
+        Write-Step (("driver      : not packaged (no blackwall_flt.sys in " + $DriverDir + ")"))
+    }
+}
+
 # ---------------------------------------------------------------- WiX toolset
 
 if ([string]::IsNullOrWhiteSpace($WixExe)) {
@@ -198,6 +238,18 @@ $buildArgs = @(
     "-o", $OutputPath,
     $wxsPath
 )
+if ($driverDefines.Count -gt 0) {
+    # Injected before the source file so the defines are in scope for the authoring.
+    $buildArgs = @(
+        "build",
+        "-arch", "x64",
+        "-ext", $extensionId,
+        "-d", ("SourceDir=" + $SourceDir),
+        "-d", ("ProductVersion=" + $ProductVersion)
+    )
+    $buildArgs += $driverDefines
+    $buildArgs += @("-o", $OutputPath, $wxsPath)
+}
 Write-Step ("wix " + ($buildArgs -join " "))
 
 $buildOutput = (& $WixExe @buildArgs 2>&1 | Out-String)

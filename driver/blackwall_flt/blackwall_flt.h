@@ -69,9 +69,12 @@ typedef struct _BW_GLOBALS {
     ULONG       ProtectedPidCount;
     ULONG       ProtectedPids[BW_MAX_PROTECTED_PIDS];
 
-    /* Self-protection (ObRegisterCallbacks). */
+    /* Self-protection (ObRegisterCallbacks): one registration covers process and
+       thread handles, so `ThreadProtected` only repeats the success of that call for
+       the policy acknowledgement. */
     PVOID       ObRegistration;
     NTSTATUS    SelfProtectStatus;
+    BOOLEAN     ThreadProtected;
 
     /* Counters; 32-bit InterlockedIncrement, read with InterlockedCompareExchange. */
     volatile LONG Connects;
@@ -88,6 +91,7 @@ typedef struct _BW_GLOBALS {
     volatile LONG NameLookupFailures;
     volatile LONG ProtectedSkipped;
     volatile LONG RightsStripped;
+    volatile LONG ThreadRightsStripped;
     volatile LONG IrqlSkips;
     volatile LONG NamelessWrites;
     volatile LONG WritesObserved;

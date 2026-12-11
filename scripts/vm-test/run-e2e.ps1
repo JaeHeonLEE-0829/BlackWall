@@ -619,6 +619,35 @@ function Invoke-InstallSection {
     }
     Add-Check -Section $section -Name "HKLM\SOFTWARE\BlackWall records the data folders" -Condition $dataRegistryOk -Detail "DataDir/QuarantineDir/IntelDir/ProtectedDir" | Out-Null
 
+    # Phase 3: the MSI stages the minifilter when it was built with -d DriverDir. Its
+    # presence is not a requirement for every MSI (a driver-less build is valid), so the
+    # absence is INFO; when the folder and HKLM value exist, the files must be there.
+    $driverFolder = Join-Path $programFilesBlackWall "driver"
+    $driverDirValue = ""
+    if (Test-Path "HKLM:\SOFTWARE\BlackWall") {
+        $driverProps = Get-ItemProperty -Path "HKLM:\SOFTWARE\BlackWall" -Name "DriverDir" -ErrorAction SilentlyContinue
+        if ($null -ne $driverProps) { $driverDirValue = [string]$driverProps.DriverDir }
+    }
+    if (Test-Path $driverFolder) {
+        $stagedSys = Join-Path $driverFolder "blackwall_flt.sys"
+        $stagedInf = Join-Path $driverFolder "blackwall_flt.inf"
+        $stagedCat = Join-Path $driverFolder "blackwall_flt.cat"
+        Add-Check -Section $section -Name "driver staged by the MSI (blackwall_flt.sys)" -Condition ((Test-Path $stagedSys) -and (Test-Path $stagedInf)) -Detail $driverFolder | Out-Null
+        $stagedSignature = "not checked"
+        if (Test-Path $stagedSys) {
+            try {
+                $signature = Get-AuthenticodeSignature -FilePath $stagedSys
+                $stagedSignature = [string]$signature.Status
+            } catch {
+                $stagedSignature = "unreadable: " + $_.Exception.Message
+            }
+        }
+        Add-Info ("staged driver: dir=" + $driverFolder + " signature=" + $stagedSignature + " catalog=" + (Test-Path $stagedCat) + " DriverDir value=" + $driverDirValue)
+        Add-Info "the staged driver is not registered by the MSI; scripts/vm-test/driver-verify.ps1 registers the test-signed driver with sc create + fltmc load"
+    } else {
+        Add-Info "no driver folder in Program Files: this MSI was built without -d DriverDir (no minifilter compiled)"
+    }
+
     # Logon auto-start of the tray.
     $runKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
     $runValue = ""

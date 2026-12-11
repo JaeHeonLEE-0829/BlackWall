@@ -61,6 +61,9 @@
 | [KH-040](#kh-040-미니필터-콜백의-irqlpaged-풀-규칙과-타임아웃-폴백은-데코이에만-fail-closed) | 미니필터 콜백의 IRQL/paged/풀 규칙과 타임아웃 폴백은 데코이에만 fail-closed | `driver/blackwall_flt/blackwall_comm.c`, `blackwall_flt.c` | `#kernel`, `#security`, `#performance` | 2026-12-11 |
 | [KH-041](#kh-041-obregistercallbacks로-서비스를-지킨다-단-scm은-예외이고-데코이는-보호하지-않는다) | `ObRegisterCallbacks`로 서비스를 지킨다 — 단 SCM은 예외이고 데코이는 보호하지 않는다 | `driver/blackwall_flt/blackwall_selfprotect.c` | `#kernel`, `#security` | 2026-12-11 |
 | [KH-042](#kh-042-프리-라이트-차단의-본체는-irp_mj_create-게이트다-write와-set_information은-보조이다) | 프리-라이트 차단의 본체는 `IRP_MJ_CREATE` 게이트다 — WRITE와 SET_INFORMATION은 보조이다 | `driver/blackwall_flt/blackwall_flt.c` | `#kernel`, `#security`, `#windows-api` | 2026-12-11 |
+| [KH-043](#kh-043-obregistercallbacks에-스레드-콜백을-더하면--열린-것을-거절하는-게-아니라-권한을-깎는다) | `ObRegisterCallbacks`에 스레드 콜백을 더하면 — 열린 것을 거절하는 게 아니라 권한을 깎는다 | `driver/blackwall_flt/blackwall_selfprotect.c` | `#kernel`, `#security`, `#windows-api` | 2026-12-12 |
+| [KH-044](#kh-044-드라이버-테스트-서명-파이프라인-signtool-위치-체인-불신-판정-catalog는-있으면-좋다) | 드라이버 테스트 서명 파이프라인 — signtool 위치, 체인 불신 판정, catalog는 '있으면 좋다' | `driver/sign-driver.ps1`, `scripts/ci-smoke-windows.ps1` | `#kernel`, `#tooling`, `#security` | 2026-12-12 |
+| [KH-045](#kh-045-wix에-파일-존재-조건부-포함을-넣는-방법-전처리기는-파일-존재를-모른다-빌드-스크립트가-정한다) | WiX에 '파일 존재 조건부 포함'을 넣는 방법 — 전처리기는 파일 존재를 모른다, 빌드 스크립트가 정한다 | `installer/BlackWall.wxs`, `installer/build-msi.ps1`, `scripts/ci-smoke-windows.ps1` | `#tooling`, `#vm-test` | 2026-12-12 |
 
 ---
 
@@ -649,3 +652,46 @@
   - **post-op은 검증된 호출에만**: pre-op이 `FLT_PREOP_SUCCESS_WITH_CALLBACK`을 돌려준 경우(=실제로 verdict를 물어 통과시킨 데코이 작업)에만 post-op이 돌아 최종 상태를 기록한다. 일반 I/O에는 추가 비용이 0이다.
   - **파일명 매칭은 파일명 부분만**: `!00_bw_canary_01.docx.locked`도 매칭되어야 하므로 접미사 비교가 아니라 부분 문자열 비교를 쓴다.
 - **재발 방지 주의사항**: 커널 필터의 성능은 "핫 패스에 무엇을 넣지 않았는가"로 결정된다. 이름 조회·할당·로그·DB 접근은 **패턴이 이미 매칭된 뒤**에만. 새 오퍼레이션을 추가할 때는 그 오퍼레이션이 초당 몇 건인지 먼저 생각하고, 빈 `FILE_OBJECT->FileName` 케이스를 항상 상정하라.
+
+### [KH-043] `ObRegisterCallbacks`에 스레드 콜백을 더하면 — 열린 것을 거절하는 게 아니라 권한을 깎는다
+- **작성일**: 2026-12-12
+- **관련 크레이트/파일**: `driver/blackwall_flt/blackwall_selfprotect.c`, `blackwall_protocol.h`, `crates/blackwall-svc/src/flt_port.rs`
+- **태그**: `#kernel` `#security` `#windows-api`
+- **상황 / 증상**: Phase 3 Milestone 1은 `PsProcessType` 하나만 등록해 `taskkill /F`는 막았지만, 그 프로세스의 **스레드** 핸들로는 여전히 `TerminateThread`·`SuspendThread`·`SetThreadContext`·`SetThreadToken`이 가능했다. 프로세스를 죽이지 않고 스레드만 멈추면 프로세스는 살아 있고 SCM 재시작 정책도 발동하지 않으므로, 서비스는 "가동 중"인데 감시는 멈춘 상태가 된다.
+- **원인**: 두 가지가 섞여 있었다. ① 핸들 보호는 오브젝트 타입별로 등록해야 한다(`OB_OPERATION_REGISTRATION.ObjectType`이 하나의 타입만 가리킨다). ② `ObRegisterCallbacks`의 pre-op은 "핸들 열기를 거절"하는 API가 아니라 **`DesiredAccess`를 깎는** API다. 그래서 `OpenThread(THREAD_SUSPEND_RESUME)`는 그대로 성공하고, 뒤따르는 `SuspendThread`가 `ERROR_ACCESS_DENIED(5)`로 실패한다. 이 차이를 모르면 "OpenThread가 성공했으니 보호가 안 걸렸다"고 오판한다.
+- **검증된 해결책**:
+  - `operations[2]`에 `PsThreadType`을 추가하고 `OperationRegistrationCount = 2`로 등록한다. `ObRegisterCallbacks`는 **전부 아니면 전무**이므로 하나의 handle로 두 콜백이 함께 살거나 함께 죽는다 → ack 플래그(`BW_ACK_FLAG_THREAD_PROTECTED 0x8`)도 이 성공 하나로 판단한다.
+  - 대상 스레드의 소유 프로세스는 `IoThreadToProcess(PETHREAD)`로 얻어(할당 없음) 기존 보호 PID 목록(`BwPolicyIsProtectedPid`)과 대조한다. 서비스가 재시작하면 새 PID가 정책으로 오므로 커널에 PID를 하드코딩하지 않는다.
+  - 깎는 스레드 권한: `THREAD_TERMINATE | THREAD_SUSPEND_RESUME | THREAD_SET_CONTEXT | THREAD_SET_INFORMATION | THREAD_SET_THREAD_TOKEN`, 남기는 권한: `THREAD_QUERY_LIMITED_INFORMATION | SYNCHRONIZE | READ_CONTROL`. 제네릭 별칭(`MAXIMUM_ALLOWED`/`GENERIC_*`)은 프로세스와 동일하게 처리하되 **남기는 권한 집합이 다르므로** `BwReduceAccess(DesiredAccess, Stripped, Surviving)`로 일반화했다.
+  - 예외는 프로세스와 같은 3종(자기 자신·`services.exe`·System). 특히 서비스가 자기 스레드를 조작하는 경로(스레드 풀 정리, 종료)를 막으면 제품이 스스로 멈춘다.
+  - `THREAD_*` 비트도 `wdm.h`에 없다 — `PROCESS_*`와 같이 `#ifndef` 폴백으로 문서화된 값을 드라이버에 둔다(`um\winnt.h`를 끌어오면 커널 빌드가 오염된다, KH-038).
+- **재발 방지 주의사항**: 커널 쪽 보호를 검증할 때는 "핸들이 열렸는가"가 아니라 **"그 핸들로 위험한 동작이 성공하는가"**를 본다(`taskkill`은 실패, `sc stop`은 성공, `SuspendThread`는 5). 새 오브젝트 타입(토큰·디버그)을 추가할 때도 등록 개수·ack 플래그·예외 3종을 같은 커밋에서 함께 늘려라.
+
+### [KH-044] 드라이버 테스트 서명 파이프라인 — signtool 위치, 체인 불신 판정, catalog는 '있으면 좋다'
+- **작성일**: 2026-12-12
+- **관련 크레이트/파일**: `driver/sign-driver.ps1`, `scripts/ci-smoke-windows.ps1`, `driver/blackwall_flt/blackwall_flt.inf`
+- **태그**: `#kernel` `#tooling` `#security`
+- **상황 / 증상**: 서명 없이는 어떤 드라이버도 로드되지 않는데(DSE 활성 환경은 WHQL/Attestation, `testsigning on` 환경도 테스트 서명 필요), 이 저장소에는 인증서도 서명 단계도 없었다. CI에서 "서명까지 실제로 되는가"를 증명해야 하는데 서명 도구 위치·인증서 신뢰·검증 결과 해석이 모두 플랫폼마다 달랐다.
+- **원인**: ① `signtool.exe`는 **Windows SDK**(`Windows Kits\10\bin\<ver>\x64`)에 있고 WDK NuGet 패키지에는 없다. `inf2cat.exe`는 WDK/SDK의 `bin\<ver>\x86`에 있고 `windows-latest`에는 standalone WDK가 없으므로(KH-038) 대개 **없다**. ② 자체 서명 인증서는 체인이 신뢰 루트에 없으므로 `signtool verify /pa`가 실패한다(서명이 틀린 게 아니다). ③ `signtool verify`의 종료 코드만 보면 "테스트 인증서라 실패"와 "서명이 깨졌다"를 구분할 수 없다.
+- **검증된 해결책**:
+  - 서명 인증서를 3가지 경로로 받는다: `-PfxPath`(+`-PfxPassword`, `Import-PfxCertificate`로 CurrentUser\My에 임시 import 후 기본적으로 제거), `-CertThumbprint`(이미 설치된 인증서, `LocalMachine\My`면 `/sm`), 없으면 `New-SelfSignedCertificate -Type CodeSigningCert`로 테스트 인증서 생성.
+  - 테스트 인증서는 `LocalMachine\Root` + `LocalMachine\TrustedPublisher`에 넣어야 `signtool verify /pa`가 체인을 만든다(관리자 토큰 필요; 실패해도 서명 자체는 유효하므로 SKIP이 아니라 경고로 처리).
+  - 서명: `signtool sign /fd sha256 /sha1 <thumb> [/sm] /d "<desc>" [/tr <url> /td sha256] <file>`. 타임스탬프는 기본 **없음**(오프라인 러너가 실패하지 않게), 릴리스에서만 `-TimestampUrl`.
+  - 검증은 두 겹: `signtool verify /pa /v`가 0이면 끝, 실패하면 `Get-AuthenticodeSignature`로 ① 서명자 thumbprint가 우리 인증서인지 ② `Status`가 `Valid`/`UntrustedRoot`/`NotTrusted`/`UnknownError` 중 무엇인지 본다. **thumbprint 불일치·`HashMismatch`·`NotSigned`만 실패**로 판정하고, 체인 불신은 PASS+경고로 남긴다.
+  - catalog는 `inf2cat /driver:<dir> /os:10_X64`가 있을 때만 만들고(없으면 `-RequireCatalog`를 주지 않는 한 경고), 실패해도 `.sys` 임베디드 서명 검증은 계속한다. `.cat`은 PE 이미지가 아니라 `Get-AuthenticodeSignature`가 읽지 못하므로 catalog의 `verify /pa` 실패는 체인 경고로 처리한다.
+  - CI 규약: `signtool.exe`가 없으면 종료 코드 **3(SKIP)**, 서명·검증 실패는 **1(FAIL)**. 빌드 스크립트와 같은 0/3/1 규약을 지켜 "여기서는 못 한다"와 "깨졌다"를 구분한다.
+- **재발 방지 주의사항**: 서명은 **파일을 바꾼다**(해시가 달라진다, 크기가 커진다). 그래서 ① MSI 패키징은 반드시 서명 **뒤**에 하고 ② 아티팩트로 내보내는 `.sys`도 서명본이어야 하며 ③ `sign.log`에 before/after SHA-256과 서명자 thumbprint를 남겨라. `.pfx`·`.pvk`·`.cat`은 `.gitignore`에 이미 있다 — 인증서를 저장소에 넣지 말 것.
+
+### [KH-045] WiX에 '파일 존재 조건부 포함'을 넣는 방법 — 전처리기는 파일 존재를 모른다, 빌드 스크립트가 정한다
+- **작성일**: 2026-12-12
+- **관련 크레이트/파일**: `installer/BlackWall.wxs`, `installer/build-msi.ps1`, `scripts/ci-smoke-windows.ps1`
+- **태그**: `#tooling` `#vm-test`
+- **상황 / 증상**: 드라이버를 MSI에 넣으려면 `<File Source="$(var.DriverDir)\blackwall_flt.sys">`가 필요한데, 드라이버를 컴파일하지 못한 러너(오프라인, C++ 툴셋 없음)에서는 그 파일이 없어 **MSI 빌드 자체가 실패**한다. 그렇다고 드라이버를 항상 요구하면 Phase 2에서 통과하던 CI가 깨진다.
+- **원인**: WiX 전처리기(`<?ifdef?>`)는 **변수의 정의 여부**만 알지 파일 시스템을 보지 못한다. 또 전처리 결과로 `<Fragment>`나 `<ComponentGroup>`이 비면 컴파일 오류가 될 수 있어, 조건을 잘못 감싸면 "드라이버가 있을 때만"이 아니라 "항상 깨지는" authoring이 된다.
+- **검증된 해결책**:
+  - 조건의 근거를 **빌드 스크립트**가 만든다: `blackwall_flt.sys`/`.inf`가 실제로 있으면 `-d DriverDir=<dir>`, `.cat`이 있으면 `-d DriverCat=<file>`을 넘기고, 없으면 아무것도 넘기지 않는다(`invoke wix build` 인자 배열에 조건부로 추가).
+  - `.wxs`에서는 `<?ifdef DriverDir?>`로 `<ComponentGroup Id="DriverComponents">`와 `<Feature>`의 `<ComponentGroupRef>`를 각각 감싼다. `ComponentGroup`은 `Fragment`가 아니라 `<Package>` 바로 아래에 두면, 조건이 꺼졌을 때 `Fragment`가 비어 컴파일 오류가 나는 문제를 피할 수 있다.
+  - 드라이버 폴더(`DriverFolder`)는 `<StandardDirectory>` 안에 **무조건** 선언한다(컴포넌트가 없으면 폴더도 만들어지지 않으므로 무해). 이렇게 해야 파일 참조(`Directory="DriverFolder"`)와 조건부 컴포넌트가 한쪽에만 존재하는 모순이 없다.
+  - 폴더 컴포넌트는 `CreateFolder` + `RemoveFolder On="uninstall"` + 키패스 `HKLM\SOFTWARE\BlackWall\DriverDir`로 두어, E2E가 "MSI가 폴더를 만들었다"를 레지스트리로 확인할 수 있게 한다.
+  - authoring은 여전히 **스키마 검증**을 먼저 통과시킨다(KH-032, `/workspace/.wixschema/validate.py`). `<?ifdef?>`는 XML 처리 명령(PI)이라 well-formedness와 XSD 검증을 모두 통과한다.
+- **재발 방지 주의사항**: "환경에 따라 달라지는 산출물"은 `.wxs`가 스스로 판단하게 만들지 말고, **빌드 스크립트가 `-d` 변수로 사실을 알려주게** 하라. 그리고 MSI에 무엇이 들어갔는지 로그 한 줄(`driver staged in the MSI: True/False`)로 남겨, 설치 결과와 대조할 수 있게 하라.

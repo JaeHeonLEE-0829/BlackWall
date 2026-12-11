@@ -268,6 +268,9 @@ pub(crate) fn run_service_loop(options: &CliOptions, stop: Arc<AtomicBool>) -> u
             PolicyRequest::for_service(std::process::id(), flt_port::DEFAULT_VERDICT_TIMEOUT_MS);
         match flt_port::start(&request, flt_queue.clone(), flt_counters.clone()) {
             Ok(bridge) => {
+                // The ACK bits are the only proof that the kernel layer is active:
+                // a driver that predates the thread callback acknowledges the policy
+                // without them, and the operator should be able to see that in the log.
                 logger.info(
                     "flt_port_connected",
                     &[
@@ -278,6 +281,8 @@ pub(crate) fn run_service_loop(options: &CliOptions, stop: Arc<AtomicBool>) -> u
                             flt_port::DEFAULT_VERDICT_TIMEOUT_MS.to_string(),
                         ),
                         ("mode", "pre_write_block".to_string()),
+                        ("self_protected", bridge.self_protected().to_string()),
+                        ("thread_protected", bridge.thread_protected().to_string()),
                     ],
                 );
                 flt_bridge = Some(bridge);

@@ -56,6 +56,7 @@
 #define BW_ACK_FLAG_ENFORCING        0x1u
 #define BW_ACK_FLAG_BLOCKS_CREATE    0x2u
 #define BW_ACK_FLAG_SELF_PROTECTED   0x4u
+#define BW_ACK_FLAG_THREAD_PROTECTED 0x8u   /* thread handle rights are stripped too */
 
 /* BW_POLICY.Flags */
 #define BW_POLICY_FLAG_ENFORCE       0x1u

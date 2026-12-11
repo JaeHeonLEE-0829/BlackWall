@@ -225,6 +225,9 @@ NTSTATUS BwPolicyApply(_In_ const BW_POLICY *Request, _Out_ BW_POLICY_ACK *Ack)
     if (NT_SUCCESS(g_Bw.SelfProtectStatus) && g_Bw.ObRegistration != NULL) {
         Ack->Flags |= BW_ACK_FLAG_SELF_PROTECTED;
     }
+    if (g_Bw.ThreadProtected) {
+        Ack->Flags |= BW_ACK_FLAG_THREAD_PROTECTED;
+    }
 
     InterlockedIncrement(&g_Bw.PolicyApplied);
     BW_TRACE(DPFLTR_INFO_LEVEL, "policy applied patterns=%lu pids=%lu timeout_ms=%ld enforce=%ld",
