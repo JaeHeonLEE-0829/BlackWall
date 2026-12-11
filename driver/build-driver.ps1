@@ -106,6 +106,19 @@ function Write-Fail {
     exit 1
 }
 
+function Get-Sha256Hex {
+    param([string]$Path)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $stream = [System.IO.File]::OpenRead($Path)
+    try {
+        $bytes = $sha.ComputeHash($stream)
+    } finally {
+        $stream.Dispose()
+        $sha.Dispose()
+    }
+    return (-join ($bytes | ForEach-Object { $_.ToString("x2") }))
+}
+
 function Save-Log {
     # The log file is the only place a SKIP/FAIL reason survives a redirected child
     # process, so it is written even when the output directory does not exist yet.
@@ -477,7 +490,10 @@ if (-not (Test-Path $driverPath)) {
 Copy-Item -Path $infFile -Destination $OutDir -Force
 
 $size = (Get-Item $driverPath).Length
-$hash = (Get-FileHash -Path $driverPath -Algorithm SHA256).Hash.ToLower()
+# Get-FileHash is a module cmdlet and the CI child process did not autoload
+# Microsoft.PowerShell.Utility (tenth CI run: "Get-FileHash is not recognized"), so the
+# hash is computed with the BCL, which is always there.
+$hash = Get-Sha256Hex -Path $driverPath
 Write-Step ("blackwall_flt.sys " + $size + " bytes sha256=" + $hash)
 Write-Step ("output " + $OutDir)
 Save-Log

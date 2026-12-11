@@ -262,9 +262,20 @@ function Test-LogContains {
 }
 
 function Get-FileSha256 {
+    # BCL instead of Get-FileHash: the cmdlet lives in a module that a stripped
+    # PowerShell process may not autoload (tenth CI run), and this hash is what proves
+    # the canary bytes did not change.
     param([string]$Path)
     if (-not (Test-Path $Path)) { return "" }
-    return (Get-FileHash -Path $Path -Algorithm SHA256).Hash.ToLower()
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $stream = [System.IO.File]::OpenRead($Path)
+    try {
+        $bytes = $sha.ComputeHash($stream)
+    } finally {
+        $stream.Dispose()
+        $sha.Dispose()
+    }
+    return (-join ($bytes | ForEach-Object { $_.ToString("x2") }))
 }
 
 # ---------------------------------------------------------------- main
