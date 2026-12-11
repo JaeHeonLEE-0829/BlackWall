@@ -370,9 +370,14 @@ Write-Step ("lib=" + $kmLibX64)
 
 # ---------------------------------------------------------------- build
 
+# `shared\ntdef.h` selects the architecture with _M_IX86/_M_AMD64/_M_ARM64 and stops
+# with #error "No Target Architecture" otherwise; the WDK project files therefore pass
+# _M_AMD64/_AMD64_ explicitly instead of trusting the compiler defaults (seventh CI run).
 $defines = @(
     "/D_WIN64",
     "/DAMD64",
+    "/D_M_AMD64=100",
+    "/D_AMD64_",
     "/DNTDDI_VERSION=0x0A00000C",
     "/D_WIN32_WINNT=0x0A00",
     "/D_KERNEL_MODE=1",
@@ -415,6 +420,7 @@ foreach ($object in @("blackwall_flt.obj", "blackwall_policy.obj", "blackwall_co
 
 $commandFile = Join-Path $OutDir "build.cmd"
 $clLine = "cl " + ($clArgs -join " ")
+Write-Step ("command: " + $clLine)
 $linkLine = "link " + ($linkArgs -join " ")
 $commandLines = @(
     "@echo off",
