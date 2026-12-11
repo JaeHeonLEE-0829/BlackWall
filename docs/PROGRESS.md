@@ -149,8 +149,9 @@
 | 커밋 | Run URL | `linux-cross-check` | `windows-build-and-test` | 비고 |
 | :--- | :--- | :---: | :---: | :--- |
 | `868304d` | [48740552384](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48740552384) | FAIL | FAIL | 크로스체크가 msvc용 SQLite C 컴파일에서 실패(KH-024), Windows는 clippy 린트 실패 |
-| `1e03063` | [48741965793](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48741965793) | PASS | PASS | 전 항목 PASS (Windows 318 tests, 스모크 Phase 1 회귀 포함) |
-| `4628f69` | (아래 최종 run에 포함) | – | – | Tier 1 sync→Bloom 델타, 문서 링크 수정 |
+| `1e03063` | [48741965793](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48741965793) | PASS | PASS | 전 항목 PASS (Windows 318 tests, 스모크 Phase 1 회귀 포함, 17분 29초) |
+| `4628f69` | [48744584804](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48744584804) | PASS | PASS | Tier 1 sync→Bloom 델타 + 문서 링크 수정, 두 잡 모두 PASS |
+| `562c3ab` (`main`) | [48744807445](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48744807445) | PASS | PASS | **최종 `main`**: Windows **319 tests**, 스모크 43개 어서션 전부 PASS, 13분 46초 |
 
 - **UI / 실행 화면 캡처**: 해당 없음(라이브러리·서비스 계층, 신규 화면 없음). 대신 결정 경로 다이어그램으로 대체:
 
