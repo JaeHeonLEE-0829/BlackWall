@@ -12,6 +12,13 @@ repository = "https://github.com/JaeHeonLEE-0829/BlackWall"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+rusqlite = { version = "0.44", features = ["bundled"] }
+yara-x = { version = "1.25", default-features = false, features = [
+  "constant-folding",
+  "exact-atoms",
+  "fast-regexp",
+] }
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 windows = { version = "0.58", features = [
   "Win32_Foundation",
   "Win32_Security",

@@ -1,0 +1,25 @@
+[package]
+name = "blackwall-intel"
+description = "BlackWall threat-intelligence layer: Bloom filter, SQLite WAL IOC store, yara-x scanner, abuse.ch sync and signed updater"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+rusqlite = { workspace = true }
+yara-x = { workspace = true }
+ed25519-dalek = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+  "Win32_Foundation",
+  "Win32_Security_Cryptography",
+] }
+
+[lib]
+name = "blackwall_intel"
+path = "src/lib.rs"
