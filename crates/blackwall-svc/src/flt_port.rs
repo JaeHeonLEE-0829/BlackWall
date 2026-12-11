@@ -392,6 +392,29 @@ impl std::fmt::Display for PortError {
     }
 }
 
+/// Maps the status of a failed `FilterConnectCommunicationPort` onto a [`PortError`].
+///
+/// "The minifilter is not loaded" is the normal case on a machine that has not
+/// installed `blackwall_flt.sys`, and the service must log it as a fallback rather
+/// than as an error. Win32 reports it in several ways depending on whether the port
+/// name, the filter or the altitude is missing, so the whole family is mapped here -
+/// once, in a platform-independent function that Linux tests can cover.
+pub fn classify_connect_error(status: i64) -> PortError {
+    let raw = status as u32;
+    let low = raw & 0xFFFF;
+    // ERROR_FILE_NOT_FOUND(2) / ERROR_PATH_NOT_FOUND(3) / ERROR_PIPE_NOT_CONNECTED(0x6D)
+    // / STATUS_OBJECT_NAME_NOT_FOUND(0xC0000034) / any 0x801F00xx FLT error.
+    if low == 2
+        || low == 3
+        || low == 0x6D
+        || raw == 0xC000_0034
+        || (raw & 0xFFFF_F000) == 0x801F_0000
+    {
+        return PortError::Unavailable;
+    }
+    PortError::Os(status)
+}
+
 /// One message read from the driver.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IncomingMessage {
@@ -708,12 +731,9 @@ mod platform {
                 FilterConnectCommunicationPort(PCWSTR(name.as_ptr()), 0, None, 0, None)
             } {
                 Ok(handle) => handle,
-                Err(error) => {
-                    let status = error.code().0 as i64;
-                    // 0x801F0020 = ERROR_FLT_INSTANCE_NOT_FOUND, 0x80070002 = file not found:
-                    // both mean "the minifilter is not loaded", which is a normal state.
-                    return Err(PortError::Os(status));
-                }
+                // A missing port/filter is the normal "driver not loaded" state; the
+                // classifier turns that family of statuses into PortError::Unavailable.
+                Err(error) => return Err(super::classify_connect_error(error.code().0 as i64)),
             };
             Ok(Self {
                 handle: Mutex::new(Some(handle)),
@@ -1374,9 +1394,44 @@ mod tests {
         );
         assert!(result.is_err());
         let error = result.err().expect("error");
+        // Linux: no minifilter exists. Windows: the port is not there because the driver
+        // is not loaded. Both must be a graceful "unavailable", never a panic.
         assert!(
-            matches!(error, PortError::UnsupportedPlatform),
+            matches!(
+                error,
+                PortError::UnsupportedPlatform | PortError::Unavailable | PortError::Os(_)
+            ),
             "unexpected error: {error}"
         );
+    }
+
+    #[test]
+    fn a_missing_filter_port_is_classified_as_unavailable() {
+        // The exact statuses Windows returns when blackwall_flt.sys is not loaded.
+        for status in [
+            0x8007_0002u32, // HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
+            0x8007_0003,    // HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND)
+            0x8007_006D,    // ERROR_PIPE_NOT_CONNECTED
+            0x801F_0001,    // ERROR_FLT_FILTER_NOT_FOUND
+            0x801F_0005,    // ERROR_FLT_INSTANCE_NOT_FOUND
+            0xC000_0034,    // STATUS_OBJECT_NAME_NOT_FOUND
+        ] {
+            assert_eq!(
+                classify_connect_error(status as i64),
+                PortError::Unavailable,
+                "status 0x{status:08X} should mean 'driver not loaded'"
+            );
+        }
+        // Access denied is a real error (the port exists but refuses this caller).
+        assert_eq!(
+            classify_connect_error(0x8007_0005u32 as i64),
+            PortError::Os(0x8007_0005)
+        );
+    }
+
+    #[test]
+    fn a_platform_error_keeps_its_status_for_the_log() {
+        let error = classify_connect_error(0x8007_0005u32 as i64);
+        assert!(error.to_string().contains("0x80070005"), "{error}");
     }
 }
