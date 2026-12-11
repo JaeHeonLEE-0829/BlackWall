@@ -27,7 +27,17 @@
 
 #include "blackwall_flt.h"
 
-DRIVER_INITIALIZE DriverEntry;
+/* The WDK's `DRIVER_INITIALIZE` annotation macro is not part of this kit's kernel
+   headers, so the entry point is declared explicitly; `#pragma alloc_text` below
+   needs this prototype before the definition. */
+NTSTATUS DriverEntry(_Inout_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath);
+
+#ifdef ALLOC_PRAGMA
+/* Only the entry point is INIT (discardable after load); every callback in this file
+   can be reached while the filtered volume is busy, so it stays resident. */
+#pragma alloc_text(INIT, DriverEntry)
+#endif
+
 static NTSTATUS BwUnload(_In_ FLT_FILTER_UNLOAD_FLAGS Flags);
 
 static FLT_PREOP_CALLBACK_STATUS
@@ -385,8 +395,4 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
     return STATUS_SUCCESS;
 }
 
-#ifdef ALLOC_PRAGMA
-/* Only the entry point is pageable/INIT: every callback in this file can be reached
-   while the filtered volume is busy, so it stays resident. */
-#pragma alloc_text(INIT, DriverEntry)
-#endif
+

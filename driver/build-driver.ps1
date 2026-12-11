@@ -391,7 +391,9 @@ if (-not [string]::IsNullOrWhiteSpace($ucrtDir) -and (Test-Path $ucrtDir)) {
     $includes += ("/I" + '"' + $ucrtDir + '"')
 }
 
-$clArgs = @("/nologo", "/c", "/W4", "/GS-", "/Oi", "/O2")
+# /wd4324: the WDK headers pad anonymous structs on purpose; 100+ warnings about it
+# bury the warnings that come from our own code.
+$clArgs = @("/nologo", "/c", "/W4", "/wd4324", "/GS-", "/Oi", "/O2")
 $clArgs += $defines
 $clArgs += $includes
 $clArgs += ('/Fo"' + $objDir + '\\"')
