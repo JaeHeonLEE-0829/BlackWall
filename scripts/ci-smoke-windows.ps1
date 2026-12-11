@@ -24,7 +24,12 @@
          registry; the service must attribute the kill attempt and freeze the simulator, and
          a replacement decoy must take the free id,
       8. cleans up both processes, lifts any isolation and removes the sandbox, and writes
-         a summary into `ci-artifacts/`.
+         a summary into `ci-artifacts/`,
+      9. statically validates the shipped automation before that: the PowerShell AST of
+         every script under `scripts/` and `installer/`, the well-formedness of
+         `installer/*.wxs`, and (only when a WiX v4+ toolset happens to be installed) a real
+         `wix build` of the MSI. A missing toolset never fails the job, because
+         `windows-latest` does not ship WiX.
 
     PowerShell 5.1 compatible by design (KH-004): no `&&`, no `??`, no ternary, explicit
     `-Encoding utf8`, and every native call checked through `$LASTEXITCODE`.
@@ -281,6 +286,132 @@ function Test-LoopbackConnect {
     }
 }
 
+function Test-PowerShellSyntax {
+    # Parses a script with the PowerShell AST and returns its parse errors (empty = clean).
+    # This is what catches a syntax error in `scripts/vm-test/run-e2e.ps1` or
+    # `installer/build-msi.ps1` on a Linux-only development box (KH-004).
+    param([string]$Path)
+    $tokens = $null
+    $errors = $null
+    [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$tokens, [ref]$errors) | Out-Null
+    return @($errors)
+}
+
+function Resolve-WixExe {
+    # Finds wix.exe on PATH or in the dotnet global tool folder; returns "" when absent.
+    $command = Get-Command wix -ErrorAction SilentlyContinue
+    if ($null -ne $command) {
+        $property = $command.PSObject.Properties["Source"]
+        if ($null -ne $property) { return [string]$command.Source }
+        $property = $command.PSObject.Properties["FullName"]
+        if ($null -ne $property) { return [string]$command.FullName }
+    }
+    $candidate = Join-Path $env:USERPROFILE ".dotnet\tools\wix.exe"
+    if (Test-Path $candidate) { return $candidate }
+    return ""
+}
+
+function Invoke-StaticChecks {
+    # 1. PowerShell AST for every script that ships in the repository.
+    $scriptFiles = @()
+    $selfPath = Join-Path $scriptRoot "ci-smoke-windows.ps1"
+    if (Test-Path $selfPath) { $scriptFiles += $selfPath }
+    $vmTestDir = Join-Path $scriptRoot "vm-test"
+    if (Test-Path $vmTestDir) {
+        $scriptFiles += @(Get-ChildItem -Path $vmTestDir -Filter "*.ps1" -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+    }
+    $installerDir = Join-Path $repoRoot "installer"
+    if (Test-Path $installerDir) {
+        $scriptFiles += @(Get-ChildItem -Path $installerDir -Filter "*.ps1" -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+    }
+    foreach ($scriptFile in $scriptFiles) {
+        $parseErrors = Test-PowerShellSyntax -Path $scriptFile
+        $detail = (Split-Path -Leaf $scriptFile)
+        if ($parseErrors.Count -gt 0) {
+            $messages = @()
+            foreach ($parseError in $parseErrors) {
+                $messages += ("line " + $parseError.Extent.StartLineNumber + ": " + $parseError.Message)
+            }
+            $detail = $detail + " - " + ($messages -join "; ")
+        }
+        Assert-True -Condition ($parseErrors.Count -eq 0) -Message ("PowerShell AST parses cleanly: " + $detail) | Out-Null
+    }
+
+    # 2. The WiX source must at least be well-formed XML (the toolchain may be absent).
+    $wxsFiles = @()
+    if (Test-Path $installerDir) {
+        $wxsFiles = @(Get-ChildItem -Path $installerDir -Filter "*.wxs" -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+    }
+    if ($wxsFiles.Count -eq 0) {
+        Write-Summary "[smoke] WARNING: no .wxs file under installer/"
+    }
+    foreach ($wxsFile in $wxsFiles) {
+        $wellFormed = $true
+        $detail = (Split-Path -Leaf $wxsFile)
+        try {
+            $document = New-Object System.Xml.XmlDocument
+            $document.Load($wxsFile)
+        } catch {
+            $wellFormed = $false
+            $detail = $detail + " - " + $_.Exception.Message
+        }
+        Assert-True -Condition $wellFormed -Message ("WiX source is well-formed XML: " + $detail) | Out-Null
+    }
+
+    # 3. A real `wix build` only when WiX v4+ is installed; absent toolset is a SKIP.
+    $wixPath = Resolve-WixExe
+    if ([string]::IsNullOrWhiteSpace($wixPath)) {
+        Write-Summary "[smoke] SKIP wix build: WiX Toolset not installed on this runner (XML well-formedness was checked instead)"
+        return
+    }
+    $wixVersion = (& $wixPath --version 2>&1 | Out-String).Trim()
+    $wixMajor = 0
+    $versionMatch = [regex]::Match($wixVersion, "^(\d+)\.")
+    if ($versionMatch.Success) { $wixMajor = [int]$versionMatch.Groups[1].Value }
+    if ($wixMajor -lt 4) {
+        Write-Summary ("[smoke] SKIP wix build: found WiX " + $wixVersion + " (v4 or newer is required)")
+        return
+    }
+    Write-Summary ("[smoke] wix " + $wixVersion + " found at " + $wixPath + "; building the MSI")
+
+    # The MSI authoring needs the util extension (util:ServiceConfig). Without a cached copy
+    # and without network the build cannot run, so that is a SKIP, not a failure.
+    $extensionList = (& $wixPath extension list -g 2>&1 | Out-String)
+    if (-not ($extensionList -match "Util")) {
+        & $wixPath extension add -g WixToolset.Util.wixext | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            Write-Summary "[smoke] SKIP wix build: WixToolset.Util.wixext is not available offline"
+            return
+        }
+    }
+
+    $wxsForBuild = Join-Path $installerDir "BlackWall.wxs"
+    if (-not (Test-Path $wxsForBuild)) {
+        Write-Summary ("[smoke] SKIP wix build: " + $wxsForBuild + " not found")
+        return
+    }
+    $msiOutput = Join-Path $artifactsDir ("BlackWall-Setup-x64-smoke-" + $stamp + ".msi")
+    $buildArgs = @(
+        "build",
+        "-arch", "x64",
+        "-ext", "WixToolset.Util.wixext",
+        "-d", ("SourceDir=" + $binDir),
+        "-d", "ProductVersion=0.1.0.0",
+        "-o", $msiOutput,
+        $wxsForBuild
+    )
+    $buildOutput = (& $wixPath @buildArgs 2>&1 | Out-String)
+    $buildExit = $LASTEXITCODE
+    if ($buildExit -ne 0) {
+        Write-Summary "[smoke] ----- wix build output -----"
+        foreach ($line in ($buildOutput -split "`r`n")) { Write-Summary ("[smoke] | " + $line) }
+    }
+    Assert-True -Condition ($buildExit -eq 0) -Message ("wix build produced the MSI (exit " + $buildExit + ")") | Out-Null
+    $msiBytes = 0
+    if (Test-Path $msiOutput) { $msiBytes = (Get-Item $msiOutput).Length }
+    Assert-True -Condition ($msiBytes -gt 0) -Message ("BlackWall-Setup-x64.msi is not empty (" + $msiBytes + " bytes)") | Out-Null
+}
+
 # ---------------------------------------------------------------- main
 
 try {
@@ -300,6 +431,9 @@ try {
     if (-not (Test-Path $trayExe)) {
         throw ("tray binary not found: " + $trayExe + " (run 'cargo build --workspace --release' first)")
     }
+
+    # 0. Static validation of the automation and the installer source (fast, no service).
+    Invoke-StaticChecks
 
     # 1. Fresh sandbox and quarantine directory.
     Remove-DirectoryWithRetry -Path $SandboxDir

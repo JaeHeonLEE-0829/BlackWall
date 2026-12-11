@@ -1,0 +1,211 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  BlackWall.wxs — WiX Toolset v4/v5 one-click installer for BlackWall.
+
+  One `.msi` does everything the TDD asks for (TDD 3.4.B):
+
+    * copies `blackwall-svc.exe` and `blackwall-tray.exe` into %ProgramFiles%\BlackWall,
+    * creates the data folders under %ProgramData%\BlackWall
+      (Quarantine, Intel, Protected, Staging, Rules),
+    * registers the Session 0 service `BlackWall` (LocalSystem, auto-start) and starts it,
+    * asks the SCM to restart the service after a crash (1st/2nd/3rd failure, 5 s delay),
+    * registers the logon auto-start for the tray (HKLM ...\CurrentVersion\Run),
+    * upgrades over an older version with a major upgrade and removes everything on uninstall.
+
+  The `Protected` folder matters: when the SCM starts `blackwall-svc.exe` without
+  arguments it protects `%ProgramData%\BlackWall\Protected` (see
+  `crates/blackwall-svc/src/service.rs`), so the folder must exist with SYSTEM access.
+  Handing the real per-user folders to the service is a later milestone.
+
+  Build (the wxs itself is not the deliverable, the MSI is):
+
+      .\installer\build-msi.ps1                 # builds the cargo release binaries, then the MSI
+      wix build -arch x64 -ext WixToolset.Util.wixext `
+                -d SourceDir=target\release `
+                -o installer\dist\BlackWall-Setup-x64.msi installer\BlackWall.wxs
+
+  `$(var.SourceDir)` is required (no default on purpose: a missing path must fail loudly),
+  `$(var.ProductVersion)` defaults to 0.1.0.0 and can be overridden with
+  `-d ProductVersion=0.2.0.0`.
+
+  Service name warning: `ServiceInstall/@Name` must equal
+  `crates/blackwall-svc/src/service.rs`'s `SERVICE_NAME` ("BlackWall"). `windows-service`
+  dispatches on the name the SCM passes, so a mismatch (for example registering
+  "BlackWallSvc") makes the service fail with error 1083.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+
+  <?ifndef ProductVersion?>
+    <?define ProductVersion = "0.1.0.0" ?>
+  <?endif?>
+
+  <Package Name="BlackWall"
+           Manufacturer="BlackWall Project"
+           Version="$(var.ProductVersion)"
+           UpgradeCode="{F020168F-5F55-4A59-B2A7-69FC9B43A612}"
+           Scope="perMachine"
+           Compressed="yes"
+           Language="1033">
+
+    <!-- A major upgrade replaces the previous version in one step; same-version
+         reinstalls are allowed so the E2E script can repair an install. -->
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of BlackWall is already installed." />
+
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/JaeHeonLEE-0829/BlackWall" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="BlackWall" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="CommonAppDataFolder">
+      <Directory Id="ProgramDataBlackWall" Name="BlackWall">
+        <Directory Id="QuarantineFolder" Name="Quarantine" />
+        <Directory Id="IntelFolder" Name="Intel" />
+        <Directory Id="ProtectedFolder" Name="Protected" />
+        <Directory Id="StagingFolder" Name="Staging" />
+        <Directory Id="RulesFolder" Name="Rules" />
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="MainFeature" Title="BlackWall" Level="1" AllowAbsent="no">
+      <ComponentGroupRef Id="ServiceComponents" />
+      <ComponentGroupRef Id="TrayComponents" />
+      <ComponentGroupRef Id="DataFolderComponents" />
+    </Feature>
+  </Package>
+
+  <Fragment>
+    <ComponentGroup Id="ServiceComponents" Directory="INSTALLFOLDER">
+      <Component Id="ServiceExecutable" Guid="*" Bitness="always64">
+        <File Id="BlackWallSvcExe"
+              Source="$(var.SourceDir)\blackwall-svc.exe"
+              KeyPath="yes" />
+        <!-- Session 0 service. Name = SERVICE_NAME in crates/blackwall-svc/src/service.rs. -->
+        <ServiceInstall Id="BlackWallServiceInstall"
+                        Name="BlackWall"
+                        DisplayName="BlackWall Ransomware Defence"
+                        Description="Suspends ransomware processes instead of killing them, keeps their memory intact and records the AES key candidates."
+                        Start="auto"
+                        Type="ownProcess"
+                        ErrorControl="normal"
+                        Account="LocalSystem">
+          <!-- Crash recovery: the SCM restarts the service after each of the three
+               failures, 5 s later; the failure counter resets after one quiet day. -->
+          <util:ServiceConfig FirstFailureActionType="restart"
+                              SecondFailureActionType="restart"
+                              ThirdFailureActionType="restart"
+                              RestartServiceDelayInSeconds="5"
+                              ResetPeriodInDays="1" />
+        </ServiceInstall>
+        <ServiceControl Id="BlackWallServiceControl"
+                        Name="BlackWall"
+                        Start="install"
+                        Stop="both"
+                        Remove="uninstall"
+                        Wait="yes" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+
+  <Fragment>
+    <ComponentGroup Id="TrayComponents" Directory="INSTALLFOLDER">
+      <Component Id="TrayExecutable" Guid="*" Bitness="always64">
+        <File Id="BlackWallTrayExe"
+              Source="$(var.SourceDir)\blackwall-tray.exe"
+              KeyPath="yes" />
+        <!-- Logon auto-start for the Session 1 tray. The value is a companion of the File
+             above (which is the key path), so uninstalling the component deletes it. -->
+        <RegistryValue Id="TrayRunKey"
+                       Root="HKLM"
+                       Key="SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
+                       Name="BlackWallTray"
+                       Type="string"
+                       Value="&quot;[INSTALLFOLDER]blackwall-tray.exe&quot;" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+
+  <Fragment>
+    <!-- %ProgramData%\BlackWall and its sub-folders. Each folder needs its own component
+         because Windows Installer creates a directory only through a component that
+         targets it; the HKLM value is the component's key path (and the E2E script's
+         proof that the folder was authored, not created by the service). -->
+    <ComponentGroup Id="DataFolderComponents">
+      <Component Id="DataRootComponent" Guid="*" Directory="ProgramDataBlackWall" Bitness="always64">
+        <CreateFolder />
+        <RegistryValue Id="DataDirRegistry"
+                       Root="HKLM"
+                       Key="SOFTWARE\BlackWall"
+                       Name="DataDir"
+                       Type="string"
+                       Value="[ProgramDataBlackWall]"
+                       KeyPath="yes" />
+      </Component>
+
+      <Component Id="QuarantineComponent" Guid="*" Directory="QuarantineFolder" Bitness="always64">
+        <CreateFolder />
+        <RemoveFolder Id="RemoveQuarantineFolder" On="uninstall" />
+        <RegistryValue Id="QuarantineDirRegistry"
+                       Root="HKLM"
+                       Key="SOFTWARE\BlackWall"
+                       Name="QuarantineDir"
+                       Type="string"
+                       Value="[QuarantineFolder]"
+                       KeyPath="yes" />
+      </Component>
+
+      <Component Id="IntelComponent" Guid="*" Directory="IntelFolder" Bitness="always64">
+        <CreateFolder />
+        <RemoveFolder Id="RemoveIntelFolder" On="uninstall" />
+        <RegistryValue Id="IntelDirRegistry"
+                       Root="HKLM"
+                       Key="SOFTWARE\BlackWall"
+                       Name="IntelDir"
+                       Type="string"
+                       Value="[IntelFolder]"
+                       KeyPath="yes" />
+      </Component>
+
+      <Component Id="ProtectedComponent" Guid="*" Directory="ProtectedFolder" Bitness="always64">
+        <CreateFolder />
+        <RemoveFolder Id="RemoveProtectedFolder" On="uninstall" />
+        <RegistryValue Id="ProtectedDirRegistry"
+                       Root="HKLM"
+                       Key="SOFTWARE\BlackWall"
+                       Name="ProtectedDir"
+                       Type="string"
+                       Value="[ProtectedFolder]"
+                       KeyPath="yes" />
+      </Component>
+
+      <Component Id="StagingComponent" Guid="*" Directory="StagingFolder" Bitness="always64">
+        <CreateFolder />
+        <RemoveFolder Id="RemoveStagingFolder" On="uninstall" />
+        <RegistryValue Id="StagingDirRegistry"
+                       Root="HKLM"
+                       Key="SOFTWARE\BlackWall"
+                       Name="StagingDir"
+                       Type="string"
+                       Value="[StagingFolder]"
+                       KeyPath="yes" />
+      </Component>
+
+      <Component Id="RulesComponent" Guid="*" Directory="RulesFolder" Bitness="always64">
+        <CreateFolder />
+        <RemoveFolder Id="RemoveRulesFolder" On="uninstall" />
+        <RegistryValue Id="RulesDirRegistry"
+                       Root="HKLM"
+                       Key="SOFTWARE\BlackWall"
+                       Name="RulesDir"
+                       Type="string"
+                       Value="[RulesFolder]"
+                       KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+</Wix>

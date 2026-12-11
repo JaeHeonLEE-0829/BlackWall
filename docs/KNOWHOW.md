@@ -49,6 +49,10 @@
 | [KH-028](#kh-028-on-demand-egui-대시보드는-eframeglow를-windows-전용-의존성으로-두고-한글-폰트를-런타임에-읽는다) | On-demand `egui` 대시보드는 `eframe`/`glow`를 Windows 전용 의존성으로 두고 한글 폰트를 런타임에 읽는다 | `crates/blackwall-tray/src/dashboard.rs` | `#ui`, `#rust`, `#performance` | 2026-12-11 |
 | [KH-029](#kh-029-killedprocesscanary-디코이-죽음은-믿을-수-있지만-범인은-아니다) | `KilledProcessCanary` — 디코이 죽음은 믿을 수 있지만 범인은 아니다 | `blackwall-svc/src/watchdog.rs`, `blackwall-sim` | `#security`, `#etw`, `#vm-test` | 2026-12-11 |
 | [KH-030](#kh-030-windows-경로-리터럴을-linux-단위-테스트에서-매칭할-때의-함정) | Windows 경로 리터럴을 Linux 단위 테스트에서 매칭할 때의 함정 | `blackwall-core/src/canary.rs`, `decoy.rs`, `blackwall-tray` | `#rust`, `#tooling`, `#etw` | 2026-12-11 |
+| [KH-031](#kh-031-msi-serviceinstall의-서비스-이름은-windows_service의-service_name과-같아야-한다) | MSI `ServiceInstall`의 서비스 이름은 `windows_service`의 `SERVICE_NAME`과 같아야 한다 | `installer/BlackWall.wxs`, `blackwall-svc/src/service.rs`, `scripts/vm-test/run-e2e.ps1` | `#tooling`, `#windows-api`, `#vm-test` | 2026-12-11 |
+| [KH-032](#kh-032-wix-v4v5-원클릭-msi는-스키마를-추측하지-말고-xsd로-검증하라) | WiX v4/v5 원클릭 MSI는 스키마를 추측하지 말고 XSD로 검증하라 | `installer/BlackWall.wxs`, `installer/build-msi.ps1` | `#tooling`, `#vm-test` | 2026-12-11 |
+| [KH-033](#kh-033-linux-작업-환경의-powershell-스크립트는-ci-첫-스텝의-ast-파서로-검증한다) | Linux 작업 환경의 PowerShell 스크립트는 CI 첫 스텝의 AST 파서로 검증한다 | `scripts/ci-smoke-windows.ps1`, `scripts/vm-test/run-e2e.ps1` | `#tooling`, `#vm-test` | 2026-12-11 |
+| [KH-034](#kh-034-설치형session-0-서비스와-파이프라인-e2e는-분리해서-검증한다) | 설치형(Session 0) 서비스와 파이프라인 E2E는 분리해서 검증한다 | `scripts/vm-test/run-e2e.ps1`, `installer/BlackWall.wxs` | `#vm-test`, `#windows-api`, `#tooling` | 2026-12-11 |
 
 ---
 
@@ -463,3 +467,55 @@
   - 전체 경로 비교가 필요하면 소문자 정규화 후 비교하고, DOS/NT 차이는 **파일명 매칭으로 흡수**한다(`FileAttributor::lookup`).
   - 테스트는 실제 Windows 경로 문자열(`r"C:\..."`, `r"\Device\..."`)을 그대로 사용한다. 테스트에서 `/tmp/...`로 바꿔 통과시키면 실제 Windows 동작을 검증하지 못한다.
 - **재발 방지 주의사항**: Windows 경로를 다루는 순수 함수를 새로 만들면, Linux `cargo test`에서 **Windows 형식 리터럴로** 먼저 테스트하라. `cfg(windows)`로 감싸 테스트를 건너뛰면 이 부류의 버그는 Tier 2까지 살아남는다.
+
+### [KH-031] MSI `ServiceInstall`의 서비스 이름은 `windows_service`의 `SERVICE_NAME`과 같아야 한다
+- **작성일**: 2026-12-11
+- **관련 크레이트/파일**: `installer/BlackWall.wxs`, `crates/blackwall-svc/src/service.rs`, `scripts/vm-test/run-e2e.ps1`
+- **태그**: `#tooling` `#windows-api` `#vm-test`
+- **상황 / 증상**: 인스톨러 작업 지시에는 "Session 0 서비스 `BlackWallSvc`"로 적혀 있었지만 코드의 `SERVICE_NAME`은 `BlackWall`이다. MSI가 다른 이름으로 서비스를 등록하면 서비스가 시작 직후(오류 1083 "지정된 서비스는 실행되도록 구성된 실행 파일을 구현하지 않습니다") 실패하고, 사용자에게는 "설치했는데 서비스가 안 뜬다"로만 보인다.
+- **원인**: `windows_service::service_dispatcher::start(SERVICE_NAME, ffi_service_main)`는 **SCM이 넘긴 이름**으로 디스패치한다. SCM에 등록된 이름과 상수가 다르면 콜백을 찾지 못해 프로세스가 바로 종료된다.
+- **검증된 해결책**:
+  - `ServiceInstall/@Name`과 `ServiceControl/@Name`을 `BlackWall`로 코드와 일치시킨다(서비스 표시 이름만 `BlackWall Ransomware Defence`).
+  - E2E는 `-ServiceName` 기본값을 `BlackWall`로 두고 `Resolve-ServiceName`이 `BlackWall` 다음 `BlackWallSvc`를 조회해, 문서상 이름과 실제 이름이 어긋나도 무엇이 등록됐는지 리포트에 남긴다.
+  - 설치 후 `Get-Service`(이름·Running·StartType), 프로세스 `Path`(`%ProgramFiles%\BlackWall`), `SessionId=0`을 각각 별도 어서션으로 확인한다.
+- **재발 방지 주의사항**: 서비스 이름을 바꾸려면 `service.rs` 상수, `.wxs`, `sc.exe` 예시, E2E를 **한 커밋에서** 함께 바꾸고 `Get-Service`로 확인한다. 이름만 바꾸고 코드 상수를 두면 설치 직후 조용히 실패한다.
+
+### [KH-032] WiX v4/v5 원클릭 MSI는 스키마를 추측하지 말고 XSD로 검증하라
+- **작성일**: 2026-12-11
+- **관련 크레이트/파일**: `installer/BlackWall.wxs`, `installer/build-msi.ps1`, `scripts/ci-smoke-windows.ps1`
+- **태그**: `#tooling` `#vm-test`
+- **상황 / 증상**: Linux 작업 환경에는 `wix`도 `dotnet`도 없고 `windows-latest` 러너에도 WiX가 없어, `.wxs`가 **한 번도 컴파일되지 않은 채** 저장소에 들어갈 위험이 있었다. 인터넷 예제는 v3 기준이 많아 그대로 옮기면 v4/v5에서 빌드가 깨진다.
+- **원인**: v4에서 `Product`가 `Package`로 바뀌고 속성·자식 요소가 이동했다(예: `Win64` → `Bitness`, `MajorUpgrade/@Schedule` 삭제, `Package/@Id` 없음). 확장 요소는 네임스페이스(`http://wixtoolset.org/schemas/v4/wxs/util`)와 NuGet 확장 패키지가 둘 다 필요하다.
+- **검증된 해결책**:
+  - 공식 v4 스키마(`wixtoolset/web` 저장소의 `src/xsd4/wix.xsd`, `util.xsd`)를 내려받아, 서로의 `xs:import`를 로컬 파일로 고정한 뒤 `lxml`로 `.wxs`를 **스키마 검증**했다. 이 검증이 실제 오류를 미리 잡았다: ① v4 `MajorUpgrade`에 `Schedule` 속성이 없음, ② `Component/@Win64`가 없고 `Bitness="always64"`를 써야 함, ③ `util:ServiceConfig`는 `ResetPeriodInDays`·`RestartServiceDelayInSeconds`를 생략하면 v4에서 빌드 실패(int.MinValue가 최소값 검사를 통과하지 못함, wixtoolset/issues#7150).
+  - 크래시 복구는 `ServiceInstall` 안의 `<util:ServiceConfig FirstFailureActionType="restart" SecondFailureActionType="restart" ThirdFailureActionType="restart" RestartServiceDelayInSeconds="5" ResetPeriodInDays="1"/>`로 authoring한다. `sc.exe qfailure`에 `5000`이 찍히고, E2E가 서비스 프로세스를 강제 종료해 SCM이 실제로 다시 띄우는지 확인한다.
+  - 빌드는 `wix build -arch x64 -ext WixToolset.Util.wixext -d SourceDir=target\release -o …`로 수행하고, `installer/build-msi.ps1`이 확장 캐시(`wix extension add -g`)를 먼저 보충한다. `-arch x64`가 `ProgramFiles64Folder`와 64비트 구성 요소를 일치시킨다.
+  - `MajorUpgrade AllowSameVersionUpgrades="yes"`로 같은 버전 재설치(복구 경로)를 허용하고 다운그레이드는 막는다. `MediaTemplate EmbedCab="yes"`로 단일 `.msi`를 만든다.
+  - CI 스모크는 wix v4+가 **있는 경우에만** 실제 빌드를 수행하고, 없으면 `.wxs` XML well-formedness만 검사한다(러너에 WiX가 없으므로 실패시키지 않는다). ICE 검증은 Windows에서 `build-msi.ps1 -Validate`.
+- **재발 방지 주의사항**: `.wxs`를 고칠 때마다 스키마 검증을 먼저 통과시킬 것. 추측으로 고친 WiX 소스는 Windows VM에서 처음 열었을 때 실패하고, 그때는 원인과 증상이 멀리 떨어져 있다.
+
+### [KH-033] Linux 작업 환경의 PowerShell 스크립트는 CI 첫 스텝의 AST 파서로 검증한다
+- **작성일**: 2026-12-11
+- **관련 크레이트/파일**: `scripts/ci-smoke-windows.ps1`, `scripts/vm-test/run-e2e.ps1`, `installer/build-msi.ps1`
+- **태그**: `#tooling` `#vm-test`
+- **상황 / 증상**: Linux 컨테이너에는 PowerShell이 없고(Linux용 `pwsh` 7.4 tarball은 libicu·invariant 조합에서 초기화에 실패했다), `.ps1` 구문 오류는 6분짜리 Windows CI의 마지막 스모크 단계에서야 드러난다. 그때는 빌드·테스트 시간을 이미 다 쓴 뒤다.
+- **원인**: PowerShell 파서는 Windows(또는 pwsh)에서만 돌고, CI 워크플로 파일은 에이전트 토큰에 `workflows` 권한이 없어 수정할 수 없다(KH-021).
+- **검증된 해결책**:
+  - 에이전트 로컬에서는 괄호·따옴표·here-string 균형, `&&`/`||`/`??`/`?:`, 비ASCII 문자를 검사하는 경량 린트로 1차 확인한다(문자열·주석을 걷어낸 뒤 검사).
+  - `scripts/ci-smoke-windows.ps1`의 **맨 앞**(빌드·서비스 기동 전)에서 `[System.Management.Automation.Language.Parser]::ParseFile()`로 `scripts/**`와 `installer/*.ps1`의 모든 스크립트를 AST 파싱하고, 오류가 있으면 즉시 FAIL + 줄 번호를 남긴다.
+  - 같은 단계에서 `installer/*.wxs`를 `XmlDocument.Load()`로 well-formedness 검사를 한다. wix v4+가 설치된 러너에서만 실제 MSI 빌드까지 수행한다.
+  - `sc.exe qfailure`의 동작 이름은 OS 언어에 따라 번역된다(한국어 "다시 시작"). 문자열 대신 **5000ms 숫자**만 확인하고, 실제 재시작은 서비스 프로세스를 강제 종료해 기능으로 입증한다.
+- **재발 방지 주의사항**: 스크립트를 추가하면 `Invoke-StaticChecks`가 `scripts/`·`installer/` 하위 `*.ps1`을 자동으로 집는다. `.ps1`에 비ASCII를 넣지 말 것 — BOM 없는 UTF-8 `.ps1`은 PowerShell 5.1이 ANSI로 읽어 한글이 깨진다.
+
+### [KH-034] 설치형(Session 0) 서비스와 파이프라인 E2E는 분리해서 검증한다
+- **작성일**: 2026-12-11
+- **관련 크레이트/파일**: `scripts/vm-test/run-e2e.ps1`, `installer/BlackWall.wxs`, `crates/blackwall-svc/src/service.rs`
+- **태그**: `#vm-test` `#windows-api` `#tooling`
+- **상황 / 증상**: MSI로 설치한 서비스는 SCM이 인자 없이 띄우므로 `%ProgramData%\BlackWall\Protected`를 감시하고 stdout 로그가 어디에도 남지 않는다. 그런데 `blackwall-sim`의 안전 가드는 `ProgramData` 구성 요소를 거부하므로(설치된 서비스의 감시 폴더를 공격할 수 없다) 한 번의 실행으로 "설치 검증"과 "동결·키 복원"을 모두 볼 수 없다.
+- **원인**: Session 0 서비스는 대화형 세션이 없고, TDD의 "설치 후 무인 가동"과 "시뮬레이터로 동결 검증"은 서로 다른 감시 폴더를 요구한다. 실제 사용자 폴더를 서비스에 넘기는 배선은 아직 미구현이다.
+- **검증된 해결책**(`run-e2e.ps1`의 A/C/D 구간 분리):
+  - **A 설치**: `msiexec /i … /qn /norestart /l*v` → 서비스 등록·Running·`StartType=Automatic`·**`SessionId=0`**·이미지 경로(`%ProgramFiles%\BlackWall`)·`sc qfailure`의 5000ms·ProgramData 폴더 5종·`HKLM\SOFTWARE\BlackWall` 값·HKLM Run 값·ARP 항목·`Protected`에 카나리 4종 **실제 배포**(=서비스가 진짜 돎)·`Restart-Service`(부팅 프록시)·`Stop-Process` 강제 종료 후 SCM 자동 재시작·`-PreviousMsiPath`로 메이저 업그레이드 후 ARP 1건.
+  - **C 런타임**: 설치 서비스를 먼저 정지(WFP 필터·격리 폴더 충돌 방지)한 뒤 `blackwall-svc --console --watch-dir C:\BlackWallSandbox`로 같은 바이너리를 띄워 동결·덤프·키 복원·디코이 시나리오 D·트레이 IPC(`--status`/`--print-menu`/`--print-dashboard`)·유휴 RAM을 검증.
+  - **D 제거**: `msiexec /x` 후 서비스·바이너리·Run 값·ARP·`HKLM\SOFTWARE\BlackWall` 제거를 확인. 런타임 데이터(격리 덤프·디코이 사본)는 MSI 소유가 아니므로 지우지 않고 개수만 INFO로 남긴다.
+  - **유휴 RAM**: 60초 대기 후 2초 간격 5회 샘플의 **최댓값**을 쓴다(최소값은 의미 없음). 디코이(`blackwall-wd-*`)는 서비스/트레이 25MB 예산 밖이므로 INFO로만 집계한다.
+- **재발 방지 주의사항**: 설치형에서 "동결이 안 된다"는 보고가 오면 먼저 감시 폴더가 `Protected`라는 사실을 확인할 것. 설치만 검증하려면 `-SkipConsolePipeline`, 파이프라인만 검증하려면 `-MsiPath` 없이 실행한다.
