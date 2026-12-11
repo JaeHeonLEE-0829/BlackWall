@@ -10,10 +10,10 @@
 | :--- | :--- |
 | **현재 Phase** | Phase 1 완료(Milestone 1~3) → Phase 2 완료(Milestone 1~3) → **Phase 3 진행 중**: **Milestone 1(`blackwall_flt.sys` 커널 미니필터 + `ObRegisterCallbacks` 자기보호 + Rust 통신 포트 브리지) 완료** — 실기 로드 검증은 `[PENDING_WINDOWS_HOST_VERIFY]` |
 | **에이전트 상태** | `ACTIVE` (가능한 상태: `ACTIVE` / `WAITING_QUOTA_RESET` / `BLOCKED`) |
-| **마지막 완료 커밋** | `9be7223` `fix(ci): call the driver builder in-session instead of a redirected child` — Phase 3 Milestone 1 최종(`main`), Run `48821334625` 두 잡 PASS(드라이버 `blackwall_flt.sys` 20,480B 컴파일 · MSI 4,182,016B). 기능 커밋 `32d9263` + 수정 10건 |
+| **마지막 완료 커밋** | `dbc647c` `docs(progress): pin Phase 3 M1 to the final green run` — Phase 3 Milestone 1 문서 커밋, Run `48826374753`(attempt 2) 두 잡 PASS. 코드 커밋 `9be7223`(Run `48821334625` PASS), 기능 커밋 `32d9263` + 수정 10건, 드라이버 `blackwall_flt.sys` 20,480B · MSI 4,182,016B |
 | **현재 진행 중 작업** | 없음 (작업 트리 `CLEAN`) |
 | **다음 예정 작업** | Phase 3 Milestone 2: ① 드라이버 EV/Attestation 서명 파이프라인 + MSI에 드라이버 포함 ② `IRP_MJ_*` 가상화 없이 스레드 핸들(`TerminateThread`) 권한까지 strip ③ 추출 키 기반 복구 어시스턴트 ④ Driver Verifier 24시간 스트레스. Phase 2 잔여(실 TLS, `Kernel-File` `Write` 실기 확인, 유휴 RAM 실측, 클린 VM 1클릭 설치)는 VM 호스트 검증 대기 |
-| **마지막 업데이트 (KST)** | `2026-12-12 01:40 KST` |
+| **마지막 업데이트 (KST)** | `2026-12-12 02:05 KST` |
 
 ### 환경 및 검증 경계 (2026-12-11, 사용자와 합의된 전제)
 
@@ -168,7 +168,7 @@
 | **도달 한도 유형** | `-` (`Daily` / `Weekly` / `Both`) |
 | **추정 사용률 (%)** | `-` |
 | **다음 초기화 예정 시각 (KST)** | `-` |
-| **안전 커밋 해시 (`main`)** | `9be7223` (Phase 3 Milestone 1 — Run 48821334625 두 잡 PASS, `blackwall_flt.sys` 20,480B 컴파일 포함) |
+| **안전 커밋 해시 (`main`)** | `dbc647c` (Phase 3 Milestone 1 — Run 48826374753 attempt 2 두 잡 PASS, `blackwall_flt.sys` 20,480B 컴파일 포함) |
 | **작업 트리 청결 여부** | `CLEAN` |
 | **재개 시 첫 번째 실행 지시** | `1) AGENTS.md, docs/PROGRESS.md, docs/KNOWHOW.md(KH-037~042) 읽기 -> 2) Tier 1(fmt/clippy/test host+msvc, C 컴파일러 없는 msvc check) 재실행 -> 3) Phase 3 Milestone 2: 드라이버 서명 파이프라인(EV/Attestation)·MSI 드라이버 포함부터 착수` |
 
@@ -202,7 +202,7 @@
   - `env -u CC -u AR cargo check --workspace --target x86_64-pc-windows-msvc`: PASS (C 컴파일러 없이)
   - `env -u CC -u AR cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings`: PASS (fltlib 바인딩 포함 Windows 전용 코드)
   - C 소스 구조 검사(중괄호/괄호 균형, 비ASCII 0, 심볼 정의·호출 대조): PASS
-- **실검증 결과 (Tier 2, `windows-latest` = Windows Server 2025)** — 최종 커밋 `9be7223` Run [48821334625](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48821334625) (attempt 2: 1차는 러너 측 취소), **두 잡 모두 PASS**:
+- **실검증 결과 (Tier 2, `windows-latest` = Windows Server 2025)** — 코드 커밋 `9be7223` Run [48821334625](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48821334625) (attempt 2: 1차는 러너 측 취소), 문서 커밋 `dbc647c` Run [48826374753](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48826374753) (attempt 2) — **둘 다 두 잡 PASS**:
 
   | 항목 | 실측값 |
   | :--- | :--- |
