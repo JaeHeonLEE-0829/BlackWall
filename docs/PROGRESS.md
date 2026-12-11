@@ -10,7 +10,7 @@
 | :--- | :--- |
 | **현재 Phase** | Phase 1 완료(Milestone 1~3) → **Phase 2 진행 중**: Milestone 1(`blackwall-intel`) 완료, Milestone 2(ETW 커널 텔레메트리 · `KilledProcessCanary` 디코이 워치독 · On-demand `egui` 대시보드) 완료, **Milestone 3(WiX 원클릭 MSI · VM E2E 스크립트 · 정적 CI 검증) 완료** |
 | **에이전트 상태** | `ACTIVE` (가능한 상태: `ACTIVE` / `WAITING_QUOTA_RESET` / `BLOCKED`) |
-| **마지막 완료 커밋** | `de072ae` `ci(smoke): compile the MSI in the Windows job` (`main` 최신, Tier 2 PASS — MSI 4,182,016 bytes 실제 빌드). M3 코드: `7640bba` · `907f05b` |
+| **마지막 완료 커밋** | `8c5c1dd` `docs(progress): record Phase 2 Milestone 3 …` (`main` 최신, 두 잡 PASS). M3 코드: `7640bba`(인스톨러+E2E+정적 검증) · `907f05b`(Cargo.lock) · `de072ae`(CI MSI 빌드, Run `48768135702`) |
 | **현재 진행 중 작업** | 없음 (작업 트리 `CLEAN`) |
 | **다음 예정 작업** | Phase 2 남은 항목: ① 실 TLS 전송(`rustls`, KH-024 대안) ② `Kernel-File` `Write`(id 16) 실기 도달 확인(KH-027) ③ 유휴 60초 RAM 실측(서비스+트레이+디코이) ④ Session 0 서비스 DACL 강화·실사용자 폴더 카나리(설치형에서 감시 폴더가 `Protected`인 한계) ⑤ 클린 Win11 VM에서 `.msi` 1클릭 설치 → 실제 재부팅 후 무인 가동 확인 |
 | **마지막 업데이트 (KST)** | `2026-12-11 20:00 KST` |
@@ -131,7 +131,7 @@
 | **도달 한도 유형** | `-` (`Daily` / `Weekly` / `Both`) |
 | **추정 사용률 (%)** | `-` |
 | **다음 초기화 예정 시각 (KST)** | `-` |
-| **안전 커밋 해시 (`main`)** | `de072ae` (Phase 2 Milestone 3 — 인스톨러 빌드까지 포함해 Tier 1·Tier 2 모두 통과; `7640bba`·`907f05b` 포함) |
+| **안전 커밋 해시 (`main`)** | `8c5c1dd` (Phase 2 Milestone 3 문서까지 — 두 잡 PASS; 코드 `7640bba`·`907f05b`·`de072ae`) |
 | **작업 트리 청결 여부** | `CLEAN` |
 | **재개 시 첫 번째 실행 지시** | `1) AGENTS.md, docs/PROGRESS.md, docs/KNOWHOW.md(KH-024~035) 읽기 -> 2) Tier 1(cargo fmt/clippy/test host+msvc, C 컴파일러 없는 msvc check) 재실행 -> 3) Phase 2 잔여: 실 TLS 전송 또는 클린 Win11 VM에서 run-e2e.ps1 -MsiPath 실행부터 착수` |
 
@@ -188,7 +188,8 @@
 | :--- | :--- | :---: | :---: | :--- |
 | `7640bba` | [48766574392](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48766574392) | FAIL | FAIL | `ab_glyph`/`owned_ttf_parser` 비호환 — 코드 무관, 무잠금(lock 미추적) 빌드의 시간폭탄(KH-035) |
 | `907f05b` | [48767099545](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48767099545) | PASS | PASS | `Cargo.lock` 추적 후 복귀 — Windows **384 tests**, 스모크 전 항목 PASS, 6분 (정적 검증 PASS, wix는 SKIP) |
-| `de072ae` | [48768135702](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48768135702) | PASS | PASS | **최종**: CI에서 **MSI 실제 빌드**(WiX 5.0.2, 4,182,016 bytes) + 384 tests + 스모크 전 항목, 5분 35초 |
+| `de072ae` | [48768135702](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48768135702) | PASS | PASS | **MSI 실제 빌드**(WiX 5.0.2, 4,182,016 bytes) + 384 tests + 스모크 전 항목, 5분 35초 |
+| `8c5c1dd` | [48769180429](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48769180429) | PASS | PASS | **최종 `main`**: 문서 커밋(코드 무변경). 두 잡 PASS, MSI 빌드 포함 스모크 전 항목 PASS(`[smoke] RESULT: PASS`) |
 
 - **UI / 실행 화면 캡처**: 인스톨러는 화면이 없으므로(무인 설치) 캡처 대상 없음. 대신 설치 후 파일/서비스 배치와 E2E 구간을 도식으로 기록:
 
