@@ -32,6 +32,10 @@
 | [KH-011](#kh-011-filenotifyinformation-바이트-오프셋-파싱과-열린-파일-알림-지연-대응) | `FILE_NOTIFY_INFORMATION` 바이트 오프셋 파싱과 열린 파일 알림 지연 대응 | `crates/blackwall-svc/src/watcher.rs` | `#windows-api`, `#performance` | 2026-12-11 |
 | [KH-012](#kh-012-powershell-51-스모크에서-프로세스-suspended-입증-패턴) | PowerShell 5.1 스모크에서 프로세스 `Suspended` 입증 패턴 | `scripts/ci-smoke-windows.ps1` | `#tooling`, `#vm-test` | 2026-12-11 |
 | [KH-013](#kh-013-동결-프로세스-덤프에서-시뮬레이터-aes-키를-100-회복하는-패턴) | 동결 프로세스 덤프에서 시뮬레이터 AES 키를 100% 회복하는 패턴 | `crates/blackwall-sim`, `crates/blackwall-svc/src/dumper.rs` | `#security`, `#performance` | 2026-12-11 |
+| [KH-014](#kh-014-tray-icon--muda로-만드는-초경량-win32-트레이-메시지-루프) | `tray-icon` + `muda`로 만드는 초경량 Win32 트레이 메시지 루프 | `crates/blackwall-tray` | `#ui`, `#windows-api`, `#performance` | 2026-12-11 |
+| [KH-015](#kh-015-ipc-제어-액션의-토큰-승격-인가와-actionresult-응답) | IPC 제어 액션의 토큰 승격 인가와 `ActionResult` 응답 | `crates/blackwall-svc/src/authz.rs`, `pipe_server.rs`, `blackwall-core/src/ipc.rs` | `#security`, `#windows-api` | 2026-12-11 |
+| [KH-016](#kh-016-wfp-호스트-격리의-루프백dhcp-예외는-permit-가중치로-이긴다) | WFP 호스트 격리의 루프백/DHCP 예외는 permit 가중치로 이긴다 | `crates/blackwall-svc/src/wfp.rs` | `#wfp`, `#windows-api`, `#security` | 2026-12-11 |
+| [KH-017](#kh-017-헤드리스-트레이-cli로-무인-ci에서-ipc-제어-경로-검증) | 헤드리스 트레이 CLI로 무인 CI에서 IPC 제어 경로 검증 | `crates/blackwall-tray/src/main.rs`, `scripts/ci-smoke-windows.ps1` | `#tooling`, `#vm-test`, `#ui` | 2026-12-11 |
 
 ---
 
@@ -214,3 +218,55 @@
   - 스캔은 `blackwall_core::key_scanner::scan_file`(1 MiB 청크 + 255B 오버랩)로 수행하고, `key_candidates.json`에 `offset·variant·key_len·schedule_len·key_hex`를 남긴다(CI 실측 offset 223893, `AES-256`, hex 일치).
   - 스모크 스크립트는 시뮬레이터 stdout/`blackwall_sim_scenario.json`의 `expected_aes256_key_hex`와 `key_candidates.json`의 `key_hex`를 **문자열 비교**해 복원을 확정한다.
 - **재발 방지 주의사항**: 덤프 크기 상한(`--max-dump-mb`)과 후보 상한(32)을 유지하고, "키 후보"는 확정 키가 아님을 사용자 안내에서 단정하지 않는다(KH-007).
+
+### [KH-014] `tray-icon` + `muda`로 만드는 초경량 Win32 트레이 메시지 루프
+- **작성일**: 2026-12-11
+- **관련 크레이트/파일**: `crates/blackwall-tray/src/tray_win.rs`, `model.rs`, `Cargo.toml`
+- **태그**: `#ui` `#windows-api` `#performance`
+- **상황 / 증상**: 상시 RAM `< 7MB` 목표를 지키면서 트레이 아이콘 + 컨텍스트 메뉴를 Rust로 구현해야 했고, Linux 개발 환경에서도 워크스가 깨지지 않아야 했다.
+- **원인**: `tray-icon`은 플랫폼별 의존성이 다르다(Windows는 `windows-sys`+`muda`, Linux는 gtk/libappindicator/libxdo). Cargo의 `[target.'cfg(windows)'.dependencies]`로 감싸지 않으면 Linux `cargo test --workspace`가 GTK 개발 패키지를 요구한다. 또 `tray-icon`은 자기 숨은 창의 `WndProc`에서 `TrackPopupMenu`를 직접 돌리므로 **그 스레드에서 메시지를 디스패치**해야 클릭이 동작한다.
+- **검증된 해결책**:
+  - `tray-icon = "0.19"`를 `[target.'cfg(windows)'.dependencies]`에만 넣고, `windows` 크레이트는 `features = ["Win32_UI_WindowsAndMessaging"]`를 덧붙여 `PeekMessageW`/`TranslateMessage`/`DispatchMessageW`만 사용한다.
+  - 루프는 `PeekMessage` + `Sleep(50ms)` 폴링 루프다(`GetMessageW`는 블록되어 상태 폴링이 멈춘다). 아이들 CPU는 사실상 0%, 클릭 반응은 50ms 이내.
+  - 아이콘은 에셋 없이 `Icon::from_rgba(render_icon_rgba(color), 16, 16)`로 코드에서 16×16 방패를 그린다(버퍼 1 KiB). 색은 초록(보호)/빨강(동결)/주황(격리·연결 끊김) 3종.
+  - `muda`의 `MenuItem`은 **id를 생성 시 고정**하고 rename API가 없다. PID가 들어가는 행은 id를 `resume`/`terminate`로 고정하고 클릭 시점의 `TrayState`에서 PID를 해석한다(`model::command_for`). 라벨/활성 여부는 `set_text`/`set_enabled`로 갱신한다.
+- **재발 방지 주의사항**: `--print-menu`처럼 메뉴 모델을 텍스트로 덤프하는 경로를 항상 남겨 둘 것. Win32 창을 띄우지 않고도 메뉴 구성과 인에이블 상태를 회귀 검증할 수 있다(KH-017).
+
+### [KH-015] IPC 제어 액션의 토큰 승격 인가와 `ActionResult` 응답
+- **작성일**: 2026-12-11
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/authz.rs`, `pipe_server.rs`, `action_service.rs`, `crates/blackwall-core/src/ipc.rs`
+- **태그**: `#security` `#windows-api`
+- **상황 / 증상**: Milestone 2까지 파이프 서버는 사용자 액션을 로그만 남기고 실행하지 않았다. 실행을 붙이려면 "누가 보냈는가"를 서버가 스스로 판단해야 하고, 트레이는 액션이 실제로 수행됐는지 알아야 한다(스모크 자동화에도 필요).
+- **원인**: SDDL ACL은 연결 권한만 제한하며 대화형 사용자(`IU`)도 연결할 수 있다. 즉 `FalsePositiveResume`/`Terminate`를 일반 사용자 토큰으로 보낼 수 있다. 또한 기존 응답 스키마는 `StatusSnapshot` 하나뿐이라 "거부됨"과 "수행됨"을 구분할 수 없었다.
+- **검증된 해결책**:
+  - `GetNamedPipeClientProcessId(pipe)` → `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` → `OpenProcessToken(TOKEN_QUERY)` → `GetTokenInformation(TokenElevation)`로 **클라이언트**의 `TokenIsElevated`를 요청마다 확인한다(windows 0.58에서 `OpenProcessToken`은 `Win32::System::Threading`, `TokenElevation`은 상수 `TOKEN_INFORMATION_CLASS(20)`).
+  - 판정은 `ClientPrivilege{Elevated, StandardUser, Unknown}` + `authz::authorize`로 분리해 Linux 단위 테스트로 검증하고, **Unknown은 거부**(fail-closed)한다.
+  - 응답에 `IpcMessage::ActionResult { action, pid, accepted, detail, completed_at_ms }`를 추가하고 `PROTOCOL_VERSION`을 1→2로 올렸다(KH-008 규칙). 구버전 서비스는 `Status`로만 응답하므로 트레이는 `ActionReply::Unconfirmed`로 정직하게 표시한다.
+  - `detail`은 `resume:4242:ok; unblock:4242:ok; allowlist:1`처럼 grep 가능한 형식으로 남겨 스모크와 로그가 같은 문자열을 검사한다.
+- **재발 방지 주의사항**: 새 IPC 엔트리포인트를 추가할 때 디스패처(`ActionDispatcher`)를 거치게 하면 인가 단계를 건너뛸 수 없다. `--console` 모드도 인가를 우회하는 플래그를 두지 않았다(CI는 관리자 러너에서 실행된다).
+
+### [KH-016] WFP 호스트 격리의 루프백/DHCP 예외는 permit 가중치로 이긴다
+- **작성일**: 2026-12-11
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/wfp.rs`
+- **태그**: `#wfp` `#windows-api` `#security`
+- **상황 / 증상**: 호스트 전체 격리가 루프백까지 막아 로컬 DB/개발 서버/에이전트 통신이 끊겼고, DHCP 리스를 잃으면 격리를 해제해도 네트워크가 복구되지 않는다(TDD 3.2.C가 요구하는 예외).
+- **원인**: 블록 필터만 4개 레이어에 깔면 모든 트래픽이 차단된다. WFP는 **같은 가중치의 permit과 block 중 무엇이 이기는지 정의하지 않는다**(arbitration은 weight → 조건 특이도 순). permit을 그냥 추가하면 루프백이 여전히 막힐 수 있다.
+- **검증된 해결책**:
+  - permit 필터를 명시 가중치 `PERMIT_WEIGHT = 0x20000`, block을 `BLOCK_WEIGHT = 0x10000`으로 두고 `FWPM_FILTER0.weight`를 `FWP_UINT64`로 지정한다(`FWP_EMPTY`=자동 가중치는 permit/block 우열을 보장하지 않음).
+  - 루프백: `FWPM_CONDITION_FLAGS` + `FWP_MATCH_FLAGS_ALL_SET` + `FWP_CONDITION_FLAG_IS_LOOPBACK(0x1)` permit을 4개 레이어 모두에 건다.
+  - DHCP: `IP_PROTOCOL == 17(UDP)` + `IP_REMOTE_PORT == 67`(v4 요청)/`547`(v6 요청), 수신 레이어는 `IP_LOCAL_PORT == 68`/`546`(응답) permit을 건다.
+  - 필터 집합을 `FilterSpec` 데이터로 만들어 `process_block_specs`/`host_isolation_specs`를 Linux에서 단위 테스트한다(모든 레이어에 루프백 permit 존재, permit 가중치 > block 가중치, DHCP 4종 존재).
+  - 인스톨 중 하나라도 실패하면 **이번 시도에서 추가한 필터를 전부 롤백**한다. permit 없는 반쪽 격리는 격리 없음보다 위험하다.
+- **재발 방지 주의사항**: 호스트 격리는 CI에서 실제로 켜 보고 루프백 TCP 연결이 살아 있는지 확인한다(`Test-LoopbackConnect`). DHCP 예외는 러너에 DHCP 클라이언트가 없어 실측 불가 → `[PENDING_WINDOWS_HOST_VERIFY]`.
+
+### [KH-017] 헤드리스 트레이 CLI로 무인 CI에서 IPC 제어 경로 검증
+- **작성일**: 2026-12-11
+- **관련 크레이트/파일**: `crates/blackwall-tray/src/options.rs`, `main.rs`, `scripts/ci-smoke-windows.ps1`
+- **태그**: `#tooling` `#vm-test` `#ui`
+- **상황 / 증상**: `windows-latest` 러너에는 데스크톱 세션이 없어 트레이 아이콘을 띄울 수 없고 클릭도 흉내낼 수 없다. 그런데 오탐 재개/종료/호스트 격리는 실제 서비스에서 검증해야 한다.
+- **원인**: GUI 이벤트는 자동화할 수 없지만, 트레이가 보내는 것은 결국 파이프 위의 JSON 한 프레임이다.
+- **검증된 해결책**:
+  - 같은 바이너리에 `--status`(상태 JSON), `--print-menu`(메뉴 모델 텍스트), `--action <name> --pid N`(액션 전송)을 넣는다. 종료 코드로 결과 구분: `0` accepted, `4` refused, `3` 서비스 미도달.
+  - 스모크는 `--print-menu`의 `id=resume:<pid> enabled=true` 같은 **ASCII id**로 단정한다. 한국어 라벨은 콘솔 코드페이지에서 깨질 수 있으므로 문자열 비교에 쓰지 않는다.
+  - 오탐 재개 검증: 서비스가 `accepted=true`를 돌려주고 → 시뮬레이터 CPU 델타가 다시 0보다 커지고 → `allowlist.json`에 항목이 생기고 → 서비스 로그에 `resume:<pid>:ok`가 남는지 4중으로 확인한다.
+- **재발 방지 주의사항**: 이 CLI는 진단용으로도 유용하므로 트레이 UI와 동작이 어긋나지 않게 같은 `model`/`pipe_client` 코드를 공유해야 한다. GUI 경로에만 로직을 두면 CI가 검증하는 것과 사용자가 보는 것이 달라진다.

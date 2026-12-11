@@ -1,0 +1,20 @@
+[package]
+name = "blackwall-tray"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "BlackWall lightweight system tray UI (Session 1+)"
+
+[dependencies]
+blackwall-core = { path = "../blackwall-core" }
+serde_json = { workspace = true }
+
+# The tray icon and its menu only exist on Windows. Keeping them target-specific means a
+# Linux `cargo test --workspace` never needs GTK/libappindicator (KH-017).
+[target.'cfg(windows)'.dependencies]
+tray-icon = "0.19"
+
+[target.'cfg(windows)'.dependencies.windows]
+workspace = true
+features = ["Win32_UI_WindowsAndMessaging"]

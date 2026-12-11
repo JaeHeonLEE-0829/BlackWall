@@ -1,0 +1,369 @@
+//! The bridge between the IPC pipe and the detection runtime.
+//!
+//! The detection loop and the named-pipe server run on different threads but share one
+//! [`Runtime`]: the loop appends file events, the pipe server executes the user's
+//! decisions. Both go through [`ServiceState`], which owns the runtime behind a mutex and
+//! is the only place that combines
+//!
+//! 1. [`crate::authz`] — the client must hold an elevated token,
+//! 2. [`Runtime::dispatch`] — the actual resume / terminate / isolate work,
+//! 3. the audit log line (`user_action action=.. privilege=.. accepted=.. detail=..`).
+//!
+//! Keeping the three together means a new IPC entry point cannot accidentally skip the
+//! authorization step: the pipe server only ever gets an [`ActionDispatcher`].
+//!
+//! The type is generic over [`ProcessControl`] / [`NetworkIsolator`] so the whole path —
+//! pipe request → authorization → `NtResumeProcess` → `ActionResult` — is unit tested on
+//! Linux with the mocks.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use blackwall_core::ipc::{ActionResult, StatusSnapshot, UserAction};
+use blackwall_core::traits::{FileEvent, NetworkIsolator, ProcessControl};
+
+use crate::authz::{self, ClientPrivilege};
+use crate::logging::Logger;
+use crate::runtime::{EventVerdict, Runtime};
+
+/// What the pipe server may ask of the service.
+pub trait ActionDispatcher: Send + Sync {
+    /// Current status snapshot.
+    fn status(&self, now_ms: u64) -> StatusSnapshot;
+
+    /// Authorizes and executes one user decision, returning the reply for the client.
+    fn dispatch(
+        &self,
+        action: &UserAction,
+        privilege: ClientPrivilege,
+        now_ms: u64,
+    ) -> ActionResult;
+}
+
+/// Shared service state: runtime + logger + immutable start-up metadata.
+pub struct ServiceState<C: ProcessControl + Send, N: NetworkIsolator + Send> {
+    runtime: Mutex<Runtime<C, N>>,
+    logger: Arc<Logger>,
+    service_version: String,
+    watch_dirs: Vec<PathBuf>,
+    started: Instant,
+    allowlist_path: Option<PathBuf>,
+}
+
+impl<C: ProcessControl + Send, N: NetworkIsolator + Send> ServiceState<C, N> {
+    /// Wraps `runtime` for sharing between the detection loop and the pipe server.
+    pub fn new(
+        runtime: Runtime<C, N>,
+        logger: Arc<Logger>,
+        watch_dirs: Vec<PathBuf>,
+        started: Instant,
+    ) -> Self {
+        let allowlist_path = runtime.allowlist().path().map(PathBuf::from);
+        Self {
+            runtime: Mutex::new(runtime),
+            logger,
+            service_version: env!("CARGO_PKG_VERSION").to_string(),
+            watch_dirs,
+            started,
+            allowlist_path,
+        }
+    }
+
+    /// Allowlist file in use, when the runtime has a persistent one.
+    pub fn allowlist_path(&self) -> Option<&std::path::Path> {
+        self.allowlist_path.as_deref()
+    }
+
+    /// Feeds one file event into the detector (detection loop side).
+    pub fn on_file_event(&self, event: &FileEvent, now_ms: u64) -> EventVerdict {
+        match self.runtime.lock() {
+            Ok(mut runtime) => runtime.on_file_event(event, now_ms),
+            Err(_) => {
+                self.logger.error(
+                    "runtime_poisoned",
+                    &[("stage", "on_file_event".to_string())],
+                );
+                EventVerdict::Ignored("runtime_poisoned")
+            }
+        }
+    }
+
+    /// Resumes everything still frozen and returns the resumed PIDs (shutdown side).
+    pub fn shutdown(&self) -> Vec<u32> {
+        match self.runtime.lock() {
+            Ok(mut runtime) => runtime.shutdown(),
+            Err(_) => {
+                self.logger
+                    .error("runtime_poisoned", &[("stage", "shutdown".to_string())]);
+                Vec::new()
+            }
+        }
+    }
+
+    /// Number of events the fast path has dropped so far (reported at shutdown).
+    pub fn ignored_events(&self) -> u64 {
+        self.runtime
+            .lock()
+            .map(|runtime| runtime.ignored_events())
+            .unwrap_or(0)
+    }
+}
+
+impl<C: ProcessControl + Send, N: NetworkIsolator + Send> ActionDispatcher for ServiceState<C, N> {
+    fn status(&self, now_ms: u64) -> StatusSnapshot {
+        let uptime = self.started.elapsed().as_secs();
+        match self.runtime.lock() {
+            Ok(runtime) => {
+                runtime.status_snapshot(&self.service_version, uptime, &self.watch_dirs, now_ms)
+            }
+            Err(_) => StatusSnapshot {
+                protocol_version: blackwall_core::ipc::PROTOCOL_VERSION,
+                service_version: self.service_version.clone(),
+                protected: false,
+                host_isolated: false,
+                uptime_secs: uptime,
+                frozen_processes: Vec::new(),
+                active_alerts: 0,
+                watched_directories: self
+                    .watch_dirs
+                    .iter()
+                    .map(|dir| dir.display().to_string())
+                    .collect(),
+                captured_at_ms: now_ms,
+            },
+        }
+    }
+
+    fn dispatch(
+        &self,
+        action: &UserAction,
+        privilege: ClientPrivilege,
+        now_ms: u64,
+    ) -> ActionResult {
+        let pid = action.target_pid();
+
+        if let Err(denial) = authz::authorize(action, privilege) {
+            self.logger.warn(
+                "user_action_denied",
+                &[
+                    ("action", action.name().to_string()),
+                    ("pid", pid.map(|pid| pid.to_string()).unwrap_or_default()),
+                    ("privilege", privilege.name().to_string()),
+                    ("reason", denial.detail().to_string()),
+                ],
+            );
+            return ActionResult::new(action, pid, false, denial.detail(), now_ms);
+        }
+
+        let started = Instant::now();
+        let outcome = match self.runtime.lock() {
+            Ok(mut runtime) => runtime.dispatch(action, now_ms),
+            Err(_) => {
+                self.logger
+                    .error("runtime_poisoned", &[("stage", "dispatch".to_string())]);
+                return ActionResult::new(action, pid, false, "runtime_poisoned", now_ms);
+            }
+        };
+
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let fields = [
+            ("action", outcome.action.clone()),
+            ("pid", pid.map(|pid| pid.to_string()).unwrap_or_default()),
+            ("privilege", privilege.name().to_string()),
+            ("accepted", outcome.accepted.to_string()),
+            ("detail", outcome.detail.clone()),
+            ("elapsed_ms", elapsed_ms.to_string()),
+        ];
+        if outcome.accepted {
+            self.logger.info("user_action", &fields);
+        } else {
+            self.logger.warn("user_action_failed", &fields);
+        }
+
+        ActionResult::new(action, pid, outcome.accepted, outcome.detail, now_ms)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use blackwall_core::traits::{
+        CallLog, FileAction, MockNetworkIsolator, MockProcessControl, PlatformCall, ProcessId,
+        ProcessInfo,
+    };
+
+    use crate::allowlist::AllowlistStore;
+    use crate::runtime::{NoFastPathFilter, RuntimeConfig};
+
+    fn state(
+        name: &str,
+    ) -> (
+        ServiceState<MockProcessControl, MockNetworkIsolator>,
+        CallLog,
+    ) {
+        let dir = std::env::temp_dir().join(format!(
+            "bw_state_{}_{}_{}",
+            std::process::id(),
+            name,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let image = dir.join("sim.exe");
+        std::fs::write(&image, b"MZ-state-test").expect("image");
+
+        let log = CallLog::new();
+        let control = MockProcessControl::with_log(log.clone());
+        control.set_tree(vec![ProcessInfo::root(4242, image, 1)]);
+        let isolator = MockNetworkIsolator::with_log(log.clone());
+
+        let mut runtime = Runtime::new(
+            RuntimeConfig::new(dir.clone()),
+            control,
+            isolator,
+            Box::new(NoFastPathFilter),
+        );
+        runtime.set_allowlist(Arc::new(AllowlistStore::load(Some(
+            dir.join("allowlist.json"),
+        ))));
+
+        let logger = Arc::new(Logger::new(None, false).expect("logger"));
+        let state = ServiceState::new(runtime, logger, vec![dir], Instant::now());
+        (state, log)
+    }
+
+    fn canary(pid: u32) -> FileEvent {
+        FileEvent {
+            path: PathBuf::from("sandbox/!00_bw_canary_01.docx"),
+            action: FileAction::Modified,
+            at_ms: 1_000,
+            pid: Some(ProcessId(pid)),
+            old_path: None,
+        }
+    }
+
+    #[test]
+    fn an_unelevated_client_cannot_resume_a_frozen_process() {
+        let (state, _log) = state("denied");
+        assert!(matches!(
+            state.on_file_event(&canary(4242), 1_000),
+            EventVerdict::Frozen(_)
+        ));
+
+        let action = UserAction::FalsePositiveResume {
+            pid: 4242,
+            add_to_whitelist: true,
+            note: None,
+        };
+        let reply = state.dispatch(&action, ClientPrivilege::StandardUser, 2_000);
+        assert!(!reply.accepted);
+        assert_eq!(reply.detail, "elevation_required");
+        // The process is still frozen: a denied request must change nothing.
+        assert_eq!(state.status(2_100).frozen_processes.len(), 1);
+    }
+
+    #[test]
+    fn an_elevated_client_resumes_unblocks_and_allowlists() {
+        let (state, log) = state("granted");
+        assert!(matches!(
+            state.on_file_event(&canary(4242), 1_000),
+            EventVerdict::Frozen(_)
+        ));
+
+        let action = UserAction::FalsePositiveResume {
+            pid: 4242,
+            add_to_whitelist: true,
+            note: Some("signed backup agent".to_string()),
+        };
+        let reply = state.dispatch(&action, ClientPrivilege::Elevated, 2_000);
+
+        assert!(reply.accepted, "detail: {}", reply.detail);
+        assert_eq!(reply.action, "false_positive_resume");
+        assert_eq!(reply.pid, Some(4242));
+        assert!(reply.detail.contains("resume:4242:ok"), "{}", reply.detail);
+        assert!(reply.detail.contains("allowlist:1"), "{}", reply.detail);
+
+        let calls = log.calls();
+        assert_eq!(
+            &calls[calls.len() - 2..],
+            &[
+                PlatformCall::Resume(ProcessId(4242)),
+                PlatformCall::UnblockProcess(ProcessId(4242)),
+            ]
+        );
+
+        let status = state.status(2_500);
+        assert!(status.frozen_processes.is_empty());
+        let allowlist = state
+            .allowlist_path()
+            .expect("allowlist path")
+            .to_path_buf();
+        assert!(allowlist.is_file(), "the decision must be persisted");
+    }
+
+    #[test]
+    fn an_elevated_client_can_terminate_on_request() {
+        let (state, log) = state("terminate");
+        state.on_file_event(&canary(4242), 1_000);
+
+        let reply = state.dispatch(
+            &UserAction::Terminate {
+                pid: 4242,
+                group_id: Some(4242),
+            },
+            ClientPrivilege::Elevated,
+            2_000,
+        );
+        assert!(reply.accepted, "detail: {}", reply.detail);
+        assert!(log
+            .calls()
+            .iter()
+            .any(|call| matches!(call, PlatformCall::Terminate(ProcessId(4242)))));
+    }
+
+    #[test]
+    fn host_actions_toggle_the_reported_state() {
+        let (state, _log) = state("host");
+
+        let isolated = state.dispatch(
+            &UserAction::HostIsolate {
+                reason: Some("test".to_string()),
+            },
+            ClientPrivilege::Elevated,
+            1_000,
+        );
+        assert!(isolated.accepted);
+        assert!(state.status(1_100).host_isolated);
+
+        let lifted = state.dispatch(&UserAction::HostUnisolate, ClientPrivilege::Elevated, 2_000);
+        assert!(lifted.accepted);
+        assert!(!state.status(2_100).host_isolated);
+    }
+
+    #[test]
+    fn an_unknown_privilege_fails_closed_like_a_standard_user() {
+        let (state, _log) = state("unknown");
+        let reply = state.dispatch(&UserAction::HostUnisolate, ClientPrivilege::Unknown, 1);
+        assert!(!reply.accepted);
+        assert_eq!(reply.detail, "elevation_required");
+        assert!(!state.status(2).host_isolated);
+    }
+
+    #[test]
+    fn status_reports_the_watched_directories_and_version() {
+        let (state, _log) = state("status");
+        let status = state.status(1_234);
+        assert_eq!(status.service_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(status.watched_directories.len(), 1);
+        assert_eq!(
+            status.protocol_version,
+            blackwall_core::ipc::PROTOCOL_VERSION
+        );
+        assert!(status.protected);
+        assert_eq!(status.captured_at_ms, 1_234);
+    }
+}

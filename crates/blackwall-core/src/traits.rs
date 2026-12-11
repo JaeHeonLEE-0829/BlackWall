@@ -271,6 +271,8 @@ pub struct MockProcessControl {
     pub tree: RefCell<Vec<ProcessInfo>>,
     /// PIDs whose suspend must fail.
     pub fail_suspend: RefCell<HashSet<u32>>,
+    /// PIDs whose resume must fail (a process that already exited, for example).
+    pub fail_resume: RefCell<HashSet<u32>>,
     /// Byte count reported by the dump.
     pub dump_bytes: u64,
     /// Currently suspended PIDs.
@@ -283,6 +285,7 @@ impl Default for MockProcessControl {
             log: CallLog::new(),
             tree: RefCell::new(Vec::new()),
             fail_suspend: RefCell::new(HashSet::new()),
+            fail_resume: RefCell::new(HashSet::new()),
             dump_bytes: 64 * 1024,
             suspended: RefCell::new(HashSet::new()),
         }
@@ -306,6 +309,11 @@ impl MockProcessControl {
     /// Marks `pid` so that suspend returns an error.
     pub fn fail_suspend_for(&self, pid: u32) {
         self.fail_suspend.borrow_mut().insert(pid);
+    }
+
+    /// Marks `pid` so that resume returns an error.
+    pub fn fail_resume_for(&self, pid: u32) {
+        self.fail_resume.borrow_mut().insert(pid);
     }
 
     /// PIDs currently suspended.
@@ -340,6 +348,9 @@ impl ProcessControl for MockProcessControl {
 
     fn resume(&self, pid: ProcessId) -> Result<(), OsError> {
         self.log.record(PlatformCall::Resume(pid));
+        if self.fail_resume.borrow().contains(&pid.0) {
+            return Err(OsError::new("NtResumeProcess", format!("{pid} is gone")));
+        }
         self.suspended.borrow_mut().remove(&pid.0);
         Ok(())
     }

@@ -24,6 +24,8 @@ pub struct CliOptions {
     pub watch_dirs: Vec<PathBuf>,
     /// Quarantine root for dumps and incident reports.
     pub quarantine_dir: Option<PathBuf>,
+    /// File that remembers the user's "false positive" allowlist decisions.
+    pub allowlist_file: Option<PathBuf>,
     /// Deploy the four canonical decoys into every watch directory at start-up.
     pub deploy_canaries: bool,
     /// Stop after this many seconds (CI/E2E convenience).
@@ -47,6 +49,7 @@ impl Default for CliOptions {
             service: false,
             watch_dirs: Vec::new(),
             quarantine_dir: None,
+            allowlist_file: None,
             deploy_canaries: true,
             max_seconds: None,
             tick_ms: 50,
@@ -71,6 +74,7 @@ OPTIONS:
     --service                Run under the Service Control Manager (default on Windows).
     --watch-dir <DIR>        Directory to protect. Repeatable.
     --quarantine-dir <DIR>   Where dumps, incident.json and key_candidates.json go.
+    --allowlist-file <PATH>  File holding the user's false-positive allowlist entries.
     --no-canary              Do not deploy decoy files at start-up.
     --max-seconds <N>        Stop cleanly after N seconds.
     --tick-ms <N>            Event poll interval in milliseconds (default 50).
@@ -118,6 +122,9 @@ where
             }
             "--quarantine-dir" => {
                 options.quarantine_dir = Some(PathBuf::from(take_value(&flag, inline, &mut iter)?));
+            }
+            "--allowlist-file" => {
+                options.allowlist_file = Some(PathBuf::from(take_value(&flag, inline, &mut iter)?));
             }
             "--log-file" => {
                 options.log_file = Some(PathBuf::from(take_value(&flag, inline, &mut iter)?));
@@ -233,6 +240,23 @@ mod tests {
         assert!(parse_args(&["--protect-the-world"]).is_err());
         assert!(parse_args(&["--watch-dir"]).is_err());
         assert!(parse_args(&["--max-seconds", "later"]).is_err());
+    }
+
+    #[test]
+    fn allowlist_file_is_parsed() {
+        let options = parse_args(&[
+            "--console",
+            "--watch-dir",
+            "C:\\BlackWallSandbox",
+            "--allowlist-file",
+            "C:\\Temp\\bwq\\allowlist.json",
+        ])
+        .expect("parse");
+        assert_eq!(
+            options.allowlist_file,
+            Some(PathBuf::from("C:\\Temp\\bwq\\allowlist.json"))
+        );
+        assert_eq!(CliOptions::default().allowlist_file, None);
     }
 
     #[test]

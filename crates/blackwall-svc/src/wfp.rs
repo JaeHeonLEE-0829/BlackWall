@@ -8,16 +8,200 @@
 //!   ALE app id, then one blocking filter per IP family is added at
 //!   `FWPM_LAYER_ALE_AUTH_CONNECT_V4` / `_V6`. Even though the process is suspended, this
 //!   stops a restart of the same binary from reaching its C2.
-//! * **Host isolation** — block filters at the connect and receive-accept layers for both
-//!   families. Loopback, DHCP and update traffic are *not* exempted in Phase 1; the
-//!   limitation is recorded in `docs/KNOWHOW.md` (`KH-010`).
+//! * **Host isolation** — blocking filters at the connect and receive-accept layers for
+//!   both families, plus **permit** filters that keep the machine usable (TDD 3.2.C):
+//!   loopback (`127.0.0.1`, `::1`, matched through
+//!   `FWPM_CONDITION_FLAGS & FWP_CONDITION_FLAG_IS_LOOPBACK`) and DHCP (UDP 67/68 for
+//!   IPv4, 547/546 for IPv6). Permits carry a heavier weight than the blocks, because WFP
+//!   arbitration between a permit and a block at the same weight is not defined.
+//!
+//! The filter set is described by data ([`FilterSpec`]) built by pure functions
+//! ([`process_block_specs`], [`host_isolation_specs`]) that are unit tested on Linux; the
+//! Windows layer below only translates those specs into `FWPM_FILTER0` structures. That
+//! way the loopback/DHCP exceptions are verified even though WFP itself cannot run here.
 //!
 //! Every failure is returned as [`OsError`] instead of panicking: network isolation is
 //! best effort, and the responder records the error while still keeping the dump.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use blackwall_core::traits::{IsolationState, NetworkIsolator, OsError, ProcessId};
+
+/// `FWP_CONDITION_FLAG_IS_LOOPBACK` — set on traffic that stays on the local machine.
+pub const FLAG_IS_LOOPBACK: u32 = 0x0000_0001;
+/// `IPPROTO_UDP`.
+pub const IPPROTO_UDP: u8 = 17;
+/// DHCPv4 server port (client → server).
+pub const DHCP_V4_SERVER_PORT: u16 = 67;
+/// DHCPv4 client port (server → client).
+pub const DHCP_V4_CLIENT_PORT: u16 = 68;
+/// DHCPv6 server port (client → server).
+pub const DHCP_V6_SERVER_PORT: u16 = 547;
+/// DHCPv6 client port (server → client).
+pub const DHCP_V6_CLIENT_PORT: u16 = 546;
+
+/// Weight of a permit filter: must beat [`BLOCK_WEIGHT`] so loopback and DHCP survive
+/// host isolation.
+pub const PERMIT_WEIGHT: u64 = 0x0000_0000_0002_0000;
+/// Weight of a block filter.
+pub const BLOCK_WEIGHT: u64 = 0x0000_0000_0001_0000;
+
+/// ALE layers BlackWall installs filters at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FilterLayer {
+    /// `FWPM_LAYER_ALE_AUTH_CONNECT_V4`
+    ConnectV4,
+    /// `FWPM_LAYER_ALE_AUTH_CONNECT_V6`
+    ConnectV6,
+    /// `FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4`
+    RecvAcceptV4,
+    /// `FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6`
+    RecvAcceptV6,
+}
+
+impl FilterLayer {
+    /// All four layers, in the order they are installed.
+    pub const ALL: [FilterLayer; 4] = [
+        FilterLayer::ConnectV4,
+        FilterLayer::ConnectV6,
+        FilterLayer::RecvAcceptV4,
+        FilterLayer::RecvAcceptV6,
+    ];
+
+    /// Short name used in log lines and error messages.
+    pub const fn name(self) -> &'static str {
+        match self {
+            FilterLayer::ConnectV4 => "connect_v4",
+            FilterLayer::ConnectV6 => "connect_v6",
+            FilterLayer::RecvAcceptV4 => "recv_accept_v4",
+            FilterLayer::RecvAcceptV6 => "recv_accept_v6",
+        }
+    }
+
+    /// `true` for the IPv4 layers.
+    pub const fn is_v4(self) -> bool {
+        matches!(self, FilterLayer::ConnectV4 | FilterLayer::RecvAcceptV4)
+    }
+}
+
+/// One WFP match condition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Condition {
+    /// `FWPM_CONDITION_ALE_APP_ID` — the image an outbound connection comes from.
+    AppId(PathBuf),
+    /// `FWPM_CONDITION_FLAGS` has `FWP_CONDITION_FLAG_IS_LOOPBACK`.
+    Loopback,
+    /// `FWPM_CONDITION_IP_PROTOCOL == IPPROTO_UDP`.
+    Udp,
+    /// `FWPM_CONDITION_IP_REMOTE_PORT == port`.
+    RemotePort(u16),
+    /// `FWPM_CONDITION_IP_LOCAL_PORT == port`.
+    LocalPort(u16),
+}
+
+/// What a filter does when it matches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilterAction {
+    /// `FWP_ACTION_BLOCK`
+    Block,
+    /// `FWP_ACTION_PERMIT`
+    Permit,
+}
+
+/// Declarative description of one filter, translated to `FWPM_FILTER0` on Windows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilterSpec {
+    /// Layer the filter lives at.
+    pub layer: FilterLayer,
+    /// Conditions that must all match (an empty list matches everything at the layer).
+    pub conditions: Vec<Condition>,
+    /// Block or permit.
+    pub action: FilterAction,
+    /// Arbitration weight; higher wins.
+    pub weight: u64,
+    /// Display name (WFP requires one — KH-010).
+    pub name: &'static str,
+}
+
+/// Filters that block one process image's outbound connections.
+pub fn process_block_specs(image: &Path) -> Vec<FilterSpec> {
+    let image = image.to_path_buf();
+    [FilterLayer::ConnectV4, FilterLayer::ConnectV6]
+        .into_iter()
+        .map(|layer| FilterSpec {
+            layer,
+            conditions: vec![Condition::AppId(image.clone())],
+            action: FilterAction::Block,
+            weight: BLOCK_WEIGHT,
+            name: "BlackWall process outbound block",
+        })
+        .collect()
+}
+
+/// Filters that isolate the whole host while keeping loopback and DHCP alive.
+///
+/// Permits come first in the list purely for readability; what matters is that
+/// [`PERMIT_WEIGHT`] is greater than [`BLOCK_WEIGHT`].
+pub fn host_isolation_specs() -> Vec<FilterSpec> {
+    let mut specs = Vec::with_capacity(12);
+
+    // 1. Loopback on both directions of both families: local IPC over TCP (a database, a
+    //    dev server, the user's own tooling) must keep working during an emergency.
+    for layer in FilterLayer::ALL {
+        specs.push(FilterSpec {
+            layer,
+            conditions: vec![Condition::Loopback],
+            action: FilterAction::Permit,
+            weight: PERMIT_WEIGHT,
+            name: "BlackWall host isolation loopback permit",
+        });
+    }
+
+    // 2. DHCP: a machine that loses its lease cannot recover, and DHCP is broadcast UDP
+    //    that never reaches the internet. Requests leave from a wildcard source port to
+    //    the server port, replies arrive addressed to the client port.
+    specs.push(FilterSpec {
+        layer: FilterLayer::ConnectV4,
+        conditions: vec![Condition::Udp, Condition::RemotePort(DHCP_V4_SERVER_PORT)],
+        action: FilterAction::Permit,
+        weight: PERMIT_WEIGHT,
+        name: "BlackWall host isolation dhcpv4 request permit",
+    });
+    specs.push(FilterSpec {
+        layer: FilterLayer::RecvAcceptV4,
+        conditions: vec![Condition::Udp, Condition::LocalPort(DHCP_V4_CLIENT_PORT)],
+        action: FilterAction::Permit,
+        weight: PERMIT_WEIGHT,
+        name: "BlackWall host isolation dhcpv4 reply permit",
+    });
+    specs.push(FilterSpec {
+        layer: FilterLayer::ConnectV6,
+        conditions: vec![Condition::Udp, Condition::RemotePort(DHCP_V6_SERVER_PORT)],
+        action: FilterAction::Permit,
+        weight: PERMIT_WEIGHT,
+        name: "BlackWall host isolation dhcpv6 request permit",
+    });
+    specs.push(FilterSpec {
+        layer: FilterLayer::RecvAcceptV6,
+        conditions: vec![Condition::Udp, Condition::LocalPort(DHCP_V6_CLIENT_PORT)],
+        action: FilterAction::Permit,
+        weight: PERMIT_WEIGHT,
+        name: "BlackWall host isolation dhcpv6 reply permit",
+    });
+
+    // 3. Everything else, in both directions of both families.
+    for layer in FilterLayer::ALL {
+        specs.push(FilterSpec {
+            layer,
+            conditions: Vec::new(),
+            action: FilterAction::Block,
+            weight: BLOCK_WEIGHT,
+            name: "BlackWall host isolation",
+        });
+    }
+
+    specs
+}
 
 /// WFP-backed isolator.
 #[derive(Debug, Default)]
@@ -134,11 +318,19 @@ mod imp {
     use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
         FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterDeleteById0, FwpmFreeMemory0,
         FwpmGetAppIdFromFileName0, FwpmSubLayerAdd0, FWPM_ACTION0, FWPM_CONDITION_ALE_APP_ID,
-        FWPM_DISPLAY_DATA0, FWPM_FILTER0, FWPM_FILTER_CONDITION0, FWPM_LAYER_ALE_AUTH_CONNECT_V4,
-        FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
-        FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, FWPM_SESSION0, FWPM_SESSION_FLAG_DYNAMIC,
-        FWPM_SUBLAYER0, FWP_ACTION_BLOCK, FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE, FWP_CONDITION_VALUE0,
-        FWP_CONDITION_VALUE0_0, FWP_EMPTY, FWP_MATCH_EQUAL, FWP_VALUE0, FWP_VALUE0_0,
+        FWPM_CONDITION_FLAGS, FWPM_CONDITION_IP_LOCAL_PORT, FWPM_CONDITION_IP_PROTOCOL,
+        FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0, FWPM_FILTER0, FWPM_FILTER_CONDITION0,
+        FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+        FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, FWPM_SESSION0,
+        FWPM_SESSION_FLAG_DYNAMIC, FWPM_SUBLAYER0, FWP_ACTION_BLOCK, FWP_ACTION_PERMIT,
+        FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE, FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0,
+        FWP_MATCH_EQUAL, FWP_MATCH_FLAGS_ALL_SET, FWP_UINT16, FWP_UINT32, FWP_UINT64, FWP_UINT8,
+        FWP_VALUE0, FWP_VALUE0_0,
+    };
+
+    use super::{
+        host_isolation_specs, process_block_specs, Condition, FilterAction, FilterLayer,
+        FilterSpec, FLAG_IS_LOOPBACK, IPPROTO_UDP,
     };
 
     /// Sub-layer that owns BlackWall's filters.
@@ -209,15 +401,12 @@ mod imp {
             }
 
             let handle = self.ensure_engine()?;
-            let app_id = app_id_for(image)?;
+            let specs = process_block_specs(image);
 
-            let mut filter_ids = Vec::with_capacity(2);
+            let mut filter_ids = Vec::with_capacity(specs.len());
             let mut failure = None;
-            for layer in [
-                FWPM_LAYER_ALE_AUTH_CONNECT_V4,
-                FWPM_LAYER_ALE_AUTH_CONNECT_V6,
-            ] {
-                match add_app_filter(handle, layer, app_id) {
+            for spec in &specs {
+                match add_spec(handle, spec) {
                     Ok(id) => filter_ids.push(id),
                     Err(err) => {
                         failure = Some(err);
@@ -225,9 +414,6 @@ mod imp {
                     }
                 }
             }
-
-            // WFP copies the blob into the filter, so it can be released now.
-            free_blob(app_id);
 
             if let Some(err) = failure {
                 for id in filter_ids {
@@ -261,22 +447,19 @@ mod imp {
             Ok(())
         }
 
-        /// Blocks all connect / accept traffic (emergency host isolation).
+        /// Blocks all connect / accept traffic except loopback and DHCP (TDD 3.2.C).
         pub fn isolate_host(&mut self) -> Result<(), OsError> {
             if self.host_isolated {
                 return Ok(());
             }
             let handle = self.ensure_engine()?;
 
-            for layer in [
-                FWPM_LAYER_ALE_AUTH_CONNECT_V4,
-                FWPM_LAYER_ALE_AUTH_CONNECT_V6,
-                FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
-                FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
-            ] {
-                match add_block_all_filter(handle, layer) {
+            for spec in &host_isolation_specs() {
+                match add_spec(handle, spec) {
                     Ok(id) => self.host_filters.push(id),
                     Err(err) => {
+                        // Roll back every filter of this attempt: a half-isolated host
+                        // (blocks without permits) is worse than none.
                         for id in self.host_filters.drain(..) {
                             // SAFETY: ids were returned by FwpmFilterAdd0 above.
                             unsafe {
@@ -292,7 +475,7 @@ mod imp {
             Ok(())
         }
 
-        /// Removes host-wide isolation.
+        /// Removes host-wide isolation (permits included).
         pub fn unisolate_host(&mut self) -> Result<(), OsError> {
             let Some(engine) = self.engine.as_ref() else {
                 self.host_isolated = false;
@@ -372,6 +555,15 @@ mod imp {
         Ok(())
     }
 
+    fn layer_key(layer: FilterLayer) -> GUID {
+        match layer {
+            FilterLayer::ConnectV4 => FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+            FilterLayer::ConnectV6 => FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+            FilterLayer::RecvAcceptV4 => FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+            FilterLayer::RecvAcceptV6 => FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+        }
+    }
+
     fn app_id_for(image: &Path) -> Result<*mut FWP_BYTE_BLOB, OsError> {
         let mut wide: Vec<u16> = image.to_string_lossy().encode_utf16().collect();
         wide.push(0);
@@ -399,67 +591,159 @@ mod imp {
         }
     }
 
-    fn base_filter(layer: GUID) -> FWPM_FILTER0 {
-        FWPM_FILTER0 {
-            layerKey: layer,
-            subLayerKey: SUBLAYER_KEY,
-            weight: FWP_VALUE0 {
-                r#type: FWP_EMPTY,
-                Anonymous: FWP_VALUE0_0 { uint8: 0 },
-            },
-            action: FWPM_ACTION0 {
-                r#type: FWP_ACTION_BLOCK,
-                ..Default::default()
-            },
-            effectiveWeight: FWP_VALUE0 {
-                r#type: FWP_EMPTY,
-                Anonymous: FWP_VALUE0_0 { uint8: 0 },
-            },
-            ..Default::default()
+    /// Owned storage for the values a `FWPM_FILTER0` points at.
+    ///
+    /// WFP copies conditions and weights while `FwpmFilterAdd0` runs, but every pointer
+    /// must stay valid for the whole call, so each value is boxed (stable address) and
+    /// kept alive until the filter has been added.
+    struct OwnedValues {
+        weight: Option<Box<u64>>,
+        app_id: Option<*mut FWP_BYTE_BLOB>,
+    }
+
+    impl OwnedValues {
+        fn new() -> Self {
+            Self {
+                weight: None,
+                app_id: None,
+            }
+        }
+
+        /// Boxes one weight so the pointer handed to WFP stays valid for the add call.
+        fn weight(&mut self, value: u64) -> *mut u64 {
+            let boxed = Box::new(value);
+            let pointer = boxed.as_ref() as *const u64 as *mut u64;
+            self.weight = Some(boxed);
+            pointer
         }
     }
 
-    fn add_app_filter(
-        handle: HANDLE,
-        layer: GUID,
-        app_id: *mut FWP_BYTE_BLOB,
-    ) -> Result<u64, OsError> {
-        let mut condition = FWPM_FILTER_CONDITION0 {
-            fieldKey: FWPM_CONDITION_ALE_APP_ID,
-            matchType: FWP_MATCH_EQUAL,
-            conditionValue: FWP_CONDITION_VALUE0 {
-                r#type: FWP_BYTE_BLOB_TYPE,
-                Anonymous: FWP_CONDITION_VALUE0_0 { byteBlob: app_id },
-            },
+    impl Drop for OwnedValues {
+        fn drop(&mut self) {
+            if let Some(app_id) = self.app_id {
+                free_blob(app_id);
+            }
+        }
+    }
+
+    fn condition_for(
+        condition: &Condition,
+        layer: FilterLayer,
+        values: &mut OwnedValues,
+    ) -> Result<FWPM_FILTER_CONDITION0, OsError> {
+        let _ = layer;
+        let (field, match_type, value) = match condition {
+            Condition::AppId(path) => {
+                // WFP copies the blob into the filter, so the free happens in
+                // `OwnedValues::drop` after the add call returns.
+                let blob = app_id_for(path)?;
+                values.app_id = Some(blob);
+                (
+                    FWPM_CONDITION_ALE_APP_ID,
+                    FWP_MATCH_EQUAL,
+                    FWP_CONDITION_VALUE0 {
+                        r#type: FWP_BYTE_BLOB_TYPE,
+                        Anonymous: FWP_CONDITION_VALUE0_0 { byteBlob: blob },
+                    },
+                )
+            }
+            Condition::Loopback => (
+                FWPM_CONDITION_FLAGS,
+                FWP_MATCH_FLAGS_ALL_SET,
+                FWP_CONDITION_VALUE0 {
+                    r#type: FWP_UINT32,
+                    Anonymous: FWP_CONDITION_VALUE0_0 {
+                        uint32: FLAG_IS_LOOPBACK,
+                    },
+                },
+            ),
+            Condition::Udp => (
+                FWPM_CONDITION_IP_PROTOCOL,
+                FWP_MATCH_EQUAL,
+                FWP_CONDITION_VALUE0 {
+                    r#type: FWP_UINT8,
+                    Anonymous: FWP_CONDITION_VALUE0_0 { uint8: IPPROTO_UDP },
+                },
+            ),
+            Condition::RemotePort(port) => (
+                FWPM_CONDITION_IP_REMOTE_PORT,
+                FWP_MATCH_EQUAL,
+                FWP_CONDITION_VALUE0 {
+                    r#type: FWP_UINT16,
+                    Anonymous: FWP_CONDITION_VALUE0_0 { uint16: *port },
+                },
+            ),
+            Condition::LocalPort(port) => (
+                FWPM_CONDITION_IP_LOCAL_PORT,
+                FWP_MATCH_EQUAL,
+                FWP_CONDITION_VALUE0 {
+                    r#type: FWP_UINT16,
+                    Anonymous: FWP_CONDITION_VALUE0_0 { uint16: *port },
+                },
+            ),
         };
 
-        let mut filter = base_filter(layer);
-        filter.numFilterConditions = 1;
-        filter.filterCondition = &mut condition;
-
-        add_filter(handle, &mut filter, "BlackWall process outbound block")
+        Ok(FWPM_FILTER_CONDITION0 {
+            fieldKey: field,
+            matchType: match_type,
+            conditionValue: value,
+        })
     }
 
-    fn add_block_all_filter(handle: HANDLE, layer: GUID) -> Result<u64, OsError> {
-        let mut filter = base_filter(layer);
-        add_filter(handle, &mut filter, "BlackWall host isolation")
-    }
+    /// Translates one [`FilterSpec`] into WFP structures and adds the filter.
+    fn add_spec(handle: HANDLE, spec: &FilterSpec) -> Result<u64, OsError> {
+        let mut values = OwnedValues::new();
 
-    /// Adds one filter. `name` must be non-empty: WFP rejects a filter whose
-    /// `displayData.name` is null with FWP_E_NULL_DISPLAY_NAME (KH-010).
-    fn add_filter(handle: HANDLE, filter: &mut FWPM_FILTER0, name: &str) -> Result<u64, OsError> {
-        let mut wide: Vec<u16> = name.encode_utf16().collect();
+        let mut conditions = Vec::with_capacity(spec.conditions.len());
+        for condition in &spec.conditions {
+            conditions.push(condition_for(condition, spec.layer, &mut values)?);
+        }
+
+        let weight_pointer = values.weight(spec.weight);
+        let mut wide: Vec<u16> = spec.name.encode_utf16().collect();
         wide.push(0);
-        filter.displayData.name = PWSTR(wide.as_ptr() as *mut u16);
+
+        // WFP takes `*mut` here, but it only reads the structure; the Vec is not moved
+        // and stays alive until the add call returns.
+        let mut filter = FWPM_FILTER0 {
+            layerKey: layer_key(spec.layer),
+            subLayerKey: SUBLAYER_KEY,
+            weight: FWP_VALUE0 {
+                r#type: FWP_UINT64,
+                Anonymous: FWP_VALUE0_0 {
+                    uint64: weight_pointer,
+                },
+            },
+            action: FWPM_ACTION0 {
+                r#type: match spec.action {
+                    FilterAction::Block => FWP_ACTION_BLOCK,
+                    FilterAction::Permit => FWP_ACTION_PERMIT,
+                },
+                ..Default::default()
+            },
+            displayData: FWPM_DISPLAY_DATA0 {
+                name: PWSTR(wide.as_ptr() as *mut u16),
+                description: PWSTR::null(),
+            },
+            numFilterConditions: conditions.len() as u32,
+            filterCondition: if conditions.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                conditions.as_mut_ptr()
+            },
+            ..Default::default()
+        };
 
         let mut id: u64 = 0;
-        // SAFETY: `filter`, its condition array and the display name stay alive for the
-        // whole call.
-        let status = unsafe { FwpmFilterAdd0(handle, filter, None, Some(&mut id)) };
+        // SAFETY: the filter, its condition array, the boxed weight and the display name
+        // all stay alive until this call returns, and WFP copies what it needs.
+        #[allow(clippy::unnecessary_mut_passed)]
+        // SAFETY: see the comment above the structure: every pointer stays valid.
+        let status = unsafe { FwpmFilterAdd0(handle, &mut filter, None, Some(&mut id)) };
         if status != 0 {
             return Err(OsError::new(
                 "FwpmFilterAdd0",
-                format!("{status:#x} at layer {:?}", filter.layerKey),
+                format!("{status:#x} at {} ({})", spec.layer.name(), spec.name),
             ));
         }
         Ok(id)
@@ -484,5 +768,115 @@ mod tests {
             .expect_err("must fail without Windows");
         assert!(err.message.contains("Windows"), "{err}");
         assert!(!isolator.host_isolated());
+    }
+
+    #[test]
+    fn process_block_targets_the_image_on_both_connect_layers() {
+        let specs = process_block_specs(Path::new(r"C:\BlackWallSandbox\sim.exe"));
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].layer, FilterLayer::ConnectV4);
+        assert_eq!(specs[1].layer, FilterLayer::ConnectV6);
+        for spec in &specs {
+            assert_eq!(spec.action, FilterAction::Block);
+            assert_eq!(
+                spec.conditions,
+                vec![Condition::AppId(PathBuf::from(
+                    r"C:\BlackWallSandbox\sim.exe"
+                ))]
+            );
+        }
+    }
+
+    #[test]
+    fn host_isolation_blocks_every_layer() {
+        let specs = host_isolation_specs();
+        for layer in FilterLayer::ALL {
+            let block = specs
+                .iter()
+                .find(|spec| spec.layer == layer && spec.action == FilterAction::Block)
+                .unwrap_or_else(|| panic!("{} has no block filter", layer.name()));
+            assert!(block.conditions.is_empty(), "the block must match all");
+            assert_eq!(block.weight, BLOCK_WEIGHT);
+        }
+    }
+
+    #[test]
+    fn host_isolation_permits_loopback_on_every_layer_with_a_heavier_weight() {
+        let specs = host_isolation_specs();
+        for layer in FilterLayer::ALL {
+            let permit = specs
+                .iter()
+                .find(|spec| {
+                    spec.layer == layer
+                        && spec.action == FilterAction::Permit
+                        && spec.conditions.contains(&Condition::Loopback)
+                })
+                .unwrap_or_else(|| panic!("{} has no loopback permit", layer.name()));
+            assert!(
+                permit.weight > BLOCK_WEIGHT,
+                "a permit at the block weight would be ambiguous in WFP arbitration"
+            );
+        }
+    }
+
+    #[test]
+    fn host_isolation_permits_dhcp_for_both_families() {
+        let specs = host_isolation_specs();
+
+        let has = |layer: FilterLayer, condition: Condition| {
+            specs.iter().any(|spec| {
+                spec.layer == layer
+                    && spec.action == FilterAction::Permit
+                    && spec.conditions.contains(&Condition::Udp)
+                    && spec.conditions.contains(&condition)
+            })
+        };
+
+        assert!(has(
+            FilterLayer::ConnectV4,
+            Condition::RemotePort(DHCP_V4_SERVER_PORT)
+        ));
+        assert!(has(
+            FilterLayer::RecvAcceptV4,
+            Condition::LocalPort(DHCP_V4_CLIENT_PORT)
+        ));
+        assert!(has(
+            FilterLayer::ConnectV6,
+            Condition::RemotePort(DHCP_V6_SERVER_PORT)
+        ));
+        assert!(has(
+            FilterLayer::RecvAcceptV6,
+            Condition::LocalPort(DHCP_V6_CLIENT_PORT)
+        ));
+    }
+
+    #[test]
+    fn every_permit_outweighs_every_block() {
+        let specs = host_isolation_specs();
+        let max_block = specs
+            .iter()
+            .filter(|spec| spec.action == FilterAction::Block)
+            .map(|spec| spec.weight)
+            .max()
+            .expect("blocks exist");
+        let min_permit = specs
+            .iter()
+            .filter(|spec| spec.action == FilterAction::Permit)
+            .map(|spec| spec.weight)
+            .min()
+            .expect("permits exist");
+        assert!(min_permit > max_block);
+        assert_eq!(PERMIT_WEIGHT, min_permit);
+    }
+
+    #[test]
+    fn layer_helpers_are_stable() {
+        assert_eq!(FilterLayer::ALL.len(), 4);
+        assert!(FilterLayer::ConnectV4.is_v4());
+        assert!(FilterLayer::RecvAcceptV4.is_v4());
+        assert!(!FilterLayer::ConnectV6.is_v4());
+        assert_eq!(FilterLayer::RecvAcceptV6.name(), "recv_accept_v6");
+        assert_eq!(IPPROTO_UDP, 17);
+        assert_eq!(FLAG_IS_LOOPBACK, 0x1);
     }
 }

@@ -15,10 +15,11 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use blackwall_core::traits::ProcessId;
 
+use crate::allowlist::AllowlistStore;
 use crate::runtime::FastPathFilter;
 
 /// Signature state of one image.
@@ -119,6 +120,47 @@ impl FastPathFilter for WhitelistCache {
             Verdict::Unsigned | Verdict::Unknown => None,
         }
     }
+}
+
+/// Fast path used by the service: the user's own "false positive" allowlist first, then
+/// the Authenticode cache.
+///
+/// The allowlist is checked before anything expensive because it is a plain string
+/// comparison, and it is the user's explicit decision — a signed program that touches a
+/// decoy is still frozen unless a signature check happens to vouch for it, but a program
+/// the user personally cleared is never frozen again.
+pub struct ServiceFastPathFilter {
+    signatures: WhitelistCache,
+    allowlist: Arc<AllowlistStore>,
+}
+
+impl ServiceFastPathFilter {
+    /// Filter over `allowlist` plus a fresh signature cache.
+    pub fn new(allowlist: Arc<AllowlistStore>) -> Self {
+        Self {
+            signatures: WhitelistCache::new(),
+            allowlist,
+        }
+    }
+
+    /// `true` when the user allowlisted this image.
+    pub fn is_allowlisted(&self, image: &Path) -> bool {
+        self.allowlist.contains(image)
+    }
+}
+
+impl FastPathFilter for ServiceFastPathFilter {
+    fn skip_reason(&self, pid: ProcessId, image: &Path) -> Option<&'static str> {
+        if self.allowlist.contains(image) {
+            return Some(Self::ALLOWLISTED_REASON);
+        }
+        self.signatures.skip_reason(pid, image)
+    }
+}
+
+impl ServiceFastPathFilter {
+    /// Reason recorded when the user allowlisted the image.
+    pub const ALLOWLISTED_REASON: &'static str = "user_allowlisted";
 }
 
 /// Verifies the Authenticode signature of an executable.
@@ -294,5 +336,38 @@ mod tests {
         assert_eq!(Verdict::Signed.reason(), "authenticode_signed");
         assert_eq!(Verdict::Unsigned.reason(), "unsigned");
         assert_eq!(Verdict::Unknown.reason(), "signature_unknown");
+        assert_eq!(
+            ServiceFastPathFilter::ALLOWLISTED_REASON,
+            "user_allowlisted"
+        );
+    }
+
+    #[test]
+    fn the_service_filter_skips_allowlisted_images_before_hashing() {
+        let path = temp_file("allowlisted", b"unsigned but cleared by the user");
+        let allowlist = Arc::new(AllowlistStore::in_memory());
+        let filter = ServiceFastPathFilter::new(allowlist.clone());
+
+        assert_eq!(filter.skip_reason(ProcessId(7), &path), None);
+        allowlist
+            .add(crate::allowlist::AllowlistEntry::new(
+                path.display().to_string(),
+                None,
+                Some("user confirmed".to_string()),
+                1,
+            ))
+            .expect("allowlist");
+
+        assert_eq!(
+            filter.skip_reason(ProcessId(7), &path),
+            Some("user_allowlisted")
+        );
+        assert!(filter.is_allowlisted(&path));
+        // Another image is still freeze eligible.
+        assert_eq!(
+            filter.skip_reason(ProcessId(8), Path::new("C:\\x\\other.exe")),
+            None
+        );
+        std::fs::remove_dir_all(path.parent().expect("parent")).ok();
     }
 }

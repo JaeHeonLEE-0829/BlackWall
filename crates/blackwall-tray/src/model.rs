@@ -1,0 +1,736 @@
+//! Platform-independent tray model: shield state, tooltip, context menu, icon pixels.
+//!
+//! Some helpers here (the icon pixels, the tooltip) are consumed only by the Windows
+//! layer; they still compile and are unit tested on Linux, so this module opts out of the
+//! "unused on this platform" warning instead of hiding them behind `cfg`.
+//!
+//! Everything the Win32 layer needs is computed here from a [`StatusSnapshot`] polled out
+//! of the service, so the menu the user actually sees is verified on Linux:
+//!
+//! * which shield colour the icon shows (green / amber / red, TDD 3.4.A),
+//! * the status line and the "recent freeze" line,
+//! * the exact menu items, their ids and whether they are enabled,
+//! * the command a clicked id maps to ([`Command`]).
+//!
+//! The Win32 module (`tray_win`) only pushes those strings into `muda` menu items and
+//! draws the RGBA buffer [`render_icon_rgba`] returns. No GUI context is kept while idle.
+
+#![allow(dead_code)]
+
+use std::path::Path;
+
+use blackwall_core::ipc::{FrozenProcess, StatusSnapshot, UserAction};
+
+/// Shield colour of the tray icon (TDD 3.4.A).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShieldColor {
+    /// Protection is running, nothing is frozen.
+    Green,
+    /// A process is frozen and waiting for a decision.
+    Red,
+    /// Host-wide isolation is active, or the service cannot be reached.
+    Amber,
+}
+
+impl ShieldColor {
+    /// Stable name used in logs and in the headless menu dump.
+    pub const fn name(self) -> &'static str {
+        match self {
+            ShieldColor::Green => "green",
+            ShieldColor::Amber => "amber",
+            ShieldColor::Red => "red",
+        }
+    }
+
+    /// Base colour of the shield.
+    const fn rgb(self) -> (u8, u8, u8) {
+        match self {
+            ShieldColor::Green => (46, 160, 67),
+            ShieldColor::Red => (200, 40, 40),
+            ShieldColor::Amber => (214, 140, 20),
+        }
+    }
+}
+
+/// Icon edge length in pixels (16×16 is the Windows notification-area size).
+pub const ICON_SIZE: u32 = 16;
+
+/// Renders the shield icon as RGBA bytes for `tray_icon::Icon::from_rgba`.
+///
+/// A filled shield with a transparent background: no image asset, no decoder, and the
+/// buffer is 1 KiB, so the icon cannot be what pushes the process over its RAM budget.
+pub fn render_icon_rgba(color: ShieldColor) -> Vec<u8> {
+    let (red, green, blue) = color.rgb();
+    let mut buffer = vec![0u8; (ICON_SIZE * ICON_SIZE * 4) as usize];
+
+    for y in 0..ICON_SIZE as i32 {
+        for x in 0..ICON_SIZE as i32 {
+            if !inside_shield(x, y) {
+                continue;
+            }
+            let index = ((y as u32 * ICON_SIZE + x as u32) * 4) as usize;
+            buffer[index] = red;
+            buffer[index + 1] = green;
+            buffer[index + 2] = blue;
+            // Slight edge darkening so the shape reads on light and dark taskbars.
+            buffer[index + 3] = if on_border(x, y) { 200 } else { 255 };
+        }
+    }
+
+    buffer
+}
+
+/// `true` when the pixel is part of the shield body.
+fn inside_shield(x: i32, y: i32) -> bool {
+    // Rows 1..=13 form the body; the last three taper to a point at (8, 15).
+    if !(1..=13).contains(&y) {
+        return y == 14 && (x - 8).abs() <= 1;
+    }
+    let half_width = if y <= 8 {
+        7
+    } else {
+        // 7 at row 8, 2 at row 13.
+        let shrink = y - 8;
+        (7 - shrink).max(2)
+    };
+    (x - 8).abs() <= half_width
+}
+
+/// `true` when the pixel touches the outline of the shield.
+fn on_border(x: i32, y: i32) -> bool {
+    !inside_shield(x - 1, y) || !inside_shield(x + 1, y) || !inside_shield(x, y - 1)
+}
+
+/// Everything the tray currently knows about the service.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrayState {
+    /// `true` when the last status poll succeeded.
+    pub connected: bool,
+    /// Latest status snapshot.
+    pub status: Option<StatusSnapshot>,
+    /// Last transport error, cleared by a successful poll.
+    pub last_error: Option<String>,
+    /// Human-readable result of the last user action (`resume:4242:ok`).
+    pub last_result: Option<String>,
+}
+
+impl TrayState {
+    /// State before the first successful poll.
+    pub fn disconnected(error: impl Into<String>) -> Self {
+        Self {
+            connected: false,
+            status: None,
+            last_error: Some(error.into()),
+            last_result: None,
+        }
+    }
+
+    /// Records a successful poll.
+    pub fn apply_status(&mut self, status: StatusSnapshot) {
+        self.connected = true;
+        self.last_error = None;
+        self.status = Some(status);
+    }
+
+    /// Records a failed poll; the previous snapshot is kept so the menu does not flicker
+    /// back to "unknown" on one missed poll.
+    pub fn apply_error(&mut self, error: impl Into<String>) {
+        self.connected = false;
+        self.last_error = Some(error.into());
+    }
+
+    /// Shield colour for the current state.
+    pub fn shield(&self) -> ShieldColor {
+        if !self.connected {
+            return ShieldColor::Amber;
+        }
+        let Some(status) = &self.status else {
+            return ShieldColor::Amber;
+        };
+        if !status.frozen_processes.is_empty() {
+            return ShieldColor::Red;
+        }
+        if status.host_isolated {
+            return ShieldColor::Amber;
+        }
+        ShieldColor::Green
+    }
+
+    /// Number of frozen processes the user still has to decide about.
+    pub fn frozen_count(&self) -> usize {
+        self.status
+            .as_ref()
+            .map(|status| status.frozen_processes.len())
+            .unwrap_or(0)
+    }
+
+    /// Most recent freeze (the service lists them oldest first).
+    pub fn recent_freeze(&self) -> Option<&FrozenProcess> {
+        self.status
+            .as_ref()
+            .and_then(|status| status.frozen_processes.last())
+    }
+
+    /// `true` when host-wide isolation is active.
+    pub fn host_isolated(&self) -> bool {
+        self.status
+            .as_ref()
+            .map(|status| status.host_isolated)
+            .unwrap_or(false)
+    }
+
+    /// One-line status shown at the top of the menu and in the tooltip.
+    pub fn status_line(&self) -> String {
+        if !self.connected {
+            return format!(
+                "서비스 연결 끊김: {}",
+                self.last_error.as_deref().unwrap_or("알 수 없음")
+            );
+        }
+        let frozen = self.frozen_count();
+        let mut line = if frozen == 0 {
+            "보호 중 · 동결 0건".to_string()
+        } else {
+            format!("위협 감지 — {frozen}건 동결")
+        };
+        if self.host_isolated() {
+            line.push_str(" · 호스트 격리 중");
+        }
+        if let Some(result) = &self.last_result {
+            line.push_str(" · ");
+            line.push_str(result);
+        }
+        line
+    }
+
+    /// Tooltip for the notification-area icon (kept under the 127-character limit).
+    pub fn tooltip(&self) -> String {
+        let line = format!("BlackWall — {}", self.status_line());
+        if line.chars().count() <= 120 {
+            return line;
+        }
+        line.chars().take(117).collect::<String>() + "..."
+    }
+}
+
+/// Menu item ids. Stable strings: the CI smoke script greps for them.
+pub const ID_STATUS: &str = "status";
+/// Id of the "recent freeze" row.
+pub const ID_RECENT_ALERT: &str = "recent_alert";
+/// Prefix of the "false positive: resume" row.
+pub const ID_RESUME_PREFIX: &str = "resume:";
+/// Prefix of the "terminate process" row.
+pub const ID_TERMINATE_PREFIX: &str = "terminate:";
+/// Stable id of the resume row as the Win32 menu holds it.
+///
+/// `muda` fixes an item's id at creation and offers no rename, so the window keeps these
+/// constant rows and resolves the PID from the current state when the row is clicked.
+pub const ID_RESUME: &str = "resume";
+/// Stable id of the terminate row in the Win32 menu.
+pub const ID_TERMINATE: &str = "terminate";
+/// Id of the host isolation toggle.
+pub const ID_HOST_TOGGLE: &str = "host_toggle";
+/// Id of the quit row.
+pub const ID_QUIT: &str = "quit";
+
+/// One row of the context menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuItemModel {
+    /// Stable id, `""` for a separator.
+    pub id: String,
+    /// Text the user sees.
+    pub label: String,
+    /// Whether the row can be clicked.
+    pub enabled: bool,
+    /// Draw a separator line above this row.
+    pub separator_before: bool,
+}
+
+impl MenuItemModel {
+    /// `true` for a separator row.
+    pub fn is_separator(&self) -> bool {
+        self.id.is_empty()
+    }
+}
+
+/// The whole context menu.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MenuModel {
+    /// Rows, top to bottom.
+    pub items: Vec<MenuItemModel>,
+}
+
+impl MenuModel {
+    /// Finds a row by id.
+    pub fn item(&self, id: &str) -> Option<&MenuItemModel> {
+        self.items.iter().find(|item| item.id == id)
+    }
+
+    /// Ids of every row, in order (tests and the menu dump).
+    #[cfg(test)]
+    pub fn ids(&self) -> Vec<&str> {
+        self.items.iter().map(|item| item.id.as_str()).collect()
+    }
+
+    /// Machine-readable dump used by `blackwall-tray --print-menu` and by the smoke test.
+    pub fn render_text(&self) -> String {
+        let mut out = String::new();
+        for item in &self.items {
+            if item.is_separator() {
+                out.push_str("separator\n");
+                continue;
+            }
+            out.push_str(&format!(
+                "id={} enabled={} label={}\n",
+                item.id, item.enabled, item.label
+            ));
+        }
+        out
+    }
+}
+
+/// Builds the context menu for `state`.
+///
+/// The freeze-specific rows carry the PID of the most recent freeze; the older freezes
+/// stay in the status line and in `incident.json`, which keeps the menu short enough to
+/// read at a glance.
+pub fn build_menu(state: &TrayState) -> MenuModel {
+    let mut items = Vec::with_capacity(7);
+
+    items.push(MenuItemModel {
+        id: ID_STATUS.to_string(),
+        label: state.status_line(),
+        enabled: false,
+        separator_before: false,
+    });
+
+    let recent = match state.recent_freeze() {
+        Some(process) => format!(
+            "최근 동결: {} (PID {}, 점수 {})",
+            image_name(&process.image_path),
+            process.pid,
+            process.score
+        ),
+        None => "최근 동결: 없음".to_string(),
+    };
+    items.push(MenuItemModel {
+        id: ID_RECENT_ALERT.to_string(),
+        label: recent,
+        enabled: false,
+        separator_before: false,
+    });
+
+    match state.recent_freeze() {
+        Some(process) => {
+            items.push(MenuItemModel {
+                id: format!("{ID_RESUME_PREFIX}{}", process.pid),
+                label: format!(
+                    "[오탐: 재개] {} (PID {})",
+                    image_name(&process.image_path),
+                    process.pid
+                ),
+                enabled: true,
+                separator_before: true,
+            });
+            items.push(MenuItemModel {
+                id: format!("{ID_TERMINATE_PREFIX}{}", process.pid),
+                label: format!(
+                    "[프로세스 종료] {} (PID {})",
+                    image_name(&process.image_path),
+                    process.pid
+                ),
+                enabled: true,
+                separator_before: false,
+            });
+        }
+        None => {
+            items.push(MenuItemModel {
+                id: format!("{ID_RESUME_PREFIX}0"),
+                label: "[오탐: 재개]".to_string(),
+                enabled: false,
+                separator_before: true,
+            });
+            items.push(MenuItemModel {
+                id: format!("{ID_TERMINATE_PREFIX}0"),
+                label: "[프로세스 종료]".to_string(),
+                enabled: false,
+                separator_before: false,
+            });
+        }
+    }
+
+    items.push(MenuItemModel {
+        id: ID_HOST_TOGGLE.to_string(),
+        label: if state.host_isolated() {
+            "[호스트 전체 격리 해제]".to_string()
+        } else {
+            "[호스트 전체 격리]".to_string()
+        },
+        enabled: state.connected,
+        separator_before: true,
+    });
+    items.push(MenuItemModel {
+        id: ID_QUIT.to_string(),
+        label: "[종료]".to_string(),
+        enabled: true,
+        separator_before: true,
+    });
+
+    MenuModel { items }
+}
+
+/// What clicking an id means.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    /// "False positive: resume" (always together with the allowlist entry).
+    Resume {
+        /// Target process.
+        pid: u32,
+    },
+    /// Terminate the frozen process.
+    Terminate {
+        /// Target process.
+        pid: u32,
+    },
+    /// Toggle host-wide isolation to this state.
+    SetHostIsolation {
+        /// `true` to isolate, `false` to lift.
+        isolate: bool,
+    },
+    /// Exit the tray (the service keeps protecting).
+    Quit,
+    /// A display-only row or an unknown id: nothing to do.
+    Ignored,
+}
+
+impl Command {
+    /// IPC action for this command, when it has one.
+    pub fn to_user_action(&self) -> Option<UserAction> {
+        match self {
+            Command::Resume { pid } => Some(UserAction::FalsePositiveResume {
+                pid: *pid,
+                add_to_whitelist: true,
+                note: Some("tray: false positive resume".to_string()),
+            }),
+            Command::Terminate { pid } => Some(UserAction::Terminate {
+                pid: *pid,
+                group_id: Some(u64::from(*pid)),
+            }),
+            Command::SetHostIsolation { isolate } => Some(if *isolate {
+                UserAction::HostIsolate {
+                    reason: Some("tray: one-click host isolation".to_string()),
+                }
+            } else {
+                UserAction::HostUnisolate
+            }),
+            Command::Quit | Command::Ignored => None,
+        }
+    }
+}
+
+/// Maps a clicked menu id to a [`Command`], using the current state for the host toggle
+/// and for the PID of the stable resume/terminate rows.
+pub fn command_for(id: &str, state: &TrayState) -> Command {
+    if let Some(pid) = id.strip_prefix(ID_RESUME_PREFIX) {
+        return match pid.parse::<u32>() {
+            Ok(pid) if pid != 0 => Command::Resume { pid },
+            _ => Command::Ignored,
+        };
+    }
+    if let Some(pid) = id.strip_prefix(ID_TERMINATE_PREFIX) {
+        return match pid.parse::<u32>() {
+            Ok(pid) if pid != 0 => Command::Terminate { pid },
+            _ => Command::Ignored,
+        };
+    }
+    match id {
+        // The Win32 menu keeps these two ids constant (muda cannot rename an item), so the
+        // target is whatever was frozen most recently when the row was clicked.
+        ID_RESUME => match state.recent_freeze() {
+            Some(process) => Command::Resume { pid: process.pid },
+            None => Command::Ignored,
+        },
+        ID_TERMINATE => match state.recent_freeze() {
+            Some(process) => Command::Terminate { pid: process.pid },
+            None => Command::Ignored,
+        },
+        ID_HOST_TOGGLE => Command::SetHostIsolation {
+            isolate: !state.host_isolated(),
+        },
+        ID_QUIT => Command::Quit,
+        _ => Command::Ignored,
+    }
+}
+
+/// File name of an image path, for the menu rows.
+fn image_name(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| path.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frozen(pid: u32, score: u32) -> FrozenProcess {
+        FrozenProcess {
+            pid,
+            group_id: u64::from(pid),
+            image_path: format!(r"C:\BlackWallSandbox\sim_{pid}.exe"),
+            score,
+            frozen_at_ms: 1,
+            dump_path: None,
+        }
+    }
+
+    fn status(frozen: Vec<FrozenProcess>, host_isolated: bool) -> StatusSnapshot {
+        StatusSnapshot {
+            protocol_version: blackwall_core::ipc::PROTOCOL_VERSION,
+            service_version: "0.1.0".to_string(),
+            protected: true,
+            host_isolated,
+            uptime_secs: 10,
+            frozen_processes: frozen,
+            active_alerts: 0,
+            watched_directories: vec![r"C:\BlackWallSandbox".to_string()],
+            captured_at_ms: 1,
+        }
+    }
+
+    #[test]
+    fn shield_is_green_when_idle_red_when_frozen_and_amber_when_isolated() {
+        let mut state = TrayState::default();
+        assert_eq!(state.shield(), ShieldColor::Amber, "not connected yet");
+
+        state.apply_status(status(vec![], false));
+        assert_eq!(state.shield(), ShieldColor::Green);
+
+        state.apply_status(status(vec![frozen(4242, 100)], false));
+        assert_eq!(state.shield(), ShieldColor::Red);
+
+        state.apply_status(status(vec![], true));
+        assert_eq!(state.shield(), ShieldColor::Amber);
+
+        state.apply_error("pipe busy");
+        assert_eq!(state.shield(), ShieldColor::Amber);
+        assert!(!state.connected);
+        // The last snapshot is kept so a single missed poll does not blank the menu.
+        assert!(state.host_isolated());
+    }
+
+    #[test]
+    fn menu_rows_are_ordered_and_carry_the_frozen_pid() {
+        let mut state = TrayState::default();
+        state.apply_status(status(vec![frozen(111, 100), frozen(4242, 120)], false));
+
+        let menu = build_menu(&state);
+        assert_eq!(
+            menu.ids(),
+            vec![
+                ID_STATUS,
+                ID_RECENT_ALERT,
+                "resume:4242",
+                "terminate:4242",
+                ID_HOST_TOGGLE,
+                ID_QUIT,
+            ]
+        );
+
+        assert_eq!(
+            menu.item(ID_STATUS).expect("status").label,
+            "위협 감지 — 2건 동결"
+        );
+        let recent = &menu.item(ID_RECENT_ALERT).expect("recent").label;
+        assert!(recent.contains("sim_4242.exe"), "{recent}");
+        assert!(recent.contains("PID 4242"), "{recent}");
+
+        let resume = menu.item("resume:4242").expect("resume");
+        assert!(resume.enabled);
+        assert!(resume.label.starts_with("[오탐: 재개]"), "{}", resume.label);
+        assert!(resume.separator_before);
+        assert!(menu.item("terminate:4242").expect("terminate").enabled);
+        assert!(menu
+            .item("terminate:4242")
+            .expect("terminate")
+            .label
+            .starts_with("[프로세스 종료]"));
+
+        // The status/recent rows are display-only.
+        assert!(!menu.item(ID_STATUS).expect("status").enabled);
+        assert!(!menu.item(ID_RECENT_ALERT).expect("recent").enabled);
+    }
+
+    #[test]
+    fn without_a_freeze_the_action_rows_are_disabled_placeholders() {
+        let mut state = TrayState::default();
+        state.apply_status(status(vec![], false));
+        let menu = build_menu(&state);
+
+        assert_eq!(
+            menu.item(ID_RECENT_ALERT).expect("recent").label,
+            "최근 동결: 없음"
+        );
+        let resume = menu.item("resume:0").expect("placeholder resume");
+        assert!(!resume.enabled);
+        assert_eq!(resume.label, "[오탐: 재개]");
+        assert!(!menu.item("terminate:0").expect("placeholder").enabled);
+        assert!(menu.item(ID_HOST_TOGGLE).expect("host").enabled);
+        assert_eq!(
+            menu.item(ID_HOST_TOGGLE).expect("host").label,
+            "[호스트 전체 격리]"
+        );
+    }
+
+    #[test]
+    fn the_host_toggle_reflects_and_flips_the_current_state() {
+        let mut state = TrayState::default();
+        state.apply_status(status(vec![], false));
+        assert_eq!(
+            command_for(ID_HOST_TOGGLE, &state),
+            Command::SetHostIsolation { isolate: true }
+        );
+
+        state.apply_status(status(vec![], true));
+        assert_eq!(
+            build_menu(&state).item(ID_HOST_TOGGLE).expect("host").label,
+            "[호스트 전체 격리 해제]"
+        );
+        assert_eq!(
+            command_for(ID_HOST_TOGGLE, &state),
+            Command::SetHostIsolation { isolate: false }
+        );
+    }
+
+    #[test]
+    fn clicking_a_row_maps_to_the_expected_ipc_action() {
+        let mut state = TrayState::default();
+        state.apply_status(status(vec![frozen(4242, 100)], false));
+
+        let resume = command_for("resume:4242", &state);
+        assert_eq!(resume, Command::Resume { pid: 4242 });
+        match resume.to_user_action() {
+            Some(UserAction::FalsePositiveResume {
+                pid,
+                add_to_whitelist,
+                ..
+            }) => {
+                assert_eq!(pid, 4242);
+                assert!(add_to_whitelist, "tray resume must also allowlist");
+            }
+            other => panic!("unexpected action {other:?}"),
+        }
+
+        let terminate = command_for("terminate:4242", &state);
+        assert_eq!(terminate, Command::Terminate { pid: 4242 });
+        assert!(matches!(
+            terminate.to_user_action(),
+            Some(UserAction::Terminate { pid: 4242, .. })
+        ));
+
+        assert!(matches!(
+            command_for(ID_HOST_TOGGLE, &state).to_user_action(),
+            Some(UserAction::HostIsolate { .. })
+        ));
+        assert_eq!(command_for(ID_QUIT, &state), Command::Quit);
+        assert_eq!(command_for(ID_STATUS, &state), Command::Ignored);
+        assert_eq!(command_for("resume:0", &state), Command::Ignored);
+        assert_eq!(command_for("resume:not-a-pid", &state), Command::Ignored);
+        assert_eq!(command_for("who-knows", &state), Command::Ignored);
+    }
+
+    #[test]
+    fn the_stable_win32_rows_resolve_the_latest_freeze() {
+        let mut state = TrayState::default();
+        state.apply_status(status(vec![frozen(111, 100), frozen(4242, 120)], false));
+        assert_eq!(
+            command_for(ID_RESUME, &state),
+            Command::Resume { pid: 4242 }
+        );
+        assert_eq!(
+            command_for(ID_TERMINATE, &state),
+            Command::Terminate { pid: 4242 }
+        );
+
+        state.apply_status(status(vec![], false));
+        assert_eq!(command_for(ID_RESUME, &state), Command::Ignored);
+        assert_eq!(command_for(ID_TERMINATE, &state), Command::Ignored);
+    }
+
+    #[test]
+    fn a_disconnected_tray_says_so_and_disables_host_isolation() {
+        let state = TrayState::disconnected("pipe not found");
+        assert!(
+            state.status_line().contains("서비스 연결 끊김"),
+            "{}",
+            state.status_line()
+        );
+        assert!(state.status_line().contains("pipe not found"));
+        assert!(state.tooltip().starts_with("BlackWall — "));
+
+        let menu = build_menu(&state);
+        assert!(!menu.item(ID_HOST_TOGGLE).expect("host").enabled);
+        assert!(menu.item(ID_QUIT).expect("quit").enabled);
+    }
+
+    #[test]
+    fn the_status_line_reports_the_last_action_result() {
+        let mut state = TrayState::default();
+        state.apply_status(status(vec![], false));
+        state.last_result = Some("resume:4242:ok".to_string());
+        let line = state.status_line();
+        assert!(line.contains("보호 중"), "{line}");
+        assert!(line.contains("resume:4242:ok"), "{line}");
+    }
+
+    #[test]
+    fn the_rendered_menu_text_is_machine_readable() {
+        let mut state = TrayState::default();
+        state.apply_status(status(vec![frozen(4242, 100)], false));
+        let text = build_menu(&state).render_text();
+
+        assert!(text.contains("id=resume:4242 enabled=true"), "{text}");
+        assert!(text.contains("id=terminate:4242 enabled=true"), "{text}");
+        assert!(text.contains("id=host_toggle enabled=true"), "{text}");
+        assert!(text.contains("id=quit enabled=true"), "{text}");
+        for line in text.lines() {
+            if line == "separator" {
+                continue;
+            }
+            assert!(line.starts_with("id="), "unexpected line: {line}");
+            assert!(line.contains(" enabled="), "unexpected line: {line}");
+            assert!(line.contains(" label="), "unexpected line: {line}");
+        }
+    }
+
+    #[test]
+    fn the_tooltip_stays_short() {
+        let mut state = TrayState::default();
+        state.apply_status(status(vec![frozen(1, 100)], false));
+        state.last_result = Some("x".repeat(400));
+        assert!(state.tooltip().chars().count() <= 120);
+    }
+
+    #[test]
+    fn the_icon_buffer_is_a_transparent_16x16_shield() {
+        for color in [ShieldColor::Green, ShieldColor::Amber, ShieldColor::Red] {
+            let rgba = render_icon_rgba(color);
+            assert_eq!(rgba.len(), (ICON_SIZE * ICON_SIZE * 4) as usize);
+            // Corners are transparent, the middle of the shield is opaque.
+            assert_eq!(rgba[3], 0, "top-left corner must be transparent");
+            let centre = ((8 * ICON_SIZE + 8) * 4) as usize;
+            assert_eq!(rgba[centre + 3], 255, "shield body must be opaque");
+
+            let (red, green, blue) = color.rgb();
+            assert_eq!(&rgba[centre..centre + 3], &[red, green, blue]);
+        }
+
+        // The three colours are actually different.
+        let green = render_icon_rgba(ShieldColor::Green);
+        let red = render_icon_rgba(ShieldColor::Red);
+        let centre = ((8 * ICON_SIZE + 8) * 4) as usize;
+        assert_ne!(&green[centre..centre + 3], &red[centre..centre + 3]);
+    }
+}

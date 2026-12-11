@@ -14,7 +14,12 @@
          than terminated,
       4. verifies `fast_rw_dump.bin`, `incident.json` and `key_candidates.json`, including
          that `key_candidates.json` contains the AES-256 key the simulator planted,
-      5. cleans up both processes and the sandbox and writes a summary into `ci-artifacts/`.
+      5. drives `blackwall-tray.exe` headlessly against the same service: `--status`,
+         `--print-menu`, then the user decisions `false-positive-resume` (the simulator must
+         start running again and be allowlisted), `terminate` (must actually exit) and
+         `host-isolate` / `host-unisolate` (loopback must keep working while isolated),
+      6. cleans up both processes, lifts any isolation and removes the sandbox, and writes
+         a summary into `ci-artifacts/`.
 
     PowerShell 5.1 compatible by design (KH-004): no `&&`, no `??`, no ternary, explicit
     `-Encoding utf8`, and every native call checked through `$LASTEXITCODE`.
@@ -54,6 +59,7 @@ $repoRoot = Split-Path -Parent $scriptRoot
 $binDir = Join-Path $repoRoot (Join-Path "target" $Configuration)
 $svcExe = Join-Path $binDir "blackwall-svc.exe"
 $simExe = Join-Path $binDir "blackwall-sim.exe"
+$trayExe = Join-Path $binDir "blackwall-tray.exe"
 $artifactsDir = Join-Path $repoRoot "ci-artifacts"
 $stamp = Get-Date -Format "yyyyMMdd_HHmmss"
 
@@ -68,9 +74,11 @@ $svcErr = Join-Path $artifactsDir ("svc-stderr-" + $stamp + ".log")
 $simOut = Join-Path $artifactsDir ("sim-stdout-" + $stamp + ".log")
 $simErr = Join-Path $artifactsDir ("sim-stderr-" + $stamp + ".log")
 $quarantineDir = Join-Path $env:TEMP ("BlackWallQuarantine_CI_" + $stamp)
+$allowlistPath = Join-Path $quarantineDir "allowlist.json"
 
 $script:svcProcess = $null
 $script:simProcess = $null
+$script:hostIsolated = $false
 $script:failures = 0
 
 function Write-Summary {
@@ -172,6 +180,42 @@ function Get-JsonField {
     return $property.Value
 }
 
+function Invoke-Tray {
+    # Runs blackwall-tray.exe in headless mode and returns @{ ExitCode; Output }.
+    param([string[]]$TrayArgs)
+    $text = & $trayExe @TrayArgs 2>&1 | Out-String
+    $code = $LASTEXITCODE
+    return @{ ExitCode = $code; Output = $text }
+}
+
+function Test-LoopbackConnect {
+    # True when a TCP connection to 127.0.0.1 still succeeds (host isolation must permit it).
+    param([int]$TimeoutMs = 3000)
+    $listener = $null
+    $client = $null
+    $accepted = $null
+    try {
+        $listener = New-Object System.Net.Sockets.TcpListener -ArgumentList @([System.Net.IPAddress]::Loopback, 0)
+        $listener.Start()
+        $port = $listener.LocalEndpoint.Port
+        $client = New-Object System.Net.Sockets.TcpClient
+        $connect = $client.ConnectAsync([System.Net.IPAddress]::Loopback, $port)
+        if (-not $connect.Wait($TimeoutMs)) {
+            Write-Summary ("[smoke] loopback connect to 127.0.0.1:" + $port + " timed out")
+            return $false
+        }
+        $accepted = $listener.AcceptTcpClient()
+        return $client.Connected
+    } catch {
+        Write-Summary ("[smoke] loopback connect failed: " + $_.Exception.Message)
+        return $false
+    } finally {
+        if ($null -ne $accepted) { $accepted.Close() }
+        if ($null -ne $client) { $client.Close() }
+        if ($null -ne $listener) { $listener.Stop() }
+    }
+}
+
 # ---------------------------------------------------------------- main
 
 try {
@@ -187,6 +231,10 @@ try {
     if (-not (Test-Path $simExe)) {
         throw ("simulator binary not found: " + $simExe + " (run 'cargo build --workspace --release' first)")
     }
+    Assert-True -Condition (Test-Path $trayExe) -Message ("blackwall-tray.exe built (" + $trayExe + ")") | Out-Null
+    if (-not (Test-Path $trayExe)) {
+        throw ("tray binary not found: " + $trayExe + " (run 'cargo build --workspace --release' first)")
+    }
 
     # 1. Fresh sandbox and quarantine directory.
     Remove-DirectoryWithRetry -Path $SandboxDir
@@ -198,6 +246,7 @@ try {
         "--console",
         "--watch-dir", $SandboxDir,
         "--quarantine-dir", $quarantineDir,
+        "--allowlist-file", $allowlistPath,
         "--max-seconds", ([string]$TimeoutSec),
         "--log-file", $svcLog,
         "--verbose",
@@ -435,6 +484,110 @@ try {
             }
         }
     }
+
+    # 12. Tray headless client: status snapshot and the rendered context menu.
+    $statusRun = Invoke-Tray -TrayArgs @("--status")
+    Assert-True -Condition ($statusRun.ExitCode -eq 0) -Message ("blackwall-tray --status exited 0 (got " + $statusRun.ExitCode + ")") | Out-Null
+    Assert-True -Condition ($statusRun.Output.Contains('"frozen_processes"')) -Message "tray --status returned a status snapshot" | Out-Null
+    Assert-True -Condition ($statusRun.Output.Contains([string]$simPid)) -Message ("tray --status lists the frozen pid " + $simPid) | Out-Null
+
+    $menuRun = Invoke-Tray -TrayArgs @("--print-menu")
+    Assert-True -Condition ($menuRun.ExitCode -eq 0) -Message ("blackwall-tray --print-menu exited 0 (got " + $menuRun.ExitCode + ")") | Out-Null
+    Write-Summary "[smoke] tray --print-menu:"
+    foreach ($menuLine in ($menuRun.Output -split "`r?`n")) {
+        if ($menuLine.Trim().Length -gt 0) {
+            Write-Summary ("[smoke] | " + $menuLine)
+        }
+    }
+    $resumeRow = "id=resume:" + $simPid + " enabled=true"
+    $terminateRow = "id=terminate:" + $simPid + " enabled=true"
+    Assert-True -Condition ($menuRun.Output.Contains($resumeRow)) -Message ("menu offers a resume row for pid " + $simPid) | Out-Null
+    Assert-True -Condition ($menuRun.Output.Contains($terminateRow)) -Message ("menu offers a terminate row for pid " + $simPid) | Out-Null
+    Assert-True -Condition ($menuRun.Output.Contains("id=host_toggle")) -Message "menu offers the host isolation toggle" | Out-Null
+
+    # 13. False positive resume: NtResumeProcess + WFP unblock + allowlist, over the real pipe.
+    $resumeRun = Invoke-Tray -TrayArgs @("--action", "false-positive-resume", "--pid", [string]$simPid, "--note", "ci smoke false positive")
+    Write-Summary ("[smoke] tray --action false-positive-resume: exit=" + $resumeRun.ExitCode)
+    foreach ($resumeLine in ($resumeRun.Output -split "`r?`n")) {
+        if ($resumeLine.Trim().Length -gt 0) {
+            Write-Summary ("[smoke] | " + $resumeLine)
+        }
+    }
+    Assert-True -Condition ($resumeRun.Output.Contains("accepted=true")) -Message "service accepted the false positive resume" | Out-Null
+    Assert-True -Condition ($resumeRun.Output.Contains("resume:" + $simPid + ":ok")) -Message "NtResumeProcess reported ok" | Out-Null
+
+    Start-Sleep -Milliseconds 600
+    Assert-True -Condition (-not $script:simProcess.HasExited) -Message "the resumed simulator is still running" | Out-Null
+    if (-not $script:simProcess.HasExited) {
+        $resumeCpu = Measure-CpuDelta -ProcessId $simPid -Seconds 1.5
+        Write-Summary ("[smoke] simulator CPU delta over 1.5s after resume: " + $resumeCpu + " s")
+        Assert-True -Condition ($resumeCpu -gt 0) -Message ("the simulator is executing again (delta " + $resumeCpu + "s)") | Out-Null
+    }
+
+    Assert-True -Condition (Test-Path $allowlistPath) -Message ("allowlist written: " + $allowlistPath) | Out-Null
+    if (Test-Path $allowlistPath) {
+        $allowDocument = Get-Content -Path $allowlistPath -Raw | ConvertFrom-Json
+        $allowEntries = @(Get-JsonField -Document $allowDocument -Name "entries")
+        Assert-True -Condition ($allowEntries.Count -ge 1) -Message ("allowlist holds " + $allowEntries.Count + " entr(y/ies) after the resume") | Out-Null
+        if ($allowEntries.Count -ge 1) {
+            Write-Summary ("[smoke] allowlisted image: " + (Get-JsonField -Document $allowEntries[0] -Name "image_path"))
+        }
+        $allowCopy = Join-Path $artifactsDir ("allowlist-" + $stamp + ".json")
+        Copy-Item -Path $allowlistPath -Destination $allowCopy -Force
+    }
+
+    if (Test-Path $svcLog) {
+        $svcTextAfterResume = Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue
+        if ($null -ne $svcTextAfterResume) {
+            Assert-True -Condition ($svcTextAfterResume.Contains('msg="user_action"')) -Message "service logged the user_action audit line" | Out-Null
+            Assert-True -Condition ($svcTextAfterResume.Contains("resume:" + $simPid + ":ok")) -Message "service log records the successful resume" | Out-Null
+        }
+    }
+
+    # 14. Terminate: the only path that ever calls TerminateProcess, on the user's order.
+    $terminateRun = Invoke-Tray -TrayArgs @("--action", "terminate", "--pid", [string]$simPid)
+    Write-Summary ("[smoke] tray --action terminate: exit=" + $terminateRun.ExitCode)
+    foreach ($terminateLine in ($terminateRun.Output -split "`r?`n")) {
+        if ($terminateLine.Trim().Length -gt 0) {
+            Write-Summary ("[smoke] | " + $terminateLine)
+        }
+    }
+    Assert-True -Condition ($terminateRun.Output.Contains("accepted=true")) -Message "service accepted the explicit terminate" | Out-Null
+    Assert-True -Condition ($terminateRun.Output.Contains("terminate:" + $simPid + ":ok")) -Message "TerminateProcess reported ok" | Out-Null
+
+    $terminateDeadline = (Get-Date).AddSeconds(10)
+    while ((Get-Date) -lt $terminateDeadline -and -not $script:simProcess.HasExited) {
+        Start-Sleep -Milliseconds 200
+    }
+    Assert-True -Condition ($script:simProcess.HasExited) -Message "the terminated simulator exited (explicit user decision)" | Out-Null
+
+    # 15. Host isolation: blocks the network but must keep loopback and DHCP alive.
+    $isolateRun = Invoke-Tray -TrayArgs @("--action", "host-isolate", "--note", "ci smoke host isolation")
+    Write-Summary ("[smoke] tray --action host-isolate: exit=" + $isolateRun.ExitCode)
+    foreach ($isolateLine in ($isolateRun.Output -split "`r?`n")) {
+        if ($isolateLine.Trim().Length -gt 0) {
+            Write-Summary ("[smoke] | " + $isolateLine)
+        }
+    }
+    $script:hostIsolated = $isolateRun.Output.Contains("accepted=true")
+    Assert-True -Condition $script:hostIsolated -Message "WFP host isolation filters were installed" | Out-Null
+
+    if ($script:hostIsolated) {
+        $isolatedStatus = Invoke-Tray -TrayArgs @("--status")
+        Assert-True -Condition ($isolatedStatus.Output.Contains('"host_isolated": true')) -Message "status reports host_isolated=true" | Out-Null
+
+        $loopbackOk = Test-LoopbackConnect -TimeoutMs 3000
+        Assert-True -Condition $loopbackOk -Message "loopback TCP still connects while the host is isolated (TDD 3.2.C)" | Out-Null
+
+        $unisolateRun = Invoke-Tray -TrayArgs @("--action", "host-unisolate")
+        Write-Summary ("[smoke] tray --action host-unisolate: exit=" + $unisolateRun.ExitCode)
+        Assert-True -Condition ($unisolateRun.Output.Contains("accepted=true")) -Message "host isolation was lifted" | Out-Null
+        if ($unisolateRun.Output.Contains("accepted=true")) {
+            $script:hostIsolated = $false
+            $normalStatus = Invoke-Tray -TrayArgs @("--status")
+            Assert-True -Condition ($normalStatus.Output.Contains('"host_isolated": false')) -Message "status reports host_isolated=false again" | Out-Null
+        }
+    }
 }
 catch {
     Write-Failure ($_.Exception.Message)
@@ -444,6 +597,11 @@ catch {
     Show-LogTail -Path $svcErr
 }
 finally {
+    if ($script:hostIsolated -and (Test-Path $trayExe) -and $null -ne $script:svcProcess -and -not $script:svcProcess.HasExited) {
+        $cleanupRun = Invoke-Tray -TrayArgs @("--action", "host-unisolate")
+        Write-Summary ("[smoke] cleanup host-unisolate: exit=" + $cleanupRun.ExitCode)
+        $script:hostIsolated = $false
+    }
     Stop-TrackedProcess -Process $script:simProcess
     Stop-TrackedProcess -Process $script:svcProcess
     Start-Sleep -Milliseconds 300
@@ -451,7 +609,7 @@ finally {
     Remove-DirectoryWithRetry -Path $quarantineDir
 
     if ($script:failures -eq 0) {
-        Write-Summary "[smoke] RESULT: PASS - canary detection, suspension, dump and key recovery verified"
+        Write-Summary "[smoke] RESULT: PASS - canary detection, suspension, dump, key recovery and the tray IPC actions (resume/terminate/host isolation) verified"
     } else {
         Write-Summary ("[smoke] RESULT: FAIL - " + $script:failures + " assertion(s) failed")
     }

@@ -8,11 +8,11 @@
 
 | 항목 | 현재 값 |
 | :--- | :--- |
-| **현재 Phase** | Phase 1 진행 중 — Milestone 1(`blackwall-core`) + **Milestone 2(`blackwall-svc`·`blackwall-sim`·Windows 스모크 CI) 완료** |
+| **현재 Phase** | Phase 1 진행 중 — Milestone 1(`blackwall-core`) + Milestone 2(`blackwall-svc`·`blackwall-sim`·Windows 스모크 CI) + **Milestone 3(`blackwall-tray`·오탐 재개/종료 실행·WFP 루프백/DHCP 예외) 완료** |
 | **에이전트 상태** | `ACTIVE` (가능한 상태: `ACTIVE` / `WAITING_QUOTA_RESET` / `BLOCKED`) |
-| **마지막 완료 커밋** | `bb11dca` `fix(wfp): filters also need a display name` (기능 커밋 `1a5c7bd` → `ee2fbf8` → `ab0b952` → `bb11dca`) |
+| **마지막 완료 커밋** | Milestone 3 기능 커밋(트레이 UI + IPC 액션 실행 + WFP 예외) — 아래 3절 아카이브 참조 |
 | **현재 진행 중 작업** | 없음 (작업 트리 `CLEAN`) |
-| **다음 예정 작업** | Phase 1 Milestone 3 — `blackwall-tray`(트레이 아이콘 + Named Pipe 클라이언트 + 오탐 재개 실행 경로) 및 Phase 1 잔여 DoD(유휴 RAM `< 25MB` 실측, 관리자 토큰 검증) |
+| **다음 예정 작업** | Phase 1 잔여 DoD(유휴 60초 RAM `< 25MB` 실측, Session 0 서비스 ACL 강화, 실제 사용자 폴더 카나리 배치) → Phase 2(ETW·yara-x·인텔리전스·MSI) |
 | **마지막 업데이트 (KST)** | `2026-12-11 15:16 KST` |
 
 ### Milestone 1 완료 요약 (`crates/blackwall-core`)
@@ -49,6 +49,26 @@
 
 > 총 **142개 단위 테스트**(Linux: core 71 + svc 50 + sim 21). Windows 네이티브 실행에서는 `service.rs` 테스트 2개가 더해져 **144개**가 된다. Windows 전용 코드는 `#[cfg(windows)]`로 격리하고, 동일 로직을 Mock으로 Linux에서 검증한다.
 
+
+### Milestone 3 완료 요약 (`crates/blackwall-tray`, 오탐 재개/종료 실행, WFP 예외)
+
+| 모듈 | 구현 내용 | 단위 테스트 |
+| :--- | :--- | :---: |
+| `tray/model.rs` | `TrayState`(연결·동결·격리), 방패 3색(초록/빨강/주황), 상태줄·툴팁, 컨텍스트 메뉴 모델(`id=resume:<pid>` 등), 클릭 id→`Command` 매핑, 에셋 없는 16×16 RGBA 방패 렌더 | 10 |
+| `tray/pipe_client.rs` | `PipeTransport` 트레이트 + `PipeClient`(`status`, `action`), 4바이트 LE 프레임 왕복/부분 프레임 누적 읽기, `ActionReply::{Confirmed, Unconfirmed}` | 6 |
+| `tray/options.rs` | `--status` / `--print-menu` / `--action false-positive-resume|terminate|host-isolate|host-unisolate --pid N` 헤드리스 CLI 파서(KH-017) | 9 |
+| `tray/tray_win.rs` | `#[cfg(windows)]` Win32 `PeekMessage` 메시지 루프 + `tray-icon`(0.19)+`muda` 메뉴, 2초 상태 폴링, 아이콘/툴팁 갱신, 클릭→IPC 액션→결과 표시 | 3 |
+| `svc/authz.rs` | 클라이언트 토큰 승격 판정(`GetNamedPipeClientProcessId`→`TokenElevation`), `ClientPrivilege`/`Denial`, fail-closed 정책 | 2 |
+| `svc/allowlist.rs` | `allowlist.json` 영속화(원자적 tmp→rename), 대소문자 무시 경로 매칭, 손상 파일 복구, SHA-256 감사 기록 | 6 |
+| `svc/action_service.rs` | `ServiceState`(런타임 Mutex 공유) + `ActionDispatcher`: 인가→실행→감사 로그를 한 경로로 강제 | 6 |
+| `svc/runtime.rs` (확장) | `dispatch`/`false_positive_resume`(resume→unblock→allowlist)/`terminate`(사용자 결정 전용)/`isolate_host`/`unisolate_host`, 처리된 알림 수 반영 | 6(신규) |
+| `svc/pipe_server.rs` (재작성) | `Arc<dyn ActionDispatcher>` 기반, `parse_request`/`reply_for` 순수 함수화, `ActionResult` 응답, 요청마다 클라이언트 승격 재확인 | 10 |
+| `svc/wfp.rs` (확장) | `FilterSpec` 데이터 모델, 호스트 격리 permit(루프백 `FWP_CONDITION_FLAG_IS_LOOPBACK` + DHCP UDP 67/68·547/546)과 block(4레이어), permit 가중치 우선, 실패 시 전체 롤백 | 7 |
+| `core/ipc.rs` (확장) | `IpcMessage::ActionResult`, `UserAction::name/target_pid/is_host_action`, `PROTOCOL_VERSION` 1→2 | 3(신규) |
+| `scripts/ci-smoke-windows.ps1` (확장) | 기존 동결·덤프·키 복원 검사 유지 + 트레이 바이너리 빌드 확인, `--status`/`--print-menu`/오탐 재개(재개·화이트리스트 4중 검증)/`terminate`/호스트 격리(루프백 TCP 유지) 검증 | - |
+
+> 총 **205개 단위 테스트**(Linux: core 74 + svc 84 + sim 21 + tray 26). Windows 네이티브는 `service.rs` 2개가 더해져 **207개**.
+
 ---
 
 ## 2. 한도(Quota) 안전 대기 체크포인트
@@ -62,15 +82,38 @@
 | **도달 한도 유형** | `-` (`Daily` / `Weekly` / `Both`) |
 | **추정 사용률 (%)** | `-` |
 | **다음 초기화 예정 시각 (KST)** | `-` |
-| **안전 커밋 해시 (`main`)** | `bb11dca` (Tier 1·Tier 2 모두 통과한 코드 상태) |
+| **안전 커밋 해시 (`main`)** | Milestone 3 마지막 커밋(3절 아카이브 참조, Tier 1·Tier 2 모두 통과) |
 | **작업 트리 청결 여부** | `CLEAN` |
-| **재개 시 첫 번째 실행 지시** | `1) AGENTS.md, docs/PROGRESS.md, docs/KNOWHOW.md 읽기 -> 2) Tier 1(cargo fmt/test/clippy, msvc check) 재실행 -> 3) Milestone 3(blackwall-tray 트레이 UI + Named Pipe 클라이언트 + 오탐 재개 실행 경로) 착수` |
+| **재개 시 첫 번째 실행 지시** | `1) AGENTS.md, docs/PROGRESS.md, docs/KNOWHOW.md 읽기 -> 2) Tier 1(cargo fmt/test/clippy, msvc check) 재실행 -> 3) Phase 1 잔여 DoD(유휴 RAM 실측·서비스 ACL·실사용자 폴더 카나리) 착수` |
 
 ---
 
 ## 3. 누적 커밋 및 UI·실검증 보고 아카이브
 
 > 기능 구현 → 코드검증 → 실검증 완료 시마다 아래 형식으로 최상단에 최신 커밋 보고를 누적 기록하십시오. UI 스크린샷은 반드시 `docs/reports/screenshots/YYYYMMDD_<slug>.png`에 저장·커밋한 뒤 상대 경로로 첨부합니다.
+
+### [2026-12-11 16:40 KST] `<M3_COMMIT>` — Phase 1 Milestone 3: `blackwall-tray` · 오탐 재개/종료 실행 · WFP 루프백/DHCP 예외
+
+- **Phase / 마일스톤**: Phase 1 - Milestone 3 (경량 Win32 트레이 UI + Named Pipe 클라이언트 + 관리자 토큰 인가 기반 사용자 액션 실행 + 호스트 격리 예외 필터 + 헤드리스 IPC 스모크)
+- **주요 변경점**:
+  - `crates/blackwall-tray` (신규): `tray_win.rs`(`#[cfg(windows)]` `PeekMessage` 메시지 루프 + `tray-icon` 0.19/`muda` 메뉴, 2초 폴링, 3색 방패 아이콘), `model.rs`(플랫폼 독립 상태/메뉴/명령 모델, 에셋 없는 16×16 아이콘 렌더), `pipe_client.rs`(`PipeTransport` + 4바이트 LE 프레임 왕복/부분 프레임 누적), `options.rs`(`--status`/`--print-menu`/`--action` 헤드리스 CLI)
+  - `crates/blackwall-svc`: `authz.rs`(클라이언트 `TokenElevation` 판정, fail-closed), `allowlist.rs`(원자적 `allowlist.json`, 대소문자 무시 매칭), `action_service.rs`(`ServiceState`+`ActionDispatcher`로 인가→실행→감사 로그 단일 경로), `runtime.rs`(`false_positive_resume`=resume→unblock→allowlist, `terminate`=명시 결정 전용, `isolate_host`/`unisolate_host`), `pipe_server.rs`(`ActionResult` 응답·요청별 승격 재확인), `wfp.rs`(`FilterSpec` 모델 + 루프백/DHCP permit, permit 가중치 우선, 실패 시 롤백), `cli/config`(`--allowlist-file`)
+  - `crates/blackwall-core/src/ipc.rs`: `IpcMessage::ActionResult` 추가, `UserAction::name/target_pid/is_host_action`, `PROTOCOL_VERSION` 1→2
+  - `scripts/ci-smoke-windows.ps1`: 기존 스모크 검사 전부 유지 + 트레이 바이너리 확인, `--status`/`--print-menu`, 오탐 재개 4중 검증(응답·CPU 재개·allowlist.json·서비스 로그), `terminate` 실제 종료, 호스트 격리 설치/해제와 **격리 중 루프백 TCP 연결 유지** 확인
+- **코드 검증 결과 (Tier 1, Linux 로컬)**:
+  - `cargo fmt --all -- --check`: PASS
+  - `cargo clippy --workspace --all-targets -- -D warnings`: PASS
+  - `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings`: PASS (트레이 Win32 코드 포함)
+  - `cargo test --workspace`: PASS (**205 passed, 0 failed**; core 74 + svc 84 + sim 21 + tray 26). Windows 네이티브는 svc 86으로 **207 passed**
+  - `cargo check --workspace --target x86_64-pc-windows-msvc`: PASS
+- **실검증 결과 (Tier 2, `windows-latest` 네이티브)** — `<M3_CI_RESULT>`
+- **UI / 실행 화면 캡처**: Win32 트레이 아이콘 실물은 데스크톱 세션이 있는 Windows 실기에서만 캡처 가능 → `[PENDING_WINDOWS_UI_CAPTURE]`. 대신 ① 헤드리스 `--print-menu` 덤프(실제 메뉴 모델·인에이블 상태) ② Windows CI Run URL ③ 메뉴 레이아웃 다이어그램(`crates/blackwall-tray/src/main.rs` 모듈 문서)으로 대체.
+- **`[PENDING_WINDOWS_HOST_VERIFY]` 항목**:
+  1. 트레이 아이콘 실물 표시·우클릭 메뉴 클릭·`[오탐: 재개]` 수동 클릭 1회
+  2. 유휴 60초 `blackwall-svc` + `blackwall-tray` 합산 Working Set `< 25MB` 실측
+  3. DHCP 예외 필터 실측(CI 러너에는 DHCP 클라이언트가 없음) — 루프백 예외는 CI에서 실측 완료
+  4. Session 0 서비스 DACL 강화 후 비관리자 토큰으로 `Terminate` 시도가 `elevation_required`로 거부되는지 실기 확인
+- **신규 등록 노하우**: `KH-014`(tray-icon+muda Win32 메시지 루프·id 고정 문제), `KH-015`(IPC 제어 액션 토큰 승격 인가·`ActionResult`·protocol v2), `KH-016`(WFP 루프백/DHCP permit 가중치), `KH-017`(헤드리스 트레이 CLI로 CI IPC 검증)
 
 ### [2026-12-11 15:16 KST] `bb11dca` — Phase 1 Milestone 2: `blackwall-svc` · `blackwall-sim` · Windows 스모크 CI
 

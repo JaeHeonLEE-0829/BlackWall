@@ -7,6 +7,9 @@
 //! * [`StatusSnapshot`] — service → tray (on demand) or tray → service (read-only query).
 //! * [`UserAction`] — tray → service, an explicit user decision: terminate,
 //!   false-positive resume (+whitelist), host isolate, host unisolate.
+//! * [`ActionResult`] — service → tray, whether that decision was accepted and executed
+//!   (added in protocol version 2 so a headless client, and the CI smoke script, can
+//!   tell a *refused* action apart from an executed one).
 //!
 //! The tray is only allowed to *read* status with a normal user token; every
 //! [`UserAction`] that unfreezes or permanently whitelists must be re-verified by the
@@ -19,7 +22,15 @@ use crate::scorer::{Severity, Signal};
 /// Name of the service pipe (`\\.\pipe\BlackWallIPC`).
 pub const PIPE_NAME: &str = r"\\.\pipe\BlackWallIPC";
 /// IPC schema version carried in [`StatusSnapshot`].
-pub const PROTOCOL_VERSION: u16 = 1;
+///
+/// * `1` — alert / status / user action (Milestone 2).
+/// * `2` — adds [`IpcMessage::ActionResult`] so the tray learns the outcome of a user
+///   decision (Milestone 3).
+///
+/// The tray and the service are shipped together, but a mismatch is harmless in one
+/// direction: a version-1 service never answers with `action_result`, and the tray then
+/// falls back to re-reading the status snapshot.
+pub const PROTOCOL_VERSION: u16 = 2;
 /// Bytes of length prefix in front of every JSON frame.
 pub const FRAME_HEADER_LEN: usize = 4;
 /// Largest frame the reader will accept (1 MiB) — protection against a hostile writer.
@@ -35,6 +46,8 @@ pub enum IpcMessage {
     Status(StatusSnapshot),
     /// Tray → service user decision.
     UserAction(UserAction),
+    /// Service → tray outcome of a [`UserAction`].
+    ActionResult(ActionResult),
 }
 
 impl IpcMessage {
@@ -231,6 +244,41 @@ fn default_protocol_version() -> u16 {
     PROTOCOL_VERSION
 }
 
+/// Outcome of one [`UserAction`], answered by the service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionResult {
+    /// Action name, see [`UserAction::name`].
+    pub action: String,
+    /// Target process, when the action had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    /// `true` when the service executed the decision.
+    pub accepted: bool,
+    /// Human-readable detail: `resume:<pid>:ok`, `elevation_required`, an OS error, ...
+    pub detail: String,
+    /// Completion time, Unix epoch milliseconds.
+    pub completed_at_ms: u64,
+}
+
+impl ActionResult {
+    /// Builds a result for `action`.
+    pub fn new(
+        action: &UserAction,
+        pid: Option<u32>,
+        accepted: bool,
+        detail: impl Into<String>,
+        completed_at_ms: u64,
+    ) -> Self {
+        Self {
+            action: action.name().to_string(),
+            pid,
+            accepted,
+            detail: detail.into(),
+            completed_at_ms,
+        }
+    }
+}
+
 /// An explicit decision made by the user in the tray.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -261,6 +309,36 @@ pub enum UserAction {
     },
     /// Lift host-wide isolation.
     HostUnisolate,
+}
+
+impl UserAction {
+    /// Stable wire name, used by [`ActionResult`] and by the service log.
+    pub const fn name(&self) -> &'static str {
+        match self {
+            UserAction::Terminate { .. } => "terminate",
+            UserAction::FalsePositiveResume { .. } => "false_positive_resume",
+            UserAction::HostIsolate { .. } => "host_isolate",
+            UserAction::HostUnisolate => "host_unisolate",
+        }
+    }
+
+    /// Target process, when the action applies to one.
+    pub const fn target_pid(&self) -> Option<u32> {
+        match self {
+            UserAction::Terminate { pid, .. } | UserAction::FalsePositiveResume { pid, .. } => {
+                Some(*pid)
+            }
+            UserAction::HostIsolate { .. } | UserAction::HostUnisolate => None,
+        }
+    }
+
+    /// `true` when executing the action changes host state rather than one process.
+    pub const fn is_host_action(&self) -> bool {
+        matches!(
+            self,
+            UserAction::HostIsolate { .. } | UserAction::HostUnisolate
+        )
+    }
 }
 
 #[cfg(test)]
@@ -475,6 +553,59 @@ mod tests {
     #[test]
     fn pipe_name_matches_design() {
         assert_eq!(PIPE_NAME, r"\\.\pipe\BlackWallIPC");
-        assert_eq!(PROTOCOL_VERSION, 1);
+        assert_eq!(PROTOCOL_VERSION, 2);
+    }
+
+    #[test]
+    fn action_result_round_trips_and_names_the_action() {
+        let action = UserAction::FalsePositiveResume {
+            pid: 4242,
+            add_to_whitelist: true,
+            note: Some("signed backup agent".to_string()),
+        };
+        let result = ActionResult::new(&action, action.target_pid(), true, "resume:4242:ok", 7);
+        assert_eq!(result.action, "false_positive_resume");
+        assert_eq!(result.pid, Some(4242));
+
+        let message = IpcMessage::ActionResult(result.clone());
+        let json = message.to_json().expect("serialize");
+        assert!(json.contains(r#""type":"action_result""#), "{json}");
+        assert_eq!(IpcMessage::from_json(&json).expect("parse"), message);
+    }
+
+    #[test]
+    fn action_names_and_targets_are_stable() {
+        let terminate = UserAction::Terminate {
+            pid: 7,
+            group_id: None,
+        };
+        assert_eq!(terminate.name(), "terminate");
+        assert_eq!(terminate.target_pid(), Some(7));
+        assert!(!terminate.is_host_action());
+        assert_eq!(UserAction::HostUnisolate.name(), "host_unisolate");
+        assert_eq!(UserAction::HostUnisolate.target_pid(), None);
+        assert!(UserAction::HostIsolate { reason: None }.is_host_action());
+    }
+
+    #[test]
+    fn a_denied_action_result_still_round_trips() {
+        let result = ActionResult::new(
+            &UserAction::HostUnisolate,
+            None,
+            false,
+            "elevation_required",
+            1,
+        );
+        let json = IpcMessage::ActionResult(result.clone())
+            .to_json()
+            .expect("serialize");
+        assert!(
+            !json.contains("pid"),
+            "no pid field for host actions: {json}"
+        );
+        assert_eq!(
+            IpcMessage::from_json(&json).expect("parse"),
+            IpcMessage::ActionResult(result)
+        );
     }
 }

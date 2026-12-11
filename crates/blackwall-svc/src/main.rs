@@ -12,12 +12,23 @@
 //! ```text
 //! ReadDirectoryChangesW → PID correlation → +100 CanaryModify → score ≥ 100
 //!   → NtSuspendProcess (tree) → WFP block → fast_rw_dump.bin
-//!   → key_candidates.json + incident.json → tray alert (named pipe)
+//!   → key_candidates.json + incident.json → status visible to the tray (named pipe)
+//! ```
+//!
+//! Flow of a user decision from the tray, once the client's token is elevated:
+//!
+//! ```text
+//! pipe → authz → FalsePositiveResume: NtResumeProcess → WFP unblock → allowlist
+//!              → Terminate: TerminateProcess (explicit decision only) → WFP unblock
+//!              → HostIsolate / HostUnisolate: WFP host filters
 //! ```
 
 #![allow(dead_code)]
 
+mod action_service;
+mod allowlist;
 mod artifacts;
+mod authz;
 mod canary_deploy;
 mod cli;
 mod config;
@@ -36,11 +47,13 @@ mod service;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use blackwall_core::traits::FsWatcher;
 
+use action_service::{ActionDispatcher, ServiceState};
+use allowlist::AllowlistStore;
 use cli::CliOptions;
 use config::ServiceConfig;
 use logging::Logger;
@@ -132,12 +145,19 @@ pub(crate) fn run_service_loop(options: &CliOptions, stop: Arc<AtomicBool>) -> u
         }
     }
 
-    // 2. OS layers + runtime.
+    // 2. Persistent allowlist ("false positive" decisions survive a restart).
+    let allowlist = Arc::new(AllowlistStore::load(Some(config.allowlist_path.clone())));
+    if let Some(error) = allowlist.load_error() {
+        logger.warn("allowlist_unreadable", &[("detail", error.to_string())]);
+    }
+
+    // 3. OS layers + runtime.
     let mut control = freezer::PlatformProcessControl::new(config.max_dump_bytes);
     control.protect(std::process::id());
 
     #[cfg(windows)]
-    let filter: Box<dyn runtime::FastPathFilter> = Box::new(whitelist::WhitelistCache::new());
+    let filter: Box<dyn runtime::FastPathFilter> =
+        Box::new(whitelist::ServiceFastPathFilter::new(allowlist.clone()));
     #[cfg(not(windows))]
     let filter: Box<dyn runtime::FastPathFilter> = Box::new(runtime::NoFastPathFilter);
 
@@ -151,8 +171,17 @@ pub(crate) fn run_service_loop(options: &CliOptions, stop: Arc<AtomicBool>) -> u
         wfp::PlatformNetworkIsolator::new(),
         filter,
     );
+    runtime.set_allowlist(allowlist.clone());
 
-    // 3. Watcher.
+    let started = Instant::now();
+    let state = Arc::new(ServiceState::new(
+        runtime,
+        logger.clone(),
+        config.watch_dirs.clone(),
+        started,
+    ));
+
+    // 4. Watcher.
     #[cfg(windows)]
     let mut watcher = watcher::PlatformFsWatcher::new().with_logger(logger.clone());
     #[cfg(not(windows))]
@@ -173,14 +202,10 @@ pub(crate) fn run_service_loop(options: &CliOptions, stop: Arc<AtomicBool>) -> u
         }
     }
 
-    // 4. IPC pipe server (status queries are read-only for normal users).
-    let status = Arc::new(Mutex::new(runtime.status_snapshot(
-        env!("CARGO_PKG_VERSION"),
-        0,
-        &config.watch_dirs,
-        now_ms(),
-    )));
-    let pipe = match pipe_server::start(status.clone(), logger.clone()) {
+    // 5. IPC pipe server. Status queries are read-only; every user action is authorized
+    //    against the calling process's token inside `ServiceState::dispatch`.
+    let dispatcher: Arc<dyn ActionDispatcher> = state.clone();
+    let pipe = match pipe_server::start(dispatcher, logger.clone()) {
         Ok(server) => Some(server),
         Err(err) => {
             logger.warn("pipe_start_failed", &[("detail", err.to_string())]);
@@ -193,25 +218,26 @@ pub(crate) fn run_service_loop(options: &CliOptions, stop: Arc<AtomicBool>) -> u
         &[
             ("watch_dirs", config.watch_dirs.len().to_string()),
             ("quarantine", config.quarantine_root.display().to_string()),
+            ("allowlist", config.allowlist_path.display().to_string()),
+            ("allowlist_entries", allowlist.len().to_string()),
             ("version", env!("CARGO_PKG_VERSION").to_string()),
             (
                 "platform_layers",
                 format!(
-                    "watch={} suspend={} wfp={} dump={} signature={}",
+                    "watch={} suspend={} wfp={} dump={} signature={} ipc={}",
                     watcher::PlatformFsWatcher::available(),
                     freezer::available(),
                     wfp::available(),
                     dumper::available(),
                     whitelist::available(),
+                    pipe_server::available(),
                 ),
             ),
         ],
     );
 
-    // 5. Detection loop.
-    let started = Instant::now();
+    // 6. Detection loop. The pipe thread shares the runtime through `ServiceState`.
     let mut events = Vec::new();
-    let mut last_status = Instant::now();
     let mut stop_reason = "stop_requested";
 
     while !stop.load(Ordering::SeqCst) {
@@ -228,27 +254,15 @@ pub(crate) fn run_service_loop(options: &CliOptions, stop: Arc<AtomicBool>) -> u
         }
 
         for event in events.drain(..) {
-            let verdict = runtime.on_file_event(&event, now_ms());
+            let verdict = state.on_file_event(&event, now_ms());
             log_verdict(&logger, &verdict);
-        }
-
-        if last_status.elapsed() >= Duration::from_millis(500) {
-            last_status = Instant::now();
-            if let Ok(mut guard) = status.lock() {
-                *guard = runtime.status_snapshot(
-                    env!("CARGO_PKG_VERSION"),
-                    started.elapsed().as_secs(),
-                    &config.watch_dirs,
-                    now_ms(),
-                );
-            }
         }
 
         std::thread::sleep(Duration::from_millis(config.tick_ms));
     }
 
-    // 6. Clean shutdown: resume everything we froze, release the pipe.
-    let resumed = runtime.shutdown();
+    // 7. Clean shutdown: resume everything we froze, release the pipe.
+    let resumed = state.shutdown();
     if let Some(pipe) = pipe {
         pipe.stop();
     }
@@ -259,7 +273,7 @@ pub(crate) fn run_service_loop(options: &CliOptions, stop: Arc<AtomicBool>) -> u
             ("reason", stop_reason.to_string()),
             ("resumed_pids", format!("{resumed:?}")),
             ("uptime_s", started.elapsed().as_secs().to_string()),
-            ("ignored_events", runtime.ignored_events().to_string()),
+            ("ignored_events", state.ignored_events().to_string()),
         ],
     );
 

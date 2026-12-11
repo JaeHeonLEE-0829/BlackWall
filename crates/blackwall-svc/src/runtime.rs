@@ -16,6 +16,9 @@
 //!    process tree, blocks its outbound traffic and writes `fast_rw_dump.bin`. Nothing
 //!    is ever terminated.
 //! 4. **Forensics** — write `incident.json` and `key_candidates.json` next to the dump.
+//! 5. **User decisions** — [`Runtime::dispatch`] executes what the tray asked for:
+//!    `FalsePositiveResume` (resume + lift the WFP block + optionally allowlist),
+//!    `Terminate` (only ever from an explicit decision), and host isolate / unisolate.
 //!
 //! The returned [`EventVerdict`] is what the caller logs and what the CI smoke script
 //! greps for, so every decision is observable.
@@ -23,15 +26,17 @@
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use blackwall_core::canary;
-use blackwall_core::ipc::{AlertEvent, FrozenProcess, SignalHit, StatusSnapshot};
+use blackwall_core::ipc::{AlertEvent, FrozenProcess, SignalHit, StatusSnapshot, UserAction};
 use blackwall_core::pipeline::{DefenderPipeline, ResponseOutcome, FAST_DUMP_FILE};
 use blackwall_core::scorer::{BehavioralScorer, Severity, Signal};
 use blackwall_core::traits::{
     FileEvent, IsolationState, NetworkIsolator, OsError, ProcessControl, ProcessId, ProcessInfo,
 };
 
+use crate::allowlist::{AllowlistEntry, AllowlistStore};
 use crate::artifacts::{self, ArtifactReport};
 
 /// Maximum depth used when walking the process tree of a suspect.
@@ -139,6 +144,30 @@ pub struct FrozenRecord {
     pub quarantine_dir: Option<PathBuf>,
 }
 
+/// Result of executing one explicit [`UserAction`].
+///
+/// `detail` is a compact, greppable trace of what the OS layer reported
+/// (`resume:4242:ok; unblock:4242:ok; allowlist:1`), which is exactly what the tray shows
+/// and what `scripts/ci-smoke-windows.ps1` asserts on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionOutcome {
+    /// Action name, see [`UserAction::name`].
+    pub action: String,
+    /// Target process, for process-scoped actions.
+    pub pid: Option<u32>,
+    /// `true` when every required OS step succeeded.
+    pub accepted: bool,
+    /// Greppable trace of the executed steps.
+    pub detail: String,
+}
+
+impl ActionOutcome {
+    /// `true` when the action succeeded.
+    pub fn is_accepted(&self) -> bool {
+        self.accepted
+    }
+}
+
 /// Detection runtime.
 pub struct Runtime<C: ProcessControl, N: NetworkIsolator> {
     pipeline: DefenderPipeline<C, N>,
@@ -148,6 +177,9 @@ pub struct Runtime<C: ProcessControl, N: NetworkIsolator> {
     frozen: HashSet<u32>,
     records: Vec<FrozenRecord>,
     alerts: Vec<AlertEvent>,
+    actions: Vec<ActionOutcome>,
+    handled_alerts: u32,
+    allowlist: Arc<AllowlistStore>,
     ignored: u64,
 }
 
@@ -174,8 +206,21 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
             frozen: HashSet::new(),
             records: Vec::new(),
             alerts: Vec::new(),
+            actions: Vec::new(),
+            handled_alerts: 0,
+            allowlist: Arc::new(AllowlistStore::in_memory()),
             ignored: 0,
         }
+    }
+
+    /// Shares a persistent allowlist with the "false positive: resume" path.
+    pub fn set_allowlist(&mut self, allowlist: Arc<AllowlistStore>) {
+        self.allowlist = allowlist;
+    }
+
+    /// The allowlist used by this runtime.
+    pub fn allowlist(&self) -> &Arc<AllowlistStore> {
+        &self.allowlist
     }
 
     /// Adds a PID that must never be suspended.
@@ -201,6 +246,11 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
     /// Alerts raised so far.
     pub fn alerts(&self) -> &[AlertEvent] {
         &self.alerts
+    }
+
+    /// User decisions executed so far (audit trail).
+    pub fn actions(&self) -> &[ActionOutcome] {
+        &self.actions
     }
 
     /// Number of events that were ignored (fast-path statistics).
@@ -334,7 +384,7 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
                         .map(|path| path.display().to_string()),
                 })
                 .collect(),
-            active_alerts: self.alerts.len() as u32,
+            active_alerts: (self.alerts.len() as u32).saturating_sub(self.handled_alerts),
             watched_directories: watched_directories
                 .iter()
                 .map(|dir| dir.display().to_string())
@@ -359,6 +409,203 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
         }
         self.frozen.clear();
         resumed
+    }
+
+    /// Executes one explicit user decision and records it.
+    ///
+    /// Callers must have authorized the request first
+    /// ([`crate::authz::authorize`]); this function only performs the OS work.
+    pub fn dispatch(&mut self, action: &UserAction, now_ms: u64) -> ActionOutcome {
+        let outcome = match action {
+            UserAction::FalsePositiveResume {
+                pid,
+                add_to_whitelist,
+                note,
+            } => self.false_positive_resume(*pid, *add_to_whitelist, note.clone(), now_ms),
+            UserAction::Terminate { pid, group_id } => self.terminate(*pid, *group_id, now_ms),
+            UserAction::HostIsolate { .. } => self.isolate_host(),
+            UserAction::HostUnisolate => self.unisolate_host(),
+        };
+        self.actions.push(outcome.clone());
+        outcome
+    }
+
+    /// "False positive: resume" — resume the process, lift its WFP block and (optionally)
+    /// allowlist the executable so it is never frozen again.
+    ///
+    /// The order is: resume (fastest relief for the user), unblock, allowlist. A failure
+    /// at one step does not skip the next: a resumed process must never stay firewalled.
+    pub fn false_positive_resume(
+        &mut self,
+        pid: u32,
+        add_to_whitelist: bool,
+        note: Option<String>,
+        now_ms: u64,
+    ) -> ActionOutcome {
+        let process = ProcessId(pid);
+        let record = self.record_for(pid).cloned();
+        let mut details = Vec::new();
+        let mut ok = true;
+
+        match self.pipeline.control().resume(process) {
+            Ok(()) => details.push(format!("resume:{pid}:ok")),
+            Err(err) => {
+                ok = false;
+                details.push(format!("resume:{pid}:fail({err})"));
+            }
+        }
+
+        match self.pipeline.isolator().unblock_process(process) {
+            Ok(()) => details.push(format!("unblock:{pid}:ok")),
+            Err(err) => {
+                ok = false;
+                details.push(format!("unblock:{pid}:fail({err})"));
+            }
+        }
+
+        if add_to_whitelist {
+            let image_path = record
+                .as_ref()
+                .map(|record| record.image_path.clone())
+                .unwrap_or_default();
+            if image_path.is_empty() {
+                details.push("allowlist:skipped(no_image_path)".to_string());
+            } else {
+                let sha256 = if Path::new(&image_path).is_file() {
+                    sha256_file(Path::new(&image_path))
+                } else {
+                    None
+                };
+                let entry = AllowlistEntry::new(image_path, sha256, note, now_ms);
+                match self.allowlist.add(entry) {
+                    Ok(count) => details.push(format!("allowlist:{count}")),
+                    Err(err) => details.push(format!("allowlist:fail({err})")),
+                }
+            }
+        }
+
+        // The decision ends the freeze as far as this session is concerned, whatever the
+        // OS said: leaving the PID in `frozen` would report a stale entry to the tray and
+        // block a later freeze of a restarted process.
+        self.frozen.remove(&pid);
+        self.forget_record(pid);
+        self.handled_alerts = self.handled_alerts.saturating_add(1);
+
+        ActionOutcome {
+            action: UserAction::FalsePositiveResume {
+                pid,
+                add_to_whitelist,
+                note: None,
+            }
+            .name()
+            .to_string(),
+            pid: Some(pid),
+            accepted: ok,
+            detail: details.join("; "),
+        }
+    }
+
+    /// Terminates a process on the user's explicit order (never from detection).
+    ///
+    /// When `group_id` names a different root, the children of this session's frozen tree
+    /// are terminated too, so a multi-process sample cannot restart itself.
+    pub fn terminate(&mut self, pid: u32, group_id: Option<u64>, _now_ms: u64) -> ActionOutcome {
+        let process = ProcessId(pid);
+        let mut details = Vec::new();
+
+        let mut targets = vec![pid];
+        if let Some(group) = group_id {
+            if group != u64::from(pid) {
+                if let Ok(tree) = self
+                    .pipeline
+                    .control()
+                    .process_tree(process, MAX_TREE_DEPTH)
+                {
+                    for info in tree {
+                        if info.pid.as_u32() != pid && !targets.contains(&info.pid.as_u32()) {
+                            targets.push(info.pid.as_u32());
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut ok = true;
+        for target in &targets {
+            match self.pipeline.control().terminate(ProcessId(*target)) {
+                Ok(()) => details.push(format!("terminate:{target}:ok")),
+                Err(err) => {
+                    ok = false;
+                    details.push(format!("terminate:{target}:fail({err})"));
+                }
+            }
+            // Terminating a suspended process can leave its WFP block behind; drop it so a
+            // later restart of the same binary is not silently firewalled.
+            if let Err(err) = self.pipeline.isolator().unblock_process(ProcessId(*target)) {
+                details.push(format!("unblock:{target}:fail({err})"));
+            }
+        }
+
+        self.frozen.remove(&pid);
+        self.forget_record(pid);
+        self.handled_alerts = self.handled_alerts.saturating_add(1);
+
+        ActionOutcome {
+            action: UserAction::Terminate {
+                pid,
+                group_id: None,
+            }
+            .name()
+            .to_string(),
+            pid: Some(pid),
+            accepted: ok,
+            detail: details.join("; "),
+        }
+    }
+
+    /// Tray one-click host-wide emergency isolation (loopback/DHCP stay permitted).
+    pub fn isolate_host(&mut self) -> ActionOutcome {
+        let pid = None;
+        match self.pipeline.isolate_host() {
+            Ok(()) => ActionOutcome {
+                action: "host_isolate".to_string(),
+                pid,
+                accepted: true,
+                detail: "host_isolate:ok".to_string(),
+            },
+            Err(err) => ActionOutcome {
+                action: "host_isolate".to_string(),
+                pid,
+                accepted: false,
+                detail: format!("host_isolate:fail({err})"),
+            },
+        }
+    }
+
+    /// Lifts host-wide isolation.
+    pub fn unisolate_host(&mut self) -> ActionOutcome {
+        match self.pipeline.unisolate_host() {
+            Ok(()) => ActionOutcome {
+                action: "host_unisolate".to_string(),
+                pid: None,
+                accepted: true,
+                detail: "host_unisolate:ok".to_string(),
+            },
+            Err(err) => ActionOutcome {
+                action: "host_unisolate".to_string(),
+                pid: None,
+                accepted: false,
+                detail: format!("host_unisolate:fail({err})"),
+            },
+        }
+    }
+
+    fn record_for(&self, pid: u32) -> Option<&FrozenRecord> {
+        self.records.iter().find(|record| record.pid == pid)
+    }
+
+    fn forget_record(&mut self, pid: u32) {
+        self.records.retain(|record| record.pid != pid);
     }
 
     fn describe_process(&self, pid: ProcessId, _now_ms: u64) -> ProcessInfo {
@@ -704,5 +951,196 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Runtime whose suspect (`pid`) has a real image file, so the allowlist can record
+    /// a SHA-256 exactly like it does on Windows.
+    fn runtime_with_image(
+        pid: u32,
+        name: &str,
+    ) -> Runtime<MockProcessControl, MockNetworkIsolator> {
+        let dir = quarantine_root(name);
+        let image = dir.join(format!("sim_{pid}.exe"));
+        std::fs::write(&image, b"MZ-blackwall-test-image").expect("image");
+        let log = CallLog::new();
+        let control = MockProcessControl::with_log(log);
+        control.set_tree(vec![ProcessInfo::root(pid, image, 1)]);
+        let isolator = MockNetworkIsolator::default();
+        Runtime::new(
+            RuntimeConfig::new(dir),
+            control,
+            isolator,
+            Box::new(NoFastPathFilter),
+        )
+    }
+
+    #[test]
+    fn false_positive_resume_resumes_unblocks_and_allowlists() {
+        let mut runtime = runtime_with_image(4242, "fpr");
+        let allowlist = Arc::new(AllowlistStore::in_memory());
+        runtime.set_allowlist(allowlist.clone());
+
+        let EventVerdict::Frozen(outcome) = runtime.on_file_event(&canary_event(4242), 1_000)
+        else {
+            panic!("expected a freeze");
+        };
+        let image = outcome.alert.image_path.clone();
+
+        let action = UserAction::FalsePositiveResume {
+            pid: 4242,
+            add_to_whitelist: true,
+            note: Some("user confirmed".to_string()),
+        };
+        let result = runtime.dispatch(&action, 2_000);
+
+        assert!(result.accepted, "detail: {}", result.detail);
+        assert_eq!(result.action, "false_positive_resume");
+        assert_eq!(result.pid, Some(4242));
+        assert!(
+            result.detail.contains("resume:4242:ok"),
+            "{}",
+            result.detail
+        );
+        assert!(
+            result.detail.contains("unblock:4242:ok"),
+            "{}",
+            result.detail
+        );
+        assert!(result.detail.contains("allowlist:1"), "{}", result.detail);
+
+        // The process is running again and the tray no longer lists it.
+        assert!(runtime.frozen_records().is_empty());
+        assert!(
+            runtime.control().suspended_pids().is_empty(),
+            "the process must be resumed"
+        );
+        assert_eq!(runtime.isolator().isolation_state(), IsolationState::Normal);
+
+        // The allowlist remembers the executable and its hash for the audit trail.
+        assert!(allowlist.contains(Path::new(&image)));
+        let entry = &allowlist.entries()[0];
+        assert_eq!(entry.note.as_deref(), Some("user confirmed"));
+        assert_eq!(entry.sha256.as_deref().map(str::len), Some(64));
+
+        let status = runtime.status_snapshot("0.1.0", 1, &[], 3_000);
+        assert!(status.frozen_processes.is_empty());
+        assert_eq!(status.active_alerts, 0, "the alert was handled");
+    }
+
+    #[test]
+    fn false_positive_resume_without_whitelisting_leaves_the_allowlist_empty() {
+        let mut runtime = runtime_with_image(77, "fpr_nowl");
+        let allowlist = Arc::new(AllowlistStore::in_memory());
+        runtime.set_allowlist(allowlist.clone());
+        runtime.on_file_event(&canary_event(77), 1_000);
+
+        let action = UserAction::FalsePositiveResume {
+            pid: 77,
+            add_to_whitelist: false,
+            note: None,
+        };
+        let result = runtime.dispatch(&action, 2_000);
+        assert!(result.accepted);
+        assert!(!result.detail.contains("allowlist:"), "{}", result.detail);
+        assert!(allowlist.is_empty());
+    }
+
+    #[test]
+    fn a_resumed_process_can_be_frozen_again_when_it_is_not_allowlisted() {
+        let mut runtime = runtime_with_image(500, "refreeze");
+        runtime.on_file_event(&canary_event(500), 1_000);
+        let resume = UserAction::FalsePositiveResume {
+            pid: 500,
+            add_to_whitelist: false,
+            note: None,
+        };
+        assert!(runtime.dispatch(&resume, 2_000).accepted);
+
+        // A new canary event must freeze it again instead of reporting AlreadyFrozen.
+        assert!(matches!(
+            runtime.on_file_event(&canary_event(500), 3_000),
+            EventVerdict::Frozen(_)
+        ));
+    }
+
+    #[test]
+    fn terminate_only_happens_on_the_explicit_action() {
+        let mut runtime = runtime_with_image(909, "terminate");
+        runtime.on_file_event(&canary_event(909), 1_000);
+
+        let action = UserAction::Terminate {
+            pid: 909,
+            group_id: Some(909),
+        };
+        let result = runtime.dispatch(&action, 2_000);
+
+        assert!(result.accepted, "detail: {}", result.detail);
+        assert_eq!(result.action, "terminate");
+        assert!(
+            result.detail.contains("terminate:909:ok"),
+            "{}",
+            result.detail
+        );
+        assert!(runtime.frozen_records().is_empty());
+        assert!(
+            !runtime.control().suspended_pids().contains(&909),
+            "a terminated process is no longer suspended"
+        );
+        // The WFP block of a terminated image is lifted as well.
+        assert_eq!(runtime.isolator().isolation_state(), IsolationState::Normal);
+    }
+
+    #[test]
+    fn host_isolation_and_unisolation_are_recorded_in_status() {
+        let mut runtime = runtime_with_image(11, "host");
+
+        let isolate = runtime.dispatch(&UserAction::HostIsolate { reason: None }, 1_000);
+        assert!(isolate.accepted, "detail: {}", isolate.detail);
+        assert_eq!(runtime.actions().len(), 1);
+        assert!(
+            runtime
+                .status_snapshot("0.1.0", 1, &[], 1_100)
+                .host_isolated,
+            "the tray must see host isolation"
+        );
+
+        let unisolate = runtime.dispatch(&UserAction::HostUnisolate, 2_000);
+        assert!(unisolate.accepted, "detail: {}", unisolate.detail);
+        assert_eq!(unisolate.detail, "host_unisolate:ok");
+        assert!(
+            !runtime
+                .status_snapshot("0.1.0", 1, &[], 2_100)
+                .host_isolated
+        );
+        assert_eq!(runtime.actions().len(), 2);
+    }
+
+    #[test]
+    fn a_resume_for_an_unknown_pid_still_unblocks_and_reports_the_failure() {
+        let log = CallLog::new();
+        let control = MockProcessControl::with_log(log.clone());
+        control.fail_resume_for(1);
+        let isolator = MockNetworkIsolator::with_log(log.clone());
+        let mut runtime = runtime(control, isolator);
+
+        let action = UserAction::FalsePositiveResume {
+            pid: 1,
+            add_to_whitelist: true,
+            note: None,
+        };
+        let result = runtime.dispatch(&action, 5);
+        assert!(!result.accepted, "a failed resume must not look accepted");
+        assert!(
+            result.detail.contains("resume:1:fail(NtResumeProcess"),
+            "{}",
+            result.detail
+        );
+        // The network block is lifted even though the resume failed.
+        assert!(result.detail.contains("unblock:1:ok"), "{}", result.detail);
+        assert!(
+            result.detail.contains("allowlist:skipped(no_image_path)"),
+            "{}",
+            result.detail
+        );
     }
 }

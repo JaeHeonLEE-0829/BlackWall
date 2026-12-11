@@ -12,6 +12,8 @@ use crate::cli::CliOptions;
 pub const QUARANTINE_SUBDIR: &str = "Quarantine";
 /// Protected-folder placeholder used when the service runs under Session 0.
 pub const PROTECTED_SUBDIR: &str = "Protected";
+/// File that holds the user's "false positive" allowlist decisions.
+pub const ALLOWLIST_FILE: &str = "allowlist.json";
 
 /// Fully resolved runtime configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,6 +22,8 @@ pub struct ServiceConfig {
     pub watch_dirs: Vec<PathBuf>,
     /// Quarantine root for dumps and incident reports.
     pub quarantine_root: PathBuf,
+    /// Persistent allowlist file ("false positive" decisions).
+    pub allowlist_path: PathBuf,
     /// Deploy the canonical decoys at start-up.
     pub deploy_canaries: bool,
     /// Stop after this many seconds.
@@ -59,6 +63,10 @@ impl ServiceConfig {
                 .quarantine_dir
                 .clone()
                 .unwrap_or_else(default_quarantine_root),
+            allowlist_path: options
+                .allowlist_file
+                .clone()
+                .unwrap_or_else(default_allowlist_path),
             deploy_canaries: options.deploy_canaries,
             max_seconds: options.max_seconds,
             tick_ms: options.tick_ms.max(1),
@@ -95,6 +103,16 @@ pub fn default_protected_root() -> PathBuf {
     std::env::temp_dir()
         .join("BlackWall")
         .join(PROTECTED_SUBDIR)
+}
+
+/// `%ProgramData%\BlackWall\allowlist.json` on Windows, a temp path elsewhere.
+pub fn default_allowlist_path() -> PathBuf {
+    if let Some(program_data) = std::env::var_os("ProgramData") {
+        return PathBuf::from(program_data)
+            .join("BlackWall")
+            .join(ALLOWLIST_FILE);
+    }
+    std::env::temp_dir().join("BlackWall").join(ALLOWLIST_FILE)
 }
 
 /// Directories the service watches when the SCM starts it without arguments.
@@ -172,6 +190,7 @@ mod tests {
         assert_eq!(config.tick_ms, 50);
         assert_eq!(config.max_dump_bytes, 128 * 1024 * 1024);
         assert!(config.quarantine_root.ends_with("Quarantine"));
+        assert!(config.allowlist_path.ends_with("allowlist.json"));
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -180,6 +199,7 @@ mod tests {
         let dir = temp_dir("explicit");
         let mut options = base_options(&dir);
         options.quarantine_dir = Some(dir.join("quarantine"));
+        options.allowlist_file = Some(dir.join("allow.json"));
         options.max_dump_mb = 4;
         options.max_seconds = Some(9);
         options.tick_ms = 10;
@@ -187,6 +207,7 @@ mod tests {
 
         let config = ServiceConfig::from_cli(&options).expect("config");
         assert_eq!(config.quarantine_root, dir.join("quarantine"));
+        assert_eq!(config.allowlist_path, dir.join("allow.json"));
         assert_eq!(config.max_dump_bytes, 4 * 1024 * 1024);
         assert_eq!(config.max_seconds, Some(9));
         assert_eq!(config.tick_ms, 10);

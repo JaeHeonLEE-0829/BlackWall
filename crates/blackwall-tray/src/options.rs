@@ -1,0 +1,308 @@
+//! Command line for `blackwall-tray`.
+//!
+//! Normal use is no arguments at all: the process shows the notification-area icon and
+//! exits when the user picks `[종료]`.
+//!
+//! The same binary also carries a headless client, which is how the Windows CI smoke test
+//! exercises the IPC round trip (and how a user can check the service without a mouse):
+//!
+//! ```text
+//! blackwall-tray.exe --status                          # print the status snapshot as JSON
+//! blackwall-tray.exe --print-menu                      # dump the context menu model
+//! blackwall-tray.exe --action false-positive-resume --pid 4242
+//! blackwall-tray.exe --action terminate --pid 4242
+//! blackwall-tray.exe --action host-isolate | host-unisolate
+//! ```
+
+use blackwall_core::ipc::UserAction;
+
+/// What the process should do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    /// Show the tray icon and run the Win32 message loop.
+    Tray,
+    /// Print the service status snapshot as JSON and exit.
+    Status,
+    /// Send one user action and print its result.
+    Action(UserAction),
+    /// Print the context menu model (live state when the service answers).
+    PrintMenu,
+    /// Print usage.
+    Help,
+}
+
+/// Parsed command line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Options {
+    /// Selected command.
+    pub command: Command,
+}
+
+/// Usage text.
+pub const USAGE: &str = "\
+blackwall-tray - BlackWall system tray UI
+
+USAGE:
+    blackwall-tray                       Show the tray icon (default)
+    blackwall-tray --status              Print the service status as JSON
+    blackwall-tray --print-menu          Print the context menu the user would see
+    blackwall-tray --action <NAME> [--pid <N>] [--no-whitelist] [--note <TEXT>]
+    blackwall-tray --help
+
+ACTIONS:
+    false-positive-resume   Resume a frozen process, lift its WFP block and allowlist it
+    terminate               Terminate a frozen process (explicit decision only)
+    host-isolate            Isolate the host (loopback and DHCP stay permitted)
+    host-unisolate          Lift host-wide isolation
+
+Control actions require an administrator (elevated) token; the service refuses them from
+a standard user. Status and --print-menu are read-only.
+";
+
+/// Parses `args` (without the program name).
+pub fn parse<I>(args: I) -> Result<Options, String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut command: Option<Command> = None;
+    let mut action_name: Option<String> = None;
+    let mut pid: Option<u32> = None;
+    let mut note: Option<String> = None;
+    let mut add_to_whitelist = true;
+    let mut help = false;
+    let mut iter = args.into_iter();
+
+    while let Some(arg) = iter.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((flag, value)) => (flag.to_string(), Some(value.to_string())),
+            None => (arg, None),
+        };
+
+        match flag.as_str() {
+            "--help" | "-h" => help = true,
+            "--status" => set_once(&mut command, Command::Status, &flag)?,
+            "--print-menu" => set_once(&mut command, Command::PrintMenu, &flag)?,
+            "--action" => {
+                let value = take_value(&flag, inline, &mut iter)?;
+                action_name = Some(value);
+            }
+            "--pid" => {
+                let value = take_value(&flag, inline, &mut iter)?;
+                let parsed = value
+                    .parse::<u32>()
+                    .map_err(|_| format!("--pid expects a process id, got '{value}'"))?;
+                if parsed == 0 {
+                    return Err("--pid expects a process id greater than 0".to_string());
+                }
+                pid = Some(parsed);
+            }
+            "--note" => {
+                note = Some(take_value(&flag, inline, &mut iter)?);
+            }
+            "--no-whitelist" => add_to_whitelist = false,
+            other => return Err(format!("unknown argument '{other}'")),
+        }
+    }
+
+    if help {
+        return Ok(Options {
+            command: Command::Help,
+        });
+    }
+
+    let command = match (command, action_name) {
+        (Some(_), Some(_)) => {
+            return Err("choose one of --status, --print-menu or --action".to_string())
+        }
+        (Some(command), None) => command,
+        (None, Some(name)) => Command::Action(build_action(&name, pid, note, add_to_whitelist)?),
+        (None, None) => {
+            if pid.is_some() || note.is_some() || !add_to_whitelist {
+                return Err("--pid/--note/--no-whitelist need --action".to_string());
+            }
+            Command::Tray
+        }
+    };
+
+    Ok(Options { command })
+}
+
+fn set_once(command: &mut Option<Command>, value: Command, flag: &str) -> Result<(), String> {
+    if command.is_some() {
+        return Err(format!("{flag} cannot be combined with another command"));
+    }
+    *command = Some(value);
+    Ok(())
+}
+
+fn build_action(
+    name: &str,
+    pid: Option<u32>,
+    note: Option<String>,
+    add_to_whitelist: bool,
+) -> Result<UserAction, String> {
+    match name {
+        "false-positive-resume" | "false_positive_resume" => {
+            let pid = pid.ok_or_else(|| "--action false-positive-resume needs --pid".to_string())?;
+            Ok(UserAction::FalsePositiveResume {
+                pid,
+                add_to_whitelist,
+                note,
+            })
+        }
+        "terminate" => {
+            let pid = pid.ok_or_else(|| "--action terminate needs --pid".to_string())?;
+            Ok(UserAction::Terminate {
+                pid,
+                group_id: Some(u64::from(pid)),
+            })
+        }
+        "host-isolate" | "host_isolate" => {
+            reject_pid(pid, name)?;
+            Ok(UserAction::HostIsolate { reason: note })
+        }
+        "host-unisolate" | "host_unisolate" => {
+            reject_pid(pid, name)?;
+            Ok(UserAction::HostUnisolate)
+        }
+        other => Err(format!(
+            "unknown action '{other}' (false-positive-resume, terminate, host-isolate, host-unisolate)"
+        )),
+    }
+}
+
+fn reject_pid(pid: Option<u32>, name: &str) -> Result<(), String> {
+    if pid.is_some() {
+        return Err(format!("--pid does not apply to --action {name}"));
+    }
+    Ok(())
+}
+
+fn take_value<I>(flag: &str, inline: Option<String>, iter: &mut I) -> Result<String, String>
+where
+    I: Iterator<Item = String>,
+{
+    match inline {
+        Some(value) if !value.is_empty() => Ok(value),
+        Some(_) => Err(format!("{flag} expects a value")),
+        None => iter.next().ok_or_else(|| format!("{flag} expects a value")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_args(args: &[&str]) -> Result<Options, String> {
+        parse(args.iter().map(|arg| arg.to_string()))
+    }
+
+    #[test]
+    fn no_arguments_starts_the_tray() {
+        assert_eq!(parse_args(&[]).expect("parse").command, Command::Tray);
+    }
+
+    #[test]
+    fn status_and_print_menu_are_recognized() {
+        assert_eq!(
+            parse_args(&["--status"]).expect("parse").command,
+            Command::Status
+        );
+        assert_eq!(
+            parse_args(&["--print-menu"]).expect("parse").command,
+            Command::PrintMenu
+        );
+    }
+
+    #[test]
+    fn false_positive_resume_defaults_to_whitelisting() {
+        let options = parse_args(&[
+            "--action",
+            "false-positive-resume",
+            "--pid",
+            "4242",
+            "--note",
+            "signed backup agent",
+        ])
+        .expect("parse");
+
+        assert_eq!(
+            options.command,
+            Command::Action(UserAction::FalsePositiveResume {
+                pid: 4242,
+                add_to_whitelist: true,
+                note: Some("signed backup agent".to_string()),
+            })
+        );
+    }
+
+    #[test]
+    fn whitelisting_can_be_turned_off() {
+        let options = parse_args(&[
+            "--action=false-positive-resume",
+            "--pid=7",
+            "--no-whitelist",
+        ])
+        .expect("parse");
+        assert_eq!(
+            options.command,
+            Command::Action(UserAction::FalsePositiveResume {
+                pid: 7,
+                add_to_whitelist: false,
+                note: None,
+            })
+        );
+    }
+
+    #[test]
+    fn terminate_carries_the_group_id() {
+        let options = parse_args(&["--action", "terminate", "--pid", "9"]).expect("parse");
+        assert_eq!(
+            options.command,
+            Command::Action(UserAction::Terminate {
+                pid: 9,
+                group_id: Some(9),
+            })
+        );
+    }
+
+    #[test]
+    fn host_actions_are_parsed_and_reject_a_pid() {
+        assert_eq!(
+            parse_args(&["--action", "host-isolate"])
+                .expect("parse")
+                .command,
+            Command::Action(UserAction::HostIsolate { reason: None })
+        );
+        assert_eq!(
+            parse_args(&["--action", "host-unisolate"])
+                .expect("parse")
+                .command,
+            Command::Action(UserAction::HostUnisolate)
+        );
+        assert!(parse_args(&["--action", "host-isolate", "--pid", "4"]).is_err());
+    }
+
+    #[test]
+    fn missing_or_invalid_arguments_are_errors() {
+        assert!(parse_args(&["--action", "false-positive-resume"]).is_err());
+        assert!(parse_args(&["--action", "terminate"]).is_err());
+        assert!(parse_args(&["--action", "encrypt"]).is_err());
+        assert!(parse_args(&["--action", "terminate", "--pid", "0"]).is_err());
+        assert!(parse_args(&["--action", "terminate", "--pid", "abc"]).is_err());
+        assert!(parse_args(&["--status", "--print-menu"]).is_err());
+        assert!(parse_args(&["--status", "--action", "host-unisolate"]).is_err());
+        assert!(parse_args(&["--pid", "4"]).is_err());
+        assert!(parse_args(&["--watch-everything"]).is_err());
+        assert!(parse_args(&["--action"]).is_err());
+    }
+
+    #[test]
+    fn help_wins_over_everything() {
+        assert_eq!(
+            parse_args(&["--status", "--help"]).expect("parse").command,
+            Command::Help
+        );
+        assert!(!USAGE.is_empty());
+    }
+}
