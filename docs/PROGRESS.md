@@ -10,10 +10,10 @@
 | :--- | :--- |
 | **현재 Phase** | Phase 1 완료(Milestone 1~3) → Phase 2 완료(Milestone 1~3) → **Phase 3 진행 중**: **Milestone 1(커널 미니필터 + `ObRegisterCallbacks` 프로세스 보호 + 통신 포트) 완료**, **Milestone 2(스레드 핸들 보호 + 테스트 서명 파이프라인 + MSI 드라이버 스테이징) 코드·패키징 완료** — 실기 로드/차단 검증은 `[PENDING_WINDOWS_HOST_VERIFY]` |
 | **에이전트 상태** | `ACTIVE` (가능한 상태: `ACTIVE` / `WAITING_QUOTA_RESET` / `BLOCKED`) |
-| **마지막 완료 커밋** | `a96e866` `fix(driver): compare the object type through the type pointer and hoist installerDir` — Phase 3 Milestone 2, Run `48873464996` 두 잡 PASS. 기능 커밋 `51ce097`, 드라이버 `blackwall_flt.sys` **21,504B**, 서명 후 sha256 `04f9087…`, MSI **4,198,400B**(드라이버 스테이징 포함) |
-| **현재 진행 중 작업** | 없음 (작업 트리 `CLEAN`, 문서 커밋 대기) |
+| **마지막 완료 커밋** | `9c4f6bb` `docs(progress): record Phase 3 Milestone 2 with the green run (a96e866)` — Run `48875800373` 두 잡 PASS. 기능 커밋 `51ce097` + 수정 `a96e866`(Run `48873464996` PASS), 드라이버 `blackwall_flt.sys` **21,504B**(무경고), 서명 후 sha256 `04f9087…`, 카탈로그 1,072B, MSI **4,198,400B**(서명된 드라이버 스테이징 포함) |
+| **현재 진행 중 작업** | 없음 (작업 트리 `CLEAN`) |
 | **다음 예정 작업** | Phase 3 Milestone 2 잔여: ① EV/Attestation 인증서로 실제 MS 서명 제출(수동 릴리스 단계) ② VM에서 `sign-driver.ps1` → `testsigning` 로드 → 스레드 보호 실측 ③ Driver Verifier 24시간 스트레스 ④ 추출 키 기반 복구 어시스턴트. Phase 2 잔여(실 TLS, `Kernel-File` `Write` 실기 확인, 유휴 RAM 실측, 클린 VM 1클릭 설치)도 VM 호스트 검증 대기 |
-| **마지막 업데이트 (KST)** | `2026-12-12 06:20 KST` |
+| **마지막 업데이트 (KST)** | `2026-12-12 06:25 KST` |
 
 ### 환경 및 검증 경계 (2026-12-11, 사용자와 합의된 전제)
 
@@ -248,6 +248,7 @@
 | :--- | :--- | :---: | :---: | :--- |
 | `51ce097` | [48871752486](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48871752486) | PASS | FAIL | 드라이버 컴파일·서명은 PASS(21,504B, `verify /pa` 통과)했고 `C4047` 경고 2건 + `installerDir` null로 MSI 단계 실패 |
 | `a96e866` | [48873464996](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48873464996) | PASS | **PASS** | **최종 `main`**: 드라이버 무경고 컴파일·테스트 서명·카탈로그·`verify /pa` 2건 PASS, 서명된 드라이버를 포함한 MSI 4,198,400B, 스모크 전 항목 PASS, 8분 37초 |
+| `9c4f6bb` | [48875800373](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48875800373) | PASS | PASS | 문서 커밋(코드 무변경) — 두 잡 PASS, Windows 10분 13초. **최종 `main`** |
 
 - **UI / 실행 화면 캡처**: 커널 서명 파이프라인에는 화면이 없다. 대신 ① CI Run URL ② `sign.log`/`driver-build.log`·`driver-sign-*.log` 아티팩트 ③ 파이프라인 도식으로 대체:
 
