@@ -10,10 +10,10 @@
 | :--- | :--- |
 | **현재 Phase** | Phase 1 완료(Milestone 1~3) → Phase 2 완료(Milestone 1~3) → **Phase 3 진행 중**: **Milestone 1(`blackwall_flt.sys` 커널 미니필터 + `ObRegisterCallbacks` 자기보호 + Rust 통신 포트 브리지) 완료** — 실기 로드 검증은 `[PENDING_WINDOWS_HOST_VERIFY]` |
 | **에이전트 상태** | `ACTIVE` (가능한 상태: `ACTIVE` / `WAITING_QUOTA_RESET` / `BLOCKED`) |
-| **마지막 완료 커밋** | `9bf4ca1` `test(smoke): give the isolated status poll room after WFP host isolation` (`main` 최신, 두 잡 PASS — MSI 4,182,016 bytes 재빌드). M3 코드: `7640bba` · `907f05b` · `de072ae` · `8c5c1dd`(문서) |
+| **마지막 완료 커밋** | `7001ac8` `fix(ci): hash with the BCL instead of Get-FileHash` (Phase 3 M1 최종, 두 잡 PASS — 드라이버 컴파일 포함). 기능 커밋 `32d9263` + 수정 9건 | (`main` 최신, 두 잡 PASS — MSI 4,182,016 bytes 재빌드). M3 코드: `7640bba` · `907f05b` · `de072ae` · `8c5c1dd`(문서) |
 | **현재 진행 중 작업** | 없음 (작업 트리 `CLEAN`) |
 | **다음 예정 작업** | Phase 3 Milestone 2: ① 드라이버 EV/Attestation 서명 파이프라인 + MSI에 드라이버 포함 ② `IRP_MJ_*` 가상화 없이 스레드 핸들(`TerminateThread`) 권한까지 strip ③ 추출 키 기반 복구 어시스턴트 ④ Driver Verifier 24시간 스트레스. Phase 2 잔여(실 TLS, `Kernel-File` `Write` 실기 확인, 유휴 RAM 실측, 클린 VM 1클릭 설치)는 VM 호스트 검증 대기 |
-| **마지막 업데이트 (KST)** | `2026-12-11 20:00 KST` |
+| **마지막 업데이트 (KST)** | `2026-12-12 00:40 KST` |
 
 ### 환경 및 검증 경계 (2026-12-11, 사용자와 합의된 전제)
 
@@ -168,15 +168,117 @@
 | **도달 한도 유형** | `-` (`Daily` / `Weekly` / `Both`) |
 | **추정 사용률 (%)** | `-` |
 | **다음 초기화 예정 시각 (KST)** | `-` |
-| **안전 커밋 해시 (`main`)** | `9bf4ca1` (Phase 2 Milestone 3 — 두 잡 PASS; 코드 `7640bba`·`907f05b`·`de072ae`) |
+| **안전 커밋 해시 (`main`)** | `7001ac8` (Phase 3 Milestone 1 — 두 잡 PASS, `blackwall_flt.sys` 20,480B 컴파일 포함) |
 | **작업 트리 청결 여부** | `CLEAN` |
-| **재개 시 첫 번째 실행 지시** | `1) AGENTS.md, docs/PROGRESS.md, docs/KNOWHOW.md(KH-024~035) 읽기 -> 2) Tier 1(cargo fmt/clippy/test host+msvc, C 컴파일러 없는 msvc check) 재실행 -> 3) Phase 2 잔여: 실 TLS 전송 또는 클린 Win11 VM에서 run-e2e.ps1 -MsiPath 실행부터 착수` |
+| **재개 시 첫 번째 실행 지시** | `1) AGENTS.md, docs/PROGRESS.md, docs/KNOWHOW.md(KH-037~042) 읽기 -> 2) Tier 1(fmt/clippy/test host+msvc, C 컴파일러 없는 msvc check) 재실행 -> 3) Phase 3 Milestone 2: 드라이버 서명 파이프라인(EV/Attestation)·MSI 드라이버 포함부터 착수` |
 
 ---
 
 ## 3. 누적 커밋 및 UI·실검증 보고 아카이브
 
 > 기능 구현 → 코드검증 → 실검증 완료 시마다 아래 형식으로 최상단에 최신 커밋 보고를 누적 기록하십시오. UI 스크린샷은 반드시 `docs/reports/screenshots/YYYYMMDD_<slug>.png`에 저장·커밋한 뒤 상대 경로로 첨부합니다.
+
+### [2026-12-12 00:40 KST] `7001ac8` — Phase 3 Milestone 1: `blackwall_flt.sys` 커널 미니필터 · 프리-라이트 차단 · `ObRegisterCallbacks` 자기보호
+
+- **Phase / 마일스톤**: Phase 3 - Milestone 1 (C/WDK 미니필터 `blackwall_flt.sys`, `\BlackWallFltPort` 통신 포트, Rust `filter-port` 브리지, 커널 자기보호, CI 실제 컴파일, VM 검증 스크립트)
+- **주요 변경점**:
+  - `driver/blackwall_flt/blackwall_flt.c` (신규): `DriverEntry`/`BwUnload`/`FltRegisterFilter`/`FltStartFiltering`, `IRP_MJ_CREATE`·`IRP_MJ_WRITE`·`IRP_MJ_SET_INFORMATION` pre/post 콜백. 쓰기 권한 create(truncate 포함) → 서비스 verdict → `STATUS_ACCESS_DENIED`(`FLT_PREOP_COMPLETE`)로 **디스크에 닿기 전에** 거부, rename/delete도 동일, paging I/O 제외, post-op은 verdict를 받은 호출에만 붙여 상시 비용 0
+  - `driver/blackwall_flt/blackwall_policy.c` (신규): 카나리 토큰(`bw_canary_`) 파일명 부분 매칭(대소문자 무시·첫 글자 프리필터), 보호 PID 목록, verdict 타임아웃(50~5000ms 클램프) — 전부 `KSPIN_LOCK` 보호, 한도 초과 요청은 상태로 거절
+  - `driver/blackwall_flt/blackwall_comm.c` (신규): `FltCreateCommunicationPort(MaxConnections=1, FLT_PORT_ALL_ACCESS)`, `FilterSendMessage`→`MessageNotifyCallback`(출력 버퍼가 곧 ack), `FltSendMessage`→`FilterReplyMessage` 왕복(DecisionId·Version·길이 3중 검증). 서비스 없음=통과, 연결됐는데 무응답=데코이만 차단, 연결 해제=정책 무효화(fail-open)
+  - `driver/blackwall_flt/blackwall_selfprotect.c` (신규): `ObRegisterCallbacks`(process handle create/duplicate)로 `PROCESS_TERMINATE`/`VM_WRITE`/`VM_OPERATION`/`SUSPEND_RESUME`/`CREATE_THREAD`/`SET_INFORMATION`/`SET_QUOTA` strip, `MAXIMUM_ALLOWED`·`GENERIC_*` 별칭 처리, 예외=자기 자신·`services.exe`(SCM)·System. 데코이는 보호하지 않음(`KilledProcessCanary` 유지)
+  - `driver/blackwall_flt/blackwall_protocol.h` (신규): 고정 크기 와이어 포맷(`BW_EVENT` 560B, `BW_VERDICT` 16B, `BW_POLICY` 344B, ack 24B) + `C_ASSERT`로 컴파일 타임 고정
+  - `driver/blackwall_flt/blackwall_flt.inf`·`.vcxproj`·`.filters`·`driver/README.md` (신규): FSFilter Activity Monitor(altitude `370030`, boot start, `Instances` 키), WDK 설치 환경용 MSBuild 프로젝트, 설치/로드/한계 문서
+  - `driver/build-driver.ps1` (신규): WDK 없이 컴파일(vswhere → `vcvarsall` → 설치된 WDK 또는 `Microsoft.Windows.WDK.x64` NuGet + SDK `shared`/`ucrt` → `cl`/`link`), 종료 코드 `0`/`3`(SKIP)/`1`(FAIL), 단계별 `BW_STEP_*` 마커로 cl/link 결과 보고
+  - `crates/blackwall-svc/src/flt_port.rs` (신규): 오프셋 고정 인코더/디코더, `FilterPort` 트레이트 + Win32 구현(fltlib), `run_reader`(즉시 BLOCK 응답 후 큐 적재), 1,024개 상한 큐·카운터, `classify_connect_error`(드라이버 미설치를 `Unavailable`로), 종료 시 2초 한도 join
+  - `crates/blackwall-svc/src/main.rs`·`cli.rs`·`config.rs`: `--no-flt`, 기동 `flt_port_connected`/`flt_port_unavailable`, 메인 루프에서 커널 이벤트→`on_file_event`(정확한 PID, CanaryModify +100)→기존 동결·덤프 경로, 종료 `flt_port_closed stats=…`
+  - `scripts/ci-smoke-windows.ps1`: 드라이버를 자식 프로세스로 빌드(`ci-artifacts/blackwall_flt.sys` 발행), 동결 직후 `--status`는 700ms settle + 6회 폴링(KH-036 패턴)
+  - `scripts/vm-test/driver-verify.ps1` (신규): VM 실기 검증 — `sc create`+`Instances`+`fltmc load` → `fltmc filters` altitude → 서비스 포트 연결 → 시뮬레이터 공격 → **카나리 SHA-256 불변**·`flt_canary_blocked pid=`·`incident.json(frozen=true)`·`flt_blocked>=1` → `taskkill /F` 거부 → 언로드/`sc delete`
+  - `scripts/vm-test/run-e2e.ps1`: `-DriverDir`로 위 스크립트를 설치 검증 앞에 실행해 한 리포트로 합침
+  - `docs/KNOWHOW.md`: `KH-037`~`KH-042`(+ `KH-038` 정정 6건)
+- **코드 검증 결과 (Tier 1, Linux 로컬)**:
+  - `cargo fmt --all -- --check`: PASS
+  - `cargo test --workspace`: PASS — **401 passed, 0 failed** (core 79 + intel 89 + svc 171 + sim 26 + tray 36). 신규 `flt_port` 테스트 **21개**
+  - `cargo clippy --workspace --all-targets -- -D warnings`: PASS
+  - `env -u CC -u AR cargo check --workspace --target x86_64-pc-windows-msvc`: PASS (C 컴파일러 없이)
+  - `env -u CC -u AR cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings`: PASS (fltlib 바인딩 포함 Windows 전용 코드)
+  - C 소스 구조 검사(중괄호/괄호 균형, 비ASCII 0, 심볼 정의·호출 대조): PASS
+- **실검증 결과 (Tier 2, `windows-latest` = Windows Server 2025)** — 최종 커밋 `7001ac8` Run [48813932755](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48813932755), **두 잡 모두 PASS** (총 8분 19초):
+
+  | 항목 | 실측값 |
+  | :--- | :--- |
+  | `linux-cross-check` | PASS — fmt, msvc 크로스체크, `cargo test -p blackwall-core` **79**, 1분 11초 |
+  | `windows-build-and-test` | PASS — fmt, clippy `-D warnings`, `cargo test --workspace` **405**, `cargo build --workspace --release`, 스모크 전 항목 + **드라이버 컴파일**, 8분 16초 |
+  | Windows 테스트 분포 | core 79 / intel 89 / sim 26 / svc 173 / tray 38 |
+  | **`blackwall_flt.sys` 실제 컴파일** | PASS — VS 2026 + SDK 10.0.26100의 `cl`/`link`, WDK `km`는 NuGet `Microsoft.Windows.WDK.x64 10.0.26100.6584`에서, `cl` 4파일 exit 0 / `link` exit 0, **20,480 bytes**, sha256 `f66dc7c680281e1f95fd617b2d7a5df0c58c2214b122311d84e2dfdba0dc1fd3` |
+  | 드라이버 산출물 | `ci-artifacts/blackwall_flt.sys` + `.inf`로 업로드(VM에서 그대로 설치 가능) |
+  | `.msi` 실제 빌드(회귀) | PASS — WiX 5.0.2, **4,182,016 bytes** |
+  | 카나리 동결(회귀) | PASS — `incident latency_ms=9`, `frozen=true`, `terminated=false`, 키 후보 AES-256 hex 일치 |
+  | 트레이 IPC·대시보드(회귀) | PASS — `--status`/`--print-menu`/`--print-dashboard`, 오탐 재개·종료·호스트 격리/해제 |
+  | 스모크 최종 | `[smoke] RESULT: PASS` |
+
+#### Tier 2가 드러낸 결함과 수정 (모두 이번 마일스톤에서 해결)
+
+| # | 증상 | 원인 | 수정 커밋 | 노하우 |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | Windows 네이티브에서 `flt_port` 테스트 1건 실패 (`0xFFFFFFFF80070002`) | 드라이버 미설치 시 Windows는 `ERROR_FILE_NOT_FOUND`를 돌려주는데 테스트는 비Windows 플레이스홀더만 가정 | `97d8ddd` (`classify_connect_error`) | KH-037 |
+| 2 | 드라이버 빌드가 이유 없이 SKIP | `Write-Host`는 `& script 2>&1 \| Out-String`으로 캡처되지 않음 | `0a67656` (진단·자식 프로세스) | KH-038 |
+| 3 | `Cannot find drive. A drive with the name '[driver] downloading https'` | `Write-Output`이 `Install-WdkNuGet`의 반환값을 로그 배열로 오염 | `473c73a` | KH-038 |
+| 4 | `Expand-Archive` 실패 (`ExtractToDirectory` 3인자 오버로드 없음) | PowerShell 5.1 + `-Force`가 .NET Core 전용 오버로드 호출 | `83d29df` (`ZipFile::ExtractToDirectory`) | KH-038 |
+| 5 | `#error: No Target Architecture` | `shared
+tdef.h`가 `_M_AMD64`를 요구 | `b5f42e3` (`/D_M_AMD64=100 /D_AMD64_`) | KH-038 |
+| 6 | `error C2200: 'DriverEntry': function has already been defined` | 이 WDK에는 `DRIVER_INITIALIZE` 매크로가 없어 데이터 선언으로 해석 → `alloc_text` 충돌 | `a9e10e7` (프로토타입 명시 + INIT pragma 위치) | KH-038 |
+| 7 | `.sys`는 만들어졌는데 빌드 실패로 판정 | 배치 파일의 종료 코드가 cl/link 결과를 반영하지 않음 | `055f260` (`BW_STEP_*` 마커) | KH-038 |
+| 8 | `Get-FileHash is not recognized` | 자식 PowerShell이 `Microsoft.PowerShell.Utility`를 자동 로드하지 않음 | `7001ac8` (BCL SHA-256) | KH-038 |
+| 9 | 동결 직후 `tray --status` 3연속 exit 3 | 동결·WFP·덤프 중 파이프 재-arm 창(KH-018) + 3초 폴링 | `6680118` (700ms settle + 6회 폴링) | KH-036 |
+
+#### CI 검증 이력 (Tier 2 · `.github/workflows/windows-ci.yml`, Phase 3 Milestone 1)
+
+| 커밋 | Run URL | `linux-cross-check` | `windows-build-and-test` | 비고 |
+| :--- | :--- | :---: | :---: | :--- |
+| `32d9263` | [48787418027](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48787418027) | PASS | FAIL | Windows에서만 `flt_port` 폴백 테스트 1건 실패 |
+| `97d8ddd` | [48788355660](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48788355660) | PASS | PASS | 첫 그린 — 드라이버 빌드는 SKIP(이유 미기록) |
+| `0a67656` | [48790977960](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48790977960) | PASS | PASS | 드라이버 빌드 SKIP 사유 노출(SDK 탐색 오류) |
+| `4703469` | [48792813499](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48792813499) | PASS | FAIL | NuGet 다운로드 라인을 경로로 오인 |
+| `473c73a` | [48794292514](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48794292514) | PASS | FAIL | `Expand-Archive` 오버로드 오류 |
+| `83d29df` | [48796606702](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48796606702) | PASS | FAIL | `shared\winnt.h` 대신 `shared
+tdef.h` 탐색 |
+| `90f2d4b` | [48798233048](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48798233048) | PASS | FAIL | `Lib` 루트 3단계 계산 + 동결 직후 status 폴링 |
+| `6680118` | [48800756716](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48800756716) | PASS | FAIL | `No Target Architecture` |
+| `b5f42e3` | [48802583084](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48802583084) | PASS | FAIL | `C2200 DriverEntry` |
+| `a9e10e7` | [48805222986](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48805222986) | PASS | FAIL | `.sys` 20,480B 생성, 배치 종료 코드 1 |
+| `055f260` | [48808020584](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48808020584) | PASS | FAIL | `Get-FileHash` 미인식 |
+| `7001ac8` | [48813932755](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48813932755) | PASS | **PASS** | **최종 `main`**: 드라이버 컴파일·링크 PASS(20,480B), MSI 4,182,016B, 스모크 전 항목, 8분 19초 |
+
+- **UI / 실행 화면 캡처**: 커널 드라이버에는 화면이 없다. 대신 ① CI Run URL ② 드라이버 빌드 로그(`[driver] RESULT: PASS`, sha256) ③ 판정 경로 도식으로 대체:
+
+  ```text
+  랜섬웨어 프로세스                     blackwall_flt.sys (커널)                blackwall-svc.exe (유저모드)
+     open("!00_bw_canary_01.docx", WRITE) ─▶ IRP_MJ_CREATE pre-op
+                                             ├ DesiredAccess & 쓰기비트?  (아니면 통과)
+                                             ├ FILE_OBJECT->FileName 부분매칭 "bw_canary_" (아니면 통과)
+                                             ├ FltGetRequestorProcessId  ← 정확한 PID
+                                             └ FltSendMessage(BW_EVENT) ──wait ≤500ms──▶ run_reader
+                                                    ▲                                     ├ 즉시 BLOCK 응답
+                                                    └── FilterReplyMessage(BW_VERDICT) ───┘
+                                             └ BLOCK → STATUS_ACCESS_DENIED (디스크에 0바이트 기록)
+                                                                                        └ on_file_event: CanaryModify +100
+                                                                                          → Suspend(트리) → WFP → fast_rw_dump.bin
+  ```
+
+  ```powershell
+  .\driver\build-driver.ps1                  # 드라이버 빌드(WDK 불필요)
+  bcdedit /set testsigning on                 # 1회, 재부팅
+  .\scripts\vm-test\driver-verify.ps1        # VM 실기 검증 15개 어서션
+  ```
+
+- **`[PENDING_WINDOWS_HOST_VERIFY]` 항목** (Windows 11 VM, 사용자 실행):
+  1. **드라이버 로드**: `testsigning on` + 재부팅 후 `fltmc load BlackWallFlt` → `fltmc filters`에 altitude `370030` 부착.
+  2. **프리-라이트 차단 실측**: `driver-verify.ps1`의 "카나리 바이트 불변"·`flt_canary_blocked pid=`·`incident.json(frozen=true)` 3중 어서션.
+  3. **자기보호**: 같은 스크립트의 `taskkill /F` 거부 + `sc stop` 정상 동작.
+  4. **Driver Verifier 24시간 스트레스**: `verifier /standard /driver blackwall_flt.sys` 후 대량 I/O, BSOD 0건.
+  5. **이름 없는 `FILE_OBJECT` 쓰기 한계**: 필터 로드 전에 열린 쓰기 핸들은 `IRP_MJ_WRITE`에서 잡히지 않는다(README에 명시) — 실기에서 재현·문서화 여부 확인.
+  6. **서명 후 DSE 환경 로드**: Phase 3 Milestone 2(EV/Attestation 서명)에서.
+- **신규 등록 노하우**: `KH-037`(검증 경계 분업), `KH-038`(WDK NuGet으로 CI 커널 컴파일 + PowerShell 함정 6건), `KH-039`(포트 프로토콜 레이아웃 고정·`ReplyLength` 의미), `KH-040`(IRQL/paged/폴 규칙, 데코이 한정 fail-closed), `KH-041`(`ObRegisterCallbacks` 예외 3종), `KH-042`(CREATE 게이트 중심 프리-라이트 차단)
 
 ### [2026-12-11 20:00 KST] `de072ae` — Phase 2 Milestone 3: WiX 원클릭 MSI · VM E2E 스크립트 · 정적 CI 검증
 
