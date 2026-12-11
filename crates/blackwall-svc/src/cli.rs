@@ -26,6 +26,8 @@ pub struct CliOptions {
     pub quarantine_dir: Option<PathBuf>,
     /// File that remembers the user's "false positive" allowlist decisions.
     pub allowlist_file: Option<PathBuf>,
+    /// Directory holding the threat-intelligence database.
+    pub intel_dir: Option<PathBuf>,
     /// Deploy the four canonical decoys into every watch directory at start-up.
     pub deploy_canaries: bool,
     /// Stop after this many seconds (CI/E2E convenience).
@@ -50,6 +52,7 @@ impl Default for CliOptions {
             watch_dirs: Vec::new(),
             quarantine_dir: None,
             allowlist_file: None,
+            intel_dir: None,
             deploy_canaries: true,
             max_seconds: None,
             tick_ms: 50,
@@ -75,6 +78,7 @@ OPTIONS:
     --watch-dir <DIR>        Directory to protect. Repeatable.
     --quarantine-dir <DIR>   Where dumps, incident.json and key_candidates.json go.
     --allowlist-file <PATH>  File holding the user's false-positive allowlist entries.
+    --intel-dir <DIR>        Directory for blackwall_intel.db (Bloom/SQLite IOCs).
     --no-canary              Do not deploy decoy files at start-up.
     --max-seconds <N>        Stop cleanly after N seconds.
     --tick-ms <N>            Event poll interval in milliseconds (default 50).
@@ -125,6 +129,9 @@ where
             }
             "--allowlist-file" => {
                 options.allowlist_file = Some(PathBuf::from(take_value(&flag, inline, &mut iter)?));
+            }
+            "--intel-dir" => {
+                options.intel_dir = Some(PathBuf::from(take_value(&flag, inline, &mut iter)?));
             }
             "--log-file" => {
                 options.log_file = Some(PathBuf::from(take_value(&flag, inline, &mut iter)?));
@@ -257,6 +264,23 @@ mod tests {
             Some(PathBuf::from("C:\\Temp\\bwq\\allowlist.json"))
         );
         assert_eq!(CliOptions::default().allowlist_file, None);
+    }
+
+    #[test]
+    fn intel_dir_is_parsed() {
+        let options = parse_args(&[
+            "--console",
+            "--watch-dir",
+            "C:\\BlackWallSandbox",
+            "--intel-dir",
+            "C:\\Temp\\bwq\\intel",
+        ])
+        .expect("parse");
+        assert_eq!(
+            options.intel_dir,
+            Some(PathBuf::from("C:\\Temp\\bwq\\intel"))
+        );
+        assert_eq!(CliOptions::default().intel_dir, None);
     }
 
     #[test]

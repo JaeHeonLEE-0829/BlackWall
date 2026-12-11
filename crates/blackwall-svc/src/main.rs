@@ -34,6 +34,7 @@ mod cli;
 mod config;
 mod dumper;
 mod freezer;
+mod intel;
 mod logging;
 mod pipe_server;
 mod runtime;
@@ -56,6 +57,7 @@ use action_service::{ActionDispatcher, ServiceState};
 use allowlist::AllowlistStore;
 use cli::CliOptions;
 use config::ServiceConfig;
+use intel::IntelService;
 use logging::Logger;
 use runtime::{DetectionOutcome, EventVerdict, Runtime, RuntimeConfig};
 
@@ -173,6 +175,18 @@ pub(crate) fn run_service_loop(options: &CliOptions, stop: Arc<AtomicBool>) -> u
     );
     runtime.set_allowlist(allowlist.clone());
 
+    // 3b. Threat intelligence: Bloom filter in front of the SQLite IOC store, plus the
+    //     compiled `yara-x` rule bundle. A database that cannot be opened degrades to an
+    //     in-memory store instead of losing the detection path (KH-024).
+    let intel = Arc::new(IntelService::open(
+        config.intel_dir.clone(),
+        (now_ms() / 1_000) as i64,
+    ));
+    if let Some(detail) = intel.open_error() {
+        logger.warn("intel_db_fallback", &[("detail", detail.to_string())]);
+    }
+    runtime.set_intel(intel.clone());
+
     let started = Instant::now();
     let state = Arc::new(ServiceState::new(
         runtime,
@@ -220,6 +234,10 @@ pub(crate) fn run_service_loop(options: &CliOptions, stop: Arc<AtomicBool>) -> u
             ("quarantine", config.quarantine_root.display().to_string()),
             ("allowlist", config.allowlist_path.display().to_string()),
             ("allowlist_entries", allowlist.len().to_string()),
+            ("intel_db", config.intel_dir.display().to_string()),
+            ("intel_iocs", intel.ioc_count().to_string()),
+            ("intel_rules", intel.rule_count().to_string()),
+            ("intel_memory_only", intel.is_memory_only().to_string()),
             ("version", env!("CARGO_PKG_VERSION").to_string()),
             (
                 "platform_layers",
@@ -294,6 +312,14 @@ fn log_verdict(logger: &Arc<Logger>, verdict: &EventVerdict) {
         EventVerdict::Ignored(reason) => {
             if logger.is_verbose() {
                 logger.info("event_ignored", &[("reason", (*reason).to_string())]);
+            }
+        }
+        EventVerdict::Watched { pid, score } => {
+            if logger.is_verbose() {
+                logger.info(
+                    "signal_recorded",
+                    &[("pid", pid.to_string()), ("score", score.to_string())],
+                );
             }
         }
         EventVerdict::Suspicious { pid, score } => {

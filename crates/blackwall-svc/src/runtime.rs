@@ -31,13 +31,16 @@ use std::sync::Arc;
 use blackwall_core::canary;
 use blackwall_core::ipc::{AlertEvent, FrozenProcess, SignalHit, StatusSnapshot, UserAction};
 use blackwall_core::pipeline::{DefenderPipeline, ResponseOutcome, FAST_DUMP_FILE};
-use blackwall_core::scorer::{BehavioralScorer, Severity, Signal};
+use blackwall_core::scorer::{BehavioralScorer, ScoreSnapshot, Severity, Signal};
 use blackwall_core::traits::{
     FileEvent, IsolationState, NetworkIsolator, OsError, ProcessControl, ProcessId, ProcessInfo,
 };
 
+use blackwall_intel::{Answer, ScanDepth};
+
 use crate::allowlist::{AllowlistEntry, AllowlistStore};
 use crate::artifacts::{self, ArtifactReport};
+use crate::intel::IntelService;
 
 /// Maximum depth used when walking the process tree of a suspect.
 pub const MAX_TREE_DEPTH: u8 = 8;
@@ -94,6 +97,13 @@ pub enum EventVerdict {
         /// Accumulated score.
         score: u32,
     },
+    /// A signal was recorded below the suspicious band: nothing was evaluated.
+    Watched {
+        /// Process.
+        pid: u32,
+        /// Accumulated score.
+        score: u32,
+    },
     /// The process was already frozen earlier in this session.
     AlreadyFrozen {
         /// Process.
@@ -101,6 +111,29 @@ pub enum EventVerdict {
     },
     /// Critical score: the response ran.
     Frozen(Box<DetectionOutcome>),
+}
+
+/// Result of evaluating one executable against the intelligence layer.
+#[derive(Debug, Clone, PartialEq)]
+pub enum IntelVerdict {
+    /// The process was filtered out before any lookup.
+    Ignored(&'static str),
+    /// No IOC and no rule matched; the answer carries the cost breakdown.
+    Clean(Box<Answer>),
+    /// This session already responded to the process (KH-019).
+    AlreadyFrozen {
+        /// Process.
+        pid: u32,
+    },
+    /// The intelligence match escalated to a critical score and the response ran.
+    Frozen(Box<DetectionOutcome>),
+}
+
+impl IntelVerdict {
+    /// `true` when the process was frozen.
+    pub fn is_frozen(&self) -> bool {
+        matches!(self, Self::Frozen(_))
+    }
 }
 
 /// Everything that happened for one critical detection.
@@ -194,6 +227,7 @@ pub struct Runtime<C: ProcessControl, N: NetworkIsolator> {
     actions: Vec<ActionOutcome>,
     handled_alerts: u32,
     allowlist: Arc<AllowlistStore>,
+    intel: Option<Arc<IntelService>>,
     ignored: u64,
 }
 
@@ -224,6 +258,7 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
             actions: Vec::new(),
             handled_alerts: 0,
             allowlist: Arc::new(AllowlistStore::in_memory()),
+            intel: None,
             ignored: 0,
         }
     }
@@ -236,6 +271,18 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
     /// The allowlist used by this runtime.
     pub fn allowlist(&self) -> &Arc<AllowlistStore> {
         &self.allowlist
+    }
+
+    /// Attaches the threat-intelligence gate (Bloom filter + SQLite + `yara-x`).
+    ///
+    /// Without it the runtime keeps its Phase 1 behaviour: canaries only, no intel lookups.
+    pub fn set_intel(&mut self, intel: Arc<IntelService>) {
+        self.intel = Some(intel);
+    }
+
+    /// The intelligence gate, when one is attached.
+    pub fn intel(&self) -> Option<&Arc<IntelService>> {
+        self.intel.as_ref()
     }
 
     /// Adds a PID that must never be suspended.
@@ -308,6 +355,11 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
             .scorer
             .record_for_pid(pid.as_u32(), Signal::CanaryModify, now_ms);
 
+        // `Score >= 60` is the Slow-Path band: the image is worth a digest lookup and, for
+        // a suspicious process, a `yara-x` scan. A match adds +100 and escalates to Critical
+        // in the same call (TDD 3.1.B / 4.1).
+        let snapshot = self.maybe_intel_escalation(pid, &root, snapshot, event.at_ms, now_ms);
+
         if snapshot.severity != Severity::Critical {
             return EventVerdict::Suspicious {
                 pid: pid.as_u32(),
@@ -315,10 +367,137 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
             };
         }
 
+        self.respond_critical(pid, &root, &snapshot, event.at_ms, now_ms)
+    }
+
+    /// Handles one behavioural signal that is not a canary event.
+    ///
+    /// This is the entry point the Phase 2 ETW consumer (and the tests) use for
+    /// `MassModifyOrExtChange`, `EntropySpike`, `RecoveryDisableCmd`, `C2NetworkAttempt` and
+    /// `WatchdogKillAttempt`: the signal is scored, and if it pushes the process into the
+    /// suspicious band the intelligence layer is consulted before anything is frozen.
+    pub fn on_signal(
+        &mut self,
+        pid: ProcessId,
+        image: &Path,
+        signal: Signal,
+        now_ms: u64,
+    ) -> EventVerdict {
+        if self.protected.contains(&pid.as_u32()) {
+            return EventVerdict::Ignored("protected_process");
+        }
+        if let Some(reason) = self.filter.skip_reason(pid, image) {
+            return EventVerdict::Ignored(reason);
+        }
+
+        // Prefer the image the OS reports for the PID; fall back to what the caller saw.
+        let mut root = self.describe_process(pid, now_ms);
+        if root.image_path.as_os_str().is_empty() {
+            root.image_path = image.to_path_buf();
+        }
+
+        let snapshot = self.scorer.record_for_pid(pid.as_u32(), signal, now_ms);
+        let snapshot = self.maybe_intel_escalation(pid, &root, snapshot, now_ms, now_ms);
+
+        match snapshot.severity {
+            Severity::Critical => self.respond_critical(pid, &root, &snapshot, now_ms, now_ms),
+            Severity::Suspicious => EventVerdict::Suspicious {
+                pid: pid.as_u32(),
+                score: snapshot.score,
+            },
+            Severity::Normal => EventVerdict::Watched {
+                pid: pid.as_u32(),
+                score: snapshot.score,
+            },
+        }
+    }
+
+    /// Evaluates one executable against the intelligence layer and responds on a match.
+    ///
+    /// This is the API the process-start path uses (Phase 2 ETW `ProcessStart`, or a manual
+    /// scan): the answer is returned even when nothing matched, so the caller can log how
+    /// many SQLite reads and rule scans the decision cost.
+    pub fn on_binary(&mut self, pid: ProcessId, image: &Path, now_ms: u64) -> IntelVerdict {
+        if self.protected.contains(&pid.as_u32()) {
+            return IntelVerdict::Ignored("protected_process");
+        }
+        if let Some(reason) = self.filter.skip_reason(pid, image) {
+            return IntelVerdict::Ignored(reason);
+        }
+        let Some(intel) = self.intel.clone() else {
+            return IntelVerdict::Ignored("intel_disabled");
+        };
+
+        let answer = match intel.evaluate(image, ScanDepth::Deep, (now_ms / 1_000) as i64) {
+            Ok(answer) => answer,
+            Err(_) => return IntelVerdict::Ignored("intel_error"),
+        };
+        if !answer.verdict.is_match() {
+            return IntelVerdict::Clean(Box::new(answer));
+        }
+
+        let root = ProcessInfo::root(pid.as_u32(), image.display().to_string(), 0);
+        let snapshot =
+            self.scorer
+                .record_for_pid(pid.as_u32(), Signal::ThreatIntelOrYaraMatch, now_ms);
+        match self.respond_critical(pid, &root, &snapshot, now_ms, now_ms) {
+            EventVerdict::Frozen(outcome) => IntelVerdict::Frozen(outcome),
+            _ => IntelVerdict::AlreadyFrozen { pid: pid.as_u32() },
+        }
+    }
+
+    /// Runs the deep intel evaluation when the score is in the suspicious band.
+    ///
+    /// Returns the (possibly escalated) snapshot: a known hash or a rule match records
+    /// [`Signal::ThreatIntelOrYaraMatch`] (+100), which turns a 60..99 process into Critical
+    /// without a second detection event.
+    fn maybe_intel_escalation(
+        &mut self,
+        pid: ProcessId,
+        root: &ProcessInfo,
+        snapshot: ScoreSnapshot,
+        signal_at_ms: u64,
+        now_ms: u64,
+    ) -> ScoreSnapshot {
+        if snapshot.severity != Severity::Suspicious {
+            return snapshot;
+        }
+        let Some(intel) = self.intel.clone() else {
+            return snapshot;
+        };
+        if root.image_path.as_os_str().is_empty() {
+            return snapshot;
+        }
+
+        let Ok(answer) = intel.evaluate(&root.image_path, ScanDepth::Deep, (now_ms / 1_000) as i64)
+        else {
+            // A lookup failure must never be read as "clean", but it also must not stop the
+            // ordinary canary path; the caller still gets the pre-intel score.
+            return snapshot;
+        };
+        if !answer.verdict.is_match() {
+            return snapshot;
+        }
+
+        self.scorer
+            .record_for_pid(pid.as_u32(), Signal::ThreatIntelOrYaraMatch, signal_at_ms)
+    }
+
+    /// Runs the freeze → isolate → dump pipeline for a critical score and writes the
+    /// artifacts. One response per process (KH-019).
+    fn respond_critical(
+        &mut self,
+        pid: ProcessId,
+        root: &ProcessInfo,
+        snapshot: &ScoreSnapshot,
+        signal_at_ms: u64,
+        now_ms: u64,
+    ) -> EventVerdict {
         // One decision per process: without this, a process whose suspend failed (already
         // gone, or a leftover notification burst from a terminated process) would re-run
         // the whole response on every further event and pile up empty records (KH-019).
         if let Some(entry) = self.handled.get(&pid.as_u32()) {
+            let image_path = &root.image_path;
             let recycled = !entry.image_path.is_empty()
                 && !image_path.as_os_str().is_empty()
                 && entry.image_path != image_path.display().to_string();
@@ -329,7 +508,7 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
             self.handled.remove(&pid.as_u32());
         }
 
-        let alert = self.build_alert(&root, &snapshot, event, now_ms);
+        let alert = self.build_alert(root, snapshot, signal_at_ms, now_ms);
         let started = std::time::Instant::now();
         let response = self.pipeline.respond(&alert);
         let latency_ms = started.elapsed().as_millis() as u64;
@@ -375,6 +554,25 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
             },
         );
         self.alerts.push(alert.clone());
+
+        // Phase 2: the incident also lands in SQLite, so the tray/timeline can query it
+        // without walking the quarantine directories.
+        if let (Some(intel), Some(dir)) = (self.intel.as_ref(), response.quarantine_dir.as_ref()) {
+            let action = if response.fully_frozen {
+                "FROZEN_DUMPED_ISOLATED"
+            } else {
+                "RESPONSE_INCOMPLETE"
+            };
+            let _ = intel.record_incident(&blackwall_intel::db::NewIncident {
+                pid: alert.pid,
+                image_path: alert.image_path.clone(),
+                sha256: alert.sha256.clone(),
+                score: alert.score,
+                action_taken: action.to_string(),
+                quarantine_dir: dir.display().to_string(),
+                created_at: (now_ms / 1_000) as i64,
+            });
+        }
 
         EventVerdict::Frozen(Box::new(DetectionOutcome {
             alert,
@@ -667,8 +865,8 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
     fn build_alert(
         &self,
         root: &ProcessInfo,
-        snapshot: &blackwall_core::scorer::ScoreSnapshot,
-        event: &FileEvent,
+        snapshot: &ScoreSnapshot,
+        signal_at_ms: u64,
         now_ms: u64,
     ) -> AlertEvent {
         let image_path = root.image_path.display().to_string();
@@ -682,7 +880,7 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
             .contributions
             .iter()
             .map(|contribution| {
-                SignalHit::new(contribution.signal, contribution.occurrences, event.at_ms)
+                SignalHit::new(contribution.signal, contribution.occurrences, signal_at_ms)
             })
             .collect();
 
@@ -742,6 +940,10 @@ mod tests {
     use super::*;
     use blackwall_core::traits::FileAction;
     use blackwall_core::traits::{CallLog, MockNetworkIsolator, MockProcessControl, PlatformCall};
+    use blackwall_intel::yara_engine::TEST_MARKER;
+    use blackwall_intel::HashIoc;
+
+    use crate::intel::IntelService;
 
     struct SkipSigned;
 
@@ -1254,6 +1456,194 @@ mod tests {
             calls_after_first,
             "no second suspend/isolate/dump sequence for a process that is gone"
         );
+    }
+
+    /// Runtime with an in-memory intelligence gate attached and a real image file for `pid`.
+    fn runtime_with_intel(
+        pid: u32,
+        name: &str,
+        image_bytes: &[u8],
+    ) -> (
+        Runtime<MockProcessControl, MockNetworkIsolator>,
+        Arc<IntelService>,
+        PathBuf,
+        CallLog,
+    ) {
+        let dir = quarantine_root(name);
+        let image = dir.join(format!("sim_{pid}.exe"));
+        std::fs::write(&image, image_bytes).expect("image");
+        let log = CallLog::new();
+        let control = MockProcessControl::with_log(log.clone());
+        control.set_tree(vec![ProcessInfo::root(pid, image.clone(), 1)]);
+        let isolator = MockNetworkIsolator::with_log(log.clone());
+        let mut runtime = Runtime::new(
+            RuntimeConfig::new(dir),
+            control,
+            isolator,
+            Box::new(NoFastPathFilter),
+        );
+        let intel = Arc::new(IntelService::in_memory(0));
+        runtime.set_intel(intel.clone());
+        (runtime, intel, image, log)
+    }
+
+    #[test]
+    fn a_clean_binary_costs_zero_database_reads_and_nothing_is_frozen() {
+        let (mut runtime, intel, image, log) =
+            runtime_with_intel(4242, "intel_clean", b"MZ\x90\x00 a harmless installer");
+
+        let verdict = runtime.on_binary(ProcessId(4242), &image, 1_000);
+        let IntelVerdict::Clean(answer) = verdict else {
+            panic!("expected a clean verdict, got {verdict:?}");
+        };
+        assert!(answer.bloom_negative, "the filter must answer alone");
+        assert_eq!(answer.db_lookups, 0, "a clean binary must not read SQLite");
+        assert_eq!(intel.stats().db_lookups, 0, "no lookup reached the store");
+        assert_eq!(intel.stats().bloom_checks, 1);
+
+        assert!(runtime.frozen_records().is_empty());
+        assert!(runtime.alerts().is_empty());
+        assert!(log.calls().is_empty(), "no OS call for a clean binary");
+    }
+
+    #[test]
+    fn a_known_ioc_digest_escalates_to_critical_and_runs_the_response() {
+        let (mut runtime, intel, image, log) =
+            runtime_with_intel(4242, "intel_ioc", b"MZ a known bad sample");
+
+        let sha = sha256_file(&image).expect("digest");
+        intel
+            .insert_hash(&HashIoc {
+                sha256: blackwall_intel::parse_sha256_hex(&sha).expect("hex"),
+                family: "LockBit".to_string(),
+                source: "local".to_string(),
+                confidence: 95,
+                first_seen: 1,
+                expires_at: None,
+            })
+            .expect("insert");
+
+        let verdict = runtime.on_binary(ProcessId(4242), &image, 2_000);
+        let IntelVerdict::Frozen(outcome) = verdict else {
+            panic!("expected a freeze, got {verdict:?}");
+        };
+        assert!(outcome.alert.frozen);
+        assert!(
+            outcome.alert.score >= 100,
+            "an IOC match is +100, score {}",
+            outcome.alert.score
+        );
+        assert!(
+            outcome
+                .alert
+                .signals
+                .iter()
+                .any(|hit| hit.code == Signal::ThreatIntelOrYaraMatch.code()),
+            "the alert must name the intel signal: {:?}",
+            outcome.alert.signals
+        );
+
+        assert_eq!(runtime.frozen_records().len(), 1);
+        assert_eq!(runtime.alerts().len(), 1);
+        assert_eq!(
+            log.calls(),
+            vec![
+                PlatformCall::Suspend(ProcessId(4242)),
+                PlatformCall::BlockProcess(ProcessId(4242)),
+                PlatformCall::Dump(ProcessId(4242)),
+            ],
+            "freeze → isolate → dump, never terminate"
+        );
+
+        // The incident also landed in SQLite.
+        let incidents = intel.recent_incidents(5).expect("recent");
+        assert_eq!(incidents.len(), 1);
+        assert_eq!(incidents[0].pid, 4242);
+        assert_eq!(incidents[0].score, outcome.alert.score);
+        assert_eq!(incidents[0].action_taken, "FROZEN_DUMPED_ISOLATED");
+        assert_eq!(incidents[0].sha256.as_deref(), Some(sha.as_str()));
+    }
+
+    #[test]
+    fn a_yara_match_on_a_suspicious_process_escalates_without_a_second_event() {
+        let marker = format!("MZ .... {TEST_MARKER} ....");
+        let (mut runtime, _intel, image, _log) =
+            runtime_with_intel(777, "intel_yara", marker.as_bytes());
+
+        // +50: still under the suspicious band, so no lookup happens yet.
+        assert_eq!(
+            runtime.on_signal(ProcessId(777), &image, Signal::MassModifyOrExtChange, 1_000),
+            EventVerdict::Watched {
+                pid: 777,
+                score: 50
+            }
+        );
+        assert!(runtime.frozen_records().is_empty());
+
+        // +45 -> 95 (suspicious): the deep scan runs, the rule matches, +100 -> critical.
+        let verdict = runtime.on_signal(ProcessId(777), &image, Signal::EntropySpike, 1_100);
+        let EventVerdict::Frozen(outcome) = verdict else {
+            panic!("expected the rule match to freeze the process, got {verdict:?}");
+        };
+        assert!(outcome.alert.score >= 150, "score {}", outcome.alert.score);
+        assert!(outcome
+            .alert
+            .signals
+            .iter()
+            .any(|hit| hit.code == Signal::ThreatIntelOrYaraMatch.code()));
+        assert_eq!(runtime.frozen_records().len(), 1);
+    }
+
+    #[test]
+    fn a_suspicious_process_with_a_clean_image_is_not_frozen() {
+        let (mut runtime, intel, image, log) =
+            runtime_with_intel(778, "intel_suspicious_clean", b"MZ nothing to see");
+        assert_eq!(
+            runtime.on_signal(ProcessId(778), &image, Signal::MassModifyOrExtChange, 1_000),
+            EventVerdict::Watched {
+                pid: 778,
+                score: 50
+            }
+        );
+        assert_eq!(
+            runtime.on_signal(ProcessId(778), &image, Signal::EntropySpike, 1_100),
+            EventVerdict::Suspicious {
+                pid: 778,
+                score: 95
+            }
+        );
+        assert!(runtime.frozen_records().is_empty());
+        assert!(
+            log.calls().is_empty(),
+            "watching must not touch the process"
+        );
+        assert_eq!(intel.stats().yara_scans, 1, "the deep scan did run");
+        assert_eq!(intel.stats().db_lookups, 0, "the digest was unknown");
+    }
+
+    #[test]
+    fn without_an_intel_gate_the_binary_path_is_disabled() {
+        let log = CallLog::new();
+        let control = MockProcessControl::with_log(log.clone());
+        let isolator = MockNetworkIsolator::with_log(log);
+        let mut runtime = runtime(control, isolator);
+        assert_eq!(
+            runtime.on_binary(ProcessId(9), Path::new("sandbox/sim.exe"), 1_000),
+            IntelVerdict::Ignored("intel_disabled")
+        );
+        assert!(runtime.intel().is_none());
+    }
+
+    #[test]
+    fn protected_pids_are_never_evaluated() {
+        let (mut runtime, intel, image, _log) =
+            runtime_with_intel(0, "intel_protected", b"MZ protected");
+        let _ = image;
+        assert_eq!(
+            runtime.on_binary(ProcessId(0), Path::new("sandbox/sim.exe"), 1_000),
+            IntelVerdict::Ignored("protected_process")
+        );
+        assert_eq!(intel.stats().bloom_checks, 0);
     }
 
     #[test]
