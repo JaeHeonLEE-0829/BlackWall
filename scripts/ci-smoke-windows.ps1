@@ -79,6 +79,7 @@ $allowlistPath = Join-Path $quarantineDir "allowlist.json"
 $script:svcProcess = $null
 $script:simProcess = $null
 $script:hostIsolated = $false
+$script:traySeq = 0
 $script:failures = 0
 
 function Write-Summary {
@@ -180,14 +181,36 @@ function Get-JsonField {
 
 function Invoke-Tray {
     # Runs blackwall-tray.exe in headless mode and returns @{ ExitCode; Output }.
-    # Exit code 3 means "service unreachable"; the tray retries a gap itself, so a single
-    # retry here keeps the smoke honest without hiding a service that is really down.
+    #
+    # The child is started and *waited for with a deadline*: calling it with `&` blocks the
+    # script until the process exits, so a wedged child would hang the whole CI step
+    # (KH-021, KH-022). Exit code 3 means "service unreachable"; a single retry keeps the
+    # smoke honest without hiding a service that is really down.
     param([string[]]$TrayArgs)
     $text = ""
     $code = 3
     for ($attempt = 1; $attempt -le 3; $attempt++) {
-        $text = & $trayExe @TrayArgs 2>&1 | Out-String
-        $code = $LASTEXITCODE
+        $script:traySeq = $script:traySeq + 1
+        $outPath = Join-Path $artifactsDir ("tray-" + $stamp + "-" + $script:traySeq + ".log")
+        $errPath = $outPath + ".err"
+        $child = Start-Process -FilePath $trayExe -ArgumentList $TrayArgs -PassThru -NoNewWindow -RedirectStandardOutput $outPath -RedirectStandardError $errPath
+        if ($null -eq $child) {
+            $text = "failed to start blackwall-tray.exe"
+            $code = 3
+            break
+        }
+        if (-not $child.WaitForExit(15000)) {
+            Stop-Process -Id $child.Id -Force -ErrorAction SilentlyContinue
+            Write-Summary ("[smoke] WARNING: blackwall-tray " + ($TrayArgs -join " ") + " did not exit within 15s")
+            $text = "timeout"
+            $code = 3
+            break
+        }
+        Start-Sleep -Milliseconds 50
+        if (Test-Path $outPath) { $text = (Get-Content -Path $outPath -Raw -Encoding UTF8) }
+        if (Test-Path $errPath) { $text = $text + (Get-Content -Path $errPath -Raw -Encoding UTF8) }
+        if ($null -eq $text) { $text = "" }
+        $code = $child.ExitCode
         if ($code -ne 3) { break }
         Start-Sleep -Milliseconds 300
     }

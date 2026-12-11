@@ -40,6 +40,7 @@
 | [KH-019](#kh-019-지연된-파일-통지가-끝난-프로세스를-다시-동결하는-루프와-그-방지) | 지연된 파일 통지가 끝난 프로세스를 다시 동결하는 루프와 그 방지 | `crates/blackwall-svc/src/runtime.rs` | `#security`, `#windows-api`, `#performance` | 2026-12-11 |
 | [KH-020](#kh-020-재개되었는가를-cpu-시간으로-단정하지-말-것) | "재개되었는가"를 CPU 시간으로 단정하지 말 것 | `scripts/ci-smoke-windows.ps1` | `#vm-test`, `#tooling`, `#performance` | 2026-12-11 |
 | [KH-021](#kh-021-powershell-스모크에서-멈추지-않는-프로브wmi소켓-금지) | PowerShell 스모크에서 멈추지 않는 프로브(WMI·소켓) 금지 | `scripts/ci-smoke-windows.ps1` | `#vm-test`, `#tooling` | 2026-12-11 |
+| [KH-022](#kh-022-파이프-io에-반드시-데드라인을-둘-것-overlapped--이벤트-대기) | 파이프 I/O에 반드시 데드라인을 둘 것 (overlapped + 이벤트 대기) | `crates/blackwall-tray/src/pipe_client.rs` | `#windows-api`, `#tooling` | 2026-12-11 |
 
 ---
 
@@ -324,3 +325,15 @@
   - 소켓 수락은 `AcceptTcpClientAsync()` + `Wait(TimeoutMs)`로 상한을 둔다.
   - 워크플로의 스모크 단계에 `timeout-minutes: 8`을 거는 것이 바람직하다(스모크 자체 소요는 1분 미만). 다만 이 리포지토리에 연결된 GitHub App 토큰에는 `workflows` 권한이 없어(`refusing to allow a GitHub App to create or update workflow`) 워크플로 파일은 에이전트가 커밋할 수 없다 → 사용자가 직접 추가해야 한다.
 - **재발 방지 주의사항**: CI 자동화에는 **시간 상한이 없는 블로킹 호출을 남기지 않는다**(WMI, `AcceptTcpClient`, `Wait-Process` 무한 대기 등). 정보용 프로브는 판정에 필요한 최소한으로 줄이고, 단계 타임아웃을 항상 함께 건다.
+
+### [KH-022] 파이프 I/O에 반드시 데드라인을 둘 것 (overlapped + 이벤트 대기)
+- **작성일**: 2026-12-11
+- **관련 크레이트/파일**: `crates/blackwall-tray/src/pipe_client.rs`, `scripts/ci-smoke-windows.ps1`
+- **태그**: `#windows-api` `#tooling` `#vm-test`
+- **상황 / 증상**: CI 재실행(rerun)에서 `Run Windows CI smoke verification` 단계가 두 번 연속 10분 이상 멈췄다(첫 실행은 통과). 스크립트를 `& $trayExe`로 호출하던 구조라 자식이 끝나지 않으면 스크립트 전체가 멈춘다.
+- **원인**: 동기(블로킹) `ReadFile`은 서비스가 응답하지 않으면 **무한 대기**한다. 파이프 이름/인스턴스 상태에 따라 연결은 성립했는데 응답이 오지 않는 경우(서비스가 다른 클라이언트를 처리 중이거나, 상대가 프레임을 쓰지 않고 끊긴 경우) 클라이언트는 영원히 매달린다. PowerShell의 `&` 호출과 결합하면 CI 단계 전체가 멈춘다.
+- **검증된 해결책**:
+  - `CreateFileW`에 `FILE_FLAG_OVERLAPPED`를 주고, 연산마다 `OVERLAPPED { hEvent }` + `WaitForSingleObject(event, 5000)` → `GetOverlappedResult`로 완료를 확인한다. 타임아웃이면 `TransportError::Io("… did not answer within 5000 ms")`로 실패시킨다. `ERROR_IO_PENDING(997)`은 정상 응답이므로 별도 처리.
+  - 스모크는 자식 프로세스를 `Start-Process -PassThru` + `$child.WaitForExit(15000)`로 기다리고, 초과 시 `Stop-Process`로 정리한 뒤 실패 처리한다. 결과는 stdout/stderr 파일에서 읽는다.
+  - 서비스 쪽은 인스턴스를 미리 arm해 두어(KH-018) 응답 지연 자체를 줄인다.
+- **재발 방지 주의사항**: IPC 클라이언트·테스트 하네스에서 **블로킹 `ReadFile`/`& exe` 조합을 쓰지 않는다**. 모든 상대 I/O는 데드라인을 가져야 하고, 실패는 "행"이 아니라 "타임아웃 오류"로 드러나야 한다.

@@ -164,32 +164,16 @@ pub use windows_impl::WindowsPipeTransport;
 mod windows_impl {
     use blackwall_core::ipc::{IpcMessage, PIPE_NAME};
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ,
-        FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING,
+        CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED,
+        FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING,
     };
     use windows::Win32::System::Pipes::WaitNamedPipeW;
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+    use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
 
     use super::{read_reply, PipeTransport, TransportError};
-
-    /// Real named-pipe transport.
-    pub struct WindowsPipeTransport {
-        handle: OwnedHandle,
-    }
-
-    struct OwnedHandle(HANDLE);
-
-    impl Drop for OwnedHandle {
-        fn drop(&mut self) {
-            if !self.0.is_invalid() {
-                // SAFETY: handle owned by this guard.
-                unsafe {
-                    let _ = CloseHandle(self.0);
-                }
-            }
-        }
-    }
 
     /// How many times a client retries before calling the service unreachable.
     ///
@@ -204,6 +188,28 @@ mod windows_impl {
     /// Extra pause between attempts: `WaitNamedPipeW` returns immediately when the pipe
     /// does not exist yet, so there is nothing to wait for.
     const CONNECT_RETRY_SLEEP: std::time::Duration = std::time::Duration::from_millis(25);
+    /// Upper bound for one write or read, so a wedged service can never block the tray or
+    /// the headless CLI forever (KH-022).
+    const IO_TIMEOUT_MS: u32 = 5_000;
+
+    struct OwnedHandle(HANDLE);
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                // SAFETY: handle owned by this guard.
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    /// Real named-pipe transport, overlapped so every operation has a deadline.
+    pub struct WindowsPipeTransport {
+        handle: OwnedHandle,
+        event: OwnedHandle,
+    }
 
     impl WindowsPipeTransport {
         /// Connects to `\\.\pipe\BlackWallIPC`, waiting briefly if every instance is busy.
@@ -222,16 +228,22 @@ mod windows_impl {
                         FILE_SHARE_NONE,
                         None,
                         OPEN_EXISTING,
-                        FILE_ATTRIBUTE_NORMAL,
+                        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
                         None,
                     )
                 };
 
                 match handle {
                     Ok(handle) => {
+                        // One manual-reset event, reused by every operation of this
+                        // connection; each operation resets it first.
+                        // SAFETY: no name, no attributes; the handle is owned here.
+                        let event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
+                            .map_err(|err| TransportError::Io(format!("CreateEventW: {err}")))?;
                         return Ok(Self {
                             handle: OwnedHandle(handle),
-                        })
+                            event: OwnedHandle(event),
+                        });
                     }
                     Err(err) => {
                         last_error = format!("{err}");
@@ -251,6 +263,34 @@ mod windows_impl {
                 "{PIPE_NAME}: {last_error} (after {CONNECT_ATTEMPTS} attempts)"
             )))
         }
+
+        /// Waits for the event after an overlapped call and reports the transferred bytes.
+        fn complete(
+            &self,
+            overlapped: &mut OVERLAPPED,
+            what: &'static str,
+        ) -> Result<usize, TransportError> {
+            // SAFETY: our own event handle.
+            let waited = unsafe { WaitForSingleObject(self.event.0, IO_TIMEOUT_MS) };
+            if waited == WAIT_TIMEOUT {
+                return Err(TransportError::Io(format!(
+                    "{what}: the service did not answer within {IO_TIMEOUT_MS} ms"
+                )));
+            }
+            if waited != WAIT_OBJECT_0 {
+                return Err(TransportError::Io(format!(
+                    "{what}: WaitForSingleObject returned {waited:?}"
+                )));
+            }
+
+            let mut transferred: u32 = 0;
+            // SAFETY: the overlapped structure belongs to the completed operation.
+            unsafe {
+                GetOverlappedResult(self.handle.0, overlapped, &mut transferred, false)
+                    .map_err(|err| TransportError::Io(format!("{what}: {err}")))?;
+            }
+            Ok(transferred as usize)
+        }
     }
 
     impl PipeTransport for WindowsPipeTransport {
@@ -259,13 +299,22 @@ mod windows_impl {
                 .to_frame()
                 .map_err(|err| TransportError::Protocol(err.to_string()))?;
 
-            let mut written: u32 = 0;
-            // SAFETY: our own frame buffer and a connected pipe handle.
-            unsafe {
-                WriteFile(self.handle.0, Some(&frame), Some(&mut written), None)
-                    .map_err(|err| TransportError::Io(format!("WriteFile: {err}")))?;
+            let mut overlapped = OVERLAPPED {
+                hEvent: self.event.0,
+                ..Default::default()
+            };
+            // SAFETY: our own frame buffer, a valid overlapped structure with our event.
+            let started =
+                unsafe { WriteFile(self.handle.0, Some(&frame), None, Some(&mut overlapped)) };
+            if let Err(err) = &started {
+                // ERROR_IO_PENDING is the normal answer for an overlapped pipe write.
+                const ERROR_IO_PENDING_CODE: i32 = 997;
+                if err.code().0 != ERROR_IO_PENDING_CODE {
+                    return Err(TransportError::Io(format!("WriteFile: {err}")));
+                }
             }
-            if written as usize != frame.len() {
+            let written = self.complete(&mut overlapped, "WriteFile")?;
+            if written != frame.len() {
                 return Err(TransportError::Io(format!(
                     "short write: {written} of {} bytes",
                     frame.len()
@@ -274,13 +323,21 @@ mod windows_impl {
 
             let mut buffer = Vec::with_capacity(4096);
             read_reply(&mut buffer, |chunk| {
-                let mut read: u32 = 0;
-                // SAFETY: chunk and read are valid out-parameters.
-                unsafe {
-                    ReadFile(self.handle.0, Some(chunk), Some(&mut read), None)
-                        .map_err(|err| TransportError::Io(format!("ReadFile: {err}")))?;
+                let mut read_overlapped = OVERLAPPED {
+                    hEvent: self.event.0,
+                    ..Default::default()
+                };
+                // SAFETY: chunk is a live buffer and the overlapped structure owns our event.
+                let started = unsafe {
+                    ReadFile(self.handle.0, Some(chunk), None, Some(&mut read_overlapped))
+                };
+                if let Err(err) = &started {
+                    const ERROR_IO_PENDING_CODE: i32 = 997;
+                    if err.code().0 != ERROR_IO_PENDING_CODE {
+                        return Err(TransportError::Io(format!("ReadFile: {err}")));
+                    }
                 }
-                Ok(read as usize)
+                self.complete(&mut read_overlapped, "ReadFile")
             })
         }
     }
