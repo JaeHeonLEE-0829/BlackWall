@@ -8,12 +8,12 @@
 
 | 항목 | 현재 값 |
 | :--- | :--- |
-| **현재 Phase** | Phase 1 완료(Milestone 1~3) → **Phase 2 진행 중**: Milestone 1(`blackwall-intel` — Bloom Filter·SQLite WAL·`yara-x`·Abuse.ch 2-Tier·SHA-256/Ed25519 서명 업데이터 + `blackwall-svc` 연동) 완료 |
+| **현재 Phase** | Phase 1 완료(Milestone 1~3) → **Phase 2 진행 중**: Milestone 1(`blackwall-intel`) 완료, **Milestone 2(ETW 커널 텔레메트리 · `KilledProcessCanary` 디코이 워치독 · On-demand `egui` 대시보드) 완료** |
 | **에이전트 상태** | `ACTIVE` (가능한 상태: `ACTIVE` / `WAITING_QUOTA_RESET` / `BLOCKED`) |
-| **마지막 완료 커밋** | `1e03063` `feat(svc): wire the Bloom -> SQLite -> yara-x gate into the detection runtime` (+ `868304d`·`de06741`·`3d56edf`·`4628f69`; Phase 2 M1 코드. 이 문서 커밋이 `main`의 최신) |
+| **마지막 완료 커밋** | `d65f54c` `fix(tray,smoke): read-only tray commands fail with exit 3 when the snapshot is missing` (`main` 최신, Tier 2 PASS). Phase 2 M2 코드: `3d86715` · `bb19893` · `d65f54c` |
 | **현재 진행 중 작업** | 없음 (작업 트리 `CLEAN`) |
-| **다음 예정 작업** | Phase 2 Milestone 2: ① `ferrisetw` ETW 소비자(`Microsoft-Windows-Kernel-File`/`Kernel-Process`의 커널 제공 PID → `Runtime::on_signal`/`on_binary` 직결, KH-023의 약한 귀속 문제 제거) ② `watchdog.rs` KilledProcessCanary 디코이 상호 감시 ③ 실 TLS 전송(`rustls`) 도입(워크플로 수정 또는 순수 Rust 대안 필요, KH-024) ④ WiX MSI + 클린 Win11 VM 1클릭 설치. **Phase 1 잔여**: 유휴 60초 RAM `< 25MB` 실측, Session 0 ACL, 실사용자 폴더 카나리 |
-| **마지막 업데이트 (KST)** | `2026-12-11 17:50 KST` |
+| **다음 예정 작업** | Phase 2 Milestone 3: ① WiX v4/v5 `.msi` 원클릭 인스톨러 + 클린 Win11 VM 설치·재부팅 후 무인 가동 ② 실 TLS 전송(`rustls`, KH-024 대안) ③ `Kernel-File` `Write`(id 16) 이벤트가 실기에서 도달하는지 확인(KH-027, 현재 CI는 `Delete`/`RenamePath` 경로로 확인) ④ 유휴 60초 RAM 실측(디코이 1개 포함) ⑤ Session 0 서비스 DACL·실사용자 폴더 카나리(Phase 1 잔여) |
+| **마지막 업데이트 (KST)** | `2026-12-11 18:55 KST` |
 
 ### Milestone 1 완료 요약 (`crates/blackwall-core`)
 
@@ -88,6 +88,24 @@
 > 총 **314개 단위 테스트**(Linux: core 74 + intel 89 + svc 104 + sim 21 + tray 26). Windows 네이티브는 `#[cfg(windows)]` 코드의 테스트(서비스 2 + 트레이 3)가 더해져 **319개**.
 > Phase 2 DoD 대응: "정상 바이너리에 대해 디스크 I/O 없이 Negative"(Bloom 음성 = SQLite 조회 0, 테스트로 고정), "변조 해시/잘못된 Ed25519 서명 거부 + 기존 상태 유지"(active 디렉터리 바이트 스냅샷 비교), "Abuse.ch Tier 1 무키 + Tier 2 Auth-Key"(둘 다 모의 전송으로 검증).
 
+### Phase 2 Milestone 2 완료 요약 (ETW · 디코이 워치독 · 대시보드)
+
+| 모듈 | 구현 내용 | 단위 테스트 |
+| :--- | :--- | :---: |
+| `svc/etw.rs` | ① `Microsoft-Windows-Kernel-Process` `ProcessStart` 커맨드라인 → `vssadmin delete shadows`/`wmic shadowcopy delete`/`wbadmin delete catalog`/`bcdedit /set {default} recoveryenabled No` 탐지(`RecoveryDisable`, +80). 정규화(소문자·따옴표/구분자 제거·공백 압축) + 토큰 위치 매칭으로 `cmd /c`, PowerShell 래핑, 절대경로 실행까지 포착하고 `vssadmin list shadows`·`bcdedit /enum`·`recoveryenabled yes`는 거부 ② `Microsoft-Windows-Kernel-File`의 헤더 `ProcessId`를 파일 이벤트에 귀속: `FileObjectTracker`(Create→Write 이름 복원, 4,096개·5분 TTL), `FileAttributor`(50ms·512개 캐시, DOS/NT 경로를 파일명으로 매칭), 쓰기 권한 `Create`는 즉시 귀속 ③ `ferrisetw 1.2` 실시간 세션(Windows 전용), `catch_unwind` 콜백, 8,192개 무손실 큐(`try_lock`, drop 계수), 이벤트 ID 게이트로 스키마 조회 전 필터 ④ `EtwProcessor`/`EtwOutcome`(플랫폼 독립, Linux에서 전부 테스트) | 26 |
+| `svc/watchdog.rs` | `KilledProcessCanary`: 서비스가 자기 실행 파일을 복사한 `blackwall-wd-<N>.exe`를 1~4개 띄우고 250ms마다 생존 확인, 사망 1회만 보고(`stopping` 제외), `--decoy-parent`로 부모 소멸 시 자발 종료, 사망 시 `ChainedAttributor`(테스트 보고 채널 → ETW `ProcessStart` 이력, 후보 1개일 때만 `Unique`)로 범인 지목, 레지스트리 발행/재기동, `stop_all` | 15 |
+| `core/decoy.rs` | 디코이 레지스트리(`registry.json`)·kill 시도 보고서 스키마(원자적 tmp→rename, 버전 검증), `is_decoy_image`(양쪽 구분자 허용) | 5 |
+| `svc/runtime.rs` (확장) | `on_watchdog_kill` — `WatchdogKillAttempt`(+90, TDD 가중치 유지)의 **severity만 Critical 승격**해 즉시 동결(디코이 사망은 오탐 불가), `escalate_definitive_signal` | 2(신규) |
+| `svc/watcher.rs` (확장) | `FileAttributor` 우선 조회 → `attribution=etw_file`(확정 증거로 취급, 약한 귀속 게이트 통과), `is_conclusive_attribution`에 추가 | 1(신규) |
+| `svc/main.rs`·`cli.rs`·`config.rs` (확장) | ETW 세션 기동/통계(`etw_stats` 10초), 디코이 스폰·레지스트리, `--no-etw`/`--no-watchdog`/`--watchdog-count`/`--watchdog-report-dir`/`--decoy`/`--decoy-id`/`--decoy-parent`/`--scan-process-starts`, 종료 시 카운터 로그 | 8(신규) |
+| `tray/dashboard.rs` | On-demand `egui`(eframe 0.29 `glow`, Windows 전용) 대시보드: 상태 패널·최근 사건·`[오탐: 재개]`/`[프로세스 종료]`/`[호스트 격리·해제]`/`[닫기]`, 1초 갱신, 닫히면 `run_native` 반환으로 전부 Drop. **뷰 모델/텍스트 렌더는 플랫폼 독립**이라 Linux 테스트 + `--print-dashboard`로 검증, 한글 폰트는 `%WINDIR%\Fonts\malgun.ttf` 런타임 로드 | 10 |
+| `tray/model.rs`·`options.rs`·`tray_win.rs`·`main.rs` (확장) | 메뉴 `[보호 상태 열기]`(`ID_OPEN_DASHBOARD`) + `Command::OpenDashboard`, `--print-dashboard`, 상태 조회 3회 재시도, `--print-menu`/`--print-dashboard`가 스냅샷 없으면 종료 코드 3(KH-018 창 회피) | 3(신규) |
+| `sim/watchdog_scenario.rs`·`main.rs` (확장) | 시나리오 D(`--scenario watchdog`): 레지스트리에서 **`blackwall-wd-N.exe`이면서 그 폴더 안에 있는 PID 1개만** 종료, 그 전에 kill 보고서 기록(테스트 채널), 이후 동결 대기, 종료 코드 5=디코이 없음. `scenario::spin_wait` | 4 |
+| `scripts/ci-smoke-windows.ps1` (확장) | ETW 세션 기동·디코이 레지스트리/생존·`--print-dashboard` 뷰 모델·`etw_canary_write`·디코이 사망/귀속/동결/재기동/재개/종료까지 어서션 추가(폴링 기반) | - |
+
+> 총 **380개 단위 테스트**(Linux: core 79 + intel 89 + sim 26 + svc 150 + tray 36). Windows 네이티브는 `#[cfg(windows)]` 테스트가 더해져 **384개**(svc 152 + tray 38).
+> Phase 2 DoD 대응: "ETW로 `< 50ms` 내 정확한 PID 수신"(CI 스모크 `etw_canary_write pid=…` + 50ms 귀속 캐시 단위 테스트), "디코이 종료 시도 시 공격 프로세스 즉시 동결"(스모크에서 `watchdog_kill_attempt`로 3ms 만에 동결), "정상 카나리 읽기는 무시"(쓰기 권한 `Create`만 귀속, 읽기 오픈 테스트).
+
 ---
 
 ## 2. 한도(Quota) 안전 대기 체크포인트
@@ -101,15 +119,101 @@
 | **도달 한도 유형** | `-` (`Daily` / `Weekly` / `Both`) |
 | **추정 사용률 (%)** | `-` |
 | **다음 초기화 예정 시각 (KST)** | `-` |
-| **안전 커밋 해시 (`main`)** | `1e03063` (Phase 2 Milestone 1 코드 — Tier 1·Tier 2 모두 통과; 이후 `3d56edf`·`4628f69`·문서 커밋) |
+| **안전 커밋 해시 (`main`)** | `d65f54c` (Phase 2 Milestone 2 코드 — Tier 1·Tier 2 모두 PASS; `3d86715`·`bb19893` 포함) |
 | **작업 트리 청결 여부** | `CLEAN` |
-| **재개 시 첫 번째 실행 지시** | `1) AGENTS.md, docs/PROGRESS.md, docs/KNOWHOW.md(KH-024~026) 읽기 -> 2) Tier 1(cargo fmt/test/clippy host+msvc, C 컴파일러 없는 msvc check) 재실행 -> 3) Phase 2 Milestone 2: ferrisetw ETW 소비자(커널 PID)부터 착수` |
+| **재개 시 첫 번째 실행 지시** | `1) AGENTS.md, docs/PROGRESS.md, docs/KNOWHOW.md(KH-024~030) 읽기 -> 2) Tier 1(cargo fmt/clippy/test host+msvc, C 컴파일러 없는 msvc check) 재실행 -> 3) Phase 2 Milestone 3: WiX MSI 인스톨러 또는 실 TLS 전송부터 착수` |
 
 ---
 
 ## 3. 누적 커밋 및 UI·실검증 보고 아카이브
 
 > 기능 구현 → 코드검증 → 실검증 완료 시마다 아래 형식으로 최상단에 최신 커밋 보고를 누적 기록하십시오. UI 스크린샷은 반드시 `docs/reports/screenshots/YYYYMMDD_<slug>.png`에 저장·커밋한 뒤 상대 경로로 첨부합니다.
+
+### [2026-12-11 18:55 KST] `d65f54c` — Phase 2 Milestone 2: ETW 커널 텔레메트리 · `KilledProcessCanary` 디코이 워치독 · On-demand `egui` 대시보드
+
+- **Phase / 마일스톤**: Phase 2 - Milestone 2 (커널 ETW PID 귀속 + 복구 무력화 명령 탐지, 디코이 워치독 상호 감시, 사용자가 열 때만 생성되는 대시보드)
+- **주요 변경점**:
+  - `crates/blackwall-svc/src/etw.rs` (신규): `Microsoft-Windows-Kernel-Process` `ProcessStart` 커맨드라인 매처(`RecoveryDisable` 4종, +80) + `Microsoft-Windows-Kernel-File` PID 귀속(`FileObjectTracker`, `FileAttributor` 50ms, 쓰기 권한 `Create` 즉시 귀속), `EtwProcessor`(플랫폼 독립) / `ferrisetw` 실시간 세션(Windows 전용, `catch_unwind` 콜백, 8,192 큐, 이벤트 ID 게이트)
+  - `crates/blackwall-svc/src/watchdog.rs` (신규): `blackwall-wd-<N>.exe` 디코이 1~4개, 250ms 생존 폴링, 귀속 체인(테스트 보고 채널 → ETW `ProcessStart` 이력, 유일 후보만), 사망 시 즉시 동결 + 디코이 재기동 + 레지스트리 발행, 부모 소멸 시 자발 종료
+  - `crates/blackwall-core/src/decoy.rs` (신규): 디코이 레지스트리/ kill 시도 보고서 스키마(원자적 쓰기·버전 검증)
+  - `crates/blackwall-tray/src/dashboard.rs` (신규): On-demand `egui`(eframe 0.29 `glow`) 대시보드, 뷰 모델 분리 + `--print-dashboard`, 한글 폰트 런타임 로드, 닫히면 전부 Drop
+  - `crates/blackwall-sim`: 시나리오 D(`--scenario watchdog`) — 레지스트리의 `blackwall-wd-N.exe` 1개만 종료하고 kill 보고서를 남긴 뒤 동결 대기
+  - `scripts/ci-smoke-windows.ps1`: ETW 세션·디코이·대시보드·ETW 카나리 쓰기·디코이 사망/귀속/동결/재기동/재개/종료 어서션 추가
+  - `docs/KNOWHOW.md`: `KH-027`~`KH-030`
+- **코드 검증 결과 (Tier 1, Linux 로컬)**:
+  - `cargo fmt --all -- --check`: PASS
+  - `cargo clippy --workspace --all-targets -- -D warnings`: PASS
+  - `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings`: PASS (`eframe` + `ferrisetw` 포함 Windows 전용 코드)
+  - `cargo test --workspace`: PASS — **380 passed, 0 failed** (core 79 + intel 89 + sim 26 + svc 150 + tray 36)
+  - `cargo check --workspace --target x86_64-pc-windows-msvc`: PASS — **`CC`/`AR`을 비운 상태**(C 컴파일러 없음)에서 eframe/glutin/ferrisetw 전부 통과(KH-024/KH-028)
+- **실검증 결과 (Tier 2, `windows-latest` = Windows Server 2025)** — 최종 커밋 `d65f54c` Run `48757074057` (https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48757074057), **두 잡 모두 PASS**:
+
+  | 항목 | 실측값 |
+  | :--- | :--- |
+  | `linux-cross-check` | PASS — fmt, msvc 크로스체크(eframe+ferrisetw 포함, C 컴파일 0건), `cargo test -p blackwall-core` 79, 53초 |
+  | `windows-build-and-test` | PASS — fmt, clippy `-D warnings`, `cargo test --workspace` **384 passed**, `cargo build --workspace --release`, 스모크 전 항목, 5분 52초 |
+  | Windows 테스트 분포 | core 79 / intel 89 / sim 26 / svc 152 / tray 38 |
+  | ETW 세션 | PASS — `etw_started session=BlackWall-KernelTelemetry`, providers 2종, `file_keywords=0x16` |
+  | **ETW 커널 PID 귀속** | PASS — `etw_canary_write pid=5232 path=\Device\HarddiskVolume3\BlackWallSandbox_CI\zzz_bw_canary_04.txt operation=delete` (파일명 없는 `Write`는 `FileObject`로 복원) |
+  | 카나리 동결(회귀) | PASS — `detection pid=5232 score=100 latency_ms=8`, 동결·덤프·키 복원·`terminated=false` 전부 |
+  | 디코이 워치독 | PASS — `watchdog_started decoy_id=1 pid=4652 image=…\watchdogs\blackwall-wd-1.exe`, `registry.json` 1건, 프로세스 생존 |
+  | 대시보드 뷰 모델 | PASS — `--print-dashboard`에 상태·사건·버튼 4종(`dashboard:resume:5232`, `terminate`, `host_toggle`, `close`) 전부 `enabled=true` |
+  | **디코이 kill 시도 동결** | PASS — `watchdog_killed`(t=7.331) → `watchdog_kill_attributed suspect_pid=8956` → `detection pid=8956 score=90 severity=critical signals=watchdog_kill_attempt latency_ms=3` |
+  | 디코이 재기동 | PASS — 사망한 4652 대신 `blackwall-wd-1.exe` pid=1564 발행 |
+  | 동결 해제/정리 | PASS — 오탐 재개(`resume:8956:ok`) 후 명시적 terminate, 잔여 디코이 0 |
+  | Phase 1 회귀 스모크 | PASS — 동결 지연 8ms, 키 후보 hex 일치, 오탐 재개(카나리 3건 재기록), 호스트 격리+루프백 유지 |
+
+#### Tier 2가 드러낸 결함과 수정 (모두 이번 마일스톤에서 해결)
+
+| # | 증상 | 원인 | 수정 커밋 | 노하우 |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | `--print-menu`가 `서비스 연결 끊김: ReadFile: No process is on the other end of the pipe (0x800700E9)` 메뉴를 **종료 코드 0**으로 출력 → 스모크의 resume/terminate 행·대시보드 사건 어서션 6건 실패 (Run `48755522565`) | 서비스가 요청 1건마다 인스턴스를 재-arm하는 창(KH-018)에 읽기가 걸리면 파이프가 닫힌 채 EOF를 받는데, 트레이 CLI가 이를 "연결 끊김 메뉴"로 렌더링하고 성공 종료했다 | `d65f54c` | KH-018 |
+| 2 | ETW 통계(`etw_stats`) 어서션이 실패 | 통계는 10초 주기인데 이 실행의 스모크는 9초에 끝났다(첫 실행 35초와 달리 매우 빠름). 시간 의존 어서션은 불안정 | `d65f54c` (결정적인 `etw_canary_write` 라인으로 교체) | – |
+| 3 | 30초 스모크 로그가 24,660줄(대부분 `etw_ignored`) | 모든 미사용 ETW 이벤트를 verbose 로그로 남기고, 스키마 조회·큐 적재까지 수행 | `bb19893` (이벤트 ID 게이트 + per-event 로그 제거, `etw_stats` 카운터) | KH-027 |
+
+#### CI 검증 이력 (Tier 2 · `.github/workflows/windows-ci.yml`, Phase 2 Milestone 2)
+
+| 커밋 | Run URL | `linux-cross-check` | `windows-build-and-test` | 비고 |
+| :--- | :--- | :---: | :---: | :--- |
+| `3d86715` | [48751618919](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48751618919) | PASS | PASS | 기능 1차 구현 전 항목 PASS(스모크 35초, 디코이 2860→교체 1216, `watchdog_kill_attempt` 동결) |
+| `bb19893` | [48755522565](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48755522565) | PASS | FAIL | 스모크 8건 실패: 파이프 재-arm 창에서 `--print-menu`가 끊김 메뉴를 exit 0으로 출력 + 10초 통계 어서션 |
+| `d65f54c` | [48757074057](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48757074057) | PASS | PASS | **최종**: Windows **384 tests**, ETW 카나리 쓰기·디코이 동결(3ms)·대시보드·전 Phase 1 회귀 전부 PASS, 5분 52초 |
+
+- **UI / 실행 화면 캡처**: 대시보드 **창 실물은 데스크톱 세션이 있는 Windows 실기에서만 캡처 가능** → `[PENDING_WINDOWS_UI_CAPTURE]`. 대신 ① 헤드리스 `--print-dashboard` 덤프(실제 뷰 모델) ② Windows CI Run URL ③ 레이아웃 다이어그램으로 대체:
+
+  ```text
+  ┌─ BlackWall — 보호 상태 ──────────────────────────────────────────────┐
+  │ BlackWall — 보호 상태                                                │
+  │ 위협 감지 — 1건 동결                                                 │
+  ├──────────────────────────────────────────────────────────────────────┤
+  │ 보호 상태        │ 보호 중 — 위협 1건 동결        (빨강)              │
+  │ 동결된 프로세스  │ 1건                            (빨강)              │
+  │ 호스트 격리      │ 꺼짐                           (회색)              │
+  │ 감시 폴더        │ C:\BlackWallSandbox_CI                              │
+  │ 가동 시간        │ 8s                                                  │
+  │ 서비스 버전      │ 0.1.0                                               │
+  ├──────────────────────────────────────────────────────────────────────┤
+  │ 최근 사건                                                             │
+  │  PID 5232  blackwall-sim.exe  점수 100                                │
+  │  C:\ProgramData\BlackWall\Quarantine\...\fast_rw_dump.bin            │
+  ├──────────────────────────────────────────────────────────────────────┤
+  │ [오탐: 재개] blackwall-sim.exe (PID 5232)   [프로세스 종료] …         │
+  │ [호스트 격리]                                [닫기]                   │
+  └──────────────────────────────────────────────────────────────────────┘
+  ```
+
+  ```text
+  blackwall-tray.exe --print-dashboard     # CI가 검증하는 실제 뷰 모델
+  blackwall-tray.exe                       # 트레이 아이콘 → [보호 상태 열기]
+  ```
+
+- **`[PENDING_WINDOWS_HOST_VERIFY]` / `[PENDING_WINDOWS_UI_CAPTURE]` 항목**:
+  1. **대시보드 창 실물 + 한글 폰트 렌더링**: `blackwall-tray.exe` 실행 → 우클릭 → `[보호 상태 열기]`. `malgun.ttf`가 로드되는지(한글 라벨), 창을 닫았을 때 Working Set이 7MB 아래로 돌아오는지 확인.
+  2. **유휴 RAM 실측**: 서비스(18MB) + 트레이(7MB) + **디코이 1개(≈2~3MB)** 합산이 25MB 예산에 들어가는지. 초과 시 디코이를 0개 기본값으로 두고 설정으로 켜는 정책 필요.
+  3. **`Kernel-File` `Write`(id 16) 이벤트 도달 확인**: CI에서는 `Delete`/`RenamePath`(이름 포함)만 관측됐고, 파일명이 없는 `Write`는 `FileObject` 추적 경로로만 검증됐다(단위 테스트). 실기에서 `blackwall-svc --console --verbose` 실행 후 대용량 파일 복사 → `etw_stats attributed=… tracked_objects=…` 증가 확인. 증가하지 않으면 provider manifest의 event id/필드명 또는 키워드 조합을 재확인(KH-027).
+  4. **ETW `ProcessStart` 기반 복구 무력화 탐지**: 실기에서 `vssadmin delete shadows /all /quiet`를 **실행하지 말고**(복구 지점이 삭제된다) `cmd /c echo vssadmin delete shadows` 같은 무해한 명령으로 `recovery_disable_command`가 찍히는지, 반대로 `vssadmin list shadows`에서 찍히지 않는지 확인.
+  5. **`OpenProcess` 없는 환경(비관리자) 디코이**: 일반 사용자 권한으로 `--console` 실행 시 디코이 생성/레지스트리 실패가 로그로만 남고 감시 폴더 보호는 계속되는지.
+- **신규 등록 노하우**: `KH-027`(Kernel-File `Write`에 파일명 없음 → `FileObject` 추적·50ms 귀속·이벤트 ID 게이트), `KH-028`(eframe/glow Windows 전용 의존성·한글 폰트 런타임 로드·뷰 모델 분리), `KH-029`(디코이 죽음은 믿고 범인은 추측하지 말 것·테스트 보고 채널·부모 소멸 시 자발 종료), `KH-030`(Linux 테스트에서 Windows 경로 리터럴 매칭)
 
 ### [2026-12-11 17:45 KST] `1e03063` — Phase 2 Milestone 1: `blackwall-intel` (Bloom Filter · SQLite WAL · `yara-x` · Abuse.ch 2-Tier · SHA-256/Ed25519 서명 업데이터)
 
