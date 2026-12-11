@@ -10,9 +10,9 @@
 | :--- | :--- |
 | **현재 Phase** | Phase 1 진행 중 — Milestone 1(`blackwall-core`) + Milestone 2(`blackwall-svc`·`blackwall-sim`·Windows 스모크 CI) + **Milestone 3(`blackwall-tray`·오탐 재개/종료 실행·WFP 루프백/DHCP 예외) 완료** |
 | **에이전트 상태** | `ACTIVE` (가능한 상태: `ACTIVE` / `WAITING_QUOTA_RESET` / `BLOCKED`) |
-| **마지막 완료 커밋** | Milestone 3 기능 커밋(트레이 UI + IPC 액션 실행 + WFP 예외) — 아래 3절 아카이브 참조 |
+| **마지막 완료 커밋** | `b83d41c` `fix(watcher): never re-report a canary change, and never trust one weak PID guess` (기능 `4a0740f` → 수정 `ef54585` … `b83d41c`) |
 | **현재 진행 중 작업** | 없음 (작업 트리 `CLEAN`) |
-| **다음 예정 작업** | Phase 1 잔여 DoD(유휴 60초 RAM `< 25MB` 실측, Session 0 서비스 ACL 강화, 실제 사용자 폴더 카나리 배치) → Phase 2(ETW·yara-x·인텔리전스·MSI) |
+| **다음 예정 작업** | Phase 1 잔여 DoD(유휴 60초 RAM `< 25MB` 실측, Session 0 서비스 ACL 강화, 실제 사용자 폴더 카나리 배치) → Phase 2(ETW 정확 PID·yara-x·인텔리전스·MSI). **우선순위 제안**: Phase 2 ETW(커널 제공 PID)로 넘어가면 KH-023의 약한 귀속 문제 자체가 사라진다 |
 | **마지막 업데이트 (KST)** | `2026-12-11 15:16 KST` |
 
 ### Milestone 1 완료 요약 (`crates/blackwall-core`)
@@ -54,20 +54,21 @@
 
 | 모듈 | 구현 내용 | 단위 테스트 |
 | :--- | :--- | :---: |
-| `tray/model.rs` | `TrayState`(연결·동결·격리), 방패 3색(초록/빨강/주황), 상태줄·툴팁, 컨텍스트 메뉴 모델(`id=resume:<pid>` 등), 클릭 id→`Command` 매핑, 에셋 없는 16×16 RGBA 방패 렌더 | 10 |
-| `tray/pipe_client.rs` | `PipeTransport` 트레이트 + `PipeClient`(`status`, `action`), 4바이트 LE 프레임 왕복/부분 프레임 누적 읽기, `ActionReply::{Confirmed, Unconfirmed}` | 6 |
-| `tray/options.rs` | `--status` / `--print-menu` / `--action false-positive-resume|terminate|host-isolate|host-unisolate --pid N` 헤드리스 CLI 파서(KH-017) | 9 |
+| `tray/model.rs` | `TrayState`(연결·동결·격리), 방패 3색(초록/빨강/주황), 상태줄·툴팁, 컨텍스트 메뉴 모델(`id=resume:<pid>` 등), 클릭 id→`Command` 매핑, 에셋 없는 16×16 RGBA 방패 렌더 | 11 |
+| `tray/pipe_client.rs` | `PipeTransport` 트레이트 + `PipeClient`(`status`, `action`), 4바이트 LE 프레임 왕복/부분 프레임 누적 읽기, `ActionReply::{Confirmed, Unconfirmed}`, overlapped I/O + 5초 데드라인(KH-022) | 7 |
+| `tray/options.rs` | `--status` / `--print-menu` / `--action false-positive-resume|terminate|host-isolate|host-unisolate --pid N` 헤드리스 CLI 파서(KH-017) | 8 |
 | `tray/tray_win.rs` | `#[cfg(windows)]` Win32 `PeekMessage` 메시지 루프 + `tray-icon`(0.19)+`muda` 메뉴, 2초 상태 폴링, 아이콘/툴팁 갱신, 클릭→IPC 액션→결과 표시 | 3 |
 | `svc/authz.rs` | 클라이언트 토큰 승격 판정(`GetNamedPipeClientProcessId`→`TokenElevation`), `ClientPrivilege`/`Denial`, fail-closed 정책 | 2 |
 | `svc/allowlist.rs` | `allowlist.json` 영속화(원자적 tmp→rename), 대소문자 무시 경로 매칭, 손상 파일 복구, SHA-256 감사 기록 | 6 |
 | `svc/action_service.rs` | `ServiceState`(런타임 Mutex 공유) + `ActionDispatcher`: 인가→실행→감사 로그를 한 경로로 강제 | 6 |
-| `svc/runtime.rs` (확장) | `dispatch`/`false_positive_resume`(resume→unblock→allowlist)/`terminate`(사용자 결정 전용)/`isolate_host`/`unisolate_host`, 처리된 알림 수 반영 | 6(신규) |
-| `svc/pipe_server.rs` (재작성) | `Arc<dyn ActionDispatcher>` 기반, `parse_request`/`reply_for` 순수 함수화, `ActionResult` 응답, 요청마다 클라이언트 승격 재확인 | 10 |
+| `svc/runtime.rs` (확장) | `dispatch`/`false_positive_resume`(resume→unblock→allowlist)/`terminate`(사용자 결정 전용)/`isolate_host`/`unisolate_host`, `handled` 맵으로 PID당 1회 대응(KH-019), 처리된 알림 수 반영 | 18 |
+| `svc/pipe_server.rs` (재작성) | `Arc<dyn ActionDispatcher>` 기반, `parse_request`/`reply_for` 순수 함수화, `ActionResult` 응답, 요청마다 클라이언트 승격 재확인, 다음 인스턴스 선-arm(KH-018) | 9 |
 | `svc/wfp.rs` (확장) | `FilterSpec` 데이터 모델, 호스트 격리 permit(루프백 `FWP_CONDITION_FLAG_IS_LOOPBACK` + DHCP UDP 67/68·547/546)과 block(4레이어), permit 가중치 우선, 실패 시 전체 롤백 | 7 |
+| `svc/watcher.rs` (확장) | 카나리 기준값 동기화 + `WeakAttributionGate`(약한 귀속은 2회 폴에서만 인정) — 오탐 동결 방지(KH-023) | 5(+5 신규) |
 | `core/ipc.rs` (확장) | `IpcMessage::ActionResult`, `UserAction::name/target_pid/is_host_action`, `PROTOCOL_VERSION` 1→2 | 3(신규) |
 | `scripts/ci-smoke-windows.ps1` (확장) | 기존 동결·덤프·키 복원 검사 유지 + 트레이 바이너리 빌드 확인, `--status`/`--print-menu`/오탐 재개(재개·화이트리스트 4중 검증)/`terminate`/호스트 격리(루프백 TCP 유지) 검증 | - |
 
-> 총 **208개 단위 테스트**(Linux: core 74 + svc 87 + sim 21 + tray 26). Windows 네이티브는 `#[cfg(windows)]` 코드의 테스트(서비스 2 + 트레이 3)가 더해져 **213개**.
+> 총 **213개 단위 테스트**(Linux: core 74 + svc 92 + sim 21 + tray 26). Windows 네이티브는 `#[cfg(windows)]` 코드의 테스트(서비스 2 + 트레이 3)가 더해져 **218개**.
 
 ---
 
@@ -82,7 +83,7 @@
 | **도달 한도 유형** | `-` (`Daily` / `Weekly` / `Both`) |
 | **추정 사용률 (%)** | `-` |
 | **다음 초기화 예정 시각 (KST)** | `-` |
-| **안전 커밋 해시 (`main`)** | Milestone 3 마지막 커밋(3절 아카이브 참조, Tier 1·Tier 2 모두 통과) |
+| **안전 커밋 해시 (`main`)** | `b83d41c` (Tier 1·Tier 2 모두 통과, Tier 2는 3회 반복 실행 PASS) |
 | **작업 트리 청결 여부** | `CLEAN` |
 | **재개 시 첫 번째 실행 지시** | `1) AGENTS.md, docs/PROGRESS.md, docs/KNOWHOW.md 읽기 -> 2) Tier 1(cargo fmt/test/clippy, msvc check) 재실행 -> 3) Phase 1 잔여 DoD(유휴 RAM 실측·서비스 ACL·실사용자 폴더 카나리) 착수` |
 
@@ -104,35 +105,53 @@
   - `cargo fmt --all -- --check`: PASS
   - `cargo clippy --workspace --all-targets -- -D warnings`: PASS
   - `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings`: PASS (트레이 Win32 코드 포함)
-  - `cargo test --workspace`: PASS (**208 passed, 0 failed**; core 74 + svc 87 + sim 21 + tray 26). Windows 네이티브는 `service.rs` 2개 + `tray_win.rs` 3개가 더해져 **213 passed**(core 74 + svc 89 + sim 21 + tray 29)
+  - `cargo test --workspace`: PASS (**213 passed, 0 failed**; core 74 + svc 92 + sim 21 + tray 26). Windows 네이티브는 `service.rs` 2개 + `tray_win.rs` 3개가 더해져 **218 passed**(core 74 + svc 94 + sim 21 + tray 29)
   - `cargo check --workspace --target x86_64-pc-windows-msvc`: PASS
-- **실검증 결과 (Tier 2, `windows-latest` 네이티브)** — Run `48728576544` (`4a0740f`, https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48728576544) — 두 job 모두 **첫 시도 PASS**:
+- **실검증 결과 (Tier 2, `windows-latest` 네이티브)** — 최종 커밋 `b83d41c` Run `48735746757` (https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48735746757), **attempt 1·2·3 모두 PASS**:
 
-  | 스모크 어서션 | 실측값 |
+  | 스모크 어서션 | 실측값 (attempt 3) |
   | :--- | :--- |
-  | Milestone 2 회귀(동결·덤프·키 복원) | PASS — `incident latency_ms=9`, dump **286,720 bytes**, `key_candidates` 1건 offset `216037` `AES-256` hex 일치, `terminated=false` |
+  | Milestone 2 회귀(동결·덤프·키 복원) | PASS — `incident latency_ms=6`, dump **290,816 bytes**, `key_candidates` 1건 offset `220133` `AES-256` hex 일치, `terminated=false` |
   | `blackwall-tray.exe` 빌드 | PASS (`target/release/blackwall-tray.exe`) |
-  | `--status` IPC 왕복 | PASS — 동결 PID 4508 포함 스냅샷 수신 |
-  | `--print-menu` 메뉴 모델 | PASS — `id=status`(위협 감지 — 1건 동결), `id=recent_alert`(blackwall-sim.exe, PID 4508, 점수 100), `id=resume:4508 enabled=true`, `id=terminate:4508 enabled=true`, `id=host_toggle enabled=true`, `id=quit`, `shield=red` |
-  | 오탐 재개(`FalsePositiveResume`) | PASS — `accepted=true`, `detail=resume:4508:ok; unblock:4508:ok; allowlist:1` |
-  | 재개 후 실제 실행 재개 | PASS — 프로세스 생존 + 1.5초 CPU 델타 **0.016 s**(동결 시 0 s) |
-  | `allowlist.json` 영속화 | PASS — 1건, `blackwall-sim.exe` 경로 기록 |
-  | 사용자 액션 감사 로그 | PASS — `msg="user_action"` + `resume:4508:ok` |
-  | `Terminate`(명시 결정) | PASS — `terminate:4508:ok`, 프로세스 실제 종료 |
+  | `--status` IPC 왕복 | PASS — 동결 PID 5808 포함 스냅샷 수신 |
+  | `--print-menu` 메뉴 모델 | PASS — `id=status`(위협 감지 — 1건 동결), `id=recent_alert`(blackwall-sim.exe, PID 5808, 점수 100), `id=resume:5808 enabled=true`, `id=terminate:5808 enabled=true`, `id=host_toggle enabled=true`, `id=quit`, `shield=red` |
+  | 오탐 재개(`FalsePositiveResume`) | PASS — `accepted=true`, `detail=resume:5808:ok; unblock:5808:ok; allowlist:1` |
+  | 재개 후 실행 재개 | PASS — 프로세스 생존 + 같은 1.5초 구간에서 **카나리 3개가 다시 기록됨**(CPU 델타 0 s는 시뮬레이터가 남은 쓰기 사이 sleep하기 때문, KH-020) |
+  | `allowlist.json` 영속화 | PASS — 1건, `blackwall-sim.exe` 경로+SHA-256 |
+  | 사용자 액션 감사 로그 | PASS — `msg="user_action"` + `resume:5808:ok` |
+  | `Terminate`(명시 결정) | PASS — `terminate:5808:ok`, 프로세스 실제 종료 |
   | 호스트 전체 격리 | PASS — `host_isolate:ok`, `host_isolated=true` |
   | **격리 중 루프백 예외** | PASS — 127.0.0.1 TCP 연결 성공(permit 필터 실동작, TDD 3.2.C) |
   | 호스트 격리 해제 | PASS — `host_unisolate:ok`, `host_isolated=false` |
   | PID 귀속 | `restart_manager` |
   | 정리 | 프로세스·샌드박스·격리 폴더 정리, 강제 격리 잔여 없음 |
 
-  - `linux-cross-check`: PASS (52 s), `windows-build-and-test`: PASS (3 m 1 s) — fmt, clippy `-D warnings`, `cargo test --workspace`(210 passed), `cargo build --release`, 스모크 전 항목
+  - `linux-cross-check`: PASS, `windows-build-and-test`: PASS — fmt, clippy `-D warnings`, `cargo test --workspace`(**218 passed**), `cargo build --release`, 스모크 전 항목
   - **DHCP 예외는 실측 불가**: 러너에 DHCP 클라이언트가 없어 permit 필터의 DHCP 부분은 단위 테스트(`host_isolation_permits_dhcp_for_both_families`)로만 검증 → `[PENDING_WINDOWS_HOST_VERIFY]`
+
+#### Tier 2가 드러낸 결함과 수정 (모두 이번 마일스톤에서 해결)
+
+| # | 증상 | 원인 | 수정 커밋 | 노하우 |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | 요청 1건이 간헐적으로 "서비스 미도달" | 파이프 인스턴스 재-arm 전 공백(`ERROR_FILE_NOT_FOUND`) | `ef54585` | KH-018 |
+| 2 | 오탐 재개 후 CPU 델타 0, `image_path=""` 유령 레코드 수십 개 | Suspend 실패를 기록하지 않아 지연 통지가 죽은 PID를 새 위협으로 재처리 | `59e78a8` | KH-019 |
+| 3 | 재개 직후 "실행 중" 판정 실패 | 시뮬레이터가 재개 후 sleep 위주로 동작 → CPU 시간은 부적절한 지표 | `fcd3eaa` | KH-020 |
+| 4 | 스모크 단계가 10분+ 멈춤 / 잡 취소 | ① 러너 워커를 오탐 동결(KH-023) ② WMI·`AcceptTcpClient` 무한 대기, `& exe` 블로킹 호출 | `5fa7018`, `2f91c9a`, `217c4f1`, `ec475af` | KH-021, KH-022 |
+| 5 | CI 잡이 3분쯤 "cancelled" | 서비스가 `Runner.Worker.exe`를 동결 → 러너 하트비트 상실 | `b83d41c`(폴러 기준값 동기화 + 약한 귀속 2회 게이트) | KH-023 |
 
 #### CI 검증 이력 (Tier 2 · `.github/workflows/windows-ci.yml`, Milestone 3)
 
 | 커밋 | Run URL | `linux-cross-check` | `windows-build-and-test` | 비고 |
 | :--- | :--- | :---: | :---: | :--- |
-| `4a0740f` | https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48728576544 | PASS | PASS | 전 항목 PASS — 오탐 재개·종료·호스트 격리(+루프백 TCP)까지 실측, 수정 커밋 없이 1회 통과 |
+| `4a0740f` | [48728576544](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48728576544) | PASS | PASS | 1차 구현 전 항목 PASS (수정 커밋 없이 1회 통과) |
+| `29885fc` | [48729078759](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48729078759) | PASS | FAIL | `status reports host_isolated=true` 1건 실패 → 파이프 인스턴스 공백(KH-018) |
+| `ef54585` | [48729646657](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48729646657) | PASS | FAIL | 재개 후 CPU 델타 0 + 유령 레코드(KH-019) |
+| `59e78a8` | [48730064826](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48730064826) | PASS | FAIL | 재동결 없음 확인, 재개 증거 지표 실패(KH-020) |
+| `fcd3eaa` | [48730426040](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48730426040) | PASS | PASS(1회) → 재실행 멈춤 | 러너 워커 오탐 동결 + 무한 대기 프로브(KH-021..023) |
+| `5fa7018` | [48732475614](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48732475614) | PASS | PASS(1회) → 재실행 멈춤 | 위 원인 규명 전 |
+| `2f91c9a` | [48733728832](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48733728832) | PASS | FAIL | overlapped I/O의 `ERROR_IO_PENDING` HRESULT 비교 오류 |
+| `217c4f1` | [48734094124](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48734094124) | PASS | FAIL | `Start-Process -ArgumentList` 공백 인자 분리 |
+| `b83d41c` | [48735746757](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48735746757) | PASS | PASS ×3 | attempt 1·2·3 모두 PASS (동일 커밋 반복 실행 안정성 확인) |
 
 - **UI / 실행 화면 캡처**: Win32 트레이 아이콘 실물은 데스크톱 세션이 있는 Windows 실기에서만 캡처 가능 → `[PENDING_WINDOWS_UI_CAPTURE]`. 대신 ① 헤드리스 `--print-menu` 덤프(실제 메뉴 모델·인에이블 상태) ② Windows CI Run URL ③ 메뉴 레이아웃 다이어그램(`crates/blackwall-tray/src/main.rs` 모듈 문서)으로 대체.
 - **`[PENDING_WINDOWS_HOST_VERIFY]` 항목**:
@@ -140,10 +159,12 @@
   2. 유휴 60초 `blackwall-svc` + `blackwall-tray` 합산 Working Set `< 25MB` 실측
   3. DHCP 예외 필터 실측(CI 러너에는 DHCP 클라이언트가 없음) — 루프백 예외는 CI에서 실측 완료
   4. Session 0 서비스 DACL 강화 후 비관리자 토큰으로 `Terminate` 시도가 `elevation_required`로 거부되는지 실기 확인
+  5. **호스트 격리 중 서명 검증**: 격리 상태에서는 `WinVerifyTrust`가 네트워크를 쓸 수 없어(WTD_CACHE_ONLY_URL_RETRIEVAL) 체인 확인이 실패할 수 있다 → 격리 중에는 서명 판정을 `Unknown`으로 두고 동결 판단에서 제외하는 정책 검토 필요
+- **`[PENDING_MAIN_ACTION]` 워크플로 단계 타임아웃**: 스모크 단계에 `timeout-minutes: 8`을 추가하는 것이 좋다. 이 리포지토리에 연결된 GitHub App 토큰에 `workflows` 권한이 없어 에이전트가 `.github/workflows/*.yml`을 푸시할 수 없다(사용자가 직접 추가하거나 App 권한을 확장해야 함, KH-021)
 - **Tier 2에서 발견·수정한 결함 (수정 커밋 포함)**:
   1. **IPC 인스턴스 공백**(`KH-018`): disconnnect→다음 `CreateNamedPipeW` 사이에 파이프 이름이 사라져 요청 1건이 "서비스 미도달"로 오판 → 다음 인스턴스를 서비스 **전에** arm하고, 클라이언트는 최대 12회 재시도, 스모크는 상태를 폴링.
   2. **끝난 프로세스 재동결 루프**(`KH-019`): Suspend 실패를 `frozen`에 기록하지 않아 지연 통지(KH-011)가 죽은 PID에 도착할 때마다 대응이 반복되고 `image_path=""` 유령 레코드가 수십 개 쌓이며 오탐 재개 후 CPU가 0으로 측정됨 → `handled` 맵으로 PID당 1회 대응, resume은 항목 삭제(재동결 허용), terminate는 유지(지연 통지 무시), `frozen_processes`에는 실제 동결분만 기록.
-- **신규 등록 노하우**: `KH-014`(tray-icon+muda Win32 메시지 루프·id 고정 문제), `KH-015`(IPC 제어 액션 토큰 승격 인가·`ActionResult`·protocol v2), `KH-016`(WFP 루프백/DHCP permit 가중치), `KH-017`(헤드리스 트레이 CLI로 CI IPC 검증), `KH-018`(원-요청 파이프 서버 인스턴스 공백), `KH-019`(지연 통지·실패 동결 재시도 루프)
+- **신규 등록 노하우**: `KH-014`(tray-icon+muda Win32 메시지 루프·id 고정 문제), `KH-015`(IPC 제어 액션 토큰 승격 인가·`ActionResult`·protocol v2), `KH-016`(WFP 루프백/DHCP permit 가중치), `KH-017`(헤드리스 트레이 CLI로 CI IPC 검증), `KH-018`(원-요청 파이프 서버 인스턴스 공백), `KH-019`(지연 통지·실패 동결 재시도 루프), `KH-020`(재개 판정에 CPU 시간 단독 사용 금지), `KH-021`(무한 대기 프로브 금지), `KH-022`(파이프 I/O 데드라인·overlapped 함정), `KH-023`(지연 중복 통지 + 약한 PID 귀속에 의한 오탐 동결)
 
 ### [2026-12-11 15:16 KST] `bb11dca` — Phase 1 Milestone 2: `blackwall-svc` · `blackwall-sim` · Windows 스모크 CI
 
