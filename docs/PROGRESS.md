@@ -67,7 +67,7 @@
 | `core/ipc.rs` (확장) | `IpcMessage::ActionResult`, `UserAction::name/target_pid/is_host_action`, `PROTOCOL_VERSION` 1→2 | 3(신규) |
 | `scripts/ci-smoke-windows.ps1` (확장) | 기존 동결·덤프·키 복원 검사 유지 + 트레이 바이너리 빌드 확인, `--status`/`--print-menu`/오탐 재개(재개·화이트리스트 4중 검증)/`terminate`/호스트 격리(루프백 TCP 유지) 검증 | - |
 
-> 총 **205개 단위 테스트**(Linux: core 74 + svc 84 + sim 21 + tray 26). Windows 네이티브는 `service.rs` 2개가 더해져 **207개**.
+> 총 **205개 단위 테스트**(Linux: core 74 + svc 84 + sim 21 + tray 26). Windows 네이티브는 `#[cfg(windows)]` 코드의 테스트(서비스 2 + 트레이 3)가 더해져 **210개**.
 
 ---
 
@@ -92,7 +92,7 @@
 
 > 기능 구현 → 코드검증 → 실검증 완료 시마다 아래 형식으로 최상단에 최신 커밋 보고를 누적 기록하십시오. UI 스크린샷은 반드시 `docs/reports/screenshots/YYYYMMDD_<slug>.png`에 저장·커밋한 뒤 상대 경로로 첨부합니다.
 
-### [2026-12-11 16:40 KST] `<M3_COMMIT>` — Phase 1 Milestone 3: `blackwall-tray` · 오탐 재개/종료 실행 · WFP 루프백/DHCP 예외
+### [2026-12-11 15:40 KST] `4a0740f` — Phase 1 Milestone 3: `blackwall-tray` · 오탐 재개/종료 실행 · WFP 루프백/DHCP 예외
 
 - **Phase / 마일스톤**: Phase 1 - Milestone 3 (경량 Win32 트레이 UI + Named Pipe 클라이언트 + 관리자 토큰 인가 기반 사용자 액션 실행 + 호스트 격리 예외 필터 + 헤드리스 IPC 스모크)
 - **주요 변경점**:
@@ -104,9 +104,36 @@
   - `cargo fmt --all -- --check`: PASS
   - `cargo clippy --workspace --all-targets -- -D warnings`: PASS
   - `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings`: PASS (트레이 Win32 코드 포함)
-  - `cargo test --workspace`: PASS (**205 passed, 0 failed**; core 74 + svc 84 + sim 21 + tray 26). Windows 네이티브는 svc 86으로 **207 passed**
+  - `cargo test --workspace`: PASS (**205 passed, 0 failed**; core 74 + svc 84 + sim 21 + tray 26). Windows 네이티브는 `service.rs` 2개 + `tray_win.rs` 3개가 더해져 **210 passed**(core 74 + svc 86 + sim 21 + tray 29)
   - `cargo check --workspace --target x86_64-pc-windows-msvc`: PASS
-- **실검증 결과 (Tier 2, `windows-latest` 네이티브)** — `<M3_CI_RESULT>`
+- **실검증 결과 (Tier 2, `windows-latest` 네이티브)** — Run `48728576544` (`4a0740f`, https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48728576544) — 두 job 모두 **첫 시도 PASS**:
+
+  | 스모크 어서션 | 실측값 |
+  | :--- | :--- |
+  | Milestone 2 회귀(동결·덤프·키 복원) | PASS — `incident latency_ms=9`, dump **286,720 bytes**, `key_candidates` 1건 offset `216037` `AES-256` hex 일치, `terminated=false` |
+  | `blackwall-tray.exe` 빌드 | PASS (`target/release/blackwall-tray.exe`) |
+  | `--status` IPC 왕복 | PASS — 동결 PID 4508 포함 스냅샷 수신 |
+  | `--print-menu` 메뉴 모델 | PASS — `id=status`(위협 감지 — 1건 동결), `id=recent_alert`(blackwall-sim.exe, PID 4508, 점수 100), `id=resume:4508 enabled=true`, `id=terminate:4508 enabled=true`, `id=host_toggle enabled=true`, `id=quit`, `shield=red` |
+  | 오탐 재개(`FalsePositiveResume`) | PASS — `accepted=true`, `detail=resume:4508:ok; unblock:4508:ok; allowlist:1` |
+  | 재개 후 실제 실행 재개 | PASS — 프로세스 생존 + 1.5초 CPU 델타 **0.016 s**(동결 시 0 s) |
+  | `allowlist.json` 영속화 | PASS — 1건, `blackwall-sim.exe` 경로 기록 |
+  | 사용자 액션 감사 로그 | PASS — `msg="user_action"` + `resume:4508:ok` |
+  | `Terminate`(명시 결정) | PASS — `terminate:4508:ok`, 프로세스 실제 종료 |
+  | 호스트 전체 격리 | PASS — `host_isolate:ok`, `host_isolated=true` |
+  | **격리 중 루프백 예외** | PASS — 127.0.0.1 TCP 연결 성공(permit 필터 실동작, TDD 3.2.C) |
+  | 호스트 격리 해제 | PASS — `host_unisolate:ok`, `host_isolated=false` |
+  | PID 귀속 | `restart_manager` |
+  | 정리 | 프로세스·샌드박스·격리 폴더 정리, 강제 격리 잔여 없음 |
+
+  - `linux-cross-check`: PASS (52 s), `windows-build-and-test`: PASS (3 m 1 s) — fmt, clippy `-D warnings`, `cargo test --workspace`(210 passed), `cargo build --release`, 스모크 전 항목
+  - **DHCP 예외는 실측 불가**: 러너에 DHCP 클라이언트가 없어 permit 필터의 DHCP 부분은 단위 테스트(`host_isolation_permits_dhcp_for_both_families`)로만 검증 → `[PENDING_WINDOWS_HOST_VERIFY]`
+
+#### CI 검증 이력 (Tier 2 · `.github/workflows/windows-ci.yml`, Milestone 3)
+
+| 커밋 | Run URL | `linux-cross-check` | `windows-build-and-test` | 비고 |
+| :--- | :--- | :---: | :---: | :--- |
+| `4a0740f` | https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48728576544 | PASS | PASS | 전 항목 PASS — 오탐 재개·종료·호스트 격리(+루프백 TCP)까지 실측, 수정 커밋 없이 1회 통과 |
+
 - **UI / 실행 화면 캡처**: Win32 트레이 아이콘 실물은 데스크톱 세션이 있는 Windows 실기에서만 캡처 가능 → `[PENDING_WINDOWS_UI_CAPTURE]`. 대신 ① 헤드리스 `--print-menu` 덤프(실제 메뉴 모델·인에이블 상태) ② Windows CI Run URL ③ 메뉴 레이아웃 다이어그램(`crates/blackwall-tray/src/main.rs` 모듈 문서)으로 대체.
 - **`[PENDING_WINDOWS_HOST_VERIFY]` 항목**:
   1. 트레이 아이콘 실물 표시·우클릭 메뉴 클릭·`[오탐: 재개]` 수동 클릭 1회
