@@ -21,11 +21,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use blackwall_core::ipc::{ActionResult, StatusSnapshot, UserAction};
-use blackwall_core::traits::{FileEvent, NetworkIsolator, ProcessControl};
+use blackwall_core::scorer::Signal;
+use blackwall_core::traits::{FileEvent, NetworkIsolator, ProcessControl, ProcessId};
 
 use crate::authz::{self, ClientPrivilege};
 use crate::logging::Logger;
-use crate::runtime::{EventVerdict, Runtime};
+use crate::runtime::{EventVerdict, IntelVerdict, Runtime};
 
 /// What the pipe server may ask of the service.
 pub trait ActionDispatcher: Send + Sync {
@@ -85,6 +86,55 @@ impl<C: ProcessControl + Send, N: NetworkIsolator + Send> ServiceState<C, N> {
                     &[("stage", "on_file_event".to_string())],
                 );
                 EventVerdict::Ignored("runtime_poisoned")
+            }
+        }
+    }
+
+    /// Feeds one behavioural signal from the ETW consumer into the detector.
+    pub fn on_signal(
+        &self,
+        pid: ProcessId,
+        image: &std::path::Path,
+        signal: Signal,
+        now_ms: u64,
+    ) -> EventVerdict {
+        match self.runtime.lock() {
+            Ok(mut runtime) => runtime.on_signal(pid, image, signal, now_ms),
+            Err(_) => {
+                self.logger
+                    .error("runtime_poisoned", &[("stage", "on_signal".to_string())]);
+                EventVerdict::Ignored("runtime_poisoned")
+            }
+        }
+    }
+
+    /// Feeds a decoy-watchdog kill attempt into the detector.
+    pub fn on_watchdog_kill(
+        &self,
+        pid: ProcessId,
+        image: &std::path::Path,
+        now_ms: u64,
+    ) -> EventVerdict {
+        match self.runtime.lock() {
+            Ok(mut runtime) => runtime.on_watchdog_kill(pid, image, now_ms),
+            Err(_) => {
+                self.logger.error(
+                    "runtime_poisoned",
+                    &[("stage", "on_watchdog_kill".to_string())],
+                );
+                EventVerdict::Ignored("runtime_poisoned")
+            }
+        }
+    }
+
+    /// Evaluates one started binary against the intelligence layer.
+    pub fn on_binary(&self, pid: ProcessId, image: &std::path::Path, now_ms: u64) -> IntelVerdict {
+        match self.runtime.lock() {
+            Ok(mut runtime) => runtime.on_binary(pid, image, now_ms),
+            Err(_) => {
+                self.logger
+                    .error("runtime_poisoned", &[("stage", "on_binary".to_string())]);
+                IntelVerdict::Ignored("runtime_poisoned")
             }
         }
     }

@@ -193,9 +193,12 @@ pub fn is_canary_name(name: &str) -> bool {
 
 /// `true` when the final component of `path` is a decoy.
 pub fn is_canary_path(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(is_canary_name)
+    // Both separators are accepted: on Windows the watcher hands over `C:\…` paths while
+    // the ETW consumer reports NT device paths (`\Device\HarddiskVolume3\…`), and the
+    // unit tests run on Linux where `\` is not a separator at all.
+    let text = path.to_string_lossy();
+    let file_name = text.rsplit(['\\', '/']).next().unwrap_or("");
+    is_canary_name(file_name)
 }
 
 /// Two-digit index of a decoy name, if any.

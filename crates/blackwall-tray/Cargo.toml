@@ -10,10 +10,17 @@ description = "BlackWall lightweight system tray UI (Session 1+)"
 blackwall-core = { path = "../blackwall-core" }
 serde_json = { workspace = true }
 
-# The tray icon and its menu only exist on Windows. Keeping them target-specific means a
-# Linux `cargo test --workspace` never needs GTK/libappindicator (KH-017).
+# The tray icon, its menu and the on-demand dashboard only exist on Windows. Keeping them
+# target-specific means a Linux `cargo test --workspace` never needs GTK/libappindicator or
+# X11/GL development packages (KH-017, KH-028). `eframe` with the `glow` backend keeps the
+# dependency set pure Rust (no C/asm build scripts), which the msvc cross-check from Linux
+# depends on (KH-024, KH-028).
 [target.'cfg(windows)'.dependencies]
 tray-icon = "0.19"
+eframe = { version = "0.29", default-features = false, features = [
+  "glow",
+  "default_fonts",
+] }
 
 [target.'cfg(windows)'.dependencies.windows]
 workspace = true

@@ -16,6 +16,9 @@ sha2 = { workspace = true }
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true }
 windows-service = { workspace = true }
+# ETW consumer for Microsoft-Windows-Kernel-Process / -File (Phase 2, KH-027).
+# Pure Rust; verified to cross-check for x86_64-pc-windows-msvc without a C compiler.
+ferrisetw = "1.2"
 
 [[bin]]
 name = "blackwall-svc"

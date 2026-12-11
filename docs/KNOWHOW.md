@@ -45,6 +45,10 @@
 | [KH-024](#kh-024-windows-타깃-cargo-check가-있는-ci에서-c-의존성sqlite-bundledring은-쓸-수-없다) | Windows 타깃 `cargo check`가 있는 CI에서 C 의존성(SQLite bundled/ring)은 쓸 수 없다 | `crates/blackwall-intel/Cargo.toml`, `.github/workflows/windows-ci.yml` | `#tooling`, `#rust`, `#updater` | 2026-12-11 |
 | [KH-025](#kh-025-yara-x-1x는-wasmtime을-항상-포함한다-빌드-비용과-최소-기능-조합) | `yara-x` 1.x는 wasmtime을 항상 포함한다 — 빌드 비용과 최소 기능 조합 | `crates/blackwall-intel/src/yara_engine.rs` | `#rust`, `#performance`, `#tooling` | 2026-12-11 |
 | [KH-026](#kh-026-서명-업데이터의-검증-순서와-원자-스왑) | 서명 업데이터의 검증 순서와 원자 스왑 | `crates/blackwall-intel/src/updater.rs` | `#updater`, `#security` | 2026-12-11 |
+| [KH-027](#kh-027-etw-kernel-file의-write에는-파일명이-없다-fileobject-추적과-50ms-귀속) | ETW `Kernel-File`의 `Write`에는 파일명이 없다 — `FileObject` 추적과 50ms 귀속 | `blackwall-svc/src/etw.rs`, `watcher.rs` | `#etw`, `#windows-api`, `#performance` | 2026-12-11 |
+| [KH-028](#kh-028-on-demand-egui-대시보드는-eframeglow를-windows-전용-의존성으로-두고-한글-폰트를-런타임에-읽는다) | On-demand `egui` 대시보드는 `eframe`/`glow`를 Windows 전용 의존성으로 두고 한글 폰트를 런타임에 읽는다 | `crates/blackwall-tray/src/dashboard.rs` | `#ui`, `#rust`, `#performance` | 2026-12-11 |
+| [KH-029](#kh-029-killedprocesscanary-디코이-죽음은-믿을-수-있지만-범인은-아니다) | `KilledProcessCanary` — 디코이 죽음은 믿을 수 있지만 범인은 아니다 | `blackwall-svc/src/watchdog.rs`, `blackwall-sim` | `#security`, `#etw`, `#vm-test` | 2026-12-11 |
+| [KH-030](#kh-030-windows-경로-리터럴을-linux-단위-테스트에서-매칭할-때의-함정) | Windows 경로 리터럴을 Linux 단위 테스트에서 매칭할 때의 함정 | `blackwall-core/src/canary.rs`, `decoy.rs`, `blackwall-tray` | `#rust`, `#tooling`, `#etw` | 2026-12-11 |
 
 ---
 
@@ -405,3 +409,57 @@
   - 테스트는 "거부 후 active 디렉터리 스냅샷(경로→바이트)이 동일"을 비교한다. 백업 디렉터리가 생기지 않았는지도 함께 확인해 "검증 전에 상태를 건드리지 않음"을 증명한다.
   - `verify_strict`를 쓴다(작은 차수 키/비정규 서명 거부). 공개키는 32바이트 hex로 주입한다.
 - **재발 방지 주의사항**: 서명 검증을 "다운로드 성공 후"로 미루지 말 것. 실패 경로에서 스테이징 디렉터리를 반드시 지우고, 스왑 전에는 active를 절대 수정하지 않는다(서비스가 룰 없이 뜨는 상태를 만들지 않는다).
+
+### [KH-027] ETW `Kernel-File`의 `Write`에는 파일명이 없다 — `FileObject` 추적과 50ms 귀속
+- **작성일**: 2026-12-11
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/etw.rs`, `watcher.rs`
+- **태그**: `#etw` `#windows-api` `#performance`
+- **상황 / 증상**: Phase 2의 핵심은 "파일 쓰기를 커널이 알려주는 정확한 PID로 귀속"하는 것인데, `Microsoft-Windows-Kernel-File`의 `Write`(id 16) 이벤트 payload에는 `Irp`/`FileObject`/`FileKey`/`IOSize`만 있고 **파일 이름이 없다**. 파일명은 `Create`(12)와 `NameCreate`(10)/`NameDelete`(11)/`RenamePath`(27)/`DeletePath`(26)에만 있다.
+- **원인**: 커널은 I/O 요청마다 이름을 다시 만들지 않는다. 이름은 파일 객체(FileObject)에 붙어 있고 write는 그 객체 포인터만 넘긴다. 이벤트 헤더의 `ProcessId`는 I/O를 발행한 프로세스이므로 **귀속은 헤더에서**, **이름은 Create에서** 얻어 둘을 이어야 한다.
+- **검증된 해결책**:
+  - `FileObjectTracker`: `Create`(12)의 `(FileObject, FileName)`을 4,096개 상한 + 5분 TTL로 보관하고, `Write`(16)에서 그 `FileObject`를 조회해 경로를 복원한다. 등록되지 않은 FileObject의 write는 버린다(`unnamed_file_event`).
+  - 키워드 필터를 `KERNEL_FILE_KEYWORD_CREATE | FILENAME | WRITE`(0x16)로 걸어 **읽기(Read) 이벤트를 아예 받지 않는다**. 인덱서가 카나리를 "읽는" 것과 랜섬웨어가 "쓰는" 것을 구분하는 가장 값싼 방법이다.
+  - `Create` 단독은 "파일을 열었다"는 뜻이므로 점수를 주지 않는다(`file_open`). 수정으로 인정하는 것은 `Write`/`RenamePath`/`DeletePath`/`NameDelete`뿐이다.
+  - 귀속 캐시(`FileAttributor`)는 `(경로, PID, 시각)`을 512개까지 보관하고 **50ms 이내** 항목만 인정한다. `ReadDirectoryChangesW`의 DOS 경로(`C:\...`)와 ETW의 NT 경로(`\Device\HarddiskVolume3\...`)는 문자열이 다르므로, 정규화된 전체 경로를 먼저 비교하고 없으면 **소문자 파일명**으로 매칭한다.
+  - 소비자는 `ferrisetw 1.2`(windows 0.57을 함께 가져온다)를 Windows 전용 의존성으로만 넣었다. `cargo check --target x86_64-pc-windows-msvc`를 C 컴파일러 없이 통과하는 것을 먼저 확인했다(KH-024 규칙).
+  - 콜백은 ETW 스레드에서 실행되므로 `catch_unwind`로 감싸고(FFI 경계로 panic이 새면 UB), `Mutex<VecDeque>` 기반 8,192개 큐에 `try_lock`으로만 넣는다. 가득 차면 가장 오래된 것을 버리고 `etw_dropped`로 계수한다.
+- **재발 방지 주의사항**: 이벤트 ID·필드명은 provider manifest에 의존한다. 필드명이 바뀌면 **오류가 아니라 "탐지 0건"**으로 보이므로, 종료 시 `etw_pushed`/`etw_canary_writes` 카운터를 로그로 남기고 CI 스모크가 `etw_started`를 확인하게 했다. 새 필드를 쓸 때는 `Parser::try_parse` 실패로 이벤트 전체를 버리지 말고 `Option`으로 처리한다.
+
+### [KH-028] On-demand `egui` 대시보드는 `eframe`/`glow`를 Windows 전용 의존성으로 두고 한글 폰트를 런타임에 읽는다
+- **작성일**: 2026-12-11
+- **관련 크레이트/파일**: `crates/blackwall-tray/src/dashboard.rs`, `crates/blackwall-tray/Cargo.toml`
+- **태그**: `#ui` `#rust` `#performance`
+- **상황 / 증상**: TDD는 "사용자가 열 때만 `egui` 창을 만들고 닫으면 Drop"을 요구하는데, `eframe`을 일반 의존성으로 넣으면 Linux `cargo test --workspace`가 X11/GL 시스템 라이브러리를 링크하려다 실패하고, msvc 크로스체크에서 C/asm 빌드 스크립트가 끼면 CI가 깨진다(KH-024). 또한 `egui` 기본 폰트는 라틴 문자만 있어 `[오탐: 재개]` 같은 한글 라벨이 빈 사각형으로 나온다.
+- **원인**: `eframe`은 winit/glutin/glow를 통해 플랫폼 윈도잉에 의존하고, Linux 호스트 빌드에서는 개발 패키지가 필요하다. 폰트는 바이너리 크기 때문에 기본 번들에 CJK가 빠져 있다.
+- **검증된 해결책**:
+  - `eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts"] }`를 **`[target.'cfg(windows)'.dependencies]`**에만 넣는다. `wgpu` 대신 `glow`를 쓰면 의존성이 전부 순수 Rust이고, `env -u CC -u AR cargo check --workspace --target x86_64-pc-windows-msvc`가 통과한다(실측: 콜드 1분 19초, 웜 8초).
+  - 대시보드의 **뷰 모델을 플랫폼 독립 순수 데이터**로 분리하고(`build_view`, `render_text`), `egui` 코드는 `#[cfg(windows)]`에서 그리기만 한다. 그래서 레이아웃·라벨·버튼 활성 규칙·액션 매핑을 Linux 단위 테스트와 `--print-dashboard`(텍스트 덤프)로 검증할 수 있고, 스모크 스크립트도 창 없이 `button id=dashboard:resume:<pid> enabled=true`를 확인한다.
+  - 한글 폰트는 `%WINDIR%\Fonts\malgun.ttf`(없으면 `malgunbd.ttf`, `gulim.ttc`)를 **런타임에 읽어** `FontDefinitions`에 등록한다. 바이너리에 폰트를 넣지 않으므로 크기가 늘지 않고, 폰트가 없으면 기본 폰트로 계속 동작한다.
+  - 창은 `eframe::run_native`가 반환될 때(닫힐 때) GL 컨텍스트·폰트 아틀라스와 함께 사라진다. 트레이 루프는 창이 열려 있는 동안 멈추고, 창이 스스로 1초마다 상태를 새로 읽는다.
+- **재발 방지 주의사항**: 대시보드에 로직을 넣지 말고 반드시 뷰 모델에 둘 것. GUI 경로에만 있는 규칙은 CI가 검증할 수 없고, 트레이 메뉴와 대시보드가 서로 다른 판단을 하게 된다(KH-017과 같은 이유). `panic = "abort"` 릴리스 프로파일에서도 `eframe`은 정상 빌드된다.
+
+### [KH-029] `KilledProcessCanary` — 디코이 죽음은 믿을 수 있지만 범인은 아니다
+- **작성일**: 2026-12-11
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/watchdog.rs`, `crates/blackwall-sim/src/watchdog_scenario.rs`, `crates/blackwall-core/src/decoy.rs`
+- **태그**: `#security` `#etw` `#vm-test`
+- **상황 / 증상**: "디코이 워치독이 죽으면 공격자를 즉시 동결"을 구현하려 했지만, Windows는 `TerminateProcess`를 호출한 PID를 알려주지 않는다. 디코이 사망 자체는 100% 확실한 신호인데 **누가 죽였는지**는 user-mode에서 확정할 방법이 없다.
+- **원인**: 커널은 프로세스 종료 이벤트(`ProcessStop`)에 종료된 PID만 담고, 핸들을 연 주체는 노출하지 않는다. 약한 추측(I/O 카운터·최근 프로세스)으로 동결하면 KH-023의 사고(CI 러너 동결)가 재현된다.
+- **검증된 해결책**:
+  - **죽음 감지**: 서비스가 `blackwall-wd-<N>.exe`(자기 실행 파일을 복사해 만든 디코이)를 1~4개 띄우고 250ms마다 `Child::try_wait`로 생존을 확인한다. 우리가 `stop_all()`로 멈춘 것은 공격이 아니므로 `stopping` 플래그로 제외하고, **한 번 보고한 사망은 다시 보고하지 않는다**(지연 통지 중복 방지, KH-019).
+  - **귀속**: `ChainedAttributor`가 ① 테스트 채널(`--watchdog-report-dir`, 시뮬레이터가 자기 PID를 적는 디렉터리 — 프로덕션에서는 켜지 않는다) ② ETW `ProcessStart` 이력(`RecentProcessTable`, 30초 창) 순으로 묻는다. 후보가 **정확히 1개일 때만** `Unique`, 2개 이상이면 `Ambiguous`로 **아무도 동결하지 않고** `watchdog_kill_unattributed reason=ambiguous candidates=N` 로그만 남긴다.
+  - **즉시 동결**: `Signal::WatchdogKillAttempt` 가중치는 TDD대로 90이지만 디코이 사망은 오탐일 수 없으므로, `Runtime::on_watchdog_kill`이 **severity만 Critical로 승격**해 바로 동결한다(점수는 90으로 정직하게 남는다). TDD Phase 2 DoD "디코이 종료 시도 시 공격 프로세스 즉시 동결"에 대응.
+  - **디코이 수명**: 디코이는 `--decoy-parent <service pid>`를 받아 부모가 사라지면 스스로 종료한다. 이게 없으면 서비스가 강제 종료될 때 디코이가 exe를 잡고 남아 CI 정리(`Remove-Item`)가 실패한다. 서비스는 종료 시 `stop_all()` + 빈 레지스트리 발행, 스모크는 `Get-Process -Name "blackwall-wd-*"`로 잔여분을 정리한다.
+  - 레지스트리(`<quarantine>/watchdogs/registry.json`)는 시뮬레이터/디버깅용으로 공개하지만, 시뮬레이터는 **레지스트리에 있고 이름이 `blackwall-wd-N.exe`이며 그 디렉터리 안에 있는 PID**만 죽인다. 잘못된 레지스트리로 다른 프로세스를 죽일 수 없게 하는 마지막 방어선이다.
+- **재발 방지 주의사항**: "디코이가 죽었다"와 "누가 죽였다"를 절대 같은 신뢰도로 다루지 말 것. 귀속 실패는 실패가 아니라 **정보**이며, 그 상태에서 무언가를 동결하면 제품의 신뢰가 먼저 죽는다(KH-023).
+
+### [KH-030] Windows 경로 리터럴을 Linux 단위 테스트에서 매칭할 때의 함정
+- **작성일**: 2026-12-11
+- **관련 크레이트/파일**: `crates/blackwall-core/src/canary.rs`, `decoy.rs`, `crates/blackwall-tray/src/model.rs`
+- **태그**: `#rust` `#tooling` `#etw`
+- **상황 / 증상**: `is_canary_path(Path::new(r"\Device\HarddiskVolume3\...\!00_bw_canary_01.docx"))`가 Linux 테스트에서 false를 돌려주고, 트레이의 `image_name(r"C:\Users\me\Downloads\sim.exe")`가 전체 경로를 반환했다. Windows CI에서는 통과하던 코드가 Linux 단위 테스트에서만 실패한다.
+- **원인**: Unix에서 `\`는 평범한 파일 이름 문자이므로 `Path::file_name()`/`components()`가 Windows 경로를 분해하지 않는다. ETW는 NT 디바이스 경로(`\Device\...`)를, `ReadDirectoryChangesW`는 DOS 경로를 주므로 두 문자열을 비교하는 코드는 포터블 테스트에서 반드시 이 차이를 만난다.
+- **검증된 해결책**:
+  - 경로의 **마지막 구성요소만** 필요할 때는 `Path` API 대신 `text.rsplit(['\\', '/']).next()`를 쓴다(양쪽 구분자 허용). `blackwall-core::canary::is_canary_path`, `decoy::is_decoy_image`, 트레이 `image_name`에 적용.
+  - 전체 경로 비교가 필요하면 소문자 정규화 후 비교하고, DOS/NT 차이는 **파일명 매칭으로 흡수**한다(`FileAttributor::lookup`).
+  - 테스트는 실제 Windows 경로 문자열(`r"C:\..."`, `r"\Device\..."`)을 그대로 사용한다. 테스트에서 `/tmp/...`로 바꿔 통과시키면 실제 Windows 동작을 검증하지 못한다.
+- **재발 방지 주의사항**: Windows 경로를 다루는 순수 함수를 새로 만들면, Linux `cargo test`에서 **Windows 형식 리터럴로** 먼저 테스트하라. `cfg(windows)`로 감싸 테스트를 건너뛰면 이 부류의 버그는 Tier 2까지 살아남는다.

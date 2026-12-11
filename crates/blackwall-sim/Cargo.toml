@@ -11,6 +11,10 @@ blackwall-core = { path = "../blackwall-core" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
+# Scenario D ends exactly one decoy process; that needs OpenProcess/TerminateProcess.
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_System_Threading"] }
+
 [[bin]]
 name = "blackwall-sim"
 path = "src/main.rs"

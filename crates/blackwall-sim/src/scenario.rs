@@ -320,6 +320,18 @@ pub fn spin_until(
     true
 }
 
+/// Spins on the CPU until `deadline`, without any file or key work.
+///
+/// The watchdog scenario uses it: a process that keeps burning CPU is what lets the smoke
+/// script prove "suspended" with a CPU-time delta (KH-012, KH-020).
+pub fn spin_wait(deadline: Instant) {
+    let mut rounds: u64 = 0;
+    while Instant::now() < deadline {
+        rounds = rounds.wrapping_add(1);
+        std::hint::black_box(rounds);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

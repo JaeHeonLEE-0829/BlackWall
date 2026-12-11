@@ -18,6 +18,7 @@
 //! | [`scorer`] | 10-second sliding-window weighted behavioural scorer per PID / process group |
 //! | [`ipc`] | Named-pipe JSON schemas ([`ipc::AlertEvent`], [`ipc::StatusSnapshot`], [`ipc::UserAction`]) |
 //! | [`canary`] | Canary file naming, low-entropy decoy content and path matcher |
+//! | [`decoy`] | Decoy-watchdog registry and kill-attempt report shared with the test harness |
 //! | [`key_scanner`] | AES-128/192/256 key-schedule consistency scanner |
 //! | [`traits`] | `ProcessControl`, `NetworkIsolator`, `FsWatcher` abstractions + mocks |
 //! | [`pipeline`] | Suspend → isolate → dump responder built on those traits |
@@ -25,6 +26,7 @@
 #![forbid(unsafe_code)]
 
 pub mod canary;
+pub mod decoy;
 pub mod entropy;
 pub mod ipc;
 pub mod key_scanner;
@@ -33,6 +35,7 @@ pub mod scorer;
 pub mod traits;
 
 pub use canary::{CanaryKind, CanaryPosition, CanarySpec};
+pub use decoy::{DecoyRecord, KillAttemptReport, RegistryFile};
 pub use entropy::{EntropySample, SampleSpan};
 pub use ipc::{AlertEvent, IpcMessage, SignalHit, StatusSnapshot, UserAction};
 pub use key_scanner::{AesVariant, ScheduleHit};

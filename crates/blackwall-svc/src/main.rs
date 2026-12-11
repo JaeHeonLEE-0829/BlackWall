@@ -33,11 +33,13 @@ mod canary_deploy;
 mod cli;
 mod config;
 mod dumper;
+mod etw;
 mod freezer;
 mod intel;
 mod logging;
 mod pipe_server;
 mod runtime;
+mod watchdog;
 mod watcher;
 mod wfp;
 mod whitelist;
@@ -45,21 +47,27 @@ mod whitelist;
 #[cfg(windows)]
 mod service;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use blackwall_core::traits::FsWatcher;
+use blackwall_core::scorer::Signal;
+use blackwall_core::traits::{FileAction, FileEvent, FsWatcher, ProcessId};
 
 use action_service::{ActionDispatcher, ServiceState};
 use allowlist::AllowlistStore;
 use cli::CliOptions;
 use config::ServiceConfig;
+use etw::{EtwOutcome, EtwProcessor};
 use intel::IntelService;
 use logging::Logger;
-use runtime::{DetectionOutcome, EventVerdict, Runtime, RuntimeConfig};
+use runtime::{DetectionOutcome, EventVerdict, IntelVerdict, Runtime, RuntimeConfig};
+use watchdog::{DecoySpawner, KillAttribution, KillAttributor, WatchdogEvent, WatchdogSupervisor};
+
+/// The concrete service state used by this build.
+type Service = ServiceState<freezer::PlatformProcessControl, wfp::PlatformNetworkIsolator>;
 
 /// Exit code for a configuration error.
 const EXIT_CONFIG: u8 = 2;
@@ -79,6 +87,12 @@ fn main() -> ExitCode {
     if options.help {
         print!("{}", cli::USAGE);
         return ExitCode::SUCCESS;
+    }
+
+    // A decoy watchdog process: no detection, no files, no network. It exists so that an
+    // attacker who goes after BlackWall has something harmless to kill (TDD 3.1).
+    if options.decoy {
+        return ExitCode::from(run_decoy(options.decoy_id, options.decoy_parent));
     }
 
     #[cfg(windows)]
@@ -195,9 +209,81 @@ pub(crate) fn run_service_loop(options: &CliOptions, stop: Arc<AtomicBool>) -> u
         started,
     ));
 
+    // 3c. Phase 2 telemetry. The ETW consumer and the decoy watchdog share two small,
+    //     bounded tables: exact writer PIDs for the directory watcher, and recent process
+    //     starts for naming whoever killed a decoy.
+    let etw_attributor = Arc::new(etw::FileAttributor::new());
+    let recent_processes = Arc::new(etw::RecentProcessTable::new());
+    let etw_queue = Arc::new(etw::EtwQueue::default());
+    let mut etw_processor = EtwProcessor::new(etw_attributor.clone(), recent_processes.clone());
+
+    #[cfg(windows)]
+    let mut etw_session = if config.etw {
+        match etw::windows_impl::KernelEtwSession::start(etw_queue.clone()) {
+            Ok(session) => {
+                logger.info(
+                    "etw_started",
+                    &[
+                        ("session", etw::windows_impl::TRACE_NAME.to_string()),
+                        (
+                            "providers",
+                            format!(
+                                "{}, {}",
+                                etw::KERNEL_PROCESS_PROVIDER,
+                                etw::KERNEL_FILE_PROVIDER
+                            ),
+                        ),
+                        (
+                            "file_keywords",
+                            format!("0x{:x}", etw::KERNEL_FILE_KEYWORDS),
+                        ),
+                    ],
+                );
+                Some(session)
+            }
+            Err(err) => {
+                // Not fatal: the Phase 1 watcher still protects the decoys.
+                logger.warn("etw_unavailable", &[("detail", err)]);
+                None
+            }
+        }
+    } else {
+        logger.info("etw_disabled", &[("reason", "--no-etw".to_string())]);
+        None
+    };
+
+    // 4a. Decoy watchdogs (`KilledProcessCanary`).
+    let watchdog_attributor = build_kill_attributor(&config, recent_processes.clone(), &logger);
+    let mut watchdogs = WatchdogSupervisor::new();
+    let mut decoy_spawner: Option<watchdog::PlatformDecoySpawner> = None;
+    if !config.watchdog {
+        logger.info(
+            "watchdog_disabled",
+            &[("reason", "--no-watchdog".to_string())],
+        );
+    } else if !cfg!(windows) {
+        logger.warn(
+            "watchdog_unavailable",
+            &[("detail", "decoy processes are Windows-only".to_string())],
+        );
+    } else {
+        match watchdog::PlatformDecoySpawner::new(&config.watchdog_dir) {
+            Ok(spawner) => {
+                for id in 1..=config.watchdog_count {
+                    spawn_decoy(&spawner, &mut watchdogs, id, &logger);
+                }
+                publish_decoys(&config, &watchdogs, &logger);
+                decoy_spawner = Some(spawner);
+            }
+            Err(err) => logger.warn("watchdog_unavailable", &[("detail", err)]),
+        }
+    }
+
     // 4. Watcher.
     #[cfg(windows)]
-    let mut watcher = watcher::PlatformFsWatcher::new().with_logger(logger.clone());
+    let mut watcher = watcher::PlatformFsWatcher::new()
+        .with_logger(logger.clone())
+        .with_etw_attributor(etw_attributor.clone());
     #[cfg(not(windows))]
     let mut watcher = watcher::PlatformFsWatcher::new();
     for directory in &config.watch_dirs {
@@ -256,7 +342,12 @@ pub(crate) fn run_service_loop(options: &CliOptions, stop: Arc<AtomicBool>) -> u
 
     // 6. Detection loop. The pipe thread shares the runtime through `ServiceState`.
     let mut events = Vec::new();
+    let mut etw_records = Vec::new();
     let mut stop_reason = "stop_requested";
+    let mut last_watchdog_poll = Instant::now();
+    let mut watchdog_kills = 0u64;
+    let mut recovery_commands = 0u64;
+    let mut etw_canary_writes = 0u64;
 
     while !stop.load(Ordering::SeqCst) {
         if let Some(max_seconds) = config.max_seconds {
@@ -276,10 +367,55 @@ pub(crate) fn run_service_loop(options: &CliOptions, stop: Arc<AtomicBool>) -> u
             log_verdict(&logger, &verdict);
         }
 
+        // ETW records: exact PIDs for file writes and command lines for recovery tampering.
+        etw_records.clear();
+        etw_queue.drain(&mut etw_records, 512);
+        for record in etw_records.drain(..) {
+            let now = etw::now_ms();
+            let outcome = etw_processor.on_record(&record, now);
+            match &outcome {
+                EtwOutcome::ProcessStarted {
+                    recovery: Some(_), ..
+                } => recovery_commands += 1,
+                EtwOutcome::CanaryTouched { .. } => etw_canary_writes += 1,
+                _ => {}
+            }
+            handle_etw_outcome(&logger, &state, &config, outcome, now);
+        }
+        etw_processor.prune(etw::now_ms());
+
+        // Decoy watchdog: a decoy that disappeared without being asked to was killed.
+        if last_watchdog_poll.elapsed() >= Duration::from_millis(watchdog::WATCHDOG_POLL_MS) {
+            last_watchdog_poll = Instant::now();
+            let now = now_ms();
+            let killed = watchdogs.poll(now);
+            if !killed.is_empty() {
+                watchdog_kills += killed.len() as u64;
+                handle_watchdog_events(
+                    killed,
+                    &mut watchdogs,
+                    &watchdog_attributor,
+                    &WatchdogContext {
+                        config: &config,
+                        state: &state,
+                        logger: &logger,
+                        spawner: decoy_spawner.as_ref(),
+                    },
+                    now,
+                );
+            }
+        }
+
         std::thread::sleep(Duration::from_millis(config.tick_ms));
     }
 
-    // 7. Clean shutdown: resume everything we froze, release the pipe.
+    // 7. Clean shutdown: stop the decoys we started, resume everything we froze, release
+    //    the pipe and the ETW session.
+    if decoy_spawner.is_some() {
+        watchdogs.stop_all();
+        // Publish an empty registry so tooling never sees a stale decoy PID.
+        publish_decoys(&config, &watchdogs, &logger);
+    }
     let resumed = state.shutdown();
     if let Some(pipe) = pipe {
         pipe.stop();
@@ -292,10 +428,335 @@ pub(crate) fn run_service_loop(options: &CliOptions, stop: Arc<AtomicBool>) -> u
             ("resumed_pids", format!("{resumed:?}")),
             ("uptime_s", started.elapsed().as_secs().to_string()),
             ("ignored_events", state.ignored_events().to_string()),
+            ("etw_pushed", etw_queue.pushed().to_string()),
+            ("etw_dropped", etw_queue.dropped().to_string()),
+            ("etw_canary_writes", etw_canary_writes.to_string()),
+            ("recovery_disable_commands", recovery_commands.to_string()),
+            ("watchdog_kills", watchdog_kills.to_string()),
         ],
     );
 
+    #[cfg(windows)]
+    if let Some(session) = etw_session.as_mut() {
+        session.stop();
+    }
+
     0
+}
+
+/// A decoy watchdog process.
+///
+/// It holds a small buffer, sleeps, and does nothing else: no files, no network, no child
+/// processes. The service stops it on shutdown or replaces it after a kill attempt; it also
+/// exits on its own when the service that spawned it disappears, so a force-killed service
+/// never leaves a decoy behind holding its executable open.
+fn run_decoy(id: u32, parent_pid: u32) -> u8 {
+    let buffer = vec![id as u8; 4096];
+    loop {
+        if parent_pid != 0 && !process_alive(parent_pid) {
+            return 0;
+        }
+        std::hint::black_box(&buffer);
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// `true` while `pid` is a running process.
+#[cfg(windows)]
+fn process_alive(pid: u32) -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    // SAFETY: a query-only handle, closed immediately; no memory is dereferenced.
+    unsafe {
+        match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(handle) => {
+                let _ = CloseHandle(handle);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+/// `true` while `pid` exists (Linux tests and console mode).
+#[cfg(not(windows))]
+fn process_alive(pid: u32) -> bool {
+    std::path::Path::new(&format!("/proc/{pid}")).exists()
+}
+
+/// Builds the attribution chain for decoy deaths.
+///
+/// The test-harness report channel is only present when the service was started with
+/// `--watchdog-report-dir`; a production service names suspects from ETW `ProcessStart`
+/// history alone.
+fn build_kill_attributor(
+    config: &ServiceConfig,
+    recent: Arc<etw::RecentProcessTable>,
+    logger: &Arc<Logger>,
+) -> watchdog::ChainedAttributor {
+    let mut attributors: Vec<Box<dyn watchdog::KillAttributor + Send + Sync>> = Vec::new();
+    if let Some(dir) = &config.watchdog_report_dir {
+        logger.warn(
+            "watchdog_report_channel_enabled",
+            &[
+                ("directory", dir.display().to_string()),
+                (
+                    "detail",
+                    "test harness only: kill attempts are read from this directory".to_string(),
+                ),
+            ],
+        );
+        attributors.push(Box::new(watchdog::ReportDirectoryAttributor::new(
+            dir.clone(),
+        )));
+    }
+    attributors.push(Box::new(watchdog::RecentProcessAttributor::new(recent)));
+    watchdog::ChainedAttributor::new(attributors)
+}
+
+/// Starts one decoy and hands it to the supervisor.
+fn spawn_decoy(
+    spawner: &watchdog::PlatformDecoySpawner,
+    supervisor: &mut WatchdogSupervisor,
+    id: u32,
+    logger: &Arc<Logger>,
+) {
+    let image = spawner
+        .dir()
+        .join(format!("{}-{id}.exe", watchdog::DECOY_PREFIX));
+    match spawner.spawn(id, &image) {
+        Ok(handle) => {
+            let pid = handle.pid();
+            logger.info(
+                "watchdog_started",
+                &[
+                    ("decoy_id", id.to_string()),
+                    ("pid", pid.to_string()),
+                    ("image", image.display().to_string()),
+                ],
+            );
+            supervisor.adopt(watchdog::DecoySpec::new(id, pid, image), handle);
+        }
+        Err(err) => logger.warn(
+            "watchdog_spawn_failed",
+            &[("decoy_id", id.to_string()), ("detail", err)],
+        ),
+    }
+}
+
+/// Publishes the live decoy list so the simulator (and a debugging human) can see it.
+fn publish_decoys(config: &ServiceConfig, supervisor: &WatchdogSupervisor, logger: &Arc<Logger>) {
+    let specs = supervisor.specs();
+    match watchdog::publish_registry(&config.watchdog_dir, &specs, now_ms()) {
+        Ok(()) => logger.info(
+            "watchdog_registry",
+            &[
+                (
+                    "registry",
+                    watchdog::registry_path(&config.watchdog_dir)
+                        .display()
+                        .to_string(),
+                ),
+                ("decoys", specs.len().to_string()),
+                (
+                    "pids",
+                    specs
+                        .iter()
+                        .map(|spec| spec.pid.to_string())
+                        .collect::<Vec<_>>()
+                        .join(","),
+                ),
+            ],
+        ),
+        Err(err) => logger.warn("watchdog_registry_failed", &[("detail", err)]),
+    }
+}
+
+/// Everything the watchdog handling needs besides the events themselves.
+struct WatchdogContext<'a> {
+    config: &'a ServiceConfig,
+    state: &'a Service,
+    logger: &'a Arc<Logger>,
+    spawner: Option<&'a watchdog::PlatformDecoySpawner>,
+}
+
+/// Acts on the decoys that died without being asked to.
+fn handle_watchdog_events(
+    events: Vec<WatchdogEvent>,
+    supervisor: &mut WatchdogSupervisor,
+    attributor: &watchdog::ChainedAttributor,
+    context: &WatchdogContext<'_>,
+    now: u64,
+) {
+    let WatchdogContext {
+        config,
+        state,
+        logger,
+        spawner,
+    } = *context;
+    for event in events {
+        let WatchdogEvent::Killed {
+            decoy,
+            detected_at_ms,
+        } = event;
+        logger.warn(
+            "watchdog_killed",
+            &[
+                ("decoy_id", decoy.id.to_string()),
+                ("decoy_pid", decoy.pid.to_string()),
+                ("image", decoy.image.display().to_string()),
+            ],
+        );
+
+        match attributor.attribute(&decoy, detected_at_ms) {
+            KillAttribution::Unique(pid) => {
+                logger.warn(
+                    "watchdog_kill_attributed",
+                    &[
+                        ("decoy_pid", decoy.pid.to_string()),
+                        ("suspect_pid", pid.to_string()),
+                    ],
+                );
+                // The runtime resolves the image from the process tree; an empty path here
+                // only means "let the OS say which executable this is".
+                let verdict = state.on_watchdog_kill(ProcessId(pid), Path::new(""), now);
+                log_verdict(logger, &verdict);
+            }
+            KillAttribution::Ambiguous(count) => logger.warn(
+                "watchdog_kill_unattributed",
+                &[
+                    ("decoy_pid", decoy.pid.to_string()),
+                    ("reason", "ambiguous".to_string()),
+                    ("candidates", count.to_string()),
+                ],
+            ),
+            KillAttribution::Unknown => logger.warn(
+                "watchdog_kill_unattributed",
+                &[
+                    ("decoy_pid", decoy.pid.to_string()),
+                    ("reason", "no_candidate".to_string()),
+                ],
+            ),
+        }
+
+        // Keep the pattern alive: replace the lost decoy (its id becomes free again).
+        supervisor.forget(decoy.pid);
+        if let Some(spawner) = spawner {
+            let id = supervisor.next_id();
+            spawn_decoy(spawner, supervisor, id, logger);
+        }
+        publish_decoys(config, supervisor, logger);
+    }
+}
+
+/// Acts on one decoded ETW outcome.
+fn handle_etw_outcome(
+    logger: &Arc<Logger>,
+    state: &Service,
+    config: &ServiceConfig,
+    outcome: EtwOutcome,
+    now: u64,
+) {
+    match outcome {
+        EtwOutcome::ProcessStarted {
+            pid,
+            image,
+            command_line,
+            recovery,
+        } => {
+            let image = image.unwrap_or_default();
+            let Some(kind) = recovery else {
+                if config.scan_process_starts && !image.as_os_str().is_empty() {
+                    let verdict = state.on_binary(ProcessId(pid), &image, now);
+                    log_intel_verdict(logger, &verdict);
+                }
+                return;
+            };
+
+            logger.warn(
+                "recovery_disable_command",
+                &[
+                    ("pid", pid.to_string()),
+                    ("image_path", image.display().to_string()),
+                    ("command", kind.name().to_string()),
+                    ("command_line", truncate(&command_line, 512)),
+                ],
+            );
+            let verdict = state.on_signal(ProcessId(pid), &image, Signal::RecoveryDisableCmd, now);
+            log_verdict(logger, &verdict);
+        }
+        EtwOutcome::CanaryTouched { pid, path, op } => {
+            logger.info(
+                "etw_canary_write",
+                &[
+                    ("pid", pid.to_string()),
+                    ("path", path.display().to_string()),
+                    ("operation", op.name().to_string()),
+                ],
+            );
+            let action = match op {
+                etw::FileOp::Rename => FileAction::Renamed,
+                etw::FileOp::Delete => FileAction::Deleted,
+                _ => FileAction::Modified,
+            };
+            let event = FileEvent {
+                path,
+                action,
+                at_ms: now,
+                pid: Some(ProcessId(pid)),
+                old_path: None,
+            };
+            let verdict = state.on_file_event(&event, now);
+            log_verdict(logger, &verdict);
+        }
+        EtwOutcome::Attributed { .. } => {
+            if logger.is_verbose() {
+                // Only the count matters; the cache is what the watcher reads.
+                logger.info("etw_attributed", &[]);
+            }
+        }
+        EtwOutcome::Ignored(reason) => {
+            if logger.is_verbose() && reason != "process_stop" {
+                logger.info("etw_ignored", &[("reason", reason.to_string())]);
+            }
+        }
+    }
+}
+
+/// Shortens a command line for the log without splitting a UTF-8 character.
+fn truncate(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut shortened: String = text.chars().take(max_chars).collect();
+    shortened.push('…');
+    shortened
+}
+
+fn log_intel_verdict(logger: &Arc<Logger>, verdict: &IntelVerdict) {
+    match verdict {
+        IntelVerdict::Frozen(outcome) => log_detection(logger, outcome),
+        IntelVerdict::Clean(answer) => {
+            if logger.is_verbose() {
+                logger.info(
+                    "process_start_clean",
+                    &[
+                        ("digest", answer.sha256_hex()),
+                        ("db_lookups", answer.db_lookups.to_string()),
+                    ],
+                );
+            }
+        }
+        IntelVerdict::AlreadyFrozen { pid } => {
+            logger.info("already_frozen", &[("pid", pid.to_string())]);
+        }
+        IntelVerdict::Ignored(reason) => {
+            if logger.is_verbose() {
+                logger.info("intel_ignored", &[("reason", (*reason).to_string())]);
+            }
+        }
+    }
 }
 
 fn log_verdict(logger: &Arc<Logger>, verdict: &EventVerdict) {

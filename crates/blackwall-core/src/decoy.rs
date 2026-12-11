@@ -1,0 +1,238 @@
+//! Decoy watchdog on-disk records shared by the service and the test harness.
+//!
+//! The service spawns lightweight decoy "watchdog" processes (the `KilledProcessCanary`
+//! pattern, TDD 3.1). Two facts have to survive a process boundary:
+//!
+//! 1. **Which decoys exist right now** — the simulator (and a human debugging with
+//!    `--print-decoys`) must be able to see them, otherwise it cannot simulate a kill
+//!    attempt without touching a real system process. [`RegistryFile`] is that list.
+//! 2. **Which process tried to kill one** — in production the suspect comes from ETW
+//!    `ProcessStart` history, but a test harness has no attacker to observe. The simulator
+//!    therefore writes a [`KillAttemptReport`] into a directory the service only reads when
+//!    it was explicitly started with `--watchdog-report-dir` (a test-only flag).
+//!
+//! The schema is deliberately tiny and versioned, written atomically (`tmp` → rename) so a
+//! crash never leaves a half-written file behind.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+/// Current schema version written by [`write_registry`] / [`write_kill_report`].
+pub const DECOY_SCHEMA_VERSION: u32 = 1;
+
+/// One decoy watchdog process.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecoyRecord {
+    /// Ordinal of this decoy (1-based, part of its executable name).
+    pub id: u32,
+    /// PID of the running decoy.
+    pub pid: u32,
+    /// Absolute path of the decoy executable.
+    pub image: String,
+}
+
+/// The list of decoys the service currently keeps alive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegistryFile {
+    /// Schema version, for forward compatibility.
+    pub version: u32,
+    /// When the file was written (Unix epoch milliseconds).
+    pub generated_at_ms: u64,
+    /// Live decoys.
+    pub decoys: Vec<DecoyRecord>,
+}
+
+/// A reported kill attempt against a decoy (written by the simulator's test channel).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KillAttemptReport {
+    /// Schema version.
+    pub version: u32,
+    /// Process that performed the simulated kill.
+    pub killer_pid: u32,
+    /// Decoy that was killed.
+    pub decoy_pid: u32,
+    /// When the kill was issued (Unix epoch milliseconds).
+    pub at_ms: u64,
+}
+
+impl KillAttemptReport {
+    /// Builds a report with the current schema version.
+    pub fn new(killer_pid: u32, decoy_pid: u32, at_ms: u64) -> Self {
+        Self {
+            version: DECOY_SCHEMA_VERSION,
+            killer_pid,
+            decoy_pid,
+            at_ms,
+        }
+    }
+}
+
+/// Writes the decoy registry atomically.
+pub fn write_registry(
+    path: &Path,
+    decoys: &[DecoyRecord],
+    generated_at_ms: u64,
+) -> Result<(), String> {
+    let file = RegistryFile {
+        version: DECOY_SCHEMA_VERSION,
+        generated_at_ms,
+        decoys: decoys.to_vec(),
+    };
+    write_json_atomically(path, &file)
+}
+
+/// Reads the decoy registry. A missing file is an empty list, not an error: the service may
+/// not have started its watchdogs yet.
+pub fn read_registry(path: &Path) -> Result<Vec<DecoyRecord>, String> {
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let bytes = std::fs::read(path).map_err(|err| format!("{}: {err}", path.display()))?;
+    let file: RegistryFile =
+        serde_json::from_slice(&bytes).map_err(|err| format!("{}: {err}", path.display()))?;
+    Ok(file.decoys)
+}
+
+/// Writes a kill-attempt report atomically.
+pub fn write_kill_report(path: &Path, report: &KillAttemptReport) -> Result<(), String> {
+    write_json_atomically(path, report)
+}
+
+/// Reads one kill-attempt report.
+pub fn read_kill_report(path: &Path) -> Result<KillAttemptReport, String> {
+    let bytes = std::fs::read(path).map_err(|err| format!("{}: {err}", path.display()))?;
+    let report: KillAttemptReport =
+        serde_json::from_slice(&bytes).map_err(|err| format!("{}: {err}", path.display()))?;
+    if report.version != DECOY_SCHEMA_VERSION {
+        return Err(format!(
+            "{}: unsupported report version {}",
+            path.display(),
+            report.version
+        ));
+    }
+    Ok(report)
+}
+
+/// `true` when `image` looks like one of our decoy executables.
+///
+/// The simulator refuses to kill anything that is not listed in the registry, and the
+/// service refuses to adopt a handle for anything outside its own decoy directory; both use
+/// this check as the last line of defence before a `TerminateProcess` call.
+pub fn is_decoy_image(image: &Path) -> bool {
+    // Split on both separators: this crate is also tested on Linux, where `\` is a
+    // perfectly ordinary character in a file name, so `Path::file_name` would return the
+    // whole Windows path.
+    let text = image.to_string_lossy();
+    let name = text
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    name.starts_with("blackwall-wd") && name.ends_with(".exe")
+}
+
+/// Writes JSON through a temporary file in the same directory, then renames it into place.
+fn write_json_atomically<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| format!("{}: {err}", parent.display()))?;
+    }
+    let tmp: PathBuf = path.with_extension("json.tmp");
+    let bytes = serde_json::to_vec_pretty(value).map_err(|err| format!("serialise: {err}"))?;
+    std::fs::write(&tmp, &bytes).map_err(|err| format!("{}: {err}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|err| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("{}: {err}", path.display())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "bw_decoy_{}_{}_{}",
+            std::process::id(),
+            name,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    #[test]
+    fn a_registry_round_trips() {
+        let dir = temp_dir("registry");
+        let path = dir.join("watchdogs").join("registry.json");
+        let decoys = vec![
+            DecoyRecord {
+                id: 1,
+                pid: 4242,
+                image: r"C:\ProgramData\BlackWall\watchdogs\blackwall-wd-1.exe".to_string(),
+            },
+            DecoyRecord {
+                id: 2,
+                pid: 4243,
+                image: r"C:\ProgramData\BlackWall\watchdogs\blackwall-wd-2.exe".to_string(),
+            },
+        ];
+        write_registry(&path, &decoys, 1_000).expect("write");
+        assert!(path.is_file());
+        assert!(
+            !path.with_extension("json.tmp").exists(),
+            "tmp file removed"
+        );
+        assert_eq!(read_registry(&path).expect("read"), decoys);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_missing_registry_is_an_empty_list() {
+        let dir = temp_dir("missing");
+        assert!(read_registry(&dir.join("nothing.json"))
+            .expect("missing file is fine")
+            .is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_corrupt_registry_is_an_error() {
+        let dir = temp_dir("corrupt");
+        let path = dir.join("registry.json");
+        std::fs::write(&path, b"{ not json").expect("write");
+        assert!(read_registry(&path).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_kill_report_round_trips_and_rejects_unknown_versions() {
+        let dir = temp_dir("report");
+        let path = dir.join("attempts").join("4242.json");
+        let report = KillAttemptReport::new(4242, 5150, 9_000);
+        write_kill_report(&path, &report).expect("write");
+        assert_eq!(read_kill_report(&path).expect("read"), report);
+
+        let mut broken = report.clone();
+        broken.version = 99;
+        write_kill_report(&path, &broken).expect("write");
+        assert!(read_kill_report(&path).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn only_watchdog_executables_are_recognised() {
+        assert!(is_decoy_image(Path::new(
+            r"C:\ProgramData\BlackWall\watchdogs\blackwall-wd-1.exe"
+        )));
+        assert!(is_decoy_image(Path::new("BLACKWALL-WD-3.EXE")));
+        assert!(!is_decoy_image(Path::new("blackwall-svc.exe")));
+        assert!(!is_decoy_image(Path::new(
+            r"C:\Windows\System32\taskkill.exe"
+        )));
+        assert!(!is_decoy_image(Path::new("blackwall-wd-1.exe.bak")));
+    }
+}

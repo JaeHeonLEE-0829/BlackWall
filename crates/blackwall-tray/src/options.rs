@@ -27,6 +27,8 @@ pub enum Command {
     Action(UserAction),
     /// Print the context menu model (live state when the service answers).
     PrintMenu,
+    /// Print the on-demand dashboard view model as text (no window).
+    PrintDashboard,
     /// Print usage.
     Help,
 }
@@ -46,6 +48,7 @@ USAGE:
     blackwall-tray                       Show the tray icon (default)
     blackwall-tray --status              Print the service status as JSON
     blackwall-tray --print-menu          Print the context menu the user would see
+    blackwall-tray --print-dashboard     Print the dashboard view model (no window)
     blackwall-tray --action <NAME> [--pid <N>] [--no-whitelist] [--note <TEXT>]
     blackwall-tray --help
 
@@ -82,6 +85,7 @@ where
             "--help" | "-h" => help = true,
             "--status" => set_once(&mut command, Command::Status, &flag)?,
             "--print-menu" => set_once(&mut command, Command::PrintMenu, &flag)?,
+            "--print-dashboard" => set_once(&mut command, Command::PrintDashboard, &flag)?,
             "--action" => {
                 let value = take_value(&flag, inline, &mut iter)?;
                 action_name = Some(value);
@@ -112,7 +116,9 @@ where
 
     let command = match (command, action_name) {
         (Some(_), Some(_)) => {
-            return Err("choose one of --status, --print-menu or --action".to_string())
+            return Err(
+                "choose one of --status, --print-menu, --print-dashboard or --action".to_string(),
+            )
         }
         (Some(command), None) => command,
         (None, Some(name)) => Command::Action(build_action(&name, pid, note, add_to_whitelist)?),
@@ -211,6 +217,10 @@ mod tests {
         assert_eq!(
             parse_args(&["--print-menu"]).expect("parse").command,
             Command::PrintMenu
+        );
+        assert_eq!(
+            parse_args(&["--print-dashboard"]).expect("parse").command,
+            Command::PrintDashboard
         );
     }
 

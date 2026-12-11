@@ -16,6 +16,10 @@ pub const PROTECTED_SUBDIR: &str = "Protected";
 pub const ALLOWLIST_FILE: &str = "allowlist.json";
 /// Sub-directory that holds the threat-intelligence database.
 pub const INTEL_SUBDIR: &str = "intel";
+/// Sub-directory that holds decoy watchdog executables and their registry.
+pub const WATCHDOG_SUBDIR: &str = "watchdogs";
+/// Sub-directory (beside the quarantine root) the test harness writes kill reports into.
+pub const WATCHDOG_REPORT_SUBDIR: &str = "watchdog-attempts";
 
 /// Fully resolved runtime configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +32,22 @@ pub struct ServiceConfig {
     pub allowlist_path: PathBuf,
     /// Directory holding `blackwall_intel.db`.
     pub intel_dir: PathBuf,
+    /// Directory holding decoy executables and `registry.json`.
+    pub watchdog_dir: PathBuf,
+    /// Keep decoy watchdogs alive and watch them.
+    pub watchdog: bool,
+    /// Number of decoys to keep alive (1..=4).
+    pub watchdog_count: u32,
+    /// Test harness only: where to read simulated kill attempts from.
+    pub watchdog_report_dir: Option<PathBuf>,
+    /// Consume kernel ETW telemetry.
+    pub etw: bool,
+    /// Hash and scan every started binary.
+    pub scan_process_starts: bool,
+    /// This process is itself a decoy watchdog (`--decoy`).
+    pub decoy: bool,
+    /// Ordinal of this decoy.
+    pub decoy_id: u32,
     /// Deploy the canonical decoys at start-up.
     pub deploy_canaries: bool,
     /// Stop after this many seconds.
@@ -72,6 +92,19 @@ impl ServiceConfig {
                 .clone()
                 .unwrap_or_else(default_allowlist_path),
             intel_dir: options.intel_dir.clone().unwrap_or_else(default_intel_dir),
+            watchdog_dir: default_watchdog_dir(
+                &options
+                    .quarantine_dir
+                    .clone()
+                    .unwrap_or_else(default_quarantine_root),
+            ),
+            watchdog: options.watchdog && !options.decoy,
+            watchdog_count: options.watchdog_count.clamp(1, crate::watchdog::MAX_DECOYS),
+            watchdog_report_dir: options.watchdog_report_dir.clone(),
+            etw: options.etw,
+            scan_process_starts: options.scan_process_starts,
+            decoy: options.decoy,
+            decoy_id: options.decoy_id.max(1),
             deploy_canaries: options.deploy_canaries,
             max_seconds: options.max_seconds,
             tick_ms: options.tick_ms.max(1),
@@ -84,6 +117,13 @@ impl ServiceConfig {
     pub fn quarantine(&self) -> &Path {
         &self.quarantine_root
     }
+}
+
+/// `%ProgramData%\BlackWall\watchdogs` on Windows, a temp directory elsewhere.
+pub fn default_watchdog_dir(quarantine_root: &Path) -> PathBuf {
+    // Inside the quarantine root: already ACL-restricted to SYSTEM/Administrators, on a
+    // predictable path the simulator and the smoke script can read.
+    quarantine_root.join(WATCHDOG_SUBDIR)
 }
 
 /// `%ProgramData%\BlackWall\Quarantine` on Windows, a temp directory elsewhere.
@@ -207,6 +247,11 @@ mod tests {
         assert!(config.quarantine_root.ends_with("Quarantine"));
         assert!(config.allowlist_path.ends_with("allowlist.json"));
         assert!(config.intel_dir.ends_with("intel"));
+        assert!(config.etw, "ETW is on by default (Phase 2)");
+        assert!(config.watchdog, "the decoy watchdog is on by default");
+        assert_eq!(config.watchdog_count, 1);
+        assert!(!config.decoy);
+        assert!(config.watchdog_report_dir.is_none());
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -230,6 +275,20 @@ mod tests {
         assert_eq!(config.max_seconds, Some(9));
         assert_eq!(config.tick_ms, 10);
         assert!(!config.deploy_canaries);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_watchdog_directory_lives_beside_the_quarantine_root() {
+        let dir = temp_dir("watchdog_dir");
+        let mut options = base_options(&dir);
+        options.quarantine_dir = Some(dir.join("BlackWall").join("Quarantine"));
+        let config = ServiceConfig::from_cli(&options).expect("config");
+        assert_eq!(
+            config.watchdog_dir,
+            dir.join("BlackWall").join("Quarantine").join("watchdogs"),
+            "decoy binaries live inside the (ACL-restricted) quarantine folder"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }

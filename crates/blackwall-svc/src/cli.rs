@@ -28,6 +28,22 @@ pub struct CliOptions {
     pub allowlist_file: Option<PathBuf>,
     /// Directory holding the threat-intelligence database.
     pub intel_dir: Option<PathBuf>,
+    /// Run as a decoy watchdog process (`--decoy`, spawned by the service).
+    pub decoy: bool,
+    /// Ordinal of the decoy, part of its executable name.
+    pub decoy_id: u32,
+    /// PID of the service that spawned this decoy; the decoy exits when it disappears.
+    pub decoy_parent: u32,
+    /// Keep decoy watchdogs alive and watch them (Phase 2 `KilledProcessCanary`).
+    pub watchdog: bool,
+    /// How many decoys to keep alive.
+    pub watchdog_count: u32,
+    /// Test harness only: directory `blackwall-sim` writes kill-attempt reports into.
+    pub watchdog_report_dir: Option<PathBuf>,
+    /// Consume `Microsoft-Windows-Kernel-Process` / `-File` ETW telemetry.
+    pub etw: bool,
+    /// Hash and scan every started binary (off: only suspicious processes are scanned).
+    pub scan_process_starts: bool,
     /// Deploy the four canonical decoys into every watch directory at start-up.
     pub deploy_canaries: bool,
     /// Stop after this many seconds (CI/E2E convenience).
@@ -53,6 +69,14 @@ impl Default for CliOptions {
             quarantine_dir: None,
             allowlist_file: None,
             intel_dir: None,
+            decoy: false,
+            decoy_id: 1,
+            decoy_parent: 0,
+            watchdog: true,
+            watchdog_count: crate::watchdog::DEFAULT_DECOYS,
+            watchdog_report_dir: None,
+            etw: true,
+            scan_process_starts: false,
             deploy_canaries: true,
             max_seconds: None,
             tick_ms: 50,
@@ -80,6 +104,15 @@ OPTIONS:
     --allowlist-file <PATH>  File holding the user's false-positive allowlist entries.
     --intel-dir <DIR>        Directory for blackwall_intel.db (Bloom/SQLite IOCs).
     --no-canary              Do not deploy decoy files at start-up.
+    --decoy                  Run as a decoy watchdog process (spawned by the service).
+    --decoy-id <N>           Ordinal of this decoy (default 1).
+    --decoy-parent <PID>     Service that owns this decoy; the decoy exits when it is gone.
+    --no-watchdog            Do not keep decoy watchdog processes alive.
+    --watchdog-count <N>     How many decoys to watch (default 1, max 4).
+    --watchdog-report-dir <DIR>
+                             TEST HARNESS ONLY: read simulated kill attempts from DIR.
+    --no-etw                 Do not consume kernel ETW telemetry.
+    --scan-process-starts    Hash and scan every process start (off by default).
     --max-seconds <N>        Stop cleanly after N seconds.
     --tick-ms <N>            Event poll interval in milliseconds (default 50).
     --log-file <PATH>        Append the service log to this file.
@@ -118,6 +151,28 @@ where
             "--service" => options.service = true,
             "--help" | "-h" => options.help = true,
             "--no-canary" => options.deploy_canaries = false,
+            "--decoy" => options.decoy = true,
+            "--no-watchdog" => options.watchdog = false,
+            "--no-etw" => options.etw = false,
+            "--scan-process-starts" => options.scan_process_starts = true,
+            "--decoy-id" => {
+                let value = parse_number(&flag, inline, &mut iter)?;
+                options.decoy_id = u32::try_from(value).unwrap_or(u32::MAX);
+            }
+            "--decoy-parent" => {
+                let value = parse_number(&flag, inline, &mut iter)?;
+                options.decoy_parent = u32::try_from(value).unwrap_or(0);
+            }
+            "--watchdog-count" => {
+                let value = parse_number(&flag, inline, &mut iter)?;
+                options.watchdog_count = u32::try_from(value)
+                    .unwrap_or(u32::MAX)
+                    .min(crate::watchdog::MAX_DECOYS);
+            }
+            "--watchdog-report-dir" => {
+                options.watchdog_report_dir =
+                    Some(PathBuf::from(take_value(&flag, inline, &mut iter)?));
+            }
             "--verbose" => options.verbose = true,
             "--watch-dir" => {
                 options
@@ -289,6 +344,38 @@ mod tests {
         assert!(parse_args(&["--console"]).expect("parse").has_mode());
         assert!(parse_args(&["--service"]).expect("parse").has_mode());
         assert!(parse_args(&["--help"]).expect("parse").help);
+    }
+
+    #[test]
+    fn phase_two_telemetry_flags_are_parsed() {
+        let options = parse_args(&[
+            "--console",
+            "--watch-dir",
+            "C:\\BlackWallSandbox",
+            "--no-etw",
+            "--no-watchdog",
+            "--scan-process-starts",
+            "--watchdog-count",
+            "9",
+        ])
+        .expect("parse");
+        assert!(!options.etw);
+        assert!(!options.watchdog);
+        assert!(options.scan_process_starts);
+        // Clamped to the documented maximum.
+        assert_eq!(options.watchdog_count, crate::watchdog::MAX_DECOYS);
+
+        let decoy =
+            parse_args(&["--decoy", "--decoy-id", "3", "--decoy-parent", "777"]).expect("parse");
+        assert!(decoy.decoy);
+        assert_eq!(decoy.decoy_id, 3);
+        assert_eq!(decoy.decoy_parent, 777);
+
+        let defaults = parse_args(&[]).expect("parse");
+        assert!(defaults.etw && defaults.watchdog);
+        assert_eq!(defaults.watchdog_count, crate::watchdog::DEFAULT_DECOYS);
+        assert!(!defaults.scan_process_starts);
+        assert!(defaults.watchdog_report_dir.is_none());
     }
 
     #[test]

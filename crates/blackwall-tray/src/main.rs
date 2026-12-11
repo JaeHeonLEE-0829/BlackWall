@@ -26,6 +26,7 @@
 //! The same binary is also the headless client the Windows CI smoke test uses
 //! (`--status`, `--print-menu`, `--action …`).
 
+mod dashboard;
 mod model;
 mod options;
 mod pipe_client;
@@ -65,6 +66,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Command::PrintMenu => print_menu(),
+        Command::PrintDashboard => print_dashboard(),
         Command::Status => print_status(),
         Command::Action(action) => send_action(&action),
         Command::Tray => run_tray(),
@@ -78,6 +80,14 @@ fn print_menu() -> ExitCode {
     print!("{}", menu.render_text());
     println!("shield={}", state.shield().name());
     println!("connected={}", state.connected);
+    ExitCode::SUCCESS
+}
+
+/// Dumps the dashboard view model exactly as the window would build it.
+fn print_dashboard() -> ExitCode {
+    let state = live_state();
+    let view = dashboard::build_view(&state);
+    print!("{}", view.render_text());
     ExitCode::SUCCESS
 }
 

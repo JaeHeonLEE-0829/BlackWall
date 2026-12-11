@@ -397,6 +397,7 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
         }
 
         let snapshot = self.scorer.record_for_pid(pid.as_u32(), signal, now_ms);
+        let snapshot = escalate_definitive_signal(snapshot, signal);
         let snapshot = self.maybe_intel_escalation(pid, &root, snapshot, now_ms, now_ms);
 
         match snapshot.severity {
@@ -410,6 +411,16 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
                 score: snapshot.score,
             },
         }
+    }
+
+    /// Handles a `KilledProcessCanary` watchdog kill attempt (TDD 3.1, `+90`).
+    ///
+    /// A decoy only ever dies when something attacked it, so this signal is escalated to a
+    /// critical response even though its TDD weight (90) is below the 100 threshold: the
+    /// score stays honest in the incident report, the *severity* is raised. That is the
+    /// Phase 2 DoD line "a decoy kill attempt freezes the attacking process immediately".
+    pub fn on_watchdog_kill(&mut self, pid: ProcessId, image: &Path, now_ms: u64) -> EventVerdict {
+        self.on_signal(pid, image, Signal::WatchdogKillAttempt, now_ms)
     }
 
     /// Evaluates one executable against the intelligence layer and responds on a match.
@@ -899,6 +910,18 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
             frozen: false,
         }
     }
+}
+
+/// Raises the severity of signals that cannot be a false positive.
+///
+/// `WatchdogKillAttempt` means one of our decoys was killed. Like a canary write, nothing a
+/// normal program does triggers it, so waiting for another +10 of score would just give the
+/// attacker time. The weight (and therefore the reported score) is left at the TDD value.
+fn escalate_definitive_signal(mut snapshot: ScoreSnapshot, signal: Signal) -> ScoreSnapshot {
+    if signal == Signal::WatchdogKillAttempt && snapshot.severity != Severity::Critical {
+        snapshot.severity = Severity::Critical;
+    }
+    snapshot
 }
 
 /// `true` when the event touches a canary file (current or previous name).
@@ -1619,6 +1642,47 @@ mod tests {
         );
         assert_eq!(intel.stats().yara_scans, 1, "the deep scan did run");
         assert_eq!(intel.stats().db_lookups, 0, "the digest was unknown");
+    }
+
+    #[test]
+    fn a_watchdog_kill_attempt_freezes_immediately_at_weight_ninety() {
+        let mut runtime = runtime_with_image(6001, "watchdog");
+
+        let verdict = runtime.on_watchdog_kill(
+            ProcessId(6001),
+            Path::new("watchdogs/blackwall-wd-1.exe"),
+            5_000,
+        );
+        let EventVerdict::Frozen(outcome) = verdict else {
+            panic!("a decoy kill attempt must freeze the attacker, got {verdict:?}");
+        };
+        assert_eq!(outcome.alert.score, 90, "the TDD weight of the signal");
+        assert_eq!(outcome.alert.severity, Severity::Critical);
+        assert!(outcome.alert.frozen);
+        assert!(outcome
+            .alert
+            .signals
+            .iter()
+            .any(|hit| hit.code == Signal::WatchdogKillAttempt.code()));
+        assert_eq!(runtime.frozen_records().len(), 1);
+    }
+
+    #[test]
+    fn a_recovery_disable_command_alone_is_suspicious_not_frozen() {
+        let mut runtime = runtime_with_image(6002, "vssadmin");
+        assert_eq!(
+            runtime.on_signal(
+                ProcessId(6002),
+                Path::new(r"C:\Windows\System32\vssadmin.exe"),
+                Signal::RecoveryDisableCmd,
+                7_000
+            ),
+            EventVerdict::Suspicious {
+                pid: 6002,
+                score: 80
+            }
+        );
+        assert!(runtime.frozen_records().is_empty());
     }
 
     #[test]

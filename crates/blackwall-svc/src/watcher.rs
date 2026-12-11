@@ -84,10 +84,12 @@ impl WeakAttributionGate {
 
 /// `true` when `method` proves that the process touched the decoy right now.
 ///
-/// Only a handle-based answer (`restart_manager`) is proof; the I/O-counter and
+/// Two answers are proof: the process still holds a handle on the decoy
+/// (`restart_manager`), or the kernel said so itself (`etw_file`, Phase 2 — the exact PID
+/// from a `Microsoft-Windows-Kernel-File` write within 50 ms). The I/O-counter and
 /// recent-process rankings are guesses (KH-009, KH-023).
 pub fn is_conclusive_attribution(method: &str) -> bool {
-    method == "restart_manager"
+    matches!(method, "restart_manager" | "etw_file")
 }
 
 /// File-system watcher used by the service.
@@ -102,6 +104,9 @@ pub struct PlatformFsWatcher {
     correlator: Option<std::sync::Arc<imp::Correlator>>,
     #[cfg(windows)]
     logger: Option<std::sync::Arc<crate::logging::Logger>>,
+    /// Phase 2: exact kernel PIDs from `Microsoft-Windows-Kernel-File` (KH-027).
+    #[cfg(windows)]
+    etw: Option<std::sync::Arc<crate::etw::FileAttributor>>,
     #[cfg(windows)]
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Canary files whose metadata is polled as a notification-independent backstop.
@@ -134,6 +139,7 @@ impl PlatformFsWatcher {
                 sender: Some(sender),
                 correlator: None,
                 logger: None,
+                etw: None,
                 stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 canaries: Vec::new(),
                 canary_state: std::collections::HashMap::new(),
@@ -154,6 +160,19 @@ impl PlatformFsWatcher {
     #[cfg(windows)]
     pub fn with_logger(mut self, logger: std::sync::Arc<crate::logging::Logger>) -> Self {
         self.logger = Some(logger);
+        self
+    }
+
+    /// Shares the ETW attribution cache with the correlator.
+    ///
+    /// When the kernel already told us which process wrote the decoy, the correlator never
+    /// falls back to I/O-counter or recent-process guesses (KH-002 → KH-027).
+    #[cfg(windows)]
+    pub fn with_etw_attributor(
+        mut self,
+        attributor: std::sync::Arc<crate::etw::FileAttributor>,
+    ) -> Self {
+        self.etw = Some(attributor);
         self
     }
 
@@ -288,7 +307,7 @@ impl PlatformFsWatcher {
         if let Some(correlator) = &self.correlator {
             return correlator.clone();
         }
-        let correlator = imp::Correlator::start(self.logger.clone());
+        let correlator = imp::Correlator::start(self.logger.clone(), self.etw.clone());
         self.correlator = Some(correlator.clone());
         correlator
     }
@@ -511,6 +530,8 @@ mod imp {
         history: Mutex<VecDeque<IoSnapshot>>,
         /// Last successful attribution, reused for bursts of the same actor.
         recent: Mutex<Option<(Instant, u32, &'static str)>>,
+        /// Phase 2: kernel-attributed writers, consulted before any heuristic.
+        etw: Option<Arc<crate::etw::FileAttributor>>,
         stop: AtomicBool,
         self_pid: u32,
         logger: Option<Arc<Logger>>,
@@ -518,10 +539,14 @@ mod imp {
 
     impl Correlator {
         /// Starts the background I/O sampler.
-        pub fn start(logger: Option<Arc<Logger>>) -> Arc<Self> {
+        pub fn start(
+            logger: Option<Arc<Logger>>,
+            etw: Option<Arc<crate::etw::FileAttributor>>,
+        ) -> Arc<Self> {
             let correlator = Arc::new(Self {
                 history: Mutex::new(VecDeque::with_capacity(IO_HISTORY_LEN)),
                 recent: Mutex::new(None),
+                etw,
                 stop: AtomicBool::new(false),
                 self_pid: std::process::id(),
                 logger,
@@ -562,6 +587,23 @@ mod imp {
         /// Restart Manager round-trip for every notification.
         pub fn attribute(&self, path: &Path) -> (Option<u32>, &'static str) {
             const BURST_REUSE: Duration = Duration::from_millis(2_000);
+
+            // Phase 2: ask the kernel first. The ETW cache holds an exact PID for writes it
+            // saw within the last 50 ms, which is the whole point of KH-027.
+            if let Some(attributor) = &self.etw {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|duration| duration.as_millis() as u64)
+                    .unwrap_or(0);
+                if let Some(pid) = attributor.lookup(path, now_ms) {
+                    if pid != self.self_pid {
+                        if let Ok(mut recent) = self.recent.lock() {
+                            *recent = Some((Instant::now(), pid, "etw_file"));
+                        }
+                        return (Some(pid), "etw_file");
+                    }
+                }
+            }
 
             if let Ok(recent) = self.recent.lock() {
                 if let Some((at, pid, method)) = *recent {
@@ -1197,11 +1239,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_handle_based_attribution_is_conclusive() {
+    fn only_handle_based_or_kernel_attributions_are_conclusive() {
         assert!(is_conclusive_attribution("restart_manager"));
+        assert!(is_conclusive_attribution("etw_file"));
         assert!(!is_conclusive_attribution("io_counter_delta"));
         assert!(!is_conclusive_attribution("recent_process"));
         assert!(!is_conclusive_attribution("unattributed"));
+    }
+
+    #[test]
+    fn a_kernel_attribution_is_used_at_once() {
+        let mut gate = WeakAttributionGate::default();
+        assert!(gate.accept(4242, "etw_file", 1_000));
+        assert_eq!(gate.polls_for(4242), 0);
     }
 
     #[test]

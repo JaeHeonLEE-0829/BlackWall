@@ -17,8 +17,6 @@
 
 #![allow(dead_code)]
 
-use std::path::Path;
-
 use blackwall_core::ipc::{FrozenProcess, StatusSnapshot, UserAction};
 
 /// Shield colour of the tray icon (TDD 3.4.A).
@@ -231,6 +229,9 @@ pub const ID_TERMINATE: &str = "terminate";
 /// Id of the host isolation toggle.
 pub const ID_HOST_TOGGLE: &str = "host_toggle";
 /// Id of the quit row.
+/// Stable id of the "[보호 상태 열기]" row (on-demand dashboard).
+pub const ID_OPEN_DASHBOARD: &str = "open_dashboard";
+
 pub const ID_QUIT: &str = "quit";
 
 /// One row of the context menu.
@@ -295,7 +296,7 @@ impl MenuModel {
 /// stay in the status line and in `incident.json`, which keeps the menu short enough to
 /// read at a glance.
 pub fn build_menu(state: &TrayState) -> MenuModel {
-    let mut items = Vec::with_capacity(7);
+    let mut items = Vec::with_capacity(8);
 
     items.push(MenuItemModel {
         id: ID_STATUS.to_string(),
@@ -317,6 +318,15 @@ pub fn build_menu(state: &TrayState) -> MenuModel {
         id: ID_RECENT_ALERT.to_string(),
         label: recent,
         enabled: false,
+        separator_before: false,
+    });
+
+    // The dashboard is the one row that does the heavy lifting: it is created on click and
+    // dropped when its window closes (KH-003).
+    items.push(MenuItemModel {
+        id: ID_OPEN_DASHBOARD.to_string(),
+        label: "[보호 상태 열기]".to_string(),
+        enabled: true,
         separator_before: false,
     });
 
@@ -397,6 +407,8 @@ pub enum Command {
         /// `true` to isolate, `false` to lift.
         isolate: bool,
     },
+    /// Open the on-demand dashboard window (dropped when it closes).
+    OpenDashboard,
     /// Exit the tray (the service keeps protecting).
     Quit,
     /// A display-only row or an unknown id: nothing to do.
@@ -423,7 +435,7 @@ impl Command {
             } else {
                 UserAction::HostUnisolate
             }),
-            Command::Quit | Command::Ignored => None,
+            Command::OpenDashboard | Command::Quit | Command::Ignored => None,
         }
     }
 }
@@ -454,6 +466,7 @@ pub fn command_for(id: &str, state: &TrayState) -> Command {
             Some(process) => Command::Terminate { pid: process.pid },
             None => Command::Ignored,
         },
+        ID_OPEN_DASHBOARD => Command::OpenDashboard,
         ID_HOST_TOGGLE => Command::SetHostIsolation {
             isolate: !state.host_isolated(),
         },
@@ -463,11 +476,14 @@ pub fn command_for(id: &str, state: &TrayState) -> Command {
 }
 
 /// File name of an image path, for the menu rows.
-fn image_name(path: &str) -> String {
-    Path::new(path)
-        .file_name()
-        .map(|name| name.to_string_lossy().to_string())
+///
+/// Both separators are accepted: the tray shows paths written by the service on Windows,
+/// but the unit tests run on Linux, where `\` is not a separator.
+pub(crate) fn image_name(path: &str) -> String {
+    path.rsplit(['\\', '/'])
+        .next()
         .filter(|name| !name.is_empty())
+        .map(str::to_string)
         .unwrap_or_else(|| path.to_string())
 }
 
@@ -532,6 +548,7 @@ mod tests {
             vec![
                 ID_STATUS,
                 ID_RECENT_ALERT,
+                ID_OPEN_DASHBOARD,
                 "resume:4242",
                 "terminate:4242",
                 ID_HOST_TOGGLE,

@@ -34,6 +34,7 @@ const PUMP_SLEEP: Duration = Duration::from_millis(50);
 struct Rows {
     status: MenuItem,
     recent: MenuItem,
+    dashboard: MenuItem,
     resume: MenuItem,
     terminate: MenuItem,
     host: MenuItem,
@@ -46,6 +47,7 @@ impl Rows {
         Self {
             status: MenuItem::with_id(model::ID_STATUS, "보호 상태 확인 중", false, None),
             recent: MenuItem::with_id(model::ID_RECENT_ALERT, "최근 동결: 없음", false, None),
+            dashboard: MenuItem::with_id(model::ID_OPEN_DASHBOARD, "[보호 상태 열기]", true, None),
             resume: MenuItem::with_id(model::ID_RESUME, "[오탐: 재개]", false, None),
             terminate: MenuItem::with_id(model::ID_TERMINATE, "[프로세스 종료]", false, None),
             host: MenuItem::with_id(model::ID_HOST_TOGGLE, "[호스트 전체 격리]", false, None),
@@ -82,6 +84,19 @@ pub fn run() -> ExitCode {
                     return ExitCode::SUCCESS;
                 }
                 Command::Ignored => {}
+                // The dashboard is created here and dropped when its window closes; while
+                // it is open the tray keeps its icon but stops polling (it refreshes the
+                // snapshot itself, once a second).
+                Command::OpenDashboard => {
+                    match crate::dashboard::open(state.clone()) {
+                        Ok(()) => {}
+                        Err(err) => {
+                            last_result = Some(format!("dashboard: {err}"));
+                            state.last_result = last_result.clone();
+                        }
+                    }
+                    last_poll = Instant::now() - POLL_INTERVAL;
+                }
                 command => {
                     if let Some(action) = command.to_user_action() {
                         let outcome = describe_reply(action.name(), crate::send(&action));
@@ -166,9 +181,10 @@ fn create_tray(state: &TrayState, rows: &Rows) -> Result<TrayIcon, String> {
     let separator_middle = PredefinedMenuItem::separator();
     let separator_bottom = PredefinedMenuItem::separator();
 
-    let items: [&dyn IsMenuItem; 8] = [
+    let items: [&dyn IsMenuItem; 9] = [
         &rows.status,
         &rows.recent,
+        &rows.dashboard,
         &separator_top,
         &rows.resume,
         &rows.terminate,
@@ -198,6 +214,10 @@ fn apply_model(rows: &Rows, menu: &MenuModel) {
     }
     if let Some(row) = row_by_prefix(menu, model::ID_RECENT_ALERT) {
         rows.recent.set_text(&row.label);
+    }
+    if let Some(row) = menu.item(model::ID_OPEN_DASHBOARD) {
+        rows.dashboard.set_text(&row.label);
+        rows.dashboard.set_enabled(row.enabled);
     }
     if let Some(row) = row_by_prefix(menu, model::ID_RESUME_PREFIX) {
         rows.resume.set_text(&row.label);

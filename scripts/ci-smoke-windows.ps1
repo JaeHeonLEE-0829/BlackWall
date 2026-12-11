@@ -45,7 +45,7 @@ param(
     [ValidateSet("debug", "release")]
     [string]$Configuration = "release",
 
-    [int]$TimeoutSec = 90,
+    [int]$TimeoutSec = 150,
     [int]$StartupTimeoutSec = 30,
     [int]$FreezeTimeoutSec = 35
 )
@@ -75,6 +75,9 @@ $simOut = Join-Path $artifactsDir ("sim-stdout-" + $stamp + ".log")
 $simErr = Join-Path $artifactsDir ("sim-stderr-" + $stamp + ".log")
 $quarantineDir = Join-Path $env:TEMP ("BlackWallQuarantine_CI_" + $stamp)
 $allowlistPath = Join-Path $quarantineDir "allowlist.json"
+$watchdogDir = Join-Path $quarantineDir "watchdogs"
+$watchdogRegistry = Join-Path $watchdogDir "registry.json"
+$watchdogReportDir = Join-Path $quarantineDir "watchdog-attempts"
 
 $script:svcProcess = $null
 $script:simProcess = $null
@@ -291,7 +294,10 @@ try {
         "--max-seconds", ([string]$TimeoutSec),
         "--log-file", $svcLog,
         "--verbose",
-        "--max-dump-mb", "64"
+        "--max-dump-mb", "64",
+        # Test harness only: the simulator reports its own kill attempt here so the
+        # KilledProcessCanary path is deterministic (a real attacker writes nothing).
+        "--watchdog-report-dir", $watchdogReportDir
     )
     Write-Summary ("[smoke] starting service: " + $svcExe + " " + ($svcArgs -join " "))
     $script:svcProcess = Start-Process -FilePath $svcExe -ArgumentList $svcArgs -PassThru -NoNewWindow -RedirectStandardOutput $svcOut -RedirectStandardError $svcErr
@@ -325,6 +331,38 @@ try {
     if (-not (Assert-True -Condition $watchStarted -Message "directory watcher armed")) {
         Show-LogTail -Path $svcLog
         throw "watcher never started"
+    }
+
+    # 3b. Phase 2 telemetry: the kernel ETW session and the decoy watchdogs.
+    $phase2Text = $null
+    if (Test-Path $svcLog) {
+        $phase2Text = Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue
+    }
+    $etwStarted = ($null -ne $phase2Text -and $phase2Text.Contains('msg="etw_started"'))
+    if (-not $etwStarted -and $null -ne $phase2Text) {
+        $etwWarning = [regex]::Match($phase2Text, 'msg="etw_unavailable" detail="([^"]*)"')
+        if ($etwWarning.Success) {
+            Write-Summary ("[smoke] etw_unavailable: " + $etwWarning.Groups[1].Value)
+        }
+    }
+    Assert-True -Condition $etwStarted -Message "kernel ETW session started (Kernel-Process + Kernel-File)" | Out-Null
+
+    Assert-True -Condition (Test-Path $watchdogRegistry) -Message ("decoy watchdog registry published: " + $watchdogRegistry) | Out-Null
+    $decoyPid = 0
+    $decoyImage = ""
+    $decoyCount = 0
+    if (Test-Path $watchdogRegistry) {
+        $registryDocument = Get-Content -Path $watchdogRegistry -Raw | ConvertFrom-Json
+        $decoys = @(Get-JsonField -Document $registryDocument -Name "decoys")
+        $decoyCount = $decoys.Count
+        Assert-True -Condition ($decoyCount -ge 1) -Message ("registry lists " + $decoyCount + " decoy watchdog(s)") | Out-Null
+        if ($decoyCount -ge 1) {
+            $decoyPid = [int](Get-JsonField -Document $decoys[0] -Name "pid")
+            $decoyImage = [string](Get-JsonField -Document $decoys[0] -Name "image")
+            Write-Summary ("[smoke] decoy watchdog pid=" + $decoyPid + " image=" + $decoyImage)
+            Assert-True -Condition ($decoyImage -match 'blackwall-wd-\d+\.exe$') -Message "decoy executable is a blackwall-wd-N.exe copy" | Out-Null
+            Assert-True -Condition ($null -ne (Get-Process -Id $decoyPid -ErrorAction SilentlyContinue)) -Message "decoy watchdog process is alive" | Out-Null
+        }
     }
 
     # 4. Canary decoys must exist before the simulator runs.
@@ -546,6 +584,23 @@ try {
     Assert-True -Condition ($menuRun.Output.Contains($terminateRow)) -Message ("menu offers a terminate row for pid " + $simPid) | Out-Null
     Assert-True -Condition ($menuRun.Output.Contains("id=host_toggle")) -Message "menu offers the host isolation toggle" | Out-Null
 
+    # 12b. On-demand dashboard: the view model is built without a window, so CI verifies the
+    #      layout, the incident list and the action buttons even in a session-less runner.
+    $dashboardRun = Invoke-Tray -TrayArgs @("--print-dashboard")
+    Assert-True -Condition ($dashboardRun.ExitCode -eq 0) -Message ("blackwall-tray --print-dashboard exited 0 (got " + $dashboardRun.ExitCode + ")") | Out-Null
+    Write-Summary "[smoke] tray --print-dashboard:"
+    foreach ($dashboardLine in ($dashboardRun.Output -split "`r?`n")) {
+        if ($dashboardLine.Trim().Length -gt 0) {
+            Write-Summary ("[smoke] | " + $dashboardLine)
+        }
+    }
+    Assert-True -Condition ($dashboardRun.Output.Contains("title=BlackWall")) -Message "dashboard view model has its title" | Out-Null
+    Assert-True -Condition ($dashboardRun.Output.Contains("status id=protection")) -Message "dashboard shows the protection status row" | Out-Null
+    Assert-True -Condition ($dashboardRun.Output.Contains("incident pid=" + $simPid)) -Message ("dashboard lists the frozen incident for pid " + $simPid) | Out-Null
+    Assert-True -Condition ($dashboardRun.Output.Contains("button id=dashboard:resume:" + $simPid + " enabled=true")) -Message "dashboard offers the false-positive resume button" | Out-Null
+    Assert-True -Condition ($dashboardRun.Output.Contains("button id=dashboard:terminate:" + $simPid + " enabled=true")) -Message "dashboard offers the terminate button" | Out-Null
+    Assert-True -Condition ($dashboardRun.Output.Contains("button id=dashboard:host_toggle enabled=true")) -Message "dashboard offers the host isolation toggle" | Out-Null
+
     # 13. False positive resume: NtResumeProcess + WFP unblock + allowlist, over the real pipe.
     $resumeRun = Invoke-Tray -TrayArgs @("--action", "false-positive-resume", "--pid", [string]$simPid, "--note", "ci_smoke_false_positive")
     Write-Summary ("[smoke] tray --action false-positive-resume: exit=" + $resumeRun.ExitCode)
@@ -681,6 +736,85 @@ try {
             Assert-True -Condition ($null -ne $normalStatus -and $normalStatus.Output.Contains('"host_isolated": false')) -Message "status reports host_isolated=false again" | Out-Null
         }
     }
+
+    # 16. Decoy watchdog (KilledProcessCanary): killing a decoy freezes the attacker.
+    if ($decoyPid -gt 0 -and -not $script:svcProcess.HasExited) {
+        $watchSimOut = Join-Path $artifactsDir ("watchdog-sim-stdout-" + $stamp + ".log")
+        $watchSimErr = Join-Path $artifactsDir ("watchdog-sim-stderr-" + $stamp + ".log")
+        $watchArgs = @(
+            "--target-dir", $SandboxDir,
+            "--scenario", "watchdog",
+            "--watchdog-registry", $watchdogRegistry,
+            "--watchdog-report-dir", $watchdogReportDir,
+            "--run-seconds", "30"
+        )
+        Write-Summary ("[smoke] starting watchdog scenario: " + $simExe + " " + ($watchArgs -join " "))
+        $script:simProcess = Start-Process -FilePath $simExe -ArgumentList $watchArgs -PassThru -NoNewWindow -RedirectStandardOutput $watchSimOut -RedirectStandardError $watchSimErr
+        if ($null -eq $script:simProcess) {
+            throw "failed to start blackwall-sim (watchdog scenario)"
+        }
+        $watchdogPid = $script:simProcess.Id
+        Write-Summary ("[smoke] watchdog simulator pid=" + $watchdogPid + " target decoy pid=" + $decoyPid)
+
+        $watchDeadline = (Get-Date).AddSeconds(25)
+        $watchdogFrozen = $false
+        while ((Get-Date) -lt $watchDeadline) {
+            if ($script:simProcess.HasExited) { break }
+            if (Test-Path $svcLog) {
+                $watchText = Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue
+                if ($null -ne $watchText -and $watchText.Contains('msg="detection" pid=' + $watchdogPid)) {
+                    $watchdogFrozen = $true
+                    break
+                }
+            }
+            Start-Sleep -Milliseconds 250
+        }
+
+        if (Test-Path $watchSimOut) { Show-LogTail -Path $watchSimOut }
+        Assert-True -Condition $watchdogFrozen -Message ("the service froze the process that killed a decoy (pid " + $watchdogPid + ")") | Out-Null
+        Assert-True -Condition (-not $script:simProcess.HasExited) -Message "the watchdog attacker is suspended, not terminated" | Out-Null
+
+        if (Test-Path $svcLog) {
+            $watchText = Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue
+            if ($null -ne $watchText) {
+                Assert-True -Condition ($watchText.Contains('msg="watchdog_killed"')) -Message "service logged the decoy death" | Out-Null
+                Assert-True -Condition ($watchText.Contains('msg="watchdog_kill_attributed"')) -Message "service attributed the kill attempt to a process" | Out-Null
+                Assert-True -Condition ($watchText.Contains("watchdog_kill_attempt")) -Message "the freeze names the watchdog_kill_attempt signal" | Out-Null
+            }
+        }
+
+        Assert-True -Condition ($null -eq (Get-Process -Id $decoyPid -ErrorAction SilentlyContinue)) -Message ("the attacked decoy (" + $decoyPid + ") is gone") | Out-Null
+
+        # The pattern must survive the attack: a replacement decoy takes the free id.
+        $replacementPid = 0
+        $registryDeadline = (Get-Date).AddSeconds(5)
+        while ((Get-Date) -lt $registryDeadline) {
+            if (Test-Path $watchdogRegistry) {
+                $registryDocument = Get-Content -Path $watchdogRegistry -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json
+                $decoys = @(Get-JsonField -Document $registryDocument -Name "decoys")
+                if ($decoys.Count -ge 1) {
+                    $replacementPid = [int](Get-JsonField -Document $decoys[0] -Name "pid")
+                    if ($replacementPid -ne $decoyPid) { break }
+                }
+            }
+            Start-Sleep -Milliseconds 250
+        }
+        Write-Summary ("[smoke] replacement decoy pid=" + $replacementPid)
+        Assert-True -Condition ($replacementPid -gt 0 -and $replacementPid -ne $decoyPid) -Message "a replacement decoy watchdog was started" | Out-Null
+
+        # The frozen "attacker" is our own simulator: resume it, then terminate it.
+        $watchResume = Invoke-Tray -TrayArgs @("--action", "false-positive-resume", "--pid", [string]$watchdogPid, "--note", "ci_smoke_watchdog")
+        Write-Summary ("[smoke] watchdog resume: exit=" + $watchResume.ExitCode)
+        Assert-True -Condition ($watchResume.Output.Contains("resume:" + $watchdogPid + ":ok")) -Message "the watchdog-triggered freeze was resumed on request" | Out-Null
+
+        $watchTerminate = Invoke-Tray -TrayArgs @("--action", "terminate", "--pid", [string]$watchdogPid)
+        Assert-True -Condition ($watchTerminate.Output.Contains("terminate:" + $watchdogPid + ":ok")) -Message "the watchdog simulator was terminated for cleanup" | Out-Null
+        $watchExitDeadline = (Get-Date).AddSeconds(10)
+        while ((Get-Date) -lt $watchExitDeadline -and -not $script:simProcess.HasExited) {
+            Start-Sleep -Milliseconds 200
+        }
+        Assert-True -Condition ($script:simProcess.HasExited) -Message "the watchdog simulator exited after the explicit terminate" | Out-Null
+    }
 }
 catch {
     Write-Failure ($_.Exception.Message)
@@ -697,7 +831,13 @@ finally {
     }
     Stop-TrackedProcess -Process $script:simProcess
     Stop-TrackedProcess -Process $script:svcProcess
-    Start-Sleep -Milliseconds 300
+    # Decoys exit by themselves when their parent disappears, but a force-killed service
+    # leaves them for a moment; stop them before deleting the watchdog folder.
+    $leftoverDecoys = @(Get-Process -Name "blackwall-wd-*" -ErrorAction SilentlyContinue)
+    foreach ($decoy in $leftoverDecoys) {
+        try { Stop-Process -Id $decoy.Id -Force -ErrorAction SilentlyContinue } catch { }
+    }
+    Start-Sleep -Milliseconds 600
     Remove-DirectoryWithRetry -Path $SandboxDir
     Remove-DirectoryWithRetry -Path $quarantineDir
 
