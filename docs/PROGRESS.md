@@ -10,8 +10,8 @@
 | :--- | :--- |
 | **현재 Phase** | Phase 1 완료(Milestone 1~3) → Phase 2 완료(Milestone 1~3) → **Phase 3 진행 중**: **Milestone 1(커널 미니필터 + `ObRegisterCallbacks` 프로세스 보호 + 통신 포트) 완료**, **Milestone 2(스레드 핸들 보호 + 테스트 서명 파이프라인 + MSI 드라이버 스테이징) 코드·패키징 완료** — 실기 로드/차단 검증은 `[PENDING_WINDOWS_HOST_VERIFY]` |
 | **에이전트 상태** | `ACTIVE` (가능한 상태: `ACTIVE` / `WAITING_QUOTA_RESET` / `BLOCKED`) |
-| **마지막 완료 커밋** | `9131eb7` `docs(progress): record the final green main (dbc647c)` — Phase 3 Milestone 1 문서 커밋 |
-| **현재 진행 중 작업** | Phase 3 Milestone 2 커밋/CI 검증 (코드·패키징·문서 작성 완료) |
+| **마지막 완료 커밋** | `a96e866` `fix(driver): compare the object type through the type pointer and hoist installerDir` — Phase 3 Milestone 2, Run `48873464996` 두 잡 PASS. 기능 커밋 `51ce097`, 드라이버 `blackwall_flt.sys` **21,504B**, 서명 후 sha256 `04f9087…`, MSI **4,198,400B**(드라이버 스테이징 포함) |
+| **현재 진행 중 작업** | 없음 (작업 트리 `CLEAN`, 문서 커밋 대기) |
 | **다음 예정 작업** | Phase 3 Milestone 2 잔여: ① EV/Attestation 인증서로 실제 MS 서명 제출(수동 릴리스 단계) ② VM에서 `sign-driver.ps1` → `testsigning` 로드 → 스레드 보호 실측 ③ Driver Verifier 24시간 스트레스 ④ 추출 키 기반 복구 어시스턴트. Phase 2 잔여(실 TLS, `Kernel-File` `Write` 실기 확인, 유휴 RAM 실측, 클린 VM 1클릭 설치)도 VM 호스트 검증 대기 |
 | **마지막 업데이트 (KST)** | `2026-12-12 06:20 KST` |
 
@@ -188,7 +188,7 @@
 | **도달 한도 유형** | `-` (`Daily` / `Weekly` / `Both`) |
 | **추정 사용률 (%)** | `-` |
 | **다음 초기화 예정 시각 (KST)** | `-` |
-| **안전 커밋 해시 (`main`)** | `dbc647c` (Phase 3 Milestone 1 — Run 48826374753 attempt 2 두 잡 PASS, `blackwall_flt.sys` 20,480B 컴파일 포함) |
+| **안정 커밋 해시 (`main`)** | `a96e866` (Phase 3 Milestone 2 — Run 48873464996 두 잡 PASS, 드라이버 컴파일 21,504B·테스트 서명·서명된 드라이버를 포함한 MSI 4,198,400B) |
 | **작업 트리 청결 여부** | `CLEAN` |
 | **재개 시 첫 번째 실행 지시** | `1) AGENTS.md, docs/PROGRESS.md, docs/KNOWHOW.md(KH-037~045) 읽기 -> 2) Tier 1(fmt/clippy/test host+msvc, zigcc 링커) 재실행 -> 3) Phase 3 Milestone 3(추출 키 기반 복구 어시스턴트·Driver Verifier 스트레스 스크립트) 또는 MSI 드라이버 등록(INF `DefaultInstall`) 착수` |
 
@@ -197,6 +197,91 @@
 ## 3. 누적 커밋 및 UI·실검증 보고 아카이브
 
 > 기능 구현 → 코드검증 → 실검증 완료 시마다 아래 형식으로 최상단에 최신 커밋 보고를 누적 기록하십시오. UI 스크린샷은 반드시 `docs/reports/screenshots/YYYYMMDD_<slug>.png`에 저장·커밋한 뒤 상대 경로로 첨부합니다.
+
+### [2026-12-12 06:20 KST] `a96e866` — Phase 3 Milestone 2: 스레드 핸들 자기보호 · 테스트 서명 파이프라인 · MSI 드라이버 스테이징
+
+- **Phase / 마일스톤**: Phase 3 - Milestone 2 (스레드 핸들 `ObRegisterCallbacks` · `sign-driver.ps1` 테스트 서명 · MSI에 `blackwall_flt.sys`/`.inf`/`.cat` 스테이징 · CI 서명 검증)
+- **사용자 지시**: “계속 진행해주세요 윈도우 가상환경 테스트는 모두 스킵해주세요” — VM 실기 검증(`driver-verify.ps1`, `run-e2e.ps1`, Driver Verifier)은 **실행하지 않았고** `[PENDING_WINDOWS_HOST_VERIFY]`로 남겼습니다. 대신 CI가 컴파일·서명·패키징까지 증명합니다(KH-037).
+- **주요 변경점**:
+  - `driver/blackwall_flt/blackwall_selfprotect.c`: `ObRegisterCallbacks`에 **`PsThreadType` 콜백 추가**(`OperationRegistrationCount=2`) — 보호 PID의 스레드에서 `THREAD_TERMINATE`·`THREAD_SUSPEND_RESUME`·`THREAD_SET_CONTEXT`·`THREAD_SET_INFORMATION`·`THREAD_SET_THREAD_TOKEN` strip. 대상 스레드의 소유 프로세스는 `IoThreadToProcess`로 구해 기존 `BwPolicyIsProtectedPid` 정책과 대조(할당 0). 자기 자신·`services.exe`·System 예외 3종 유지, 데코이는 보호하지 않음. `BwReduceAccess(DesiredAccess, Stripped, Surviving)`로 제네릭 별칭 처리를 일반화(스레드는 `THREAD_QUERY_LIMITED_INFORMATION`을 남김). `ObjectType` 비교는 `*PsProcessType`/`*PsThreadType`로 수정(C4047 제거)
+  - `driver/blackwall_flt/blackwall_flt.h`·`blackwall_policy.c`·`blackwall_protocol.h`: `ThreadProtected`, `ThreadRightsStripped` 카운터, `BW_ACK_FLAG_THREAD_PROTECTED 0x8`
+  - `crates/blackwall-svc/src/flt_port.rs`·`main.rs`: `PolicyAck::self_protected()`/`thread_protected()`, `FltPortHandle`이 ack flags 보관, 기동 로그 `flt_port_connected … self_protected=… thread_protected=…`(M1 드라이버와 구분). ack 디코더 테스트 3케이스로 확장
+  - `driver/sign-driver.ps1` (신규): `signtool` 탐색 → 테스트 자체서명 인증서(또는 `-PfxPath`/`-CertThumbprint`) + `LocalMachine\Root`·`TrustedPublisher` 신뢰 → `inf2cat` catalog → `signtool sign /fd sha256` → `signtool verify /pa` + `Get-AuthenticodeSignature` 2중 검증. 종료 코드 `0`/`3`/`2`/`1`
+  - `installer/BlackWall.wxs`·`build-msi.ps1`: `<?ifdef DriverDir?>` 조건부 `DriverComponents`로 `%ProgramFiles%\BlackWall\driver`에 스테이징(`DriverDir`/`DriverCat`는 빌드 스크립트가 실제 파일 유무로 결정)
+  - `scripts/ci-smoke-windows.ps1`: `Invoke-MsiBuild` 분리(드라이버 빌드·서명 **뒤** 실행), `Invoke-DriverBuild`가 `sign-driver.ps1` 호출 + `Get-AuthenticodeSignature` 독립 확인, `.cat`·`sign.log` 아티팩트
+  - `scripts/vm-test/driver-verify.ps1`: 서명 확인 선행 조건 + **스레드 프로브**(`OpenThread`→`SuspendThread`가 오류 5로 실패해야 PASS, 성공하면 즉시 `ResumeThread`로 원복 후 FAIL)
+  - `scripts/vm-test/run-e2e.ps1`: 설치 검증에 드라이버 스테이징 폴더·`HKLM\SOFTWARE\BlackWall\DriverDir`·서명 상태 기록
+  - `docs/KNOWHOW.md`: `KH-043`(스레드 콜백은 “거절”이 아니라 “권한 삭감”), `KH-044`(테스트 서명 파이프라인), `KH-045`(WiX 조건부 파일 포함)
+- **코드 검증 결과 (Tier 1, Linux 로컬)**:
+  - `cargo fmt --all -- --check`: PASS
+  - `cargo test --workspace`: PASS — **401 passed, 0 failed** (core 79 + intel 89 + sim 26 + svc 171 + tray 36)
+  - `cargo clippy --workspace --all-targets -- -D warnings`: PASS
+  - `cargo check --workspace --target x86_64-pc-windows-msvc`: PASS (C 컴파일러 없이, `CARGO_BUILD_JOBS=1`)
+  - `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings`: PASS
+  - C 구조 검사(중괄호/괄호 균형·비ASCII 0·심볼 정의/호출 대조), `.wxs` 공식 WiX v4 XSD 스키마 검증(`/workspace/.wixschema/validate.py`) PASS, PowerShell 5.1 구조 린트(따옴표·here-string·`&&`/`||`/비ASCII) PASS → **실제 컴파일/AST 파싱은 CI가 증명**
+- **실검증 결과 (Tier 2, `windows-latest` = Windows Server 2025)** — 최종 커밋 `a96e866` Run [48873464996](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48873464996), **두 잡 모두 PASS**:
+
+  | 항목 | 실측값 |
+  | :--- | :--- |
+  | `linux-cross-check` | PASS — fmt, msvc 크로스체크, `cargo test -p blackwall-core` **79**, 45초 |
+  | `windows-build-and-test` | PASS — fmt, clippy `-D warnings`, `cargo test --workspace` **405**, `cargo build --workspace --release`, 스모크 전 항목 + 드라이버 컴파일·서명, **8분 37초** |
+  | Windows 테스트 분포 | core 79 / intel 89 / sim 26 / svc 173 / tray 38 |
+  | **드라이버 컴파일(스레드 콜백 포함)** | PASS — `cl` 4파일 **경고 0건**(C4047 제거 확인), `BW_STEP_CL=0`/`BW_STEP_LINK=0`, **21,504 bytes**, 미서명 sha256 `adc022b0e19660c6288a01d782bc4d05a9f941565f412d30d2874198d1ba842e` |
+  | **테스트 서명** | PASS — `signtool = C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\signtool.exe`, 테스트 인증서 `CN=BlackWall Test Code Signing`(thumbprint `901FC30AB68A6950670DD8D2E82D8F5ADD8119BC`) 자동 생성·기계 신뢰 저장소 등록 |
+  | **catalog 생성** | PASS — `inf2cat` 사용 가능(러너 SDK bin), `blackwall_flt.cat` **1,072 bytes**, `Catalog generation complete.` |
+  | **서명·검증** | PASS — `.sys` 서명 후 sha256 `04f908752b6655c1bde8240fd848bc35d0c8f4200ab267d4d8bb6dc2150381da`, `verify /pa PASS: blackwall_flt.sys` **및** `verify /pa PASS: blackwall_flt.cat`, `Get-AuthenticodeSignature status=Valid signer=901FC30A…` |
+  | **MSI 드라이버 스테이징** | PASS — `driver staged in the MSI: True`, `.msi` **4,198,400 bytes**(M1 4,182,016B + 서명된 드라이버·카탈로그) |
+  | 카나리 동결·덤프·키 복원(회귀) | PASS — 스모크 전 항목 |
+  | ETW·디코이·대시보드·트레이 IPC(회귀) | PASS |
+  | 스모크 최종 | `[smoke] RESULT: PASS` |
+
+#### Tier 2가 드러낸 결함과 수정 (이번 마일스톤에서 해결)
+
+| # | 증상 | 원인 | 수정 커밋 | 노하우 |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | `cl` 경고 2건 `C4047: '!=' : 'POBJECT_TYPE' differs in levels of indirection from 'POBJECT_TYPE *'` | `PsProcessType`/`PsThreadType`는 **타입 오브젝트의 포인터**라 `ObjectType`(OBJECT_TYPE)과 포인터를 비교하고 있었다 | `a96e866` (`*PsProcessType`/`*PsThreadType`) | KH-043 |
+| 2 | 스모크가 MSI 빌드 직전 `Cannot bind argument to parameter 'Path' because it is null`로 실패 | `Invoke-StaticChecks`의 **지역 변수** `$installerDir`를 새 함수 `Invoke-MsiBuild`가 참조 | `a96e866` (스크립트 스코프로 승격) | – |
+
+#### CI 검증 이력 (Tier 2 · `.github/workflows/windows-ci.yml`, Phase 3 Milestone 2)
+
+| 커밋 | Run URL | `linux-cross-check` | `windows-build-and-test` | 비고 |
+| :--- | :--- | :---: | :---: | :--- |
+| `51ce097` | [48871752486](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48871752486) | PASS | FAIL | 드라이버 컴파일·서명은 PASS(21,504B, `verify /pa` 통과)했고 `C4047` 경고 2건 + `installerDir` null로 MSI 단계 실패 |
+| `a96e866` | [48873464996](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48873464996) | PASS | **PASS** | **최종 `main`**: 드라이버 무경고 컴파일·테스트 서명·카탈로그·`verify /pa` 2건 PASS, 서명된 드라이버를 포함한 MSI 4,198,400B, 스모크 전 항목 PASS, 8분 37초 |
+
+- **UI / 실행 화면 캡처**: 커널 서명 파이프라인에는 화면이 없다. 대신 ① CI Run URL ② `sign.log`/`driver-build.log`·`driver-sign-*.log` 아티팩트 ③ 파이프라인 도식으로 대체:
+
+  ```text
+  driver/build-driver.ps1  → blackwall_flt.sys 21,504B (경고 0)
+        │
+        ├─ sign-driver.ps1
+        │     ├─ signtool (Windows SDK bin)  확인
+        │     ├─ 인증서: -PfxPath | -CertThumbprint | New-SelfSignedCertificate(테스트)
+        │     │     └ 테스트 인증서 → LocalMachine\Root + TrustedPublisher
+        │     ├─ inf2cat /driver:<dir> /os:10_X64 → blackwall_flt.cat (1,072B)
+        │     ├─ signtool sign /fd sha256 /sha1 <thumb> (/sm) .sys → .cat
+        │     └─ signtool verify /pa  +  Get-AuthenticodeSignature (체인 불신은 PASS+경고)
+        │
+        └─ (MSI 빌드는 서명 뒤) wix build -d DriverDir=<dir> -d DriverCat=<cat>
+              → %ProgramFiles%\BlackWall\driver\{blackwall_flt.sys,.inf,.cat}
+              → HKLM\SOFTWARE\BlackWall\DriverDir
+  ```
+
+  ```powershell
+  .\driver\build-driver.ps1            # 컴파일(WDK 불필요)
+  .\driver\sign-driver.ps1             # 테스트 서명 + 카탈로그 + 검증
+  .\installer\build-msi.ps1            # 드라이버가 있으면 자동으로 스테이징
+  ```
+
+- **`[PENDING_WINDOWS_HOST_VERIFY]` 항목** (사용자 지시로 VM 테스트 생략, Windows 11 VM에서 실행):
+  1. **서명된 드라이버 로드**: `driver\sign-driver.ps1` → `bcdedit /set testsigning on` + 재부팅 → `driver-verify.ps1`(이제 서명 확인이 선행 조건).
+  2. **스레드 보호 실측**: 같은 스크립트의 새 어서션 “thread handle rights stripped” — `OpenThread(THREAD_SUSPEND_RESUME)`로 연 핸들의 `SuspendThread`가 **오류 5**로 거부되어야 PASS.
+  3. **`taskkill /F` 차단 + `sc stop` 정상**(M1 어서션, 회귀 확인).
+  4. **MSI 설치 후 드라이버 스테이징 확인**: `run-e2e.ps1 -MsiPath …` → `Program Files\BlackWall\driver` 3파일, `DriverDir` 값, 서명 상태 INFO.
+  5. **INF 등록 경로**: `pnputil /add-driver blackwall_flt.inf /install` 또는 `DefaultInstall`로 서비스 `BlackWallFlt`가 생성되고 부팅 시 FltMgr가 altitude `370030`으로 붙는지(DSE 활성 환경은 WHQL/Attestation 서명 필요).
+  6. **Driver Verifier 24시간 스트레스**: `verifier /standard /driver blackwall_flt.sys` 후 BSOD 0건.
+  7. **EV/Attestation 실제 서명**: `-PfxPath`/`-CertThumbprint`로 인증서를 넘겨 서명하고 Microsoft 파트너 센터에 제출(수동 릴리스 단계).
+- **신규 등록 노하우**: `KH-043`(스레드 콜백 = 권한 삭감, `IoThreadToProcess`, `THREAD_*` 폴백 정의), `KH-044`(signtool 위치·인증서 3경로·`verify /pa`+`Get-AuthenticodeSignature` 이중 판정·catalog는 선택), `KH-045`(WiX `<?ifdef?>` + 빌드 스크립트가 `-d` 결정, `ComponentGroup`은 `Package` 아래)
 
 ### [2026-12-12 01:40 KST] `9be7223` — Phase 3 Milestone 1: `blackwall_flt.sys` 커널 미니필터 · 프리-라이트 차단 · `ObRegisterCallbacks` 자기보호
 
