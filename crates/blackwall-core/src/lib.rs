@@ -1,0 +1,47 @@
+//! # BlackWall core
+//!
+//! Platform-independent building blocks of **BlackWall**, a lightweight one-click
+//! ransomware defence and response system.
+//!
+//! Everything in this crate must compile and pass its unit tests on Linux as well as
+//! on Windows. Windows-only OS APIs (`NtSuspendProcess`, WFP, `ReadDirectoryChangesW`,
+//! ETW, tray icons) live behind the traits in [`traits`] and are implemented by
+//! `blackwall-svc` / `blackwall-tray` under `#[cfg(windows)]`; in-memory mocks live in
+//! this crate so the whole detect → freeze → isolate → dump pipeline is testable
+//! without a Windows host (see [`pipeline`]).
+//!
+//! Module map:
+//!
+//! | Module | Responsibility |
+//! | :--- | :--- |
+//! | [`entropy`] | 3-chunk (head/mid/tail, max 12 KiB) sampled Shannon entropy |
+//! | [`scorer`] | 10-second sliding-window weighted behavioural scorer per PID / process group |
+//! | [`ipc`] | Named-pipe JSON schemas ([`ipc::AlertEvent`], [`ipc::StatusSnapshot`], [`ipc::UserAction`]) |
+//! | [`canary`] | Canary file naming, low-entropy decoy content and path matcher |
+//! | [`key_scanner`] | AES-128/192/256 key-schedule consistency scanner |
+//! | [`traits`] | `ProcessControl`, `NetworkIsolator`, `FsWatcher` abstractions + mocks |
+//! | [`pipeline`] | Suspend → isolate → dump responder built on those traits |
+
+#![forbid(unsafe_code)]
+
+pub mod canary;
+pub mod entropy;
+pub mod ipc;
+pub mod key_scanner;
+pub mod pipeline;
+pub mod scorer;
+pub mod traits;
+
+pub use canary::{CanaryKind, CanaryPosition, CanarySpec};
+pub use entropy::{EntropySample, SampleSpan};
+pub use ipc::{AlertEvent, IpcMessage, SignalHit, StatusSnapshot, UserAction};
+pub use key_scanner::{AesVariant, ScheduleHit};
+pub use pipeline::{DefenderPipeline, ResponseOutcome, ResponseStep};
+pub use scorer::{BehavioralScorer, ScoreSnapshot, Severity, Signal};
+pub use traits::{
+    CallLog, DumpReport, FileAction, FileEvent, FsWatcher, NetworkIsolator, OsError,
+    ProcessControl, ProcessGroupId, ProcessId,
+};
+
+/// Version of the `blackwall-core` crate (from `Cargo.toml`).
+pub const CORE_VERSION: &str = env!("CARGO_PKG_VERSION");

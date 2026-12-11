@@ -1,0 +1,15 @@
+[package]
+name = "blackwall-core"
+description = "OS-independent detection, scoring, canary, key-scan and IPC primitives for BlackWall"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[lib]
+name = "blackwall_core"
+path = "src/lib.rs"

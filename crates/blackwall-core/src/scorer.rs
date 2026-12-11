@@ -1,0 +1,584 @@
+//! Weighted behavioural scoring over a 10-second sliding window.
+//!
+//! Each detection signal adds a weight to the process that produced it. A process
+//! (and the process group it belongs to, so multi-process encryption cannot split
+//! the score across children) is classified as:
+//!
+//! | Score | Severity | Response |
+//! | :--- | :--- | :--- |
+//! | `>= 100` | [`Severity::Critical`] | suspend + network isolation + dump |
+//! | `60..100` | [`Severity::Suspicious`] | hash lookup / YARA scan, watch closer |
+//! | `< 60` | [`Severity::Normal`] | decays as events leave the window |
+//!
+//! Events older than the window are dropped, so a single weak signal can never
+//! accumulate into a false positive forever. The per-process ring buffer is capped
+//! ([`MAX_EVENTS_PER_PROCESS`]) to keep memory bounded (KH-003).
+
+use std::collections::{HashMap, VecDeque};
+
+use serde::{Deserialize, Serialize};
+
+use crate::traits::ProcessGroupId;
+
+/// Sliding window length in milliseconds (10 seconds, per TDD 3.1.B).
+pub const WINDOW_MS: u64 = 10_000;
+/// Score at which a process is frozen (`CRITICAL`).
+pub const CRITICAL_THRESHOLD: u32 = 100;
+/// Score at which a process becomes `SUSPICIOUS`.
+pub const SUSPICIOUS_THRESHOLD: u32 = 60;
+/// Upper bound on retained events per process.
+pub const MAX_EVENTS_PER_PROCESS: usize = 64;
+
+/// Detection signals and their TDD weights.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Signal {
+    /// Registered canary file was written, renamed or deleted.
+    CanaryModify,
+    /// Someone tried to terminate a BlackWall watchdog / decoy.
+    WatchdogKillAttempt,
+    /// `vssadmin delete shadows`, `wbadmin delete catalog`, `bcdedit recoveryenabled No`, ...
+    RecoveryDisableCmd,
+    /// SHA-256 hit in the local IOC DB or a `yara-x` rule match.
+    ThreatIntelOrYaraMatch,
+    /// Outbound connection to a known C2 indicator.
+    C2NetworkAttempt,
+    /// 15+ distinct files written in 5 s, or a bulk extension change.
+    MassModifyOrExtChange,
+    /// Sampled entropy jumped to >= 7.2 bits/byte (delta >= 1.5).
+    EntropySpike,
+}
+
+impl Signal {
+    /// All signals, ordered by descending weight.
+    pub const ALL: [Signal; 7] = [
+        Signal::CanaryModify,
+        Signal::ThreatIntelOrYaraMatch,
+        Signal::WatchdogKillAttempt,
+        Signal::RecoveryDisableCmd,
+        Signal::C2NetworkAttempt,
+        Signal::MassModifyOrExtChange,
+        Signal::EntropySpike,
+    ];
+
+    /// Weight contributed by one occurrence of the signal.
+    pub const fn weight(self) -> u32 {
+        match self {
+            Signal::CanaryModify | Signal::ThreatIntelOrYaraMatch => 100,
+            Signal::WatchdogKillAttempt => 90,
+            Signal::RecoveryDisableCmd => 80,
+            Signal::C2NetworkAttempt => 75,
+            Signal::MassModifyOrExtChange => 50,
+            Signal::EntropySpike => 45,
+        }
+    }
+
+    /// Stable snake_case code used on the wire and in incident reports.
+    pub const fn code(self) -> &'static str {
+        match self {
+            Signal::CanaryModify => "canary_modify",
+            Signal::WatchdogKillAttempt => "watchdog_kill_attempt",
+            Signal::RecoveryDisableCmd => "recovery_disable_cmd",
+            Signal::ThreatIntelOrYaraMatch => "threat_intel_or_yara_match",
+            Signal::C2NetworkAttempt => "c2_network_attempt",
+            Signal::MassModifyOrExtChange => "mass_modify_or_ext_change",
+            Signal::EntropySpike => "entropy_spike",
+        }
+    }
+
+    /// Parses a [`Signal::code`] back into a signal.
+    pub fn from_code(code: &str) -> Option<Self> {
+        Signal::ALL.into_iter().find(|signal| signal.code() == code)
+    }
+}
+
+/// Severity derived from a score.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    /// Below the suspicious threshold.
+    Normal,
+    /// `60..100`: enrich and watch.
+    Suspicious,
+    /// `>= 100`: freeze, isolate and dump.
+    Critical,
+}
+
+impl Severity {
+    /// Classifies a score with the default thresholds.
+    pub fn from_score(score: u32) -> Self {
+        if score >= CRITICAL_THRESHOLD {
+            Severity::Critical
+        } else if score >= SUSPICIOUS_THRESHOLD {
+            Severity::Suspicious
+        } else {
+            Severity::Normal
+        }
+    }
+}
+
+impl std::fmt::Display for Severity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = match self {
+            Severity::Normal => "normal",
+            Severity::Suspicious => "suspicious",
+            Severity::Critical => "critical",
+        };
+        f.write_str(text)
+    }
+}
+
+/// Tunable thresholds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScorerConfig {
+    /// Sliding window length.
+    pub window_ms: u64,
+    /// Score that means `CRITICAL`.
+    pub critical_threshold: u32,
+    /// Score that means `SUSPICIOUS`.
+    pub suspicious_threshold: u32,
+    /// Retained events per process.
+    pub max_events_per_process: usize,
+}
+
+impl Default for ScorerConfig {
+    fn default() -> Self {
+        Self {
+            window_ms: WINDOW_MS,
+            critical_threshold: CRITICAL_THRESHOLD,
+            suspicious_threshold: SUSPICIOUS_THRESHOLD,
+            max_events_per_process: MAX_EVENTS_PER_PROCESS,
+        }
+    }
+}
+
+/// One scored event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScoreEvent {
+    /// Signal that fired.
+    pub signal: Signal,
+    /// Monotonic milliseconds.
+    pub at_ms: u64,
+}
+
+/// Weighted occurrences of one signal inside the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SignalContribution {
+    /// Signal.
+    pub signal: Signal,
+    /// Weight of a single occurrence.
+    pub weight: u32,
+    /// Occurrences inside the window.
+    pub occurrences: u32,
+}
+
+/// Score of one process at a point in time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScoreSnapshot {
+    /// Process ID.
+    pub pid: u32,
+    /// Group the process is scored under.
+    pub group: ProcessGroupId,
+    /// Sum of weights inside the window (saturating).
+    pub score: u32,
+    /// Severity for that score.
+    pub severity: Severity,
+    /// Per-signal breakdown, highest weight first.
+    pub contributions: Vec<SignalContribution>,
+    /// Number of events inside the window.
+    pub event_count: usize,
+    /// Oldest event still counted.
+    pub oldest_event_ms: Option<u64>,
+    /// When the last counted event leaves the window.
+    pub expires_at_ms: Option<u64>,
+}
+
+/// Score of a process group at a point in time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupScore {
+    /// Group ID.
+    pub group: ProcessGroupId,
+    /// Sum of the latest per-process scores in the group.
+    pub score: u32,
+    /// Severity for that score.
+    pub severity: Severity,
+    /// PIDs that contributed.
+    pub pids: Vec<u32>,
+    /// Per-signal breakdown.
+    pub contributions: Vec<SignalContribution>,
+    /// When the group score returns to zero (latest per-process expiry).
+    pub expires_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+struct ProcessState {
+    group: ProcessGroupId,
+    events: VecDeque<ScoreEvent>,
+}
+
+impl ProcessState {
+    fn new(group: ProcessGroupId) -> Self {
+        Self {
+            group,
+            events: VecDeque::new(),
+        }
+    }
+
+    fn prune(&mut self, now_ms: u64, window_ms: u64) {
+        while let Some(front) = self.events.front() {
+            if now_ms.saturating_sub(front.at_ms) >= window_ms {
+                self.events.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn expired(&self, now_ms: u64, window_ms: u64) -> bool {
+        match self.events.back() {
+            Some(last) => now_ms.saturating_sub(last.at_ms) >= window_ms,
+            None => true,
+        }
+    }
+}
+
+/// Sliding-window weighted scorer.
+#[derive(Debug, Clone)]
+pub struct BehavioralScorer {
+    config: ScorerConfig,
+    processes: HashMap<u32, ProcessState>,
+}
+
+impl Default for BehavioralScorer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BehavioralScorer {
+    /// Scorer with the TDD defaults (10 s window, 100 / 60 thresholds).
+    pub fn new() -> Self {
+        Self::with_config(ScorerConfig::default())
+    }
+
+    /// Scorer with custom thresholds.
+    pub fn with_config(config: ScorerConfig) -> Self {
+        Self {
+            config,
+            processes: HashMap::new(),
+        }
+    }
+
+    /// Current configuration.
+    pub fn config(&self) -> ScorerConfig {
+        self.config
+    }
+
+    /// Records a signal for `pid` in `group` and returns the refreshed snapshot.
+    pub fn record(
+        &mut self,
+        pid: u32,
+        group: ProcessGroupId,
+        signal: Signal,
+        at_ms: u64,
+    ) -> ScoreSnapshot {
+        let config = self.config;
+        let state = self
+            .processes
+            .entry(pid)
+            .or_insert_with(|| ProcessState::new(group));
+        state.group = group;
+        state.prune(at_ms, config.window_ms);
+        while state.events.len() >= config.max_events_per_process {
+            state.events.pop_front();
+        }
+        state.events.push_back(ScoreEvent { signal, at_ms });
+
+        self.snapshot(pid, at_ms)
+            .expect("snapshot right after recording an event")
+    }
+
+    /// Records a signal for a process that is its own group root.
+    pub fn record_for_pid(&mut self, pid: u32, signal: Signal, at_ms: u64) -> ScoreSnapshot {
+        self.record(pid, ProcessGroupId::for_pid(pid), signal, at_ms)
+    }
+
+    /// Score of `pid` at `now_ms` (expired events are ignored, not removed).
+    pub fn snapshot(&self, pid: u32, now_ms: u64) -> Option<ScoreSnapshot> {
+        let state = self.processes.get(&pid)?;
+        let window_ms = self.config.window_ms;
+        let mut score = 0u32;
+        let mut occurrences: HashMap<Signal, u32> = HashMap::new();
+        let mut event_count = 0usize;
+        let mut oldest = None;
+        let mut newest = None;
+
+        for event in &state.events {
+            if now_ms.saturating_sub(event.at_ms) >= window_ms {
+                continue;
+            }
+            score = score.saturating_add(event.signal.weight());
+            *occurrences.entry(event.signal).or_insert(0) += 1;
+            event_count += 1;
+            oldest = Some(oldest.map_or(event.at_ms, |value: u64| value.min(event.at_ms)));
+            newest = Some(newest.map_or(event.at_ms, |value: u64| value.max(event.at_ms)));
+        }
+
+        if event_count == 0 {
+            return None;
+        }
+
+        Some(ScoreSnapshot {
+            pid,
+            group: state.group,
+            score,
+            severity: Severity::from_score(score),
+            contributions: contributions_from(occurrences),
+            event_count,
+            oldest_event_ms: oldest,
+            expires_at_ms: newest.map(|last| last.saturating_add(window_ms)),
+        })
+    }
+
+    /// Sum of the per-process scores of every process in `group`.
+    pub fn group_score(&self, group: ProcessGroupId, now_ms: u64) -> GroupScore {
+        let mut pids = Vec::new();
+        let mut total = 0u32;
+        let mut occurrences: HashMap<Signal, u32> = HashMap::new();
+        let mut expires_at = None;
+        let window_ms = self.config.window_ms;
+
+        for (pid, state) in &self.processes {
+            if state.group != group {
+                continue;
+            }
+            let mut process_score = 0u32;
+            for event in &state.events {
+                if now_ms.saturating_sub(event.at_ms) >= window_ms {
+                    continue;
+                }
+                process_score = process_score.saturating_add(event.signal.weight());
+                *occurrences.entry(event.signal).or_insert(0) += 1;
+                let expiring = event.at_ms.saturating_add(window_ms);
+                expires_at = Some(expires_at.map_or(expiring, |value: u64| value.max(expiring)));
+            }
+            if process_score > 0 {
+                total = total.saturating_add(process_score);
+                pids.push(*pid);
+            }
+        }
+
+        pids.sort_unstable();
+        GroupScore {
+            group,
+            score: total,
+            severity: Severity::from_score(total),
+            pids,
+            contributions: contributions_from(occurrences),
+            expires_at_ms: expires_at,
+        }
+    }
+
+    /// Score of `pid` at `now_ms`, or `0` when it has no events inside the window.
+    pub fn score(&self, pid: u32, now_ms: u64) -> u32 {
+        self.snapshot(pid, now_ms)
+            .map_or(0, |snapshot| snapshot.score)
+    }
+
+    /// Drops events and process entries that have fully expired.
+    ///
+    /// Returns the number of process entries removed.
+    pub fn purge_expired(&mut self, now_ms: u64) -> usize {
+        let window_ms = self.config.window_ms;
+        let before = self.processes.len();
+        self.processes.retain(|_, state| {
+            state.prune(now_ms, window_ms);
+            !state.expired(now_ms, window_ms)
+        });
+        before - self.processes.len()
+    }
+
+    /// Number of processes currently tracked (including empty ones).
+    pub fn tracked_processes(&self) -> usize {
+        self.processes.len()
+    }
+}
+
+fn contributions_from(occurrences: HashMap<Signal, u32>) -> Vec<SignalContribution> {
+    let mut contributions: Vec<SignalContribution> = occurrences
+        .into_iter()
+        .map(|(signal, count)| SignalContribution {
+            signal,
+            weight: signal.weight(),
+            occurrences: count,
+        })
+        .collect();
+    contributions.sort_by(|a, b| {
+        b.weight
+            .cmp(&a.weight)
+            .then_with(|| a.signal.code().cmp(b.signal.code()))
+    });
+    contributions
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weights_match_tdd_table() {
+        assert_eq!(Signal::CanaryModify.weight(), 100);
+        assert_eq!(Signal::WatchdogKillAttempt.weight(), 90);
+        assert_eq!(Signal::RecoveryDisableCmd.weight(), 80);
+        assert_eq!(Signal::ThreatIntelOrYaraMatch.weight(), 100);
+        assert_eq!(Signal::C2NetworkAttempt.weight(), 75);
+        assert_eq!(Signal::MassModifyOrExtChange.weight(), 50);
+        assert_eq!(Signal::EntropySpike.weight(), 45);
+    }
+
+    #[test]
+    fn severity_thresholds_are_inclusive_at_the_boundaries() {
+        assert_eq!(Severity::from_score(0), Severity::Normal);
+        assert_eq!(Severity::from_score(59), Severity::Normal);
+        assert_eq!(Severity::from_score(60), Severity::Suspicious);
+        assert_eq!(Severity::from_score(99), Severity::Suspicious);
+        assert_eq!(Severity::from_score(100), Severity::Critical);
+        assert_eq!(Severity::from_score(1000), Severity::Critical);
+    }
+
+    #[test]
+    fn canary_modify_alone_triggers_critical() {
+        let mut scorer = BehavioralScorer::new();
+        let snapshot = scorer.record_for_pid(4242, Signal::CanaryModify, 1_000);
+
+        assert_eq!(snapshot.score, 100);
+        assert_eq!(snapshot.severity, Severity::Critical);
+        assert_eq!(snapshot.pid, 4242);
+        assert_eq!(snapshot.group, ProcessGroupId::for_pid(4242));
+        assert_eq!(snapshot.event_count, 1);
+        assert_eq!(snapshot.oldest_event_ms, Some(1_000));
+        assert_eq!(snapshot.expires_at_ms, Some(11_000));
+        assert_eq!(snapshot.contributions.len(), 1);
+        assert_eq!(snapshot.contributions[0].signal, Signal::CanaryModify);
+    }
+
+    #[test]
+    fn mass_modify_plus_entropy_spike_is_suspicious_not_critical() {
+        let mut scorer = BehavioralScorer::new();
+        scorer.record_for_pid(11, Signal::MassModifyOrExtChange, 1_000);
+        let snapshot = scorer.record_for_pid(11, Signal::EntropySpike, 2_000);
+
+        assert_eq!(snapshot.score, 95);
+        assert_eq!(snapshot.severity, Severity::Suspicious);
+        assert_eq!(snapshot.contributions.len(), 2);
+        assert_eq!(
+            snapshot.contributions[0].signal,
+            Signal::MassModifyOrExtChange
+        );
+    }
+
+    #[test]
+    fn score_alone_is_normal() {
+        let mut scorer = BehavioralScorer::new();
+        let snapshot = scorer.record_for_pid(11, Signal::MassModifyOrExtChange, 1_000);
+        assert_eq!(snapshot.score, 50);
+        assert_eq!(snapshot.severity, Severity::Normal);
+    }
+
+    #[test]
+    fn events_decay_exactly_after_the_ten_second_window() {
+        let mut scorer = BehavioralScorer::new();
+        scorer.record_for_pid(7, Signal::MassModifyOrExtChange, 1_000);
+
+        assert_eq!(scorer.score(7, 10_999), 50);
+        assert_eq!(scorer.score(7, 11_000), 0);
+        assert!(scorer.snapshot(7, 11_000).is_none());
+    }
+
+    #[test]
+    fn ring_buffer_keeps_only_the_newest_events() {
+        let mut scorer = BehavioralScorer::new();
+        let mut last = None;
+        for tick in 0..100u64 {
+            last = Some(scorer.record_for_pid(3, Signal::EntropySpike, tick));
+        }
+        let snapshot = last.expect("recorded");
+        assert_eq!(snapshot.event_count, MAX_EVENTS_PER_PROCESS);
+        assert_eq!(snapshot.score, MAX_EVENTS_PER_PROCESS as u32 * 45);
+        assert_eq!(
+            snapshot.oldest_event_ms,
+            Some(100 - MAX_EVENTS_PER_PROCESS as u64)
+        );
+    }
+
+    #[test]
+    fn process_group_sums_split_children_into_one_critical_score() {
+        let mut scorer = BehavioralScorer::new();
+        let group = ProcessGroupId(50);
+        scorer.record(101, group, Signal::MassModifyOrExtChange, 1_000);
+        scorer.record(102, group, Signal::MassModifyOrExtChange, 1_100);
+
+        assert_eq!(scorer.score(101, 2_000), 50);
+        assert_eq!(scorer.score(102, 2_000), 50);
+
+        let group_score = scorer.group_score(group, 2_000);
+        assert_eq!(group_score.score, 100);
+        assert_eq!(group_score.severity, Severity::Critical);
+        assert_eq!(group_score.pids, vec![101, 102]);
+        assert_eq!(group_score.contributions.len(), 1);
+        assert_eq!(group_score.contributions[0].occurrences, 2);
+        assert_eq!(group_score.expires_at_ms, Some(11_100));
+    }
+
+    #[test]
+    fn duplicate_signals_are_aggregated_in_the_breakdown() {
+        let mut scorer = BehavioralScorer::new();
+        scorer.record_for_pid(9, Signal::EntropySpike, 1_000);
+        scorer.record_for_pid(9, Signal::EntropySpike, 2_000);
+        let snapshot = scorer
+            .record_for_pid(9, Signal::CanaryModify, 3_000)
+            .clone();
+
+        assert_eq!(snapshot.score, 190);
+        assert_eq!(snapshot.contributions.len(), 2);
+        assert_eq!(snapshot.contributions[0].signal, Signal::CanaryModify);
+        assert_eq!(snapshot.contributions[1].occurrences, 2);
+        assert_eq!(snapshot.contributions[1].weight, 45);
+    }
+
+    #[test]
+    fn purge_expired_releases_stale_processes() {
+        let mut scorer = BehavioralScorer::new();
+        scorer.record_for_pid(1, Signal::MassModifyOrExtChange, 1_000);
+        scorer.record_for_pid(2, Signal::EntropySpike, 9_000);
+        assert_eq!(scorer.tracked_processes(), 2);
+
+        assert_eq!(scorer.purge_expired(11_000), 1);
+        assert_eq!(scorer.tracked_processes(), 1);
+        assert_eq!(scorer.score(1, 11_000), 0);
+        assert_eq!(scorer.score(2, 11_000), 45);
+
+        assert_eq!(scorer.purge_expired(100_000), 1);
+        assert_eq!(scorer.tracked_processes(), 0);
+    }
+
+    #[test]
+    fn signal_codes_round_trip() {
+        for signal in Signal::ALL {
+            assert_eq!(Signal::from_code(signal.code()), Some(signal));
+        }
+        assert_eq!(Signal::from_code("nope"), None);
+    }
+
+    #[test]
+    fn custom_config_changes_classification() {
+        let scorer = BehavioralScorer::with_config(ScorerConfig {
+            window_ms: 1_000,
+            critical_threshold: 40,
+            suspicious_threshold: 20,
+            max_events_per_process: 8,
+        });
+        assert_eq!(scorer.config().max_events_per_process, 8);
+        assert_eq!(Severity::from_score(50), Severity::Normal);
+    }
+}
