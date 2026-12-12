@@ -143,8 +143,23 @@ pub fn run() -> ExitCode {
             let _ = tray.set_tooltip(Some(state.tooltip()));
         }
 
-        // 3. Pump the Win32 message queue (tray-icon's window proc lives here).
+        // 3. Pump the Win32 message queue (tray-icon's window proc lives here, and so does the
+        //    balloon's: `NIN_BALLOONUSERCLICK` is turned into a queued tab by `notify`).
         pump_messages();
+        // A click on a balloon opens the dashboard on the tab that can act on it. It is done
+        // here, after the pump, because a window created inside a window procedure would run
+        // a nested message loop and the shield colour would freeze until it closed.
+        while let Some(target) = notify::take_pending_tab() {
+            let tab = crate::dashboard::Tab::from_target(target);
+            match crate::dashboard::open_on(state.clone(), tab) {
+                Ok(()) => {}
+                Err(err) => {
+                    last_result = Some(format!("dashboard: {err}"));
+                    state.last_result = last_result.clone();
+                }
+            }
+            last_poll = Instant::now() - POLL_INTERVAL;
+        }
         std::thread::sleep(PUMP_SLEEP);
 
         // Any click on the icon refreshes sooner.

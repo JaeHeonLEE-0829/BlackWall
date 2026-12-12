@@ -128,6 +128,10 @@ pub struct PlatformFsWatcher {
     /// Withholds the first weak attribution for a PID (KH-023).
     #[cfg(windows)]
     gate: WeakAttributionGate,
+    /// Decoy paths this process wrote itself (the self-heal), so the notification they raise
+    /// is not blamed on a PID (KH-078).
+    #[cfg(windows)]
+    self_writes: crate::decoy_guard::SelfWriteWindow,
 }
 
 impl Default for PlatformFsWatcher {
@@ -154,6 +158,7 @@ impl PlatformFsWatcher {
                 canary_state: std::collections::HashMap::new(),
                 last_integrity_scan: None,
                 gate: WeakAttributionGate::default(),
+                self_writes: crate::decoy_guard::SelfWriteWindow::new(),
             }
         }
 
@@ -188,6 +193,21 @@ impl PlatformFsWatcher {
     /// `true` when this platform can watch directories natively.
     pub const fn available() -> bool {
         cfg!(windows)
+    }
+
+    /// Declares that this process wrote `paths` at `now_ms`.
+    ///
+    /// The decoy self-heal re-creates a file the user's folders lost; the notification the
+    /// write produces must not be scored, and the I/O-delta attribution guess would otherwise
+    /// name whichever process happened to be writing nearby. Call this *before* the next
+    /// `poll_events`, which then drops those events and re-baselines instead (KH-078).
+    pub fn note_self_write(&mut self, paths: &[PathBuf], now_ms: u64) {
+        #[cfg(windows)]
+        self.self_writes.note(paths, now_ms);
+        #[cfg(not(windows))]
+        {
+            let _ = (paths, now_ms);
+        }
     }
 }
 
@@ -245,6 +265,32 @@ impl FsWatcher for PlatformFsWatcher {
                 self.refresh_canary_baseline(&event.path);
                 if let Some(old) = &event.old_path {
                     self.refresh_canary_baseline(old);
+                }
+            }
+
+            // Our own decoy self-heal: the change is real, the evidence is not. Dropping it
+            // here (rather than in the runtime) also keeps the I/O sampler from attributing
+            // it to a bystander (KH-078).
+            let now_self = imp::now_ms();
+            let mut own_writes: Vec<PathBuf> = Vec::new();
+            for event in &drained {
+                if self.self_writes.covers(&event.path, now_self) {
+                    own_writes.push(event.path.clone());
+                }
+            }
+            if !own_writes.is_empty() {
+                drained.retain(|event| !own_writes.contains(&event.path));
+                for path in &own_writes {
+                    self.refresh_canary_baseline(path);
+                    if let Some(logger) = &self.logger {
+                        logger.info(
+                            "canary_self_write",
+                            &[
+                                ("path", path.display().to_string()),
+                                ("action", "ignored".to_string()),
+                            ],
+                        );
+                    }
                 }
             }
 
@@ -356,6 +402,12 @@ impl PlatformFsWatcher {
             let previous = self.canary_state.get(path).cloned().flatten();
             let current = imp::CanaryMeta::read(path);
             if previous == current {
+                continue;
+            }
+            if self.self_writes.covers(path, now) {
+                // The service wrote this decoy itself: take the new state as the baseline and
+                // say nothing, instead of blaming the nearest writer (KH-078).
+                self.canary_state.insert(path.clone(), current.clone());
                 continue;
             }
             self.canary_state.insert(path.clone(), current.clone());

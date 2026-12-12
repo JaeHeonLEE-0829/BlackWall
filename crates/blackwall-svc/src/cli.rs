@@ -83,6 +83,15 @@ pub struct CliOptions {
     /// Validate (and, if needed, roll back) the installed rule bundle under this intel
     /// directory, then exit (`--intel-rules-check`).
     pub intel_rules_check: Option<PathBuf>,
+    /// Inspect a protected folder and re-create the decoys that are gone, then exit
+    /// (`--decoy-heal-check <DIR>`).
+    ///
+    /// The same code the service runs every five seconds, exposed as one shot so a test (and a
+    /// user whose decoys keep disappearing) can see the decision without a running service.
+    pub decoy_heal_check: Option<PathBuf>,
+    /// Report whether a process image would be excluded from freezing, then exit
+    /// (`--exclusion-check <IMAGE>`).
+    pub exclusion_check: Option<PathBuf>,
     /// Recovery: stop cleanly when this file appears (`--stop-file`).
     ///
     /// This is the dashboard's `[복구 중단]` button. The wizard creates the file and the
@@ -163,6 +172,8 @@ impl Default for CliOptions {
             progress_jsonl: false,
             recover_stop_file: None,
             intel_rules_check: None,
+            decoy_heal_check: None,
+            exclusion_check: None,
             json: false,
             doctor: false,
             unisolate: false,
@@ -189,6 +200,8 @@ USAGE:
     blackwall-svc --service
     blackwall-svc --recover <INCIDENT_DIR> [--dry-run] [OPTIONS]
     blackwall-svc --doctor [--json] [--no-repair]
+    blackwall-svc --decoy-heal-check <DIR> [--json]
+    blackwall-svc --exclusion-check <IMAGE> [--json]
     blackwall-svc --unisolate [--dry-run] [--json] [--quarantine-dir <DIR>]
     blackwall-svc --prune-only [--json] [--quarantine-dir <DIR>]
     blackwall-svc --sync-feed-only [--sync-feed-url <URL>]
@@ -238,8 +251,10 @@ OPTIONS:
     --intel-rules-check <INTEL_DIR>
                              Load INTEL_DIR\rules like a start-up would, roll back to the
                              last known good bundle if it will not load, and report.
-    --doctor                 Self-diagnostics: 10 checks with PASS/WARN/FAIL and a hint.
+    --doctor                 Self-diagnostics: 11 checks with PASS/WARN/FAIL and a hint.
     --no-repair              With --doctor: report corrupt files but repair nothing.
+    --decoy-heal-check DIR   Re-create the decoys missing from DIR (as the service does every 5 s).
+    --exclusion-check IMAGE  Would this process image be excluded from freezing? (OS/AV/sync/self)
     --unisolate              EMERGENCY: remove every BlackWall WFP filter and the isolation
                              marker, so a crashed or wedged service can never leave the host
                              without internet. Needs Administrator. Alias: --clear-isolation.
@@ -360,6 +375,14 @@ where
             "--progress-jsonl" => options.progress_jsonl = true,
             "--intel-rules-check" => {
                 options.intel_rules_check =
+                    Some(PathBuf::from(take_value(&flag, inline, &mut iter)?));
+            }
+            "--decoy-heal-check" => {
+                options.decoy_heal_check =
+                    Some(PathBuf::from(take_value(&flag, inline, &mut iter)?));
+            }
+            "--exclusion-check" => {
+                options.exclusion_check =
                     Some(PathBuf::from(take_value(&flag, inline, &mut iter)?));
             }
             "--stop-file" => {

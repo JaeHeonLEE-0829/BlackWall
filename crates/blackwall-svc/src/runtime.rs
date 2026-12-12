@@ -40,6 +40,7 @@ use blackwall_intel::{Answer, ScanDepth};
 
 use crate::allowlist::{AllowlistEntry, AllowlistStore};
 use crate::artifacts::{self, ArtifactReport};
+use crate::exclusions::ExclusionTable;
 use crate::intel::IntelService;
 
 /// Maximum depth used when walking the process tree of a suspect.
@@ -229,6 +230,9 @@ pub struct Runtime<C: ProcessControl, N: NetworkIsolator> {
     allowlist: Arc<AllowlistStore>,
     intel: Option<Arc<IntelService>>,
     ignored: u64,
+    /// Never-freeze table (OS / AV / cloud sync / BlackWall itself), matched by image *and*
+    /// directory so a payload named `svchost.exe` in `%TEMP%` is not excluded (KH-077).
+    exclusions: ExclusionTable,
 }
 
 impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
@@ -260,7 +264,18 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
             allowlist: Arc::new(AllowlistStore::in_memory()),
             intel: None,
             ignored: 0,
+            exclusions: ExclusionTable::for_this_process(),
         }
+    }
+
+    /// The never-freeze table in use (tests and the doctor).
+    pub fn exclusions(&self) -> &ExclusionTable {
+        &self.exclusions
+    }
+
+    /// Replaces the never-freeze table (tests).
+    pub fn set_exclusions(&mut self, table: ExclusionTable) {
+        self.exclusions = table;
     }
 
     /// Shares a persistent allowlist with the "false positive: resume" path.
@@ -350,6 +365,12 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
         if let Some(reason) = self.filter.skip_reason(pid, &image_path) {
             return EventVerdict::Ignored(reason);
         }
+        // The OS, the anti-virus, a cloud-sync client or BlackWall itself touching a decoy is
+        // not an attack: those programs read and replace files for a living, and a
+        // catalog-signed binary can look unsigned to the Authenticode fast path (KH-077).
+        if let Some(exclusion) = self.exclusions.classify(&image_path) {
+            return EventVerdict::Ignored(exclusion.reason());
+        }
 
         let snapshot = self
             .scorer
@@ -395,6 +416,9 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
         if root.image_path.as_os_str().is_empty() {
             root.image_path = image.to_path_buf();
         }
+        if let Some(exclusion) = self.exclusions.classify(&root.image_path) {
+            return EventVerdict::Ignored(exclusion.reason());
+        }
 
         let snapshot = self.scorer.record_for_pid(pid.as_u32(), signal, now_ms);
         let snapshot = escalate_definitive_signal(snapshot, signal);
@@ -434,6 +458,9 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
         }
         if let Some(reason) = self.filter.skip_reason(pid, image) {
             return IntelVerdict::Ignored(reason);
+        }
+        if let Some(exclusion) = self.exclusions.classify(image) {
+            return IntelVerdict::Ignored(exclusion.reason());
         }
         let Some(intel) = self.intel.clone() else {
             return IntelVerdict::Ignored("intel_disabled");
@@ -1116,6 +1143,104 @@ mod tests {
         assert_eq!(
             runtime.on_file_event(&canary_event(1234), 2),
             EventVerdict::Ignored("protected_process")
+        );
+        assert!(log.calls().is_empty());
+    }
+
+    #[test]
+    fn the_system_the_antivirus_the_sync_client_and_blackwall_itself_are_never_frozen() {
+        // Wave 5: a catalog-signed Defender binary looks unsigned to the Authenticode fast
+        // path, so the exclusion table is the only thing standing between a quarantined decoy
+        // and a suspended anti-virus.
+        let log = CallLog::new();
+        let control = MockProcessControl::with_log(log.clone());
+        {
+            let mut tree = control.tree.borrow_mut();
+            tree.push(ProcessInfo::root(
+                500,
+                r"C:\Windows\System32\svchost.exe",
+                1,
+            ));
+            tree.push(ProcessInfo::root(
+                501,
+                r"C:\ProgramData\Microsoft\Windows Defender\Platform\4.18.24010.7-0\MsMpEng.exe",
+                1,
+            ));
+            tree.push(ProcessInfo::root(
+                502,
+                r"C:\Users\lje\AppData\Local\Microsoft\OneDrive\OneDrive.exe",
+                1,
+            ));
+            tree.push(ProcessInfo::root(
+                503,
+                r"C:\Program Files\BlackWall\blackwall-tray.exe",
+                1,
+            ));
+        }
+        let isolator = MockNetworkIsolator::with_log(log.clone());
+        let mut runtime = runtime(control, isolator);
+
+        for (pid, reason) in [
+            (500u32, "excluded_os_image"),
+            (501, "excluded_security_product"),
+            (502, "excluded_cloud_sync"),
+            (503, "excluded_blackwall_image"),
+        ] {
+            assert_eq!(
+                runtime.on_file_event(&canary_event(pid), 1_000),
+                EventVerdict::Ignored(reason),
+                "pid {pid}"
+            );
+        }
+        assert!(
+            log.calls().is_empty(),
+            "nothing may be suspended: {:?}",
+            log.calls()
+        );
+        assert!(runtime.frozen_records().is_empty());
+    }
+
+    #[test]
+    fn a_payload_dressed_as_a_system_binary_is_still_frozen() {
+        // The evasion the table must not hand out: same name, user-writable directory.
+        let log = CallLog::new();
+        let control = MockProcessControl::with_log(log.clone());
+        control
+            .tree
+            .borrow_mut()
+            .push(ProcessInfo::root(600, r"C:\Users\Public\svchost.exe", 1));
+        let isolator = MockNetworkIsolator::with_log(log.clone());
+        let mut runtime = runtime(control, isolator);
+
+        assert!(matches!(
+            runtime.on_file_event(&canary_event(600), 1_000),
+            EventVerdict::Frozen(_)
+        ));
+    }
+
+    #[test]
+    fn an_excluded_process_is_also_ignored_on_a_signal_and_on_a_binary_lookup() {
+        let log = CallLog::new();
+        let control = MockProcessControl::with_log(log.clone());
+        control
+            .tree
+            .borrow_mut()
+            .push(ProcessInfo::root(700, r"C:\Windows\explorer.exe", 1));
+        let isolator = MockNetworkIsolator::with_log(log.clone());
+        let mut runtime = runtime(control, isolator);
+
+        assert_eq!(
+            runtime.on_signal(
+                ProcessId(700),
+                Path::new(r"C:\Windows\explorer.exe"),
+                Signal::MassModifyOrExtChange,
+                1_000
+            ),
+            EventVerdict::Ignored("excluded_os_image")
+        );
+        assert_eq!(
+            runtime.on_binary(ProcessId(700), Path::new(r"C:\Windows\explorer.exe"), 1_000),
+            IntelVerdict::Ignored("excluded_os_image")
         );
         assert!(log.calls().is_empty());
     }

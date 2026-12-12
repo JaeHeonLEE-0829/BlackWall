@@ -18,6 +18,17 @@
 //! unit-tested on both platforms, while [`Sink`] is a one-method seam: the Windows balloon on
 //! Windows, [`NullSink`] everywhere else.
 //!
+//! ## A balloon is a button
+//!
+//! The balloon says "[오탐: 재개] 또는 [프로세스 종료]를 골라 주십시오" and then disappears on its
+//! own after a few seconds. Until wave 5 clicking it did nothing at all: the user read an
+//! instruction and was left to find the tray menu themselves.
+//!
+//! `NIN_BALLOONUSERCLICK` now opens the dashboard **on the tab that can act on that balloon**
+//! ([`tab_for`]). The decision is made here as data — kind → tab — and the Win32 window
+//! procedure only forwards the shell's message to [`on_balloon_event`], because a callback
+//! that arrives inside `PeekMessage` cannot open an `egui` window on the way through.
+//!
 //! ## Anti-spam is a correctness property, not politeness
 //!
 //! The tray polls the service every two seconds. A naive "frozen count > 0 → notify" would
@@ -68,6 +79,180 @@ impl NotificationKind {
             Self::ProtectionLost => "protection_lost",
             Self::DoctorFailed => "doctor_failed",
         }
+    }
+}
+
+impl NotificationKind {
+    /// The dashboard tab that can act on this balloon.
+    ///
+    /// The mapping follows the buttons each tab actually shows, not the topic of the message:
+    /// a freeze is announced with "[오탐: 재개] 또는 [프로세스 종료]", and those two buttons live
+    /// on the overview tab — sending the user to the recovery wizard would honour the tab name
+    /// and break the promise in the balloon.
+    pub const fn target_tab(self) -> TargetTab {
+        match self {
+            Self::ThreatFrozen | Self::IsolationCleared => TargetTab::Overview,
+            Self::ProtectionLost | Self::DoctorFailed => TargetTab::Doctor,
+        }
+    }
+}
+
+/// The dashboard tab a balloon click opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[allow(dead_code)]
+pub enum TargetTab {
+    /// Protection status and threat response (the freeze banner, resume/terminate).
+    Overview,
+    /// The extracted-key recovery wizard.
+    Recover,
+    /// `--doctor` self-diagnostics.
+    Doctor,
+}
+
+impl TargetTab {
+    /// Stable id shared with `dashboard::Tab::id()`; `--print-notify` prints it.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Overview => "overview",
+            Self::Recover => "recover",
+            Self::Doctor => "doctor",
+        }
+    }
+}
+
+/// The tab a balloon of `kind` opens.
+pub const fn tab_for(kind: NotificationKind) -> TargetTab {
+    kind.target_tab()
+}
+
+/// What the shell said about the balloon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum BalloonEvent {
+    /// The balloon was displayed.
+    Shown,
+    /// The user clicked it (or the action button on it).
+    Clicked,
+    /// It disappeared on its own.
+    TimedOut,
+    /// It was hidden (another balloon replaced it).
+    Hidden,
+}
+
+/// `NIN_BALLOONSHOW` / `HIDE` / `TIMEOUT` / `USERCLICK`, from `shellapi.h`.
+///
+/// Spelled out here instead of imported from `windows` so the classification (and its tests)
+/// build on Linux, where the notification area does not exist.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const NIN_BALLOONSHOW: u32 = 0x0402;
+/// `NIN_BALLOONHIDE`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const NIN_BALLOONHIDE: u32 = 0x0403;
+/// `NIN_BALLOONTIMEOUT`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const NIN_BALLOONTIMEOUT: u32 = 0x0404;
+/// `NIN_BALLOONUSERCLICK`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const NIN_BALLOONUSERCLICK: u32 = 0x0405;
+
+/// Classifies one `NIN_*` code.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const fn classify_event(code: u32) -> Option<BalloonEvent> {
+    match code {
+        NIN_BALLOONSHOW => Some(BalloonEvent::Shown),
+        NIN_BALLOONHIDE => Some(BalloonEvent::Hidden),
+        NIN_BALLOONTIMEOUT => Some(BalloonEvent::TimedOut),
+        NIN_BALLOONUSERCLICK => Some(BalloonEvent::Clicked),
+        _ => None,
+    }
+}
+
+/// Finds the `NIN_*` code in a notification message.
+///
+/// A version-4 icon delivers the event in the **high** word of `lParam` (the low word carries
+/// the icon id); a pre-4 icon delivers the whole message as `lParam`. Both are accepted, and
+/// so is a message that arrives with the code in the low word, because a tray that guesses one
+/// layout is a tray whose balloon does nothing on the shell that uses the other.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const fn event_in_word(value: i64) -> Option<BalloonEvent> {
+    let low = (value as u64 & 0xFFFF) as u32;
+    let high = ((value as u64 >> 16) & 0xFFFF) as u32;
+    match (classify_event(high), classify_event(low)) {
+        (Some(event), _) => Some(event),
+        (None, Some(event)) => Some(event),
+        (None, None) => None,
+    }
+}
+
+/// The most recent balloon the user could click.
+///
+/// The shell identifies a balloon icon, not a balloon: `NIN_BALLOONUSERCLICK` carries no
+/// payload, so the click means "the one you showed last". Recording it at dispatch time is the
+/// only way to know which tab to open.
+static LAST_SHOWN: std::sync::Mutex<Option<NotificationKind>> = std::sync::Mutex::new(None);
+
+/// Dashboard tabs a click asked for and nobody has opened yet.
+static PENDING_TABS: std::sync::Mutex<Vec<TargetTab>> = std::sync::Mutex::new(Vec::new());
+
+/// Records the balloon that is on screen (`dispatch` calls this).
+pub fn remember_shown(kind: NotificationKind) {
+    if let Ok(mut slot) = LAST_SHOWN.lock() {
+        *slot = Some(kind);
+    }
+}
+
+/// The balloon currently on screen, if any.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn last_shown() -> Option<NotificationKind> {
+    LAST_SHOWN.lock().ok().and_then(|slot| *slot)
+}
+
+/// Folds one shell event in. A click queues the matching tab and returns it; anything else
+/// returns `None`. Called from the window procedure, so it must never block or panic.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn on_balloon_event(event: BalloonEvent) -> Option<TargetTab> {
+    if event != BalloonEvent::Clicked {
+        return None;
+    }
+    let kind = last_shown()?;
+    let tab = tab_for(kind);
+    if let Ok(mut pending) = PENDING_TABS.lock() {
+        // One click, one window. A second identical click before the loop drains is the
+        // shell repeating itself (two messages for one press), not two windows.
+        if pending.last() != Some(&tab) {
+            pending.push(tab);
+        }
+    }
+    Some(tab)
+}
+
+/// The next tab a click asked for, consumed.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn take_pending_tab() -> Option<TargetTab> {
+    let mut pending = PENDING_TABS.lock().ok()?;
+    if pending.is_empty() {
+        return None;
+    }
+    Some(pending.remove(0))
+}
+
+/// How many clicks are waiting (tests, `--print-notify`).
+#[allow(dead_code)]
+pub fn pending_tabs() -> usize {
+    PENDING_TABS
+        .lock()
+        .map(|pending| pending.len())
+        .unwrap_or(0)
+}
+
+/// Forgets the queue and the on-screen balloon (tests, and a session that needs a clean slate).
+#[allow(dead_code)]
+pub fn clear_balloon_state() {
+    if let Ok(mut pending) = PENDING_TABS.lock() {
+        pending.clear();
+    }
+    if let Ok(mut slot) = LAST_SHOWN.lock() {
+        *slot = None;
     }
 }
 
@@ -294,6 +479,8 @@ impl NotificationCenter {
         for note in notes {
             if sink.show(&note).is_ok() {
                 delivered += 1;
+                // The click has no payload: the balloon on screen is the target.
+                remember_shown(note.kind);
             }
             self.shown.push(note);
         }
@@ -374,6 +561,7 @@ mod balloon {
         Shell_NotifyIconW, NIF_INFO, NIF_SHOWTIP, NIF_STATE, NIIF_ERROR, NIIF_INFO, NIIF_WARNING,
         NIM_ADD, NIM_MODIFY, NIS_HIDDEN, NOTIFYICONDATAW, NOTIFYICONDATAW_0,
     };
+    use windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, HMENU, HWND_MESSAGE,
         WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW,
@@ -383,17 +571,46 @@ mod balloon {
 
     /// Id of the notification-only icon inside the hidden window (any non-zero value).
     const BUBBLE_ID: u32 = 0x424C_0001;
+    /// Registered message the shell sends for this icon's balloon events.
+    ///
+    /// A registered message (not `WM_APP + n`) is the documented way for one process' icon to
+    /// hear about its own balloon: the value is looked up in the system table, so two versions
+    /// of BlackWall, or another application, cannot collide with it.
+    const CALLBACK_NAME: &str = "BlackWallBalloonCallback";
 
-    static WINDOW: OnceLock<Option<isize>> = OnceLock::new();
+    /// The hidden window and the callback message id it listens for.
+    static WINDOW: OnceLock<Option<(isize, u32)>> = OnceLock::new();
 
-    /// The window procedure: the default one, wrapped so it has the `extern "system"` ABI
-    /// `WNDPROC` requires (`DefWindowProcW` is bound as a Rust fn in `windows` 0.58).
+    /// The window procedure: routes the balloon's own messages into the notification policy and
+    /// passes everything else to the default procedure.
+    ///
+    /// It must not open a window here (an `egui` window created inside `PeekMessage` runs a
+    /// nested message loop and the tray stops polling), so a click only queues the tab; the
+    /// tray loop drains it ([`super::take_pending_tab`]).
     unsafe extern "system" fn wnd_proc(
         hwnd: HWND,
         message: u32,
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        let callback = match WINDOW.get() {
+            Some(Some((_, callback))) => *callback,
+            // The window exists before `WINDOW` is filled in; nothing to route yet.
+            _ => 0,
+        };
+        let event = if callback != 0 && message == callback {
+            // Version 4: the event is in the high word, the icon id in the low word.
+            super::event_in_word(lparam.0 as i64)
+        } else if message == super::NIN_BALLOONUSERCLICK {
+            // Pre-4 layout, or a shell that posts the legacy message directly.
+            Some(super::BalloonEvent::Clicked)
+        } else {
+            None
+        };
+        if let Some(event) = event {
+            let _ = super::on_balloon_event(event);
+            return LRESULT(0);
+        }
         unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
     }
 
@@ -432,6 +649,12 @@ mod balloon {
                         None,
                     )
                     .ok()?;
+                    // The balloon's callback: `RegisterWindowMessageW` returns a value unique
+                    // to this name for the session. `0` means the message could not be
+                    // registered, in which case the icon still shows balloons but no click is
+                    // routed — the tray menu remains the fallback.
+                    let name = windows::core::HSTRING::from(CALLBACK_NAME);
+                    let callback = RegisterWindowMessageW(PCWSTR(name.as_ptr()));
                     // Register the notification-only icon: hidden in the overflow area, but
                     // still able to show a balloon.
                     let data = NOTIFYICONDATAW {
@@ -441,6 +664,7 @@ mod balloon {
                         uFlags: NIF_STATE | NIF_SHOWTIP,
                         dwState: NIS_HIDDEN,
                         dwStateMask: NIS_HIDDEN,
+                        uCallbackMessage: callback,
                         Anonymous: NOTIFYICONDATAW_0 { uVersion: 4 },
                         ..Default::default()
                     };
@@ -448,10 +672,11 @@ mod balloon {
                         let _ = DestroyWindow(created);
                         return None;
                     }
-                    Some(created.0 as isize)
+                    Some((created.0 as isize, callback))
                 }
             })
-            .map(|raw| HWND(raw as *mut core::ffi::c_void))
+            .map(|(raw, callback)| (HWND(raw as *mut core::ffi::c_void), callback))
+            .map(|(hwnd, _)| hwnd)
     }
 
     fn wide_fixed<const N: usize>(text: &str) -> [u16; N] {
@@ -468,6 +693,11 @@ mod balloon {
         let Some(hwnd) = window() else {
             return Err("no notification window (the shell refused the icon)".to_string());
         };
+        let callback = WINDOW
+            .get()
+            .and_then(|slot| *slot)
+            .map(|(_, id)| id)
+            .unwrap_or(0);
         let info_flags = match note.level {
             Level::Info => NIIF_INFO,
             Level::Warning => NIIF_WARNING,
@@ -481,6 +711,7 @@ mod balloon {
             szInfo: wide_fixed::<256>(&note.body),
             szInfoTitle: wide_fixed::<64>(&note.title),
             dwInfoFlags: info_flags,
+            uCallbackMessage: callback,
             Anonymous: NOTIFYICONDATAW_0 { uVersion: 4 },
             ..Default::default()
         };
@@ -632,7 +863,19 @@ pub fn selftest_lines() -> Vec<String> {
     );
     let doctor = center.doctor("FAIL", 1, t0 + Duration::from_secs(8));
     center.dispatch(doctor, &sink);
-    sink.render().lines().map(str::to_string).collect()
+
+    let mut lines: Vec<String> = sink.render().lines().map(str::to_string).collect();
+    // Hardening wave 5: what a click on each of those balloons would open. The dump is the
+    // only way a session-less runner can assert the click routing, because the balloon itself
+    // needs a notification area.
+    for note in center.history() {
+        lines.push(format!(
+            "route kind={} tab={}",
+            note.kind.name(),
+            tab_for(note.kind).id()
+        ));
+    }
+    lines
 }
 
 #[cfg(test)]
@@ -872,9 +1115,168 @@ mod tests {
     #[test]
     fn the_scripted_sequence_is_three_notes_and_no_repeats() {
         let lines = selftest_lines();
-        assert_eq!(lines.len(), 3, "{lines:?}");
-        assert!(lines[0].contains("kind=threat_frozen"));
-        assert!(lines[1].contains("kind=isolation_cleared"));
-        assert!(lines[2].contains("kind=doctor_failed"));
+        let notes: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.starts_with("note kind="))
+            .collect();
+        assert_eq!(notes.len(), 3, "{lines:?}");
+        assert!(notes[0].contains("kind=threat_frozen"));
+        assert!(notes[1].contains("kind=isolation_cleared"));
+        assert!(notes[2].contains("kind=doctor_failed"));
+        // One `route` line per balloon: what a click would open. This is what the Windows
+        // smoke test asserts, because the balloon itself needs a notification area.
+        let routes: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.starts_with("route kind="))
+            .collect();
+        assert_eq!(routes.len(), 3, "{lines:?}");
+        assert!(routes[0].ends_with("tab=overview"), "{}", routes[0]);
+        assert!(routes[1].ends_with("tab=overview"), "{}", routes[1]);
+        assert!(routes[2].ends_with("tab=doctor"), "{}", routes[2]);
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Hardening wave 5: balloon click routing (`NIN_BALLOONUSERCLICK`)
+    // -----------------------------------------------------------------------------------
+
+    #[test]
+    fn every_balloon_kind_opens_the_tab_that_can_act_on_it() {
+        // A freeze is announced with "[오탐: 재개] 또는 [프로세스 종료]" — those buttons are on
+        // the overview tab, so that is where a click must land.
+        assert_eq!(tab_for(NotificationKind::ThreatFrozen), TargetTab::Overview);
+        assert_eq!(
+            tab_for(NotificationKind::IsolationCleared),
+            TargetTab::Overview,
+            "the host-isolation toggle lives on the overview tab"
+        );
+        assert_eq!(tab_for(NotificationKind::ProtectionLost), TargetTab::Doctor);
+        assert_eq!(tab_for(NotificationKind::DoctorFailed), TargetTab::Doctor);
+        assert_eq!(TargetTab::Overview.id(), "overview");
+        assert_eq!(TargetTab::Recover.id(), "recover");
+        assert_eq!(TargetTab::Doctor.id(), "doctor");
+    }
+
+    #[test]
+    fn the_shell_events_are_classified_without_a_notification_area() {
+        assert_eq!(classify_event(NIN_BALLOONSHOW), Some(BalloonEvent::Shown));
+        assert_eq!(classify_event(NIN_BALLOONHIDE), Some(BalloonEvent::Hidden));
+        assert_eq!(
+            classify_event(NIN_BALLOONTIMEOUT),
+            Some(BalloonEvent::TimedOut)
+        );
+        assert_eq!(
+            classify_event(NIN_BALLOONUSERCLICK),
+            Some(BalloonEvent::Clicked)
+        );
+        assert_eq!(classify_event(0x0400), None);
+        assert_eq!(classify_event(0), None);
+    }
+
+    #[test]
+    fn the_click_word_is_read_in_every_layout_the_shell_uses() {
+        // Version 4: icon id in the low word, event in the high word.
+        let v4 = (NIN_BALLOONUSERCLICK as i64) << 16 | 0x0001;
+        assert_eq!(event_in_word(v4), Some(BalloonEvent::Clicked));
+        // Legacy: the whole message in `lParam`.
+        assert_eq!(
+            event_in_word(NIN_BALLOONUSERCLICK as i64),
+            Some(BalloonEvent::Clicked)
+        );
+        // A timeout on a version-4 icon is not a click: nothing opens.
+        let timeout = (NIN_BALLOONTIMEOUT as i64) << 16 | 0x0001;
+        assert_eq!(event_in_word(timeout), Some(BalloonEvent::TimedOut));
+        // An unrelated message (the icon's id only) is not a balloon event.
+        assert_eq!(event_in_word(0x0001), None);
+    }
+
+    #[test]
+    fn a_click_queues_the_tab_of_the_balloon_on_screen() {
+        clear_balloon_state();
+        // No balloon has been shown: a click cannot mean anything yet.
+        assert_eq!(on_balloon_event(BalloonEvent::Clicked), None);
+        assert_eq!(pending_tabs(), 0);
+
+        remember_shown(NotificationKind::DoctorFailed);
+        assert_eq!(last_shown(), Some(NotificationKind::DoctorFailed));
+        assert_eq!(
+            on_balloon_event(BalloonEvent::Clicked),
+            Some(TargetTab::Doctor)
+        );
+        assert_eq!(pending_tabs(), 1);
+        // The shell repeats the message for one press; the queue keeps one entry.
+        assert_eq!(
+            on_balloon_event(BalloonEvent::Clicked),
+            Some(TargetTab::Doctor)
+        );
+        assert_eq!(pending_tabs(), 1, "one press, one window");
+
+        assert_eq!(take_pending_tab(), Some(TargetTab::Doctor));
+        assert_eq!(take_pending_tab(), None);
+        clear_balloon_state();
+    }
+
+    #[test]
+    fn a_timeout_never_opens_a_window() {
+        clear_balloon_state();
+        remember_shown(NotificationKind::ThreatFrozen);
+        assert_eq!(on_balloon_event(BalloonEvent::TimedOut), None);
+        assert_eq!(on_balloon_event(BalloonEvent::Hidden), None);
+        assert_eq!(on_balloon_event(BalloonEvent::Shown), None);
+        assert_eq!(pending_tabs(), 0);
+        clear_balloon_state();
+    }
+
+    #[test]
+    fn only_a_delivered_balloon_becomes_the_click_target() {
+        clear_balloon_state();
+        let mut center = NotificationCenter::default();
+        let refusing = RecordingSink::failing();
+        let state = connected(status(vec![frozen(4242, 111)], false, true));
+        // Nothing reached the screen, so nothing may be clicked.
+        assert_eq!(center.poll(&state, Instant::now(), &refusing), 0);
+        assert_eq!(last_shown(), None);
+
+        // The identity was remembered even though it was never shown, so the same freeze is
+        // not retried — and that is exactly why it must not become a click target either.
+        assert_eq!(
+            center.poll(
+                &state,
+                Instant::now() + Duration::from_secs(1),
+                &RecordingSink::default()
+            ),
+            0
+        );
+        assert_eq!(last_shown(), None);
+
+        // A fresh center that *does* deliver records the balloon as the click target.
+        let mut delivered = NotificationCenter::default();
+        let sink = RecordingSink::default();
+        assert_eq!(delivered.poll(&state, Instant::now(), &sink), 1);
+        assert_eq!(last_shown(), Some(NotificationKind::ThreatFrozen));
+        clear_balloon_state();
+    }
+
+    #[test]
+    fn a_click_and_a_newer_balloon_open_the_newer_tab() {
+        clear_balloon_state();
+        let mut center = NotificationCenter::default();
+        let sink = RecordingSink::default();
+        let t0 = Instant::now();
+        center.poll(
+            &connected(status(vec![frozen(1, 10)], false, true)),
+            t0,
+            &sink,
+        );
+        assert_eq!(last_shown(), Some(NotificationKind::ThreatFrozen));
+
+        let doctor = center.doctor("FAIL", 1, t0 + Duration::from_secs(1));
+        center.dispatch(doctor, &sink);
+        assert_eq!(last_shown(), Some(NotificationKind::DoctorFailed));
+        assert_eq!(
+            on_balloon_event(BalloonEvent::Clicked),
+            Some(TargetTab::Doctor),
+            "the balloon on screen is the one the user clicked"
+        );
+        clear_balloon_state();
     }
 }

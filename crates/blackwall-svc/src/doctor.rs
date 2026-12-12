@@ -1,6 +1,6 @@
 //! `blackwall-svc --doctor` — preflight, self-diagnostics and the self-healing fallbacks.
 //!
-//! Seven checks, each answering one question the service needs a "yes" to before it can
+//! Eleven checks, each answering one question the service needs a "yes" to before it can
 //! claim to protect anything:
 //!
 //! | id | question |
@@ -15,6 +15,7 @@
 //! | `isolation-state` | did a previous run leave the host isolated? |
 //! | `retention` | are the logs and the quarantine within their long-run budget? |
 //! | `startup-lock` | does another BlackWall service hold this data folder? |
+//! | `intel-rules` | is the installed YARA rule bundle the one actually compiled, and can it self-heal? |
 //!
 //! Two design rules make this honest:
 //!
@@ -178,6 +179,11 @@ pub struct DoctorEnv {
     pub driver_dir: PathBuf,
     /// Directories the service protects (and where the decoys live).
     pub watch_dirs: Vec<PathBuf>,
+    /// The installed YARA rule bundle (`<intel>\rules`).
+    ///
+    /// Kept as its own field so a test can point it at a fixture without inventing a whole
+    /// intel directory: the `intel-rules` check reads exactly this path and nothing else.
+    pub rules_root: PathBuf,
     /// Quarantine root (`%ProgramData%\BlackWall\Quarantine`).
     pub quarantine_root: PathBuf,
     /// The service log, when one is configured.
@@ -212,6 +218,7 @@ impl DoctorEnv {
             elevated: authz::process_is_elevated(),
             data_dir,
             intel_db: intel_dir.join(blackwall_intel::DB_FILE_NAME),
+            rules_root: intel_dir.join(blackwall_intel::RULES_SUBDIR),
             allowlist_file: options
                 .allowlist_file
                 .clone()
@@ -297,7 +304,7 @@ fn stamp() -> String {
     format!("{}", now_ms())
 }
 
-/// Runs all ten checks.
+/// Runs all eleven checks.
 pub fn check_all(env: &DoctorEnv) -> DoctorReport {
     let checks = vec![
         check_kernel_port(env),
@@ -310,6 +317,7 @@ pub fn check_all(env: &DoctorEnv) -> DoctorReport {
         check_isolation_state(env),
         check_retention(env),
         check_startup_lock(env),
+        check_intel_rules(env),
     ];
     let passed = checks
         .iter()
@@ -1274,6 +1282,249 @@ fn check_startup_lock(env: &DoctorEnv) -> CheckResult {
     }
 }
 
+/// 11. The installed YARA rule bundle.
+///
+/// Is the rule set the updater installed the one the service will actually compile, and can
+/// the installation heal itself?
+///
+/// Six outcomes need six different answers, and none of them may be "silently degraded":
+///
+/// | state | status | repair |
+/// | :--- | :--- | :--- |
+/// | no bundle at all (fresh install) | WARN | none: the built-in rules are the design |
+/// | bundle compiles | PASS | fill in a missing `.good` copy (so the next bad update can heal) |
+/// | bundle present but will not compile | FAIL | copy `.good` over it, or move it aside |
+/// | bundle compiles, no `.good` copy | WARN | copy the active bundle to `<active>.good` |
+/// | a rollback happened | WARN | report when, why and where the rejected bundle went |
+/// | corrupt audit document | FAIL | the digest contract is what catches a tampered bundle |
+///
+/// The check is deliberately *not* the same code path as `load_active_bundle` for the read:
+/// a doctor that rolls back while merely describing the machine is a doctor that changes what
+/// it is measuring. The rollback is only run when `--repair` is on, and the result is then
+/// re-measured so the report describes the state the run left behind (KH-079).
+fn check_intel_rules(env: &DoctorEnv) -> CheckResult {
+    use blackwall_intel::updater::{ensure_last_known_good, inspect_rule_set, load_active_bundle};
+
+    const ID: &str = "intel-rules";
+    const TITLE: &str = "YARA rule bundle";
+
+    let mut state = inspect_rule_set(&env.rules_root);
+    let mut fixed_actions: Vec<String> = Vec::new();
+
+    // A fresh install has no bundle: that is the shipped state, not a fault.
+    if !state.has_active {
+        let detail = if state.has_good {
+            format!(
+                "no active bundle at {} but a last known good copy exists: the built-in rules are in force until the next update or restart",
+                env.rules_root.display()
+            )
+        } else {
+            format!(
+                "no installed rule bundle at {}: the built-in synthetic rules are in force (normal before the first feed update)",
+                env.rules_root.display()
+            )
+        };
+        let result = if state.has_good {
+            CheckResult::warn(ID, TITLE, detail)
+        } else {
+            CheckResult::pass(ID, TITLE, detail)
+        };
+        return result.with_remediation(
+            "nothing to do — a signed feed update installs a bundle; run `blackwall-svc --intel-rules-check <intel dir>` to see what a start-up would load",
+        );
+    }
+
+    // The active bundle does not compile. This is the state the updater and the start-up
+    // rollback exist to prevent, so it is a failure: whatever the user installed is not
+    // running, and every YARA rule they downloaded is inert.
+    if let Err(reason) = &state.active {
+        if !env.repair {
+            return CheckResult::fail(
+                ID,
+                TITLE,
+                format!(
+                    "the installed bundle at {} does not compile ({reason}); the built-in rules are in force",
+                    env.rules_root.display()
+                ),
+            )
+            .with_remediation(
+                "re-run without --no-repair: the doctor restores the last known good bundle, or moves the broken one aside",
+            );
+        }
+
+        if state.has_good {
+            // The start-up path: compile `.good`, copy it over the active directory, record
+            // the rollback next to the rule set. Run through the real loader so the doctor
+            // proves the same code the service will use, not a parallel implementation.
+            let load = load_active_bundle(&env.rules_root);
+            if load.engine.is_some() && load.source == blackwall_intel::BundleSource::LastGood {
+                fixed_actions.push(format!(
+                    "restored the last known good bundle over {} ({})",
+                    env.rules_root.display(),
+                    reason
+                ));
+                state = inspect_rule_set(&env.rules_root);
+            } else {
+                return CheckResult::fail(
+                    ID,
+                    TITLE,
+                    format!(
+                        "neither the installed bundle nor the last known good copy loads ({}); the built-in rules are in force",
+                        load.warnings.join("; ")
+                    ),
+                )
+                .with_remediation(
+                    "the next signed feed update replaces the bundle; keep the folder for a post-mortem",
+                );
+            }
+        } else {
+            // No good copy, so nothing can be restored. Move the broken directory aside (kept
+            // for the post-mortem, never deleted) so the next bundle starts from a clean
+            // folder and a start-up stops failing the same way.
+            match std::fs::rename(
+                &env.rules_root,
+                env.rules_root
+                    .with_file_name(format!("rules.failed-{}", stamp())),
+            ) {
+                Ok(()) => {
+                    fixed_actions.push(format!(
+                        "moved the broken bundle at {} aside ({reason}); the built-in rules are in force until the next update",
+                        env.rules_root.display()
+                    ));
+                    state = inspect_rule_set(&env.rules_root);
+                }
+                Err(error) => {
+                    return CheckResult::fail(
+                        ID,
+                        TITLE,
+                        format!(
+                            "the broken bundle could not be moved aside ({error}); the built-in rules are in force"
+                        ),
+                    )
+                    .with_remediation("stop the service and re-run, or delete the folder by hand after keeping a copy");
+                }
+            }
+        }
+    }
+
+    // The bundle is healthy. A missing last-known-good copy is not a fault today, but it is
+    // the difference between "the next bad update self-heals" and "the next bad update leaves
+    // the user on the built-in rules", so it is worth a repair.
+    if state.active.is_ok() && !state.has_good && env.repair {
+        match ensure_last_known_good(&env.rules_root) {
+            Ok(true) => {
+                fixed_actions.push(format!(
+                    "copied the verified bundle to {} so the next bad update can roll back",
+                    env.rules_root.with_file_name("rules.good").display()
+                ));
+                state = inspect_rule_set(&env.rules_root);
+            }
+            Ok(false) => {}
+            Err(error) => fixed_actions.push(format!(
+                "could not create the last known good copy ({error})"
+            )),
+        }
+    }
+
+    let mut detail = describe_rule_state(&state);
+    if let Some(rollback) = &state.rollback {
+        detail.push_str("; ");
+        detail.push_str(&describe_rollback(rollback, &env.rules_root));
+    }
+    if !state.failed_dirs.is_empty() {
+        detail.push_str(&format!(
+            "; {} rejected bundle(s) kept for a post-mortem under {}",
+            state.failed_dirs.len(),
+            env.rules_root.parent().unwrap_or(&env.rules_root).display()
+        ));
+    }
+
+    let whispers = match state.rollback {
+        Some(Err(_)) => Some("the rollback record is unreadable: the installation healed itself but what it refused is not on the record"),
+        _ if !state.has_good => Some("there is no last known good copy yet: a bad bundle would leave the built-in rules in force until the next update"),
+        _ => None,
+    };
+
+    if !fixed_actions.is_empty() {
+        let mut result = CheckResult::warn(ID, TITLE, detail).with_fix(fixed_actions.join("; "));
+        if let Some(whisper) = whispers {
+            result = result.with_remediation(whisper);
+        }
+        return result;
+    }
+    match whispers {
+        Some(whisper) => CheckResult::warn(ID, TITLE, detail).with_remediation(whisper),
+        None => CheckResult::pass(ID, TITLE, detail),
+    }
+}
+
+/// One sentence about the bundle, from the measured state.
+fn describe_rule_state(state: &blackwall_intel::updater::RuleSetState) -> String {
+    match &state.active {
+        Ok(rules) => format!(
+            "the installed bundle at {} compiles ({rules} rule(s)); last known good={}",
+            state.active_root.display(),
+            if state.has_good { "present" } else { "absent" }
+        ),
+        Err(reason) => format!(
+            "the installed bundle at {} does not compile ({reason})",
+            state.active_root.display()
+        ),
+    }
+}
+
+/// One sentence about the rollback record.
+fn describe_rollback(
+    rollback: &Result<blackwall_intel::updater::RollbackRecord, String>,
+    rules_root: &Path,
+) -> String {
+    match rollback {
+        Ok(record) => format!(
+            "a rollback is on the record ({}; reason: {}; {})",
+            stamp_to_text(record.at),
+            one_line(&record.reason),
+            record.describe()
+        ),
+        Err(reason) => format!(
+            "the rollback record at {} cannot be read ({reason})",
+            blackwall_intel::updater::rollback_file_for(rules_root).display()
+        ),
+    }
+}
+
+fn one_line(text: &str) -> String {
+    text.replace(['\r', '\n'], " ").trim().to_string()
+}
+
+/// Unix seconds as `YYYY-MM-DDTHH:MM:SSZ` (UTC), for a record the user has to place in time.
+///
+/// A rollback the user cannot date is a rollback they cannot connect to the update they ran.
+fn stamp_to_text(seconds: i64) -> String {
+    let days = seconds.div_euclid(86_400);
+    let time = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        time / 3_600,
+        (time % 3_600) / 60,
+        time % 60
+    )
+}
+
+/// Howard Hinnant's `civil_from_days`: days since 1970-01-01 → (year, month, day).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
 /// Runs the doctor, prints the report and returns the process exit code.
 pub fn run(options: &CliOptions) -> u8 {
     let env = DoctorEnv::from_cli(options);
@@ -1381,6 +1632,7 @@ mod tests {
             elevated: false,
             data_dir: data.clone(),
             intel_db: data.join("intel").join(blackwall_intel::DB_FILE_NAME),
+            rules_root: data.join("intel").join(blackwall_intel::RULES_SUBDIR),
             allowlist_file: data.join("allowlist.json"),
             decoy_registry: data.join("watchdogs").join("registry.json"),
             fonts_dir: fonts,
@@ -1406,7 +1658,7 @@ mod tests {
         let report = check_all(&env);
 
         assert_eq!(report.schema_version, DOCTOR_SCHEMA_VERSION);
-        assert_eq!(report.checks.len(), 10);
+        assert_eq!(report.checks.len(), 11);
         assert!(!report.has_failures(), "{:?}", report.checks);
         assert_eq!(find(&report, "font").status, CheckStatus::Pass);
         assert_eq!(find(&report, "data-dir").status, CheckStatus::Pass);
@@ -1421,6 +1673,11 @@ mod tests {
         assert_eq!(find(&report, "isolation-state").status, CheckStatus::Pass);
         assert_eq!(find(&report, "retention").status, CheckStatus::Pass);
         assert_eq!(find(&report, "startup-lock").status, CheckStatus::Pass);
+        assert_eq!(
+            find(&report, "intel-rules").status,
+            CheckStatus::Pass,
+            "a fresh install has no bundle, which is the shipped state"
+        );
         assert_eq!(report.overall, CheckStatus::Warn);
         assert_eq!(failure_count(&report), 0);
 
@@ -1590,6 +1847,7 @@ mod tests {
             elevated: false,
             data_dir: blocker.clone(),
             intel_db: blocker.join("intel").join(blackwall_intel::DB_FILE_NAME),
+            rules_root: blocker.join("intel").join(blackwall_intel::RULES_SUBDIR),
             allowlist_file: blocker.join("allowlist.json"),
             decoy_registry: blocker.join("registry.json"),
             fonts_dir: blocker.clone(),
@@ -1666,7 +1924,7 @@ mod tests {
         let json = serde_json::to_value(&report).expect("json");
         assert_eq!(json["schema_version"], DOCTOR_SCHEMA_VERSION);
         assert_eq!(json["overall"], "WARN");
-        assert_eq!(json["checks"].as_array().map(Vec::len), Some(10));
+        assert_eq!(json["checks"].as_array().map(Vec::len), Some(11));
         let ids: Vec<&str> = json["checks"]
             .as_array()
             .expect("array")
@@ -1685,7 +1943,8 @@ mod tests {
                 "driver-staging",
                 "isolation-state",
                 "retention",
-                "startup-lock"
+                "startup-lock",
+                "intel-rules"
             ]
         );
         assert_eq!(json["checks"][0]["status"], "WARN");
@@ -2082,5 +2341,219 @@ mod tests {
         // `with_action` after `with_fix` must not resurrect a false count either.
         let downgraded = repaired.clone().with_action("just a note");
         assert!(!downgraded.fixed, "an advisory never counts as a repair");
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Hardening wave 5: the eleventh check, `intel-rules`
+    // -----------------------------------------------------------------------------------
+
+    /// A healthy rule bundle: `rules.yar` + an audit document whose digest matches.
+    fn write_bundle(dir: &Path, rules: &str) {
+        std::fs::create_dir_all(dir).expect("rules dir");
+        std::fs::write(dir.join(blackwall_intel::updater::ACTIVE_RULES_FILE), rules)
+            .expect("rules");
+    }
+
+    fn write_audit(dir: &Path, rules: &str) {
+        use sha2::Digest;
+        let digest = sha2::Sha256::digest(rules.as_bytes());
+        let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        let audit = format!(
+            r#"{{"version":"2026.12.5","rules_bytes":{},"dry_run_rules":1,"active_dir":"{}","backup_dir":null,"applied_at":0,"rules_sha256":"{hex}","verified":true}}"#,
+            rules.len(),
+            dir.display().to_string().replace('\\', "\\\\")
+        );
+        std::fs::write(dir.join(blackwall_intel::updater::APPLIED_FILE), audit).expect("audit");
+    }
+
+    const RULES_V1: &str = "rule Smoke_One { strings: $a = \"BLACKWALL_W5\" condition: $a }\n";
+    const RULES_V2: &str = "rule Smoke_Two { strings: $a = \"BLACKWALL_W5B\" condition: $a }\n";
+
+    #[test]
+    fn a_fresh_install_without_a_bundle_passes_and_says_so() {
+        let env = healthy_env("rules-fresh");
+        let check = check_intel_rules(&env);
+        assert_eq!(check.status, CheckStatus::Pass, "{}", check.detail);
+        assert!(check.detail.contains("built-in"), "{}", check.detail);
+        assert!(!check.fixed);
+        std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
+    }
+
+    #[test]
+    fn a_healthy_bundle_passes_and_a_missing_last_good_copy_is_repaired() {
+        let env = healthy_env("rules-healthy");
+        write_bundle(&env.rules_root, RULES_V1);
+        write_audit(&env.rules_root, RULES_V1);
+
+        // Read-only: the copy is not created when repair is off.
+        let mut read_only = env.clone();
+        read_only.repair = false;
+        let untouched = check_intel_rules(&read_only);
+        assert_eq!(untouched.status, CheckStatus::Warn, "{}", untouched.detail);
+        assert!(
+            untouched.detail.contains("compiles"),
+            "{}",
+            untouched.detail
+        );
+        assert!(!untouched.fixed);
+        assert!(!blackwall_intel::updater::good_root_for(&env.rules_root).exists());
+
+        // Repairing: the verified bundle becomes the last known good copy.
+        let repaired = check_intel_rules(&env);
+        assert!(repaired.fixed, "{}", repaired.detail);
+        assert_eq!(repaired.status, CheckStatus::Warn);
+        assert!(repaired
+            .action
+            .as_deref()
+            .unwrap_or_default()
+            .contains("copied the verified bundle"));
+        assert!(blackwall_intel::updater::good_root_for(&env.rules_root)
+            .join(blackwall_intel::updater::ACTIVE_RULES_FILE)
+            .is_file());
+
+        // A second run has nothing left to do.
+        let clean = check_intel_rules(&env);
+        assert!(!clean.fixed, "{}", clean.detail);
+        assert_eq!(clean.status, CheckStatus::Pass, "{}", clean.detail);
+        assert!(clean.detail.contains("last known good=present"));
+        std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
+    }
+
+    #[test]
+    fn a_tampered_bundle_is_a_failure_and_repair_restores_the_last_good_copy() {
+        let env = healthy_env("rules-tampered");
+        write_bundle(&env.rules_root, RULES_V1);
+        write_audit(&env.rules_root, RULES_V1);
+        // A good copy of the *previous* rule set, then the active one edited under it.
+        let good = blackwall_intel::updater::good_root_for(&env.rules_root);
+        write_bundle(&good, RULES_V2);
+        std::fs::write(
+            env.rules_root
+                .join(blackwall_intel::updater::ACTIVE_RULES_FILE),
+            "rule Broken { condition: garbage( }\n",
+        )
+        .expect("tamper");
+
+        let mut no_repair = env.clone();
+        no_repair.repair = false;
+        let reported = check_intel_rules(&no_repair);
+        assert_eq!(reported.status, CheckStatus::Fail, "{}", reported.detail);
+        assert!(reported.detail.contains("does not compile"));
+        assert!(!reported.fixed);
+
+        let repaired = check_intel_rules(&env);
+        assert!(repaired.fixed, "{}", repaired.detail);
+        assert!(
+            repaired
+                .action
+                .as_deref()
+                .unwrap_or_default()
+                .contains("restored the last known good bundle"),
+            "{:?}",
+            repaired.action
+        );
+        // The active directory now holds the good rules, and the rollback is on the record.
+        let active = std::fs::read_to_string(
+            env.rules_root
+                .join(blackwall_intel::updater::ACTIVE_RULES_FILE),
+        )
+        .expect("active rules");
+        assert!(active.contains("Smoke_Two"), "{active}");
+        assert!(blackwall_intel::updater::rollback_file_for(&env.rules_root).is_file());
+        let failed: Vec<_> = std::fs::read_dir(env.rules_root.parent().expect("intel"))
+            .expect("list")
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("rules.failed-")
+            })
+            .collect();
+        assert_eq!(failed.len(), 1, "the rejected bundle is kept, not deleted");
+        std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
+    }
+
+    #[test]
+    fn a_broken_bundle_with_no_good_copy_is_moved_aside_not_left_in_place() {
+        let env = healthy_env("rules-broken");
+        write_bundle(&env.rules_root, "rule Broken { condition: garbage( }\n");
+
+        let repaired = check_intel_rules(&env);
+        assert!(repaired.fixed, "{}", repaired.detail);
+        assert!(repaired
+            .action
+            .as_deref()
+            .unwrap_or_default()
+            .contains("moved the broken bundle"));
+        assert!(!env.rules_root.exists(), "the broken folder must not stay");
+        let kept: Vec<_> = std::fs::read_dir(env.rules_root.parent().expect("intel"))
+            .expect("list")
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("rules.failed-")
+            })
+            .collect();
+        assert_eq!(kept.len(), 1, "it is kept for a post-mortem");
+        std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
+    }
+
+    #[test]
+    fn a_rollback_record_is_reported_with_when_and_why() {
+        let env = healthy_env("rules-rollback");
+        write_bundle(&env.rules_root, RULES_V1);
+        write_audit(&env.rules_root, RULES_V1);
+        let record = serde_json::json!({
+            "schema": 1,
+            "at": 1_766_000_000i64,
+            "reason": "the installed rule bundle did not load",
+            "failed_dir": null,
+            "restored_from_backup": true,
+            "active_intact": true
+        });
+        std::fs::create_dir_all(env.rules_root.parent().expect("intel")).expect("intel");
+        std::fs::write(
+            blackwall_intel::updater::rollback_file_for(&env.rules_root),
+            serde_json::to_vec(&record).expect("json"),
+        )
+        .expect("record");
+
+        let check = check_intel_rules(&env);
+        assert!(
+            check.detail.contains("rollback is on the record"),
+            "{}",
+            check.detail
+        );
+        assert!(
+            check.detail.contains("2025-12-17T19:33:20Z"),
+            "{}",
+            check.detail
+        );
+        assert!(check.detail.contains("did not load"), "{}", check.detail);
+        std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
+    }
+
+    #[test]
+    fn the_check_counts_in_the_report_and_in_the_fixed_total() {
+        let env = healthy_env("rules-report");
+        write_bundle(&env.rules_root, RULES_V1);
+        write_audit(&env.rules_root, RULES_V1);
+        let report = check_all(&env);
+        let check = find(&report, "intel-rules");
+        assert!(check.fixed, "a copied last-known-good counts as a repair");
+        assert_eq!(report.fixed, 1, "only the rules check repaired anything");
+        let json = serde_json::to_value(&report).expect("json");
+        let rules = json["checks"]
+            .as_array()
+            .expect("array")
+            .iter()
+            .find(|check| check["id"] == "intel-rules")
+            .expect("intel-rules in the document");
+        assert_eq!(rules["fixed"], true);
+        assert_eq!(rules["status"], "WARN");
+        std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
     }
 }

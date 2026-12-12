@@ -32,9 +32,11 @@ mod authz;
 mod canary_deploy;
 mod cli;
 mod config;
+mod decoy_guard;
 mod doctor;
 mod dumper;
 mod etw;
+mod exclusions;
 mod flt_port;
 mod freezer;
 mod hygiene;
@@ -46,6 +48,7 @@ mod pipe_server;
 mod preflight;
 mod recover_cli;
 mod runtime;
+mod shutdown;
 mod watchdog;
 mod watcher;
 mod wfp;
@@ -96,6 +99,79 @@ fn print_intel_rules_check(intel_dir: &std::path::Path) -> u8 {
     println!("engine={}", load.engine.is_some());
     for warning in &load.warnings {
         println!("warning={}", warning.replace(['\r', '\n'], " "));
+    }
+    0
+}
+
+/// `--decoy-heal-check <DIR>`: the self-heal decision for one folder, applied.
+///
+/// Exit code 0 whatever the decision: the document says what happened, and "nothing was
+/// missing" is a good answer, not a failure.
+fn decoy_heal_check(directory: &Path, json_output: bool) -> u8 {
+    let now = now_ms();
+    let mut guard = decoy_guard::DecoyGuard::new();
+    let report = guard.inspect(directory, now, canary_deploy::deploy_canaries);
+    if json_output {
+        let document = serde_json::json!({
+            "directory": report.directory.display().to_string(),
+            "healed": report.healed.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+            "withheld": report.withheld.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+            "reason": report.reason,
+            "errors": report.errors,
+            "decoys_present_after": canary_deploy::canary_paths(directory)
+                .iter()
+                .filter(|path| path.is_file())
+                .count(),
+        });
+        match serde_json::to_string_pretty(&document) {
+            Ok(text) => println!("{text}"),
+            Err(err) => {
+                eprintln!("[svc] cannot serialise the decoy report: {err}");
+                return EXIT_CONFIG;
+            }
+        }
+    } else {
+        println!("directory={}", report.directory.display());
+        println!("{}", report.summary());
+        for path in &report.healed {
+            println!("healed={}", path.display());
+        }
+        for path in &report.withheld {
+            println!("withheld={}", path.display());
+        }
+        for error in &report.errors {
+            println!("error={}", error.replace(['\r', '\n'], " "));
+        }
+        println!(
+            "decoys_present_after={}",
+            canary_deploy::canary_paths(directory)
+                .iter()
+                .filter(|path| path.is_file())
+                .count()
+        );
+    }
+    0
+}
+
+/// `--exclusion-check <IMAGE>`: the never-freeze verdict for one path.
+fn exclusion_check(image: &Path, json_output: bool) -> u8 {
+    let table = exclusions::ExclusionTable::for_this_process();
+    let verdict = table.classify(image);
+    let reason = verdict.map(exclusions::Exclusion::reason).unwrap_or("-");
+    if json_output {
+        let document = serde_json::json!({
+            "image": image.display().to_string(),
+            "excluded": verdict.is_some(),
+            "reason": reason,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&document).unwrap_or_default()
+        );
+    } else {
+        println!("image={}", image.display());
+        println!("excluded={}", verdict.is_some());
+        println!("reason={reason}");
     }
     0
 }
@@ -171,6 +247,17 @@ fn main() -> ExitCode {
         return ExitCode::from(print_intel_rules_check(&intel_dir));
     }
 
+    // One-shot: put back the decoys a protected folder lost, exactly as the loop does it.
+    if let Some(directory) = options.decoy_heal_check.clone() {
+        return ExitCode::from(decoy_heal_check(&directory, options.json));
+    }
+
+    // One-shot: would this image be excluded from freezing? The answer the runtime gives,
+    // printed, so the table can be checked on a real Windows install without writing a decoy.
+    if let Some(image) = options.exclusion_check.clone() {
+        return ExitCode::from(exclusion_check(&image, options.json));
+    }
+
     // Self-diagnostics report and exit; they never start the protection loop.
     if options.doctor {
         return ExitCode::from(doctor::run(&options));
@@ -207,7 +294,13 @@ fn main() -> ExitCode {
     }
 
     let stop = Arc::new(AtomicBool::new(false));
-    ExitCode::from(run_service_loop(&options, stop))
+    // --console has no SCM to report to; the monitor still records the flush order, which is
+    // what makes the console E2E and the CI smoke show the same `steps=n/7` as a service run.
+    let flush = Arc::new(std::sync::Mutex::new(shutdown::ShutdownMonitor::begin(
+        shutdown::StopReason::Stop,
+        0,
+    )));
+    ExitCode::from(run_service_loop(&options, stop, flush))
 }
 
 /// Runs the detection loop until `stop` is set (or `--max-seconds` elapses).
@@ -245,7 +338,11 @@ fn run_feed_sync_only(options: &CliOptions) -> u8 {
     }
 }
 
-pub(crate) fn run_service_loop(options: &CliOptions, stop: Arc<AtomicBool>) -> u8 {
+pub(crate) fn run_service_loop(
+    options: &CliOptions,
+    stop: Arc<AtomicBool>,
+    flush: Arc<std::sync::Mutex<shutdown::ShutdownMonitor>>,
+) -> u8 {
     // 0. Logging must never be the reason protection is not running. An unwritable log file
     //    used to end the process with EXIT_CONFIG, which the SCM then restarted into the same
     //    failure — a crash loop that left the PC unprotected. Falling back to the console
@@ -286,7 +383,7 @@ pub(crate) fn run_service_loop(options: &CliOptions, stop: Arc<AtomicBool>) -> u
     // 0b. One service per data folder. A duplicate exits **successfully** with a WARN so the
     //     SCM's failure/restart policy does not turn it into a restart storm; a stale lock
     //     (dead PID, reused PID, corrupt file) is reclaimed instead of blocking the start.
-    let _instance_guard = if options.allow_multiple {
+    let instance_guard = if options.allow_multiple {
         None
     } else {
         let image = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("blackwall-svc.exe"));
@@ -665,6 +762,12 @@ pub(crate) fn run_service_loop(options: &CliOptions, stop: Arc<AtomicBool>) -> u
     let mut last_retention = Instant::now();
     let mut watchdog_kills = 0u64;
     let mut recovery_commands = 0u64;
+    // Decoy self-heal: a decoy that a legitimate tool removed (Defender quarantine, a sync
+    // client rewriting the folder, the user emptying it) is re-created, at a bounded rate and
+    // without being scored (KH-078).
+    let mut decoy_guard = decoy_guard::DecoyGuard::new();
+    let mut last_decoy_heal = Instant::now();
+    let mut decoy_heals = 0u64;
     let mut etw_canary_writes = 0u64;
     let mut etw_attributed = 0u64;
 
@@ -673,6 +776,52 @@ pub(crate) fn run_service_loop(options: &CliOptions, stop: Arc<AtomicBool>) -> u
             if started.elapsed().as_secs() >= max_seconds {
                 stop_reason = "max_seconds_reached";
                 break;
+            }
+        }
+
+        // Put back any decoy a legitimate tool removed, before the watcher looks at the
+        // folder. The write is declared to the watcher first, so the notification it raises is
+        // dropped instead of being scored against whichever PID the I/O delta happens to name.
+        if config.deploy_canaries && last_decoy_heal.elapsed() >= Duration::from_secs(5) {
+            last_decoy_heal = Instant::now();
+            let now = now_ms();
+            for report in decoy_guard.inspect_all(&config.watch_dirs, now) {
+                if !report.healed.is_empty() {
+                    decoy_heals += report.healed.len() as u64;
+                    watcher.note_self_write(&report.healed, now);
+                    logger.warn(
+                        "decoy_healed",
+                        &[
+                            ("summary", report.summary()),
+                            (
+                                "paths",
+                                report
+                                    .healed
+                                    .iter()
+                                    .map(|path| path.display().to_string())
+                                    .collect::<Vec<_>>()
+                                    .join("|"),
+                            ),
+                        ],
+                    );
+                }
+                if let Some(reason) = report.reason {
+                    if reason == "thrashing" {
+                        logger.warn(
+                            "decoy_thrashing",
+                            &[
+                                ("summary", report.summary()),
+                                (
+                                    "remediation",
+                                    "something keeps removing the decoys in this folder; the service stops re-creating them so it does not fight it".to_string(),
+                                ),
+                            ],
+                        );
+                    }
+                }
+                for error in &report.errors {
+                    logger.warn("decoy_heal_failed", &[("detail", error.clone())]);
+                }
             }
         }
 
@@ -811,26 +960,64 @@ pub(crate) fn run_service_loop(options: &CliOptions, stop: Arc<AtomicBool>) -> u
         std::thread::sleep(Duration::from_millis(config.tick_ms));
     }
 
-    // 7. Clean shutdown: stop the decoys we started, resume everything we froze, release
-    //    the pipe and the ETW session.
+    // 7. Clean shutdown, in the published order (`shutdown::FLUSH_STEPS`, KH-080).
+    //
+    //    The order is the contract with the SCM: the process may be killed the moment the SCM
+    //    loses patience, so what must survive is done first — frozen processes resumed, the
+    //    isolation marker cleared, the instance lock released — and what can be re-created
+    //    (the pipe, the watcher, the ETW session) last.
+    let record_step = |step: &'static str| {
+        let recorded = flush
+            .lock()
+            .map(|mut monitor| monitor.record(step))
+            .unwrap_or(false);
+        if recorded {
+            logger.info("shutdown_step", &[("step", step.to_string())]);
+        }
+    };
+    // 7.0 No new work: the detection loop has already left `while !stop`, so nothing is
+    //     watching or polling from here on.
+    record_step("stop_new_work");
     if decoy_spawner.is_some() {
         watchdogs.stop_all();
         // Publish an empty registry so tooling never sees a stale decoy PID.
         publish_decoys(&config, &watchdogs, &logger);
     }
+    record_step("stop_decoys");
     if let Some(mut bridge) = flt_bridge.take() {
         bridge.stop();
         logger.info("flt_port_closed", &[("stats", bridge.summary())]);
     }
+    record_step("close_minifilter_port");
+    // Lifts host isolation, clears its marker, and resumes every frozen process. The one step
+    // whose loss the user feels immediately.
     let resumed = state.shutdown();
+    record_step("lift_isolation_and_resume_frozen");
+    // The lock goes before the pipe: an SCM restart or an MSI upgrade that starts the new
+    // binary now must not be turned away as a duplicate while this one is still flushing.
+    if let Some(guard) = instance_guard {
+        drop(guard);
+        logger.info(
+            "instance_lock_released",
+            &[("reason", "shutdown".to_string())],
+        );
+    }
+    record_step("release_instance_lock");
     if let Some(pipe) = pipe {
         pipe.stop();
     }
+    record_step("stop_pipe_server");
     watcher.stop();
+    record_step("stop_watcher_and_etw");
+    let flush_summary = flush
+        .lock()
+        .map(|monitor| monitor.report())
+        .unwrap_or_else(|_| "reason=- steps=0/7 complete=false".to_string());
     logger.info(
         "shutdown",
         &[
             ("reason", stop_reason.to_string()),
+            ("flush", flush_summary),
             ("resumed_pids", format!("{resumed:?}")),
             ("uptime_s", started.elapsed().as_secs().to_string()),
             ("ignored_events", state.ignored_events().to_string()),
@@ -839,6 +1026,7 @@ pub(crate) fn run_service_loop(options: &CliOptions, stop: Arc<AtomicBool>) -> u
             ("etw_canary_writes", etw_canary_writes.to_string()),
             ("recovery_disable_commands", recovery_commands.to_string()),
             ("watchdog_kills", watchdog_kills.to_string()),
+            ("decoy_heals", decoy_heals.to_string()),
             (
                 "flt_events",
                 flt_counters.received.load(Ordering::Relaxed).to_string(),

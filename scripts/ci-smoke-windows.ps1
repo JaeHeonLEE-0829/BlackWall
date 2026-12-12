@@ -40,7 +40,7 @@
          a deleted output must be the only file redone, a truncated checkpoint must be a
          warning rather than a failed batch, and `--progress-jsonl` must stream one JSON
          line per finished file on stderr,
-     12. runs `--doctor --json` (ten checks, versioned document, no failure on a host
+     12. runs `--doctor --json` (eleven checks, versioned document, no failure on a host
          without the driver) and `--sync-feed-only` against a closed port (the real TLS
          transport must report `status=offline` and exit 0); a stale isolation marker must be
          cleaned by the repairing run and left alone by `--no-repair`, and the intel database
@@ -1446,7 +1446,7 @@ try {
         }
     }
 
-    # 10c. Self-diagnostics: seven checks, a versioned JSON document, and a non-failing run
+    # 10c. Self-diagnostics: eleven checks, a versioned JSON document, and a non-failing run
     #      on a host that has no driver loaded (warnings are not failures).
     $doctorDir = Join-Path $env:TEMP ("BlackWallDoctor_CI_" + $stamp)
     $doctorRun = Invoke-Svc -SvcArgs @(
@@ -1465,7 +1465,7 @@ try {
         $doctorOverall = Get-JsonField -Document $doctorDocument -Name "overall"
         Write-Summary ("[smoke] doctor: schema=" + $doctorSchema + " overall=" + $doctorOverall + " checks=" + $doctorChecks.Count)
         Assert-True -Condition ($doctorSchema -eq 1) -Message ("doctor JSON schema_version is 1 (got " + $doctorSchema + ")") | Out-Null
-        Assert-True -Condition ($doctorChecks.Count -eq 10) -Message ("doctor reported 10 checks (got " + $doctorChecks.Count + ")") | Out-Null
+        Assert-True -Condition ($doctorChecks.Count -eq 11) -Message ("doctor reported 11 checks (got " + $doctorChecks.Count + ")") | Out-Null
         $doctorIds = @()
         foreach ($check in $doctorChecks) {
             $checkId = Get-JsonField -Document $check -Name "id"
@@ -1474,7 +1474,7 @@ try {
             Write-Summary ("[smoke] doctor check: " + $checkId + " = " + $checkStatus)
             Assert-True -Condition (@("PASS", "WARN", "FAIL") -contains [string]$checkStatus) -Message ("doctor check " + $checkId + " has a valid status") | Out-Null
         }
-        foreach ($requiredId in @("kernel-port", "etw", "intel-db", "config-json", "font", "data-dir", "driver-staging", "isolation-state", "retention", "startup-lock")) {
+        foreach ($requiredId in @("kernel-port", "etw", "intel-db", "config-json", "font", "data-dir", "driver-staging", "isolation-state", "retention", "startup-lock", "intel-rules")) {
             Assert-True -Condition ($doctorIds -contains $requiredId) -Message ("doctor reports the " + $requiredId + " check") | Out-Null
         }
         # No driver is loaded on a runner, so that check must never claim PASS.
@@ -1792,6 +1792,137 @@ try {
     Assert-True -Condition ($rulesCleanRun.Output.Contains("source=active")) -Message "the second check loads the restored bundle as active" | Out-Null
     Assert-True -Condition ($rulesCleanRun.Output.Contains("rolled_back=false")) -Message "no second rollback is needed" | Out-Null
 
+    # 10d-quater. Hardening wave 5: the doctor reports the rule bundle as its eleventh check,
+    #             and repairs what it can on a real NTFS volume. The fixture from 10d-ter is
+    #             healed by now, so the check must say so rather than FAIL.
+    $rulesDoctorRun = Invoke-Svc -SvcArgs @(
+        "--doctor", "--json",
+        "--intel-dir", $rulesRoot,
+        "--quarantine-dir", (Join-Path $doctorDir "Quarantine"),
+        "--allowlist-file", (Join-Path $doctorDir "allowlist.json"),
+        "--watch-dir", $SandboxDir
+    ) -Label "doctor-intel-rules"
+    $rulesDoctorDocument = ConvertFrom-JsonDocument -Text $rulesDoctorRun.Output
+    Assert-True -Condition ($null -ne $rulesDoctorDocument) -Message "the rules doctor run printed a document" | Out-Null
+    if ($null -ne $rulesDoctorDocument) {
+        $rulesCheck = $null
+        foreach ($check in @(Get-JsonField -Document $rulesDoctorDocument -Name "checks")) {
+            if ([string](Get-JsonField -Document $check -Name "id") -eq "intel-rules") { $rulesCheck = $check }
+        }
+        Assert-True -Condition ($null -ne $rulesCheck) -Message "the doctor reports the intel-rules check" | Out-Null
+        if ($null -ne $rulesCheck) {
+            $rulesStatus = [string](Get-JsonField -Document $rulesCheck -Name "status")
+            $rulesDetail = [string](Get-JsonField -Document $rulesCheck -Name "detail")
+            Write-Summary ("[smoke] doctor intel-rules: status=" + $rulesStatus + " detail=" + $rulesDetail)
+            Assert-True -Condition ($rulesStatus -ne "FAIL") -Message ("a healed bundle is not a failure (got " + $rulesStatus + ")") | Out-Null
+            Assert-True -Condition ($rulesDetail.Contains("compiles")) -Message "the check says the installed bundle compiles" | Out-Null
+            Assert-True -Condition ($rulesDetail.Contains("rollback is on the record")) -Message "the check reports the earlier rollback" | Out-Null
+        }
+    }
+
+    # A bundle that will not load and has no last-known-good copy: the doctor must move it
+    # aside (kept for a post-mortem) instead of leaving a folder that fails on every start.
+    $brokenRoot = Join-Path $env:TEMP ("BlackWallRulesBroken_CI_" + $stamp)
+    $brokenRules = Join-Path $brokenRoot "rules"
+    New-Item -ItemType Directory -Path $brokenRules -Force | Out-Null
+    Set-Content -Path (Join-Path $brokenRules "rules.yar") -Value "rule Broken { condition: garbage( }" -Encoding ascii -NoNewline
+    $brokenNoRepair = Invoke-Svc -SvcArgs @(
+        "--doctor", "--json", "--no-repair",
+        "--intel-dir", $brokenRoot,
+        "--quarantine-dir", (Join-Path $brokenRoot "Quarantine"),
+        "--allowlist-file", (Join-Path $brokenRoot "allowlist.json"),
+        "--watch-dir", $SandboxDir
+    ) -Label "doctor-rules-norepair"
+    $brokenNoRepairDocument = ConvertFrom-JsonDocument -Text $brokenNoRepair.Output
+    if ($null -ne $brokenNoRepairDocument) {
+        $brokenStatus = $null
+        foreach ($check in @(Get-JsonField -Document $brokenNoRepairDocument -Name "checks")) {
+            if ([string](Get-JsonField -Document $check -Name "id") -eq "intel-rules") {
+                $brokenStatus = [string](Get-JsonField -Document $check -Name "status")
+            }
+        }
+        Write-Summary ("[smoke] doctor broken rules --no-repair: status=" + $brokenStatus)
+        Assert-True -Condition ($brokenStatus -eq "FAIL") -Message ("a bundle that does not compile is a failure (got " + $brokenStatus + ")") | Out-Null
+        Assert-True -Condition (Test-Path $brokenRules) -Message "--no-repair leaves the broken bundle where it is" | Out-Null
+    }
+
+    $brokenRepair = Invoke-Svc -SvcArgs @(
+        "--doctor", "--json",
+        "--intel-dir", $brokenRoot,
+        "--quarantine-dir", (Join-Path $brokenRoot "Quarantine"),
+        "--allowlist-file", (Join-Path $brokenRoot "allowlist.json"),
+        "--watch-dir", $SandboxDir
+    ) -Label "doctor-rules-repair"
+    $brokenRepairDocument = ConvertFrom-JsonDocument -Text $brokenRepair.Output
+    if ($null -ne $brokenRepairDocument) {
+        $repairedCheck = $null
+        foreach ($check in @(Get-JsonField -Document $brokenRepairDocument -Name "checks")) {
+            if ([string](Get-JsonField -Document $check -Name "id") -eq "intel-rules") { $repairedCheck = $check }
+        }
+        Assert-True -Condition ($null -ne $repairedCheck) -Message "the repairing run reports intel-rules" | Out-Null
+        if ($null -ne $repairedCheck) {
+            $repairedFixed = Get-JsonField -Document $repairedCheck -Name "fixed"
+            $repairedAction = [string](Get-JsonField -Document $repairedCheck -Name "action")
+            Write-Summary ("[smoke] doctor broken rules (repair): fixed=" + $repairedFixed + " action=" + $repairedAction)
+            Assert-True -Condition ($repairedFixed -eq $true) -Message "moving the broken bundle aside is reported as a repair" | Out-Null
+            Assert-True -Condition ($repairedAction.Contains("moved the broken bundle")) -Message "the repair says what it moved" | Out-Null
+        }
+        $brokenFailedDirs = @(Get-ChildItem -Path $brokenRoot -Filter "rules.failed-*" -ErrorAction SilentlyContinue)
+        Assert-True -Condition ($brokenFailedDirs.Count -ge 1) -Message ("the broken bundle was kept, not deleted (" + $brokenFailedDirs.Count + ")") | Out-Null
+    }
+
+    # 10d-quinquies. Hardening wave 5: decoy self-heal as a one-shot. A decoy that a cleanup
+    #                 tool (or the user) removed is put back, and the second pass has nothing
+    #                 left to do — the same decision the loop makes every five seconds.
+    $healDir = Join-Path $env:TEMP ("BlackWallHeal_CI_" + $stamp)
+    New-Item -ItemType Directory -Path $healDir -Force | Out-Null
+    $healFirst = Invoke-Svc -SvcArgs @("--decoy-heal-check", $healDir, "--json") -Label "decoy-heal-first"
+    $healFirstDocument = ConvertFrom-JsonDocument -Text $healFirst.Output
+    Assert-True -Condition ($healFirst.ExitCode -eq 0) -Message ("--decoy-heal-check exited 0 (got " + $healFirst.ExitCode + ")") | Out-Null
+    if ($null -ne $healFirstDocument) {
+        $healedFirst = @(Get-JsonField -Document $healFirstDocument -Name "healed")
+        $presentFirst = Get-JsonField -Document $healFirstDocument -Name "decoys_present_after"
+        Write-Summary ("[smoke] decoy heal (empty folder): healed=" + $healedFirst.Count + " present=" + $presentFirst)
+        Assert-True -Condition ($healedFirst.Count -eq 4) -Message ("an empty watch folder gets all four decoys (got " + $healedFirst.Count + ")") | Out-Null
+        Assert-True -Condition ($presentFirst -eq 4) -Message ("all four decoys are on disk after the heal (got " + $presentFirst + ")") | Out-Null
+    }
+    Remove-Item -LiteralPath (Join-Path $healDir "zzz_bw_canary_04.txt") -Force -ErrorAction SilentlyContinue
+    $healSecond = Invoke-Svc -SvcArgs @("--decoy-heal-check", $healDir, "--json") -Label "decoy-heal-second"
+    $healSecondDocument = ConvertFrom-JsonDocument -Text $healSecond.Output
+    if ($null -ne $healSecondDocument) {
+        $healedSecond = @(Get-JsonField -Document $healSecondDocument -Name "healed")
+        Write-Summary ("[smoke] decoy heal (one deleted): healed=" + $healedSecond.Count)
+        Assert-True -Condition ($healedSecond.Count -eq 1) -Message ("exactly the deleted decoy comes back (got " + $healedSecond.Count + ")") | Out-Null
+        Assert-True -Condition (Test-Path (Join-Path $healDir "zzz_bw_canary_04.txt")) -Message "the deleted decoy is back on disk" | Out-Null
+    }
+    $healThird = Invoke-Svc -SvcArgs @("--decoy-heal-check", $healDir) -Label "decoy-heal-third"
+    Assert-True -Condition ($healThird.Output.Contains("healed=0")) -Message "a complete folder is left alone" | Out-Null
+
+    # 10d-sexies. Hardening wave 5: the never-freeze table, checked against real paths. The
+    #              anti-virus and the sync client must be excluded; a copy of a system name in
+    #              a user-writable folder must not be.
+    # PowerShell has no backslash escapes (KH-063): these are the paths as the OS spells them,
+    # one backslash each.
+    $exclusionCases = @(
+        @{ Path = "C:\ProgramData\Microsoft\Windows Defender\Platform\MsMpEng.exe"; Expect = $true; Reason = "excluded_security_product" },
+        @{ Path = "C:\Windows\System32\svchost.exe"; Expect = $true; Reason = "excluded_os_image" },
+        @{ Path = "C:\Users\Public\svchost.exe"; Expect = $false; Reason = $null }
+    )
+    foreach ($case in $exclusionCases) {
+        $exclusionRun = Invoke-Svc -SvcArgs @("--exclusion-check", $case.Path, "--json") -Label "exclusion-check"
+        $exclusionDocument = ConvertFrom-JsonDocument -Text $exclusionRun.Output
+        Assert-True -Condition ($null -ne $exclusionDocument) -Message ("--exclusion-check printed a document for " + $case.Path) | Out-Null
+        if ($null -ne $exclusionDocument) {
+            $excluded = Get-JsonField -Document $exclusionDocument -Name "excluded"
+            $reason = [string](Get-JsonField -Document $exclusionDocument -Name "reason")
+            Write-Summary ("[smoke] exclusion " + $case.Path + ": excluded=" + $excluded + " reason=" + $reason)
+            Assert-True -Condition ($excluded -eq $case.Expect) -Message ("exclusion verdict for " + $case.Path + " is " + $case.Expect + " (got " + $excluded + ")") | Out-Null
+            if ($null -ne $case.Reason) {
+                Assert-True -Condition ($reason -eq $case.Reason) -Message ("exclusion reason for " + $case.Path + " is " + $case.Reason + " (got " + $reason + ")") | Out-Null
+            }
+        }
+    }
+
     # 11. Attribution method used by the watcher, for the record.
     if (Test-Path $svcLog) {
         $svcText = Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue
@@ -1860,6 +1991,15 @@ try {
     Assert-True -Condition ($notifySelfRun.Output.Contains("kind=doctor_failed")) -Message "a failed doctor run raised a balloon" | Out-Null
     Assert-True -Condition ($notifySelfRun.Output.Contains("level=error")) -Message "a threat is an error-level balloon" | Out-Null
     Assert-True -Condition ($notifySelfRun.Output.Contains("selftest notes=3")) -Message "the selftest counts its notes" | Out-Null
+    # Hardening wave 5: a click on a balloon opens the tab that can act on it. The shell
+    # message cannot be driven on a session-less runner, so the dump prints the routing the
+    # window procedure applies for `NIN_BALLOONUSERCLICK` (KH-081).
+    $routeLines = @(($notifySelfRun.Output -split "`r?`n") | Where-Object { $_.StartsWith("route kind=") })
+    Assert-True -Condition ($routeLines.Count -eq 3) -Message ("one route per balloon: " + $routeLines.Count) | Out-Null
+    Assert-True -Condition ($notifySelfRun.Output.Contains("route kind=threat_frozen tab=overview")) -Message "a frozen-process balloon opens the protection tab" | Out-Null
+    Assert-True -Condition ($notifySelfRun.Output.Contains("route kind=isolation_cleared tab=overview")) -Message "an isolation balloon opens the protection tab" | Out-Null
+    Assert-True -Condition ($notifySelfRun.Output.Contains("route kind=doctor_failed tab=doctor")) -Message "a failed-doctor balloon opens the doctor tab" | Out-Null
+    Assert-True -Condition ($notifySelfRun.Output.Contains("routes=3")) -Message "the selftest counts its routes" | Out-Null
 
     # The same policy against the live service: one freeze is on screen, so exactly one
     # balloon is due — and the dump shows the cooldown the tray applies.
@@ -1944,13 +2084,13 @@ try {
         }
     }
     Assert-True -Condition ($doctorTabRun.Output.Contains("loaded=true")) -Message "the doctor tab loaded a report" | Out-Null
-    Assert-True -Condition ($doctorTabRun.Output.Contains("checks=10")) -Message "the doctor tab shows all ten checks" | Out-Null
+    Assert-True -Condition ($doctorTabRun.Output.Contains("checks=11")) -Message "the doctor tab shows all eleven checks" | Out-Null
     Assert-True -Condition ($doctorTabRun.Output.Contains("fixed=0")) -Message "the doctor tab reports the auto-fixed count (nothing to fix here)" | Out-Null
     # Korean is built from code points: this file is UTF-8 without a BOM and PowerShell 5.1
     # would read a literal as ANSI mojibake (KH-004).
     $autoFixedLabel = [string]([char]0xC790) + [char]0xB3D9 + " " + [char]0xBCF5 + [char]0xAD6C
     Assert-True -Condition ($doctorTabRun.Output.Contains($autoFixedLabel)) -Message "the doctor tab says the auto-fixed count in Korean" | Out-Null
-    foreach ($doctorCheckId in @("kernel-port", "etw", "intel-db", "config-json", "font", "data-dir", "driver-staging", "isolation-state", "retention", "startup-lock")) {
+    foreach ($doctorCheckId in @("kernel-port", "etw", "intel-db", "config-json", "font", "data-dir", "driver-staging", "isolation-state", "retention", "startup-lock", "intel-rules")) {
         Assert-True -Condition ($doctorTabRun.Output.Contains("check id=" + $doctorCheckId + " status=")) -Message ("the doctor tab lists " + $doctorCheckId) | Out-Null
     }
     Assert-True -Condition ($doctorTabRun.Output.Contains("button id=dashboard:doctor_rescan enabled=true")) -Message "the doctor tab offers a rescan" | Out-Null

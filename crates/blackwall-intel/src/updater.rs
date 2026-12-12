@@ -535,13 +535,7 @@ impl<T: HttpTransport> Updater<T> {
     /// A copy, not a rename: the backup directory stays for the audit trail while the stable
     /// name is what a start-up reaches for when the active bundle will not load.
     fn promote_good(&self, source: &Path) {
-        let good = self.active_root.with_file_name(format!(
-            "{}{GOOD_SUFFIX}",
-            self.active_root
-                .file_name()
-                .map(|name| name.to_string_lossy().to_string())
-                .unwrap_or_else(|| "rules".to_string())
-        ));
+        let good = good_root_for(&self.active_root);
         let _ = std::fs::remove_dir_all(&good);
         if copy_dir(source, &good).is_err() {
             // Not fatal: the backup directory still exists, so a rollback has a source; the
@@ -805,13 +799,7 @@ impl BundleLoad {
 /// of failing the same way on every restart (KH-076).
 pub fn load_active_bundle(active_root: &Path) -> BundleLoad {
     let mut warnings = Vec::new();
-    let good_root = active_root.with_file_name(format!(
-        "{}{GOOD_SUFFIX}",
-        active_root
-            .file_name()
-            .map(|name| name.to_string_lossy().to_string())
-            .unwrap_or_else(|| "rules".to_string())
-    ));
+    let good_root = good_root_for(active_root);
 
     // 1. The active bundle, exactly as start-up would use it.
     let active_error = if active_root.join(ACTIVE_RULES_FILE).is_file() {
@@ -869,6 +857,142 @@ pub fn load_active_bundle(active_root: &Path) -> BundleLoad {
         rules: 0,
         warnings,
         rolled_back: false,
+    }
+}
+
+/// Where the last-known-good copy of `active_root` lives (`<active>.good` beside it).
+///
+/// The updater, the start-up rollback and the doctor all reach for the same path; a second
+/// derivation of it is how "the backup exists" and "the backup is not found" become two
+/// different answers to the same question.
+pub fn good_root_for(active_root: &Path) -> PathBuf {
+    active_root.with_file_name(format!(
+        "{}{GOOD_SUFFIX}",
+        active_root
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| "rules".to_string())
+    ))
+}
+
+/// The audit record of a start-up rollback (`rollback.json` beside the rule set).
+pub fn rollback_file_for(active_root: &Path) -> PathBuf {
+    active_root
+        .parent()
+        .unwrap_or(active_root)
+        .join(ROLLBACK_FILE)
+}
+
+/// Makes `<active>.good` exist when the active bundle is healthy and no good copy is there.
+///
+/// A bundle installed by a build from before the last-known-good mechanism (or one whose
+/// `.good` copy a cleanup tool removed) has no self-heal source: the next bad update would
+/// leave the installation on the built-in rules until someone updates again. This is the
+/// narrow repair the doctor performs — it copies an *already verified* bundle and never
+/// overwrites a good copy that exists.
+///
+/// Returns `true` when this call wrote the copy.
+pub fn ensure_last_known_good(active_root: &Path) -> Result<bool, IntelError> {
+    verify_rule_dir(active_root, None, false)?;
+    let good = good_root_for(active_root);
+    if good.join(ACTIVE_RULES_FILE).is_file() {
+        return Ok(false);
+    }
+    copy_dir(active_root, &good)?;
+    if !good.join(ACTIVE_RULES_FILE).is_file() {
+        return Err(IntelError::Io(format!(
+            "{} was written but holds no {ACTIVE_RULES_FILE}",
+            good.display()
+        )));
+    }
+    Ok(true)
+}
+
+/// What the doctor needs to know about the installed rule set, without changing anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleSetState {
+    /// The active directory (`<intel>/rules`).
+    pub active_root: PathBuf,
+    /// `rules.yar` is present.
+    pub has_active: bool,
+    /// `applied.json` is present (the bundle was installed by the updater).
+    pub has_audit: bool,
+    /// The last-known-good directory holds `rules.yar`.
+    pub has_good: bool,
+    /// Compiled rules in the active bundle, or the reason it did not load.
+    pub active: Result<usize, String>,
+    /// Directories the rollback left behind (`rules.failed-<stamp>`), newest last.
+    pub failed_dirs: Vec<PathBuf>,
+    /// The rollback record, when one exists.
+    pub rollback: Option<Result<RollbackRecord, String>>,
+}
+
+impl RuleSetState {
+    /// `true` when a bundle is installed, compiles, and its audit document matches.
+    pub fn healthy(&self) -> bool {
+        self.has_active && self.active.is_ok()
+    }
+
+    /// One line for the log and the doctor detail.
+    pub fn summary(&self) -> String {
+        format!(
+            "active={} compiles={} rules={} good={} audit={} failed={} rollback={}",
+            self.has_active,
+            self.active.is_ok(),
+            self.active.as_ref().copied().unwrap_or(0),
+            self.has_good,
+            self.has_audit,
+            self.failed_dirs.len(),
+            self.rollback.is_some()
+        )
+    }
+}
+
+/// Reads the state of the installed rule set. Never writes; never rolls back.
+pub fn inspect_rule_set(active_root: &Path) -> RuleSetState {
+    let active_result = if active_root.join(ACTIVE_RULES_FILE).is_file() {
+        // The audit document is part of the contract: `require_audit` would reject a bundle
+        // an older build wrote, so the digest is checked only when `applied.json` parses.
+        verify_rule_dir(active_root, None, false).map_err(|error| error.to_string())
+    } else {
+        Err(format!(
+            "no {} at {}",
+            ACTIVE_RULES_FILE,
+            active_root.display()
+        ))
+    };
+    let rollback = match std::fs::read_to_string(rollback_file_for(active_root)) {
+        Ok(text) => Some(
+            serde_json::from_str::<RollbackRecord>(strip_bom(&text))
+                .map_err(|error| error.to_string()),
+        ),
+        Err(_) => None,
+    };
+    let mut failed_dirs: Vec<PathBuf> =
+        std::fs::read_dir(active_root.parent().unwrap_or(active_root))
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|entry| {
+                        entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with("rules.failed-")
+                    })
+                    .map(|entry| entry.path())
+                    .collect()
+            })
+            .unwrap_or_default();
+    failed_dirs.sort();
+
+    RuleSetState {
+        active_root: active_root.to_path_buf(),
+        has_active: active_root.join(ACTIVE_RULES_FILE).is_file(),
+        has_audit: active_root.join(APPLIED_FILE).is_file(),
+        has_good: good_root_for(active_root).join(ACTIVE_RULES_FILE).is_file(),
+        active: active_result,
+        failed_dirs,
+        rollback,
     }
 }
 
@@ -1495,6 +1619,159 @@ rule Bundle_V2_Note { strings: $a = "all your documents are locked" ascii nocase
             panic!("expected an update");
         };
         updater.apply(&check, now).expect("apply")
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Hardening wave 5: the read-only inspection and the narrow repair the doctor uses
+    // -----------------------------------------------------------------------------------
+
+    #[test]
+    fn the_good_and_rollback_paths_have_exactly_one_derivation() {
+        let fixture = fixture("paths");
+        assert_eq!(good_dir(&fixture.active), good_root_for(&fixture.active));
+        assert_eq!(fixture.active.file_name().unwrap(), "rules");
+        assert_eq!(
+            good_root_for(&fixture.active),
+            fixture.dir.join("rules.good"),
+            "the last known good copy lives beside the active directory"
+        );
+        assert_eq!(
+            rollback_file_for(&fixture.active),
+            fixture.dir.join(ROLLBACK_FILE),
+            "the rollback record lives next to the rule set, not inside it"
+        );
+        std::fs::remove_dir_all(&fixture.dir).ok();
+    }
+
+    #[test]
+    fn inspecting_a_fresh_install_changes_nothing_and_says_there_is_no_bundle() {
+        let fixture = fixture("inspect-fresh");
+        let state = inspect_rule_set(&fixture.active);
+        assert!(!state.has_active);
+        assert!(!state.has_good);
+        assert!(state.active.is_err());
+        assert!(state.failed_dirs.is_empty());
+        assert!(state.rollback.is_none());
+        assert!(!state.healthy());
+        assert!(
+            !fixture.active.exists(),
+            "inspection must not create a directory"
+        );
+        std::fs::remove_dir_all(&fixture.dir).ok();
+    }
+
+    #[test]
+    fn inspecting_a_verified_bundle_reports_it_without_touching_it() {
+        let fixture = fixture("inspect-healthy");
+        apply_release(&fixture, RULES_V1, "2026.12.1", 1_000);
+        // The first install has no previous rule set, so there is no good copy yet.
+        let before = snapshot(&fixture.active);
+        let state = inspect_rule_set(&fixture.active);
+        assert!(state.has_active);
+        assert!(state.has_audit);
+        assert!(!state.has_good);
+        assert_eq!(state.active.as_ref().copied().unwrap_or(0), 2, "two rules");
+        assert!(state.rollback.is_none());
+        assert_eq!(
+            snapshot(&fixture.active),
+            before,
+            "inspection wrote nothing"
+        );
+        std::fs::remove_dir_all(&fixture.dir).ok();
+    }
+
+    #[test]
+    fn inspecting_a_tampered_bundle_fails_without_repairing_it() {
+        let fixture = facility_tamper();
+        let before = snapshot(&fixture.active);
+        let state = inspect_rule_set(&fixture.active);
+        assert!(state.active.is_err(), "{:?}", state.active);
+        assert!(state.rollback.is_none());
+        assert_eq!(
+            snapshot(&fixture.active),
+            before,
+            "a doctor that reads must not heal"
+        );
+        std::fs::remove_dir_all(&fixture.dir).ok();
+    }
+
+    /// A healthy second release, then the active rules edited under it (digest mismatch).
+    fn facility_tamper() -> Fixture {
+        let fixture = fixture("inspect-tampered");
+        apply_release(&fixture, RULES_V1, "2026.12.1", 1_000);
+        apply_release(&fixture, RULES_V2, "2026.12.2", 2_000);
+        std::fs::write(
+            fixture.active.join(ACTIVE_RULES_FILE),
+            "rule Broken { condition: garbage( }",
+        )
+        .expect("tamper");
+        fixture
+    }
+
+    #[test]
+    fn a_rollback_record_is_read_back_for_the_doctor() {
+        let fixture = fixture("inspect-rollback");
+        apply_release(&fixture, RULES_V1, "2026.12.1", 1_000);
+        std::fs::copy(
+            fixture.active.join(ACTIVE_RULES_FILE),
+            good_root_for(&fixture.active).join(ACTIVE_RULES_FILE),
+        )
+        .ok();
+        // Move the good copy into place by hand: the same state a start-up rollback leaves.
+        std::fs::create_dir_all(good_root_for(&fixture.active)).expect("good dir");
+        std::fs::copy(
+            fixture.active.join(ACTIVE_RULES_FILE),
+            good_root_for(&fixture.active).join(ACTIVE_RULES_FILE),
+        )
+        .expect("good rules");
+        std::fs::write(
+            fixture.active.join(ACTIVE_RULES_FILE),
+            "rule Broken { condition: garbage( }",
+        )
+        .expect("tamper");
+        let load = load_active_bundle(&fixture.active);
+        assert_eq!(load.source, BundleSource::LastGood);
+
+        let state = inspect_rule_set(&fixture.active);
+        assert!(state.has_good);
+        let record = state.rollback.expect("a rollback record").expect("parses");
+        assert!(record.restored_from_backup);
+        assert!(record.active_intact);
+        assert!(!state.failed_dirs.is_empty(), "the rejected bundle is kept");
+        std::fs::remove_dir_all(&fixture.dir).ok();
+    }
+
+    #[test]
+    fn a_verified_bundle_gains_a_last_known_good_copy_once() {
+        let fixture = fixture("ensure-good");
+        apply_release(&fixture, RULES_V1, "2026.12.1", 1_000);
+        assert!(!good_root_for(&fixture.active).exists());
+        assert_eq!(ensure_last_known_good(&fixture.active), Ok(true));
+        assert!(good_root_for(&fixture.active)
+            .join(ACTIVE_RULES_FILE)
+            .is_file());
+        // The audit document travels with the rules, or the copy is not loadable as a bundle.
+        assert!(good_root_for(&fixture.active).join(APPLIED_FILE).is_file());
+        assert_eq!(ensure_last_known_good(&fixture.active), Ok(false));
+        std::fs::remove_dir_all(&fixture.dir).ok();
+    }
+
+    #[test]
+    fn no_good_copy_is_made_from_a_bundle_that_does_not_compile() {
+        let fixture = fixture("ensure-bad");
+        let broken = fixture.dir.join("rules");
+        std::fs::create_dir_all(&broken).expect("dir");
+        std::fs::write(
+            broken.join(ACTIVE_RULES_FILE),
+            "rule Broken { condition: x( }",
+        )
+        .expect("rules");
+        assert!(ensure_last_known_good(&broken).is_err());
+        assert!(
+            !good_root_for(&broken).exists(),
+            "a broken bundle must never become the last known good one"
+        );
+        std::fs::remove_dir_all(&fixture.dir).ok();
     }
 
     fn good_dir(active: &Path) -> PathBuf {

@@ -9,17 +9,35 @@
 //! sc.exe failure BlackWall reset= 86400 actions= restart/5000/restart/5000/restart/5000
 //! ```
 //!
-//! Stop requests set the shared stop flag; the loop then resumes every process it froze
-//! before reporting `SERVICE_STOPPED`, so a service restart never leaves a program
-//! suspended.
+//! ## What the SCM is told, and why it matters
+//!
+//! The SCM has one lever and no patience: it asks for a stop and, if `SERVICE_STOP_PENDING`
+//! does not keep advancing, it kills the process. Three things were wrong before wave 5, and
+//! every one of them lands on the user:
+//!
+//! 1. **The service never learned that the worker stopped.** `stop_rx.recv()` blocked for
+//!    ever when the detection loop ended on its own (`--max-seconds`, a fatal configuration
+//!    error). The process stayed alive, the SCM kept waiting, and the machine had a
+//!    "protecting" service that had already given up. The wait now races the worker's exit.
+//! 2. **`PRESHUTDOWN` was not accepted**, so the machine's shutdown asked for the shorter
+//!    `STOP` window and the flush could be cut in half. The service now accepts it and gets
+//!    the 180-second window the control exists for ([`crate::shutdown`]).
+//! 3. **No checkpoints were reported while flushing.** A single `STOP_PENDING` with a fixed
+//!    checkpoint reads, to the SCM, as "no progress"; after `wait_hint` it is killed the same
+//!    way an unresponsive service is. The monitor reports an advancing checkpoint every two
+//!    seconds until the flush is done or its budget runs out.
+//!
+//! Stop requests set the shared stop flag; the loop then lifts isolation, resumes every
+//! process it froze and releases the instance lock before reporting `SERVICE_STOPPED`, so a
+//! restart never leaves a program suspended or a folder locked.
 
 #![cfg(windows)]
 
 use std::ffi::OsString;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use windows_service::service::{
     ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType,
@@ -29,11 +47,14 @@ use windows_service::{define_windows_service, service_dispatcher};
 
 use crate::cli::CliOptions;
 use crate::config;
+use crate::shutdown::{ShutdownMonitor, StatusTick, StopReason};
 
 /// Service name registered with the SCM.
 pub const SERVICE_NAME: &str = "BlackWall";
 /// Human-readable display name.
 pub const SERVICE_DISPLAY_NAME: &str = "BlackWall Ransomware Defence";
+/// How often the SCM wait re-checks whether the worker ended on its own.
+const WORKER_POLL: Duration = Duration::from_millis(500);
 
 define_windows_service!(ffi_service_main, service_main);
 
@@ -49,50 +70,151 @@ fn service_main(_arguments: Vec<OsString>) {
 }
 
 fn run_service() -> windows_service::Result<()> {
-    let (stop_tx, stop_rx) = mpsc::channel();
+    let (event_tx, event_rx) = mpsc::channel::<StopReason>();
 
     let handler = move |control_event| -> ServiceControlHandlerResult {
-        match control_event {
-            ServiceControl::Stop | ServiceControl::Shutdown => {
-                let _ = stop_tx.send(());
-                ServiceControlHandlerResult::NoError
-            }
-            ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
-            _ => ServiceControlHandlerResult::NotImplemented,
-        }
+        let reason = match control_event {
+            ServiceControl::Stop => StopReason::Stop,
+            ServiceControl::Shutdown => StopReason::Shutdown,
+            ServiceControl::Preshutdown => StopReason::Preshutdown,
+            ServiceControl::Interrogate => return ServiceControlHandlerResult::NoError,
+            _ => return ServiceControlHandlerResult::NotImplemented,
+        };
+        // A channel send cannot fail here unless the receiver is gone, which only happens
+        // when the process is already past the wait — the SCM is still owed an answer.
+        let _ = event_tx.send(reason);
+        ServiceControlHandlerResult::NoError
     };
 
     let status_handle = service_control_handler::register(SERVICE_NAME, handler)?;
-    status_handle.set_service_status(service_status(ServiceState::Running))?;
+    status_handle.set_service_status(service_status(ServiceState::Running, 0, 0))?;
 
+    // The loop and the SCM thread share one monitor: the loop records the flush steps it
+    // performs, this thread turns them into `STOP_PENDING`/`STOPPED` reports.
+    let monitor = Arc::new(Mutex::new(ShutdownMonitor::begin(StopReason::Stop, 0)));
     let stop = Arc::new(AtomicBool::new(false));
     let worker_stop = stop.clone();
+    let worker_monitor = monitor.clone();
 
     let worker = std::thread::Builder::new()
         .name("bw-service-loop".to_string())
         .spawn(move || {
             let options = service_options();
-            crate::run_service_loop(&options, worker_stop)
+            crate::run_service_loop(&options, worker_stop, worker_monitor)
         })
         .map_err(|err| windows_service::Error::Winapi(std::io::Error::other(err)))?;
 
-    // Wait for the SCM stop request, then let the loop finish its clean shutdown.
-    let _ = stop_rx.recv();
-    stop.store(true, Ordering::SeqCst);
-    let _ = status_handle.set_service_status(service_status(ServiceState::StopPending));
-    let _ = worker.join();
-    let _ = status_handle.set_service_status(service_status(ServiceState::Stopped));
+    // Wait for the first of: a control request, or the worker ending on its own. The second
+    // case used to leave the service hanging with no protection and no answer to the SCM.
+    let started = Instant::now();
+    let mut reason: Option<StopReason> = None;
+    while reason.is_none() {
+        match event_rx.recv_timeout(WORKER_POLL) {
+            Ok(requested) => reason = Some(requested),
+            Err(RecvTimeoutError::Timeout) => {
+                if worker.is_finished() {
+                    reason = Some(StopReason::WorkerFinished);
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                // The handler was released without a stop request; the only thing left to
+                // watch is the worker.
+                if worker.is_finished() {
+                    reason = Some(StopReason::WorkerFinished);
+                } else {
+                    std::thread::sleep(WORKER_POLL);
+                }
+            }
+        }
+    }
+    let reason = reason.unwrap_or(StopReason::WorkerFinished);
 
+    if let Ok(mut guard) = monitor.lock() {
+        guard.rebase(reason, elapsed_ms(started));
+    }
+
+    if reason.needs_flush() {
+        stop.store(true, Ordering::SeqCst);
+        report_pending(&status_handle, &monitor, elapsed_ms(started));
+        // Report progress until the worker is done or the budget is spent. Killing it early
+        // would lose the resume of frozen processes, which is the one thing this flush exists
+        // to do.
+        while !worker.is_finished() {
+            if monitor
+                .lock()
+                .map(|guard| guard.over_budget(elapsed_ms(started)))
+                .unwrap_or(false)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            report_pending(&status_handle, &monitor, elapsed_ms(started));
+        }
+    }
+
+    let exit_code = worker.join().unwrap_or(1) as u32;
+    let _ = status_handle.set_service_status(service_status(ServiceState::Stopped, exit_code, 0));
     Ok(())
 }
 
-fn service_status(state: ServiceState) -> ServiceStatus {
+/// Sends one `STOP_PENDING` when the monitor says a checkpoint is due.
+///
+/// `now_ms` is milliseconds since the service loop started, the same clock the monitor was
+/// rebased with; the checkpoint is what tells the SCM the flush is still making progress.
+fn report_pending(
+    status_handle: &service_control_handler::ServiceStatusHandle,
+    monitor: &Arc<Mutex<ShutdownMonitor>>,
+    now_ms: u64,
+) {
+    let tick = monitor.lock().ok().and_then(|mut guard| guard.tick(now_ms));
+    if let Some(tick) = tick {
+        let _ = status_handle.set_service_status(status_from_tick(tick));
+    }
+}
+
+/// Milliseconds since `started` (the monitor's clock).
+fn elapsed_ms(started: Instant) -> u64 {
+    started.elapsed().as_millis() as u64
+}
+
+fn status_from_tick(tick: StatusTick) -> ServiceStatus {
+    let state = if tick.pending {
+        ServiceState::StopPending
+    } else {
+        ServiceState::Stopped
+    };
     ServiceStatus {
         service_type: ServiceType::OWN_PROCESS,
         current_state: state,
-        controls_accepted: ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
-        exit_code: ServiceExitCode::Win32(0),
-        checkpoint: 0,
+        controls_accepted: accepted_controls(),
+        exit_code: ServiceExitCode::Win32(tick.exit_code),
+        checkpoint: tick.checkpoint,
+        wait_hint: if tick.wait_hint.is_zero() {
+            Duration::from_secs(5)
+        } else {
+            tick.wait_hint
+        },
+        process_id: None,
+    }
+}
+
+/// The controls this build answers.
+///
+/// `PRESHUTDOWN` is the difference between a flush that finishes and one that is cut in half
+/// when the machine goes down; `SHUTDOWN` is the older, shorter version of the same request.
+const fn accepted_controls() -> ServiceControlAccept {
+    ServiceControlAccept::STOP
+        .union(ServiceControlAccept::SHUTDOWN)
+        .union(ServiceControlAccept::PRESHUTDOWN)
+}
+
+fn service_status(state: ServiceState, exit_code: u32, checkpoint: u32) -> ServiceStatus {
+    ServiceStatus {
+        service_type: ServiceType::OWN_PROCESS,
+        current_state: state,
+        controls_accepted: accepted_controls(),
+        exit_code: ServiceExitCode::Win32(exit_code),
+        checkpoint,
         wait_hint: Duration::from_secs(5),
         process_id: None,
     }
@@ -118,12 +240,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn service_status_accepts_stop() {
-        let status = service_status(ServiceState::Running);
+    fn service_status_accepts_stop_shutdown_and_preshutdown() {
+        let status = service_status(ServiceState::Running, 0, 0);
         assert!(status
             .controls_accepted
             .contains(ServiceControlAccept::STOP));
+        assert!(status
+            .controls_accepted
+            .contains(ServiceControlAccept::SHUTDOWN));
+        assert!(
+            status
+                .controls_accepted
+                .contains(ServiceControlAccept::PRESHUTDOWN),
+            "the machine's shutdown must be able to ask for the long window"
+        );
         assert_eq!(status.current_state, ServiceState::Running);
+    }
+
+    #[test]
+    fn a_pending_tick_is_reported_as_stop_pending_with_its_checkpoint() {
+        let status = status_from_tick(StatusTick {
+            pending: true,
+            checkpoint: 3,
+            wait_hint: Duration::from_secs(5),
+            exit_code: 0,
+        });
+        assert_eq!(status.current_state, ServiceState::StopPending);
+        assert_eq!(status.checkpoint, 3);
+        assert_eq!(status.wait_hint, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_finished_tick_is_reported_as_stopped_with_the_exit_code() {
+        let status = status_from_tick(StatusTick {
+            pending: false,
+            checkpoint: 4,
+            wait_hint: Duration::ZERO,
+            exit_code: 7,
+        });
+        assert_eq!(status.current_state, ServiceState::Stopped);
+        assert_eq!(status.exit_code, ServiceExitCode::Win32(7));
     }
 
     #[test]

@@ -260,7 +260,17 @@ fn print_notify_selftest(report: &mut String) -> ExitCode {
         report.push_str(line);
         report.push('\n');
     }
-    report.push_str(&format!("notify selftest notes={}\n", lines.len()));
+    // The count is balloons, not lines: the dump also carries one `route …` line per balloon
+    // (which tab a click opens), and a caller counting lines would read the routes as notes.
+    let notes = lines
+        .iter()
+        .filter(|line| line.starts_with("note kind="))
+        .count();
+    let routes = lines
+        .iter()
+        .filter(|line| line.starts_with("route kind="))
+        .count();
+    report.push_str(&format!("notify selftest notes={notes} routes={routes}\n"));
     ExitCode::SUCCESS
 }
 

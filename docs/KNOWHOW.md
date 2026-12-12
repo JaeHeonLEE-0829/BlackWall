@@ -95,6 +95,12 @@
 | [KH-074](#kh-074-ui가-보여주는-점검-목록은-서비스의-목록이어야-한다--7개-슬롯에-10개가-들어오면-3개가-사라진다) | UI가 보여주는 점검 목록은 서비스의 목록이어야 한다 — 7개 슬롯에 10개가 들어오면 3개가 사라진다 | `crates/blackwall-tray/src/dashboard/doctor.rs` | `#ui` `#tooling` | 2026-12-13 |
 | [KH-075](#kh-075-프로세스-경계를-넘는-중단은-신호가-아니라-파일이다--2단계-중단과-파이프-배수-상한) | 프로세스 경계를 넘는 중단은 신호가 아니라 파일이다 — 2단계 중단과 파이프 배수 상한 | `crates/blackwall-tray/src/dashboard/recover.rs`, `run.rs`, `crates/blackwall-svc/src/recover_cli.rs` | `#ui` `#rust` `#windows-api` | 2026-12-13 |
 | [KH-076](#kh-076-업데이트는-바이트를-바꾼-것으로-끝나지-않는다--활성화-검증마지막-정상-본자기-치유-기동) | 업데이트는 바이트를 바꾼 것으로 끝나지 않는다 — 활성화 검증·마지막 정상 본·자기 치유 기동 | `crates/blackwall-intel/src/updater.rs`, `crates/blackwall-svc/src/intel.rs` | `#updater` `#security` `#rust` | 2026-12-13 |
+| [KH-077](#kh-077-카탈로그-서명은-authenticode-패스에서-서명-없음으로-보인다--이름디렉터리로-제외하라) | 카탈로그 서명은 Authenticode 패스에서 "서명 없음"으로 보인다 — 이름+디렉터리로 제외하라 | `crates/blackwall-svc/src/exclusions.rs`, `runtime.rs` | `#security` `#windows-api` `#rust` | 2026-12-13 |
+| [KH-078](#kh-078-디코이-자가-치유는-탐지가-아니다--자기가-쓴-파일은-watcher에서-지워라) | 디코이 자가 치유는 탐지가 아니다 — 자기가 쓴 파일은 watcher에서 지워라 | `crates/blackwall-svc/src/decoy_guard.rs`, `watcher.rs`, `main.rs` | `#security` `#windows-api` `#rust` | 2026-12-13 |
+| [KH-079](#kh-079-의사가-고치는-순간-측정이-바뀐다--읽기와-수리를-분리하라) | 의사가 고치는 순간 측정이 바뀐다 — 읽기와 수리를 분리하라 | `crates/blackwall-svc/src/doctor.rs`, `crates/blackwall-intel/src/updater.rs` | `#tooling` `#updater` `#rust` | 2026-12-13 |
+| [KH-080](#kh-080-scm은-진행률만-본다--stop_pending-체크포인트preshutdown워커-종료-경합) | SCM은 진행률만 본다 — `STOP_PENDING` 체크포인트·`PRESHUTDOWN`·워커 종료 경합 | `crates/blackwall-svc/src/service.rs`, `shutdown.rs`, `main.rs` | `#windows-api` `#vm-test` `#security` | 2026-12-13 |
+| [KH-081](#kh-081-풍선-클릭에는-payload가-없다--마지막-표시를-기억하고-창은-메시지-루프-밖에서-열어라) | 풍선 클릭에는 payload가 없다 — 마지막 표시를 기억하고, 창은 메시지 루프 밖에서 열어라 | `crates/blackwall-tray/src/notify.rs`, `tray_win.rs`, `dashboard.rs` | `#ui` `#windows-api` `#rust` | 2026-12-13 |
+| [KH-082](#kh-082-점검이-늘어도-ui가-잘리지-않게-하려면-순서만-고정하고-나머지는-붙여라) | 점검이 늘어도 UI가 잘리지 않게 하려면 "순서"만 고정하고 나머지는 붙여라 | `crates/blackwall-tray/src/dashboard/doctor.rs` | `#ui` `#tooling` `#rust` | 2026-12-13 |
 
 ---
 
@@ -1133,3 +1139,82 @@
   2. 인스턴스 락(`state/blackwall-svc.lock`)이 가리키는 서비스가 살아있는가.
   둘 다 없으면 **stale**이므로 `run_escape`(필터 열거·삭제 + 마커 정리)를 실행하고 리포트에 `FIXED`를 남긴다. `--no-repair`는 절대 바꾸지 않고, 권한이 없으면(`not_elevated`) WARN + 승격 안내, 정리 실패는 FAIL + `--unisolate` 안내. 마커가 없을 때도 엔진을 **읽기 전용 열거**(`dry_run`)해 남은 필터가 있는지 확인하고, 없으면 아무것도 하지 않는다.
 - **재발 방지 주의사항**: 자동 복구가 "보안 상태를 약화"시키는 도구라면, 실행 조건은 **소유자가 죽었다는 증거**여야 한다. 살아있는 프로세스가 소유한 상태는 사용자만 풀 수 있다.
+
+### [KH-077] 카탈로그 서명은 Authenticode 패스에서 "서명 없음"으로 보인다 — 이름+디렉터리로 제외하라
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/exclusions.rs`, `crates/blackwall-svc/src/runtime.rs`
+- **태그**: `#security` `#windows-api` `#rust`
+- **상황 / 증상**: 디코이를 건드린 프로세스를 `+100`으로 채점하기 전에 `WinVerifyTrust`로 서명을 확인하지만, Defender(`MsMpEng.exe`)처럼 **카탈로그 서명**만 가진 바이너리는 `WTD_CHOICE_FILE` 검사에서 "서명 없음"(`Unsigned`)으로 나온다. 즉 백신이 디코이를 검역소로 옮기는 순간, 백신 자신을 동결할 수 있는 경로가 열려 있었다. BlackWall 트레이도 보호 PID 목록에 없어서 자기 자신을 동결할 수 있었다.
+- **원인**: `WINTRUST_DATA`의 `dwUnionChoice = WTD_CHOICE_FILE`은 파일에 **내장된** 서명만 본다. 카탈로그 서명은 `WTD_CHOICE_CATALOG`(또는 `WTD_CHOICE_FILE` + 카탈로그 조회)이 필요한 별도 경로이고, `WTD_CACHE_ONLY_URL_RETRIEVAL`로 오프라인 검증을 강제하면 카탈로그를 못 찾는다. 서명 검사만으로 "안전한 시스템 프로세스"를 식별할 수 없다는 뜻이다.
+- **검증된 해결책**:
+  - `ExclusionTable::classify(image) -> Option<Exclusion>`을 새로 두고 런타임 빠른 경로(`on_file_event` / `on_signal` / `on_binary`)에서 `filter.skip_reason` 다음에 확인한다. 서명 검증보다 먼저(싸고 결정적) 작동한다.
+  - **이름만으로는 제외하지 않는다.** 반드시 *이름 + 신뢰 디렉터리* 쌍으로 판정한다: OS 목록은 `\Windows\` 아래, 보안 제품은 `\Windows Defender\`/`\Microsoft Security Client\`, 동기화 클라이언트는 `\OneDrive\`·`\Microsoft OneDrive\`·`\Dropbox\` 등, BlackWall 자신은 `blackwall-svc.exe`/`blackwall-tray.exe`이면서 `\BlackWall\` 폴더(또는 `current_exe()`의 부모)인 경우.
+  - 파일명은 `Path::file_name()`이 아니라 **정규화 문자열의 마지막 조각**에서 얻는다. Linux 단위 테스트에서 `C:\Windows\System32\svchost.exe`는 구분자가 없어 `file_name()`이 경로 전체를 돌려주기 때문이다(KH-030). 정규화는 소문자화 + `\`→`/` + 반복 구분자 축약 + `\\?\` 접두 제거(verbatim 경로, KH-050).
+  - 단위 테스트로 `C:\Users\Public\svchost.exe`, `%TEMP%\MsMpEng.exe`, `Downloads\OneDrive.exe`, `C:\Program Files\BlackWallish\blackwall-svc.exe`가 **제외되지 않음**을 고정했다(이름만 보고 제외하면 그대로 우회 경로가 된다).
+  - `blackwall-svc --exclusion-check <IMAGE> [--json]`로 실제 설치 경로에 대해 판정을 그대로 볼 수 있게 했다(CI 스모크가 Defender/시스템/사용자 폴더 3건을 검증).
+- **재발 방지 주의사항**: 보안 제품에서 "이 프로세스는 건드리지 않는다"는 목록은 **공격자가 읽을 수 있는 문서**다. 이름, 폴더, 서명 중 최소 두 개를 요구하고, 하나라도 사용자 쓰기 가능 경로면 제외하지 않는다.
+
+### [KH-078] 디코이 자가 치유는 탐지가 아니다 — 자기가 쓴 파일은 watcher에서 지워라
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/decoy_guard.rs`, `crates/blackwall-svc/src/watcher.rs`, `crates/blackwall-svc/src/main.rs`
+- **태그**: `#security` `#windows-api` `#rust`
+- **상황 / 증상**: 디코이는 사용자 폴더에 있는 평범한 문서라서 Defender 검역·OneDrive 동기화·사용자의 폴더 정리로 사라진다. 서비스가 5초마다 사라진 디코이를 다시 만들면, 그 **쓰기 자체가 디코이 변경 이벤트**가 되어 `ReadDirectoryChangesW`와 500ms 무결성 폴링에 잡히고, I/O 델타 추정이 그 순간 쓰던 **엉뚱한 프로세스**를 지목해 동결할 수 있다(오탐 동결).
+- **검증된 해결책**:
+  - `DecoyGuard`가 디렉터리별로 (a) 최소 30초 간격, (b) 시간당 12회 상한으로만 재생성하고, 상한에 걸리면 `decoy_thrashing` WARN을 남기고 **멈춘다**(도구와 쓰기 전쟁을 하지 않는다). 없는 디렉터리는 만들지 않는다(사용자가 뺀 것이다).
+  - 재생성한 경로를 `watcher.note_self_write(paths, now)`로 **먼저** 알리고, watcher는 `SelfWriteWindow`(TTL 5초)에 걸린 이벤트를 런타임에 넘기지 않고 baseline만 갱신한다(`canary_self_write` 로그). 무결성 폴링도 같은 창을 확인한다.
+  - 순서가 중요하다: 치유 → `note_self_write` → `poll_events`. 반대로 하면 이벤트가 먼저 소비된다.
+  - `blackwall-svc --decoy-heal-check <DIR> [--json]`로 서비스 없이 같은 결정을 한 번에 볼 수 있게 했다(빈 폴더 → 4개 생성, 1개 삭제 → 1개 복구, 그다음 → 0개).
+- **재발 방지 주의사항**: 보호 도구가 **스스로 쓰는 파일**은 반드시 "내가 썼다"를 먼저 기록해야 한다. 그렇지 않으면 자가 치유가 곧 오탐 동결이고, 사용자는 백신 대신 자기 백업 프로그램이 멈춘 화면을 보게 된다.
+
+### [KH-079] 의사가 고치는 순간 측정이 바뀐다 — 읽기와 수리를 분리하라
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/doctor.rs`, `crates/blackwall-intel/src/updater.rs`
+- **태그**: `#tooling` `#updater` `#rust`
+- **상황 / 증상**: `--doctor`에 11번째 검사 `intel-rules`(설치된 YARA 번들이 실제로 컴파일되는가, 자기 치유가 가능한가)를 넣을 때, 기존 `load_active_bundle()`을 그대로 쓰면 **검사가 곧 롤백**이 되어 `--doctor --json --no-repair`도 디스크를 바꾼다. 진단 도구가 측정 대상을 바꾸면 `--no-repair`가 거짓말이 된다.
+- **검증된 해결책**:
+  - 읽기 전용 `inspect_rule_set(active_root) -> RuleSetState`를 추가해 활성 번들 컴파일 결과, `applied.json` 유무, `.good` 유무, `rules.failed-*` 개수, `rollback.json` 파싱 결과를 한 번에 모은다.
+  - 수리는 `env.repair`일 때만, 좁게: ① 활성 실패 + `.good` 있음 → **실서비스와 같은** `load_active_bundle()`로 롤백(`FIXED`), ② 활성 실패 + `.good` 없음 → 손상 폴더를 `rules.failed-<stamp>`로 **옮겨 보존**(삭제 금지, 내장 룰로 동작), ③ 활성 정상 + `.good` 없음 → `ensure_last_known_good()`로 검증된 사본 생성(`FIXED`).
+  - 수리 후 **다시 측정**해 리포트가 "이번 실행이 남긴 상태"를 말하게 하고, `fixed` 필드로 집계한다(KH-073). `.good` 경로는 `good_root_for()` 하나로 통일해 업데이터·기동 롤백·의사가 같은 답을 쓰게 했다.
+  - 롤백 기록은 `YYYY-MM-DDTHH:MM:SSZ`로 사람이 읽을 수 있게 출력한다(사용자가 "내가 업데이트한 그날"과 연결할 수 있어야 한다).
+- **재발 방지 주의사항**: 진단 명령의 기본값은 **아무것도 바꾸지 않는 것**이다. 수리는 `--no-repair`로 끌 수 있어야 하고, 수리 경로는 서비스가 쓰는 코드와 같아야 한다(별도 구현은 검증되지 않은 두 번째 진실이 된다).
+
+### [KH-080] SCM은 진행률만 본다 — STOP_PENDING 체크포인트·PRESHUTDOWN·워커 종료 경합
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/service.rs`, `crates/blackwall-svc/src/shutdown.rs`, `crates/blackwall-svc/src/main.rs`
+- **태그**: `#windows-api` `#vm-test` `#security`
+- **상황 / 증상**: 세 가지가 동시에 틀려 있었다. ① `stop_rx.recv()`가 무한 대기라 워커(탐지 루프)가 스스로 끝나면(`--max-seconds`, 치명적 설정 오류) 서비스가 살아있는 채로 보호만 멈췄고 SCM은 영원히 기다렸다. ② `PRESHUTDOWN`을 받지 않아 시스템 종료가 더 짧은 STOP 창을 썼다. ③ 플러시 중 `STOP_PENDING`을 한 번만 보고해 체크포인트가 고정 → SCM은 "진행 없음"으로 읽고 `wait_hint` 후 강제 종료할 수 있었다(동결 프로세스 재개가 사라진다).
+- **검증된 해결책**:
+  - **경합 대기**: `recv_timeout(500ms)` + `JoinHandle::is_finished()`로 "제어 요청"과 "워커 종료" 중 먼저 오는 것을 받는다. 워커가 먼저 끝나면 `WorkerFinished`로 `SERVICE_STOPPED`를 보고한다.
+  - **제어 수용**: `ServiceControlAccept::STOP | SHUTDOWN | PRESHUTDOWN`을 등록하고 셋 다 같은 종료 경로로 보내되 예산을 다르게 둔다(STOP 20s / SHUTDOWN 30s / PRESHUTDOWN 90s — preshutdown 기본 창 180s 안쪽).
+  - **진행률**: `ShutdownMonitor`가 2초마다 체크포인트를 +1 해 `STOP_PENDING`을 재보고하고, 예산을 넘으면 서비스가 **스스로** 기다림을 끝낸다(`over_budget`).
+  - **플러시 순서를 상수로 고정**(`FLUSH_STEPS` 7단계): 새 작업 중단 → 디코이 정지 → 미니필터 포트 닫기 → **격리 해제 + 동결 재개** → **인스턴스 락 해제** → 파이프 종료 → watcher/ETW 종료. 락을 파이프보다 먼저 놓는 이유: SCM 재시작·MSI 업그레이드가 새 바이너리를 띄울 때 이 프로세스가 아직 플러시 중이면 중복 실행으로 거절되면 안 된다.
+  - 시간은 주입(`now_ms`)하고, `rebase()`로 예산의 기준점을 "제어가 도착한 순간"으로 옮긴다(일주일 켜둔 서비스가 시작 시각 기준으로 이미 초과 상태가 되면 안 된다).
+- **재발 방지 주의사항**: 서비스 종료는 "플래그를 세우고 join"이 전부가 아니다. ① 누가 먼저 끝날지 모르는 두 스레드의 경합, ② SCM에 진행률을 계속 말할 방법, ③ 강제 종료되어도 **가장 중요한 한 단계(동결 재개)**가 먼저 끝나도록 하는 순서 — 이 셋을 함께 설계해야 한다.
+
+### [KH-081] 풍선 클릭에는 payload가 없다 — 마지막 표시를 기억하고, 창은 메시지 루프 밖에서 열어라
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `crates/blackwall-tray/src/notify.rs`, `crates/blackwall-tray/src/tray_win.rs`, `crates/blackwall-tray/src/dashboard.rs`
+- **태그**: `#ui` `#windows-api` `#rust`
+- **상황 / 증상**: 풍선 본문이 "[오탐: 재개] 또는 [프로세스 종료]를 골라 주십시오"라고 안내하는데, 클릭해도 아무 일도 없었다(사용자가 트레이 메뉴를 직접 찾아야 했다). `NIN_BALLOONUSERCLICK`은 **어느 풍선의 클릭인지 알려주지 않는다**: 아이콘 단위 메시지이고 payload가 없다.
+- **검증된 해결책**:
+  - 아이콘 단위 사건 → 대시보드 탭 결정을 **데이터**로 만들었다: `NotificationKind::target_tab()`(동결·격리 해제 → `overview`, 보호 중단·의사 실패 → `doctor`). 동결 풍선이 `recover` 탭을 열면 이름은 맞지만 사용자가 누를 `[오탐: 재개]` 버튼이 없는 화면이 나온다 — 풍선이 한 약속과 화면이 보여주는 버튼이 같아야 한다.
+  - 클릭 대상은 `dispatch()`가 성공적으로 표시한 **마지막 풍선**(`remember_shown`)이다. 표시에 실패한 풍선은 클릭 대상이 되지 않는다.
+  - `NIN_*` 코드는 `windows` 크레이트를 끌어오지 않고 상수로 적고(`0x0402`~`0x0405`), `event_in_word()`가 **v4 레이아웃(상위 워드=이벤트, 하위 워드=아이콘 ID)과 레거시(lParam 전체=메시지)** 를 모두 읽는다. 한 레이아웃만 가정하면 셸 버전에 따라 클릭이 조용히 죽는다.
+  - 창 프로시저는 **큐에 탭만 넣고** `LRESULT(0)`을 돌려준다. `egui` 창을 `PeekMessage` 안에서 열면 중첩 메시지 루프가 생겨 트레이 폴링(방패 색)이 멈춘다. 트레이 루프가 pump 직후 큐를 비우며 `dashboard::open_on(state, tab)`을 호출한다.
+  - 콜백 메시지는 `RegisterWindowMessageW("BlackWallBalloonCallback")`로 등록하고 `NOTIFYICONDATAW.uCallbackMessage`에 넣는다(등록 실패 시 `0` → 클릭 라우팅만 꺼지고 풍선은 계속 뜬다).
+  - 세션 없는 CI에서는 `--notify-selftest`가 풍선마다 `route kind=… tab=…` 줄을 출력해 라우팅을 고정한다.
+- **재발 방지 주의사항**: 셸 알림은 "무엇을 보여줬는지"를 기억해 두지 않으면 클릭을 해석할 수 없다. 그리고 윈도우 프로시저 안에서 UI를 열지 말 것 — 이벤트를 큐에 넣고 소유 루프에서 여는 것이 유일하게 안전한 순서다.
+
+### [KH-082] 점검이 늘어도 UI가 잘리지 않게 하려면 "순서"만 고정하고 나머지는 붙여라
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `crates/blackwall-tray/src/dashboard/doctor.rs`
+- **태그**: `#ui` `#tooling` `#rust`
+- **상황 / 증상**: KH-074에서 슬롯 목록을 서비스 목록에서 나오게 고쳤지만, 그 목록은 여전히 **고정 배열 10개**였다. `--doctor`가 11번째 검사(`intel-rules`)를 추가하자 같은 문제가 재발할 자리가 그대로였다: 배열에 없는 id는 그리지 않으므로 요약은 11건인데 목록은 10건이 된다.
+- **검증된 해결책**: `CHECK_IDS`를 **그리기 순서**로만 사용하고, 서비스 문서에 있으나 배열에 없는 검사는 **문서 순서대로 뒤에 붙인다**(`ordered_checks()`). 빈 탭은 알려진 슬롯을 `미확인`으로 채워 레이아웃이 안정적이고, 새 검사는 사라지지 않는다. 단위 테스트가 "모르는 12번째 검사"(`future-check`)를 문서에 넣어 목록 마지막에 나타나는지, `--print-doctor` 텍스트에도 남는지 고정한다.
+- **재발 방지 주의사항**: 데이터 기반 UI에서 하드코딩해도 되는 것은 **순서·라벨**뿐이다. "보여줄 집합"을 하드코딩하면 서버(서비스)가 늘어난 만큼 조용히 사라진다.

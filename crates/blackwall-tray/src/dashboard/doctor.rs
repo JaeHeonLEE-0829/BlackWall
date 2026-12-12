@@ -1,4 +1,5 @@
-//! Tab 3 — `--doctor`: the seven checks, and the one button that repairs what is broken.
+//! Tab 3 — `--doctor`: every check the service reports, and the one button that repairs what
+//! is broken.
 //!
 //! The service owns the checks (`blackwall_svc::doctor`); this tab is a faithful view of one
 //! `--doctor --json` document plus three buttons:
@@ -9,9 +10,16 @@
 //! | `[손상 파일 자동 복구]` | `--doctor --json` | renames a *corrupt* file to `.corrupt-<stamp>` and recreates it |
 //! | `[진단 JSON 내보내기]` | — | one JSON file under `%LOCALAPPDATA%\BlackWall\exports` |
 //!
-//! A tab that never ran keeps the seven slot names visible (`checks=0 loaded=false`) so the
+//! A tab that never ran keeps the known slot names visible (`checks=0 loaded=false`) so the
 //! first paint is the mockup, not an empty box, and `--print-doctor` can be asserted before
 //! any child process exists.
+//!
+//! ## The list is the service's list, plus a tail
+//!
+//! [`CHECK_IDS`] is the order this build draws, not the set it is willing to draw: a check
+//! the service adds in a later release is appended after the known ones instead of being
+//! dropped. Hard-coding the *set* is how wave 3 shipped a tab that silently lost three of ten
+//! checks when the service grew (KH-074); hard-coding only the *order* cannot lose anything.
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
@@ -28,7 +36,7 @@ pub const TITLE: &str = "자가진단 (--doctor)";
 /// Every id the service emits has to be listed here, or the window would silently drop it:
 /// `ordered_checks()` shows these slots and nothing else, so a check missing from this list
 /// is invisible in the screenshot while `--print-doctor` still counts it (KH-074).
-pub const CHECK_IDS: [&str; 10] = [
+pub const CHECK_IDS: [&str; 11] = [
     "kernel-port",
     "etw",
     "intel-db",
@@ -39,6 +47,7 @@ pub const CHECK_IDS: [&str; 10] = [
     "isolation-state",
     "retention",
     "startup-lock",
+    "intel-rules",
 ];
 
 /// One check result.
@@ -85,7 +94,7 @@ pub struct DoctorView {
     pub platform: String,
     /// When the service generated the answer.
     pub generated_at_ms: u64,
-    /// The seven checks (fewer when a document is partial).
+    /// The checks as the service reported them (fewer when a document is partial).
     pub checks: Vec<DoctorCheckRow>,
     /// Buttons, in draw order.
     pub buttons: Vec<ActionButton>,
@@ -108,7 +117,7 @@ impl Default for DoctorView {
 }
 
 impl DoctorView {
-    /// An empty tab: the seven slot names, no data.
+    /// An empty tab: the known slot names, no data.
     pub fn new() -> Self {
         let mut view = Self {
             title: TITLE.to_string(),
@@ -267,9 +276,14 @@ impl DoctorView {
         Ok(path)
     }
 
-    /// The seven checks as a fixed list, with missing ids shown as `미확인`.
+    /// The checks in the order this tab draws them: [`CHECK_IDS`] first (missing ones shown as
+    /// `미확인` so the layout is stable before the first run), then anything else the service
+    /// reported that this build does not know — appended, in the document's own order.
+    ///
+    /// Appending is what makes a new service check visible in a tray from before it existed
+    /// instead of being counted in the summary and invisible in the list (KH-074).
     pub fn ordered_checks(&self) -> Vec<DoctorCheckRow> {
-        CHECK_IDS
+        let mut rows: Vec<DoctorCheckRow> = CHECK_IDS
             .iter()
             .map(|id| {
                 self.checks
@@ -287,7 +301,13 @@ impl DoctorView {
                         fixed: false,
                     })
             })
-            .collect()
+            .collect();
+        for check in &self.checks {
+            if !CHECK_IDS.contains(&check.id.as_str()) {
+                rows.push(check.clone());
+            }
+        }
+        rows
     }
 
     /// Tab 3 as `--print-doctor` prints it.
@@ -413,6 +433,7 @@ pub fn id_title(id: &str) -> &'static str {
         "isolation-state" => "네트워크 격리 상태 (잔여 필터)",
         "retention" => "장기 운용 저장소 (로그·격리 폴더)",
         "startup-lock" => "중복 기동 잠금 (다른 서비스)",
+        "intel-rules" => "YARA 룰 번들 (활성 · 자기 치유)",
         _ => "알 수 없는 점검",
     }
 }
@@ -646,6 +667,63 @@ mod tests {
     }
 
     #[test]
+    fn a_check_this_build_does_not_know_is_appended_not_dropped() {
+        // A newer service adds a twelfth check. An older tray must show it — the whole of
+        // KH-074 is that a check the summary counts cannot be invisible in the list.
+        let mut document = document();
+        let checks = document
+            .get_mut("checks")
+            .and_then(Value::as_array_mut)
+            .expect("checks");
+        checks.push(serde_json::json!({
+            "id": "future-check",
+            "title": "A check from a newer service",
+            "status": "PASS",
+            "detail": "measured",
+            "fixed": false
+        }));
+        let view = DoctorView::from_document(&document, String::new());
+        let slots = view.ordered_checks();
+        assert_eq!(slots.len(), CHECK_IDS.len() + 1);
+        assert_eq!(slots[0].id, "kernel-port", "the known order is unchanged");
+        assert_eq!(
+            slots.last().map(|slot| slot.id.as_str()),
+            Some("future-check"),
+            "the unknown check is at the end, not gone"
+        );
+        assert_eq!(slots.last().expect("tail").status, "PASS");
+        assert!(view
+            .render_text()
+            .contains("check id=future-check status=PASS"));
+    }
+
+    #[test]
+    fn the_intel_rules_slot_has_a_korean_title() {
+        assert_eq!(id_title("intel-rules"), "YARA 룰 번들 (활성 · 자기 치유)");
+        let mut document = document();
+        document
+            .get_mut("checks")
+            .and_then(Value::as_array_mut)
+            .expect("checks")
+            .push(serde_json::json!({
+                "id": "intel-rules",
+                "title": "YARA rule bundle",
+                "status": "WARN",
+                "detail": "tampered",
+                "fixed": true
+            }));
+        let view = DoctorView::from_document(&document, String::new());
+        let row = view
+            .ordered_checks()
+            .into_iter()
+            .find(|row| row.id == "intel-rules")
+            .expect("intel-rules row");
+        assert_eq!(row.title, "YARA 룰 번들 (활성 · 자기 치유)");
+        assert_eq!(row.badge.tone, Tone::Warn);
+        assert!(row.fixed);
+    }
+
+    #[test]
     fn the_text_dump_is_what_the_smoke_test_reads() {
         let view = DoctorView::from_document(&document(), String::new());
         let text = view.render_text();
@@ -679,12 +757,13 @@ mod tests {
         assert_eq!(slots.len(), CHECK_IDS.len());
         assert_eq!(
             slots.len(),
-            10,
-            "seven milestone checks plus three hardening ones"
+            11,
+            "seven milestone checks, three hardening ones, and intel-rules"
         );
         assert_eq!(slots[7].id, "isolation-state");
         assert_eq!(slots[8].id, "retention");
         assert_eq!(slots[9].id, "startup-lock");
+        assert_eq!(slots[10].id, "intel-rules");
         for slot in &slots {
             assert_ne!(slot.title, "알 수 없는 점검", "{} has no title", slot.id);
         }

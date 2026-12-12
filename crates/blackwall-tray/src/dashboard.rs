@@ -194,6 +194,15 @@ impl Tab {
             Self::Doctor => "자가진단 (--doctor)",
         }
     }
+
+    /// The tab a balloon click asked for.
+    pub fn from_target(target: crate::notify::TargetTab) -> Self {
+        match target {
+            crate::notify::TargetTab::Overview => Self::Overview,
+            crate::notify::TargetTab::Recover => Self::Recover,
+            crate::notify::TargetTab::Doctor => Self::Doctor,
+        }
+    }
 }
 
 /// One \"label: value\" row of the protection panel (kept from the single-tab dashboard: the
@@ -433,7 +442,17 @@ pub fn korean_font_in(dir: &Path) -> Option<PathBuf> {
 /// Every `egui`/`glow` resource is released before this function returns (KH-003).
 #[cfg(windows)]
 pub fn open(initial: TrayState) -> Result<(), String> {
-    let app = DashboardApp::new(initial);
+    open_on(initial, Tab::Overview)
+}
+
+/// Opens the dashboard on a specific tab; returns when the user closes it.
+///
+/// This is what a balloon click calls: the freeze balloon says "[오탐: 재개] 또는 [프로세스 종료]"
+/// and those buttons are on the overview tab, so a click that opened the window on the tab the
+/// user was last looking at would hide the answer to their question.
+#[cfg(windows)]
+pub fn open_on(initial: TrayState, tab: Tab) -> Result<(), String> {
+    let app = DashboardApp::new_on(initial, tab);
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title(TITLE)
@@ -456,6 +475,12 @@ pub fn open(initial: TrayState) -> Result<(), String> {
 /// Non-Windows builds have no windowing backend; the text dumps are the portable equivalent.
 #[cfg(not(windows))]
 pub fn open(_initial: TrayState) -> Result<(), String> {
+    Err("the dashboard window is Windows-only; use --print-dashboard".to_string())
+}
+
+/// Non-Windows builds have no windowing backend; the text dumps are the portable equivalent.
+#[cfg(not(windows))]
+pub fn open_on(_initial: TrayState, _tab: Tab) -> Result<(), String> {
     Err("the dashboard window is Windows-only; use --print-dashboard".to_string())
 }
 
@@ -673,7 +698,8 @@ struct DashboardApp {
 
 #[cfg(windows)]
 impl DashboardApp {
-    fn new(state: TrayState) -> Self {
+    /// Builds the window on `tab` (wave 5: a balloon click opens its own tab).
+    fn new_on(state: TrayState, tab: Tab) -> Self {
         let recover = RecoverView::new();
         let doctor = DoctorView::new();
         let incident = incident::for_state(&state);
@@ -689,7 +715,7 @@ impl DashboardApp {
             },
         );
         let mut app = Self {
-            tab: Tab::Overview,
+            tab,
             state,
             overview,
             recover,
