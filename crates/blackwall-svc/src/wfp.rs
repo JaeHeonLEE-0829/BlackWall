@@ -763,6 +763,7 @@ mod imp {
 
         let template = FilterEnumTemplate::for_layer(layer);
         let mut enum_handle = HANDLE::default();
+        eprintln!("[unisolate]   createEnumHandle {} ...", layer.name());
         // SAFETY: a live engine handle and a fully initialised template in Windows' own
         // layout; the enumerator is destroyed on every path out of the loop below.
         let status = unsafe {
@@ -774,6 +775,7 @@ mod imp {
                 format!("{status:#x} at {} (administrator required)", layer.name()),
             ));
         }
+        eprintln!("[unisolate]   createEnumHandle ok");
 
         let mut ids = Vec::new();
         // A bounded loop: the enumerator is documented to advance, but "documented" is not a
@@ -785,6 +787,10 @@ mod imp {
             let status = unsafe {
                 FwpmFilterEnum0(handle, enum_handle, ENUM_BATCH, &mut entries, &mut returned)
             };
+            eprintln!(
+                "[unisolate]   enum round: status={status:#x} returned={returned} null={}",
+                entries.is_null()
+            );
             if status != 0 {
                 // SAFETY: the enumerator came from FwpmFilterCreateEnumHandle0; it is
                 // destroyed here, exactly once.
@@ -799,6 +805,8 @@ mod imp {
             if returned == 0 || entries.is_null() {
                 break;
             }
+            // Defensive: never read past what we asked for, whatever the call reported.
+            let returned = returned.min(ENUM_BATCH);
             if !entries.is_null() {
                 for index in 0..returned as usize {
                     // SAFETY: WFP returned `returned` pointers, each valid for this round.
