@@ -104,8 +104,19 @@ pub struct Entry {
 
 impl Entry {
     /// Builds an entry, reading the timestamps and (for a directory) the size.
+    ///
+    /// A **link** is refused (`ErrorKind::InvalidInput`) instead of described: the caller is
+    /// deciding what to delete, and `remove_dir_all` on something that is not really a folder
+    /// in this folder is how a retention pass reaches outside its own quarantine. The refusal
+    /// is a `Result`, not a panic, so a walker can report it and keep going.
     pub fn read(path: PathBuf) -> io::Result<Self> {
-        let meta = std::fs::metadata(&path)?;
+        let meta = std::fs::symlink_metadata(&path)?;
+        if let Some(kind) = crate::links::link_kind_of(&meta) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                crate::links::not_followed_warning(&path, kind),
+            ));
+        }
         let is_dir = meta.is_dir();
         let name = path
             .file_name()
@@ -139,6 +150,10 @@ fn system_time_ms(time: SystemTime) -> u64 {
 }
 
 /// Recursive size of a directory, stopping early past `u64::MAX` (never: saturating).
+///
+/// Links are counted as zero bytes and never entered: a junction in the quarantine tree would
+/// otherwise add the size of whatever disk it points at, and a `loop -> .` junction would make
+/// this loop forever (hardening wave 7).
 pub fn directory_size(path: &Path) -> u64 {
     let mut total = 0u64;
     let mut stack = vec![path.to_path_buf()];
@@ -147,9 +162,20 @@ pub fn directory_size(path: &Path) -> u64 {
             continue;
         };
         for entry in entries.flatten() {
+            let path = entry.path();
+            // `DirEntry::file_type` does not follow the entry; the reparse-point check needs
+            // `symlink_metadata` (a junction reports itself as a directory).
+            if entry
+                .file_type()
+                .map(|kind| kind.is_symlink())
+                .unwrap_or(false)
+                || crate::links::is_link(&path)
+            {
+                continue;
+            }
             let Ok(meta) = entry.metadata() else { continue };
             if meta.is_dir() {
-                stack.push(entry.path());
+                stack.push(path);
             } else {
                 total = total.saturating_add(meta.len());
             }
@@ -327,6 +353,14 @@ impl ApplyReport {
 pub fn apply(plan: &PrunePlan) -> ApplyReport {
     let mut report = ApplyReport::default();
     for item in &plan.removals {
+        // A plan built by an older binary (or edited by hand) could name a link; removing
+        // through it is the one mistake this pass must not make.
+        if let Ok(Some(kind)) = crate::links::link_at(&item.path) {
+            report
+                .errors
+                .push(crate::links::not_followed_warning(&item.path, kind));
+            continue;
+        }
         let result = if item.is_dir {
             std::fs::remove_dir_all(&item.path)
         } else {
@@ -867,6 +901,73 @@ mod tests {
         assert!(entry.is_dir);
         assert_eq!(entry.bytes, 15);
         assert!(entry.modified_ms.is_some());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Hardening wave 7: pruning must never follow a link out of the quarantine
+    // -----------------------------------------------------------------------------------
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_never_an_entry_that_can_be_pruned() {
+        let root = std::env::temp_dir().join(format!(
+            "bw_links_entry_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&outside).expect("outside");
+        std::fs::write(outside.join("keep-me.txt"), b"the user's file").expect("write");
+        let link = root.join("1700000000000-42");
+        std::os::unix::fs::symlink(&outside, &link).expect("symlink");
+
+        // Read as an entry: refused, with a reason that names the link.
+        let err = Entry::read(link.clone()).expect_err("a link is not a prune candidate");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("not followed"), "{err}");
+
+        // And a plan that names it anyway is refused at removal time, so the target stays.
+        let plan = PrunePlan {
+            removals: vec![PruneItem {
+                path: link.clone(),
+                reason: "age",
+                bytes: 0,
+                is_dir: true,
+            }],
+            kept: 0,
+            bytes_freed: 0,
+        };
+        let report = apply(&plan);
+        assert_eq!(report.removed, 0);
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert!(outside.join("keep-me.txt").is_file(), "the target survived");
+        assert!(link.exists(), "nothing was removed through the link either");
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_size_ignores_links_and_terminates_on_a_loop() {
+        let root =
+            std::env::temp_dir().join(format!("bw_links_size_{}_{}", std::process::id(), now_ms()));
+        let incident = root.join("incident");
+        std::fs::create_dir_all(&incident).expect("dir");
+        std::fs::write(incident.join("incident.json"), b"12345").expect("a");
+
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&outside).expect("outside");
+        std::fs::write(outside.join("big.bin"), vec![0u8; 4 * 1024]).expect("big");
+
+        assert_eq!(directory_size(&incident), 5, "before any link is added");
+
+        std::os::unix::fs::symlink(&outside, incident.join("outside-link")).expect("symlink");
+        std::os::unix::fs::symlink(&incident, incident.join("loop")).expect("loop");
+
+        // 5 bytes, not 5 + 4 KiB, and no infinite walk out of the loop.
+        assert_eq!(directory_size(&incident), 5);
+
         std::fs::remove_dir_all(&root).ok();
     }
 }

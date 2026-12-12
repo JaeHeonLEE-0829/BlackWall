@@ -7,11 +7,22 @@
 //!
 //! Deployment is idempotent and never overwrites an existing decoy: a file that is being
 //! written right now is exactly the evidence we want to keep.
+//!
+//! ## A decoy path that is a link is never written
+//!
+//! `create_new` — not `write` after an `exists()` check — is what makes this safe. A decoy
+//! path occupied by a symbolic link (or a Windows junction) is not a decoy: `fs::write` would
+//! follow it and create or overwrite a file wherever it points, which is a write outside the
+//! protected folder, made by the defence tool itself (hardening wave 7). `create_new` fails
+//! when *anything* is at the path, a link included, so the write cannot be redirected, and the
+//! link is reported instead of being silently replaced.
 
 use std::io;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use blackwall_core::canary::{default_set, generate_content};
+use blackwall_core::links;
 
 /// Outcome of one deployment pass.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -44,6 +55,10 @@ pub fn canary_paths(directory: &Path) -> Vec<PathBuf> {
 }
 
 /// Deploys the canonical decoys into `directory`, skipping existing files.
+///
+/// Three outcomes per decoy: **created** (this pass wrote it), **existing** (a real file is
+/// already there, which is the evidence we want to keep), or an **error** — which includes a
+/// path occupied by a link, because writing through it would land outside the folder.
 pub fn deploy_canaries(directory: &Path) -> DeployReport {
     let mut report = DeployReport {
         directory: directory.to_path_buf(),
@@ -52,17 +67,43 @@ pub fn deploy_canaries(directory: &Path) -> DeployReport {
 
     for spec in default_set() {
         let path = directory.join(spec.file_name());
-        if path.exists() {
-            report.existing.push(path);
-            continue;
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if let Some(kind) = links::link_kind_of(&meta) {
+                    report
+                        .errors
+                        .push(links::write_blocked_warning(&path, kind));
+                    continue;
+                }
+                report.existing.push(path);
+                continue;
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                report.errors.push(format!("{}: {err}", path.display()));
+                continue;
+            }
         }
-        match std::fs::write(&path, generate_content(spec)) {
+        // `create_new` is the check and the write in one step: if a link (or a file) appeared
+        // between the stat above and here, the open fails instead of writing through it.
+        match write_new(&path, &generate_content(spec)) {
             Ok(()) => report.created.push(path),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => report.existing.push(path),
             Err(err) => report.errors.push(format!("{}: {err}", path.display())),
         }
     }
 
     report
+}
+
+/// Creates `path` and writes `bytes`, refusing to reuse anything already there.
+fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    file.write_all(bytes)?;
+    Ok(())
 }
 
 /// Deploys canaries into every directory, returning one report per directory.
@@ -182,5 +223,70 @@ mod tests {
         ensure_directory(&nested).expect("create");
         assert!(nested.is_dir());
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Hardening wave 7: a decoy path that is a link is never written through
+    // -----------------------------------------------------------------------------------
+
+    #[cfg(unix)]
+    #[test]
+    fn a_decoy_path_that_is_a_link_is_refused_not_written_through() {
+        let dir = temp_dir("link-dangling");
+        let outside = temp_dir("link-dangling-outside");
+        let target = outside.join("target.docx");
+        let link = dir.join("!00_bw_canary_01.docx");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+
+        let report = deploy_canaries(&dir);
+
+        assert_eq!(
+            report.created.len(),
+            3,
+            "the other three are ordinary files"
+        );
+        assert!(
+            !target.exists(),
+            "writing through the link would have created a file outside the folder"
+        );
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert!(
+            report.errors[0].contains("nothing was written"),
+            "{:?}",
+            report.errors
+        );
+        assert!(
+            blackwall_core::links::is_link(&link),
+            "the link is reported, not replaced"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&outside).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_decoy_path_that_links_to_an_existing_file_leaves_it_alone() {
+        let dir = temp_dir("link-existing");
+        let outside = temp_dir("link-existing-outside");
+        let target = outside.join("important.docx");
+        std::fs::write(&target, b"the user's real document").expect("write");
+        let link = dir.join("zzz_bw_canary_04.txt");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+
+        let report = deploy_canaries(&dir);
+
+        assert_eq!(report.created.len(), 3);
+        assert_eq!(
+            std::fs::read(&target).expect("read"),
+            b"the user's real document",
+            "a decoy write must never reach the link's target"
+        );
+        assert!(
+            report.existing.iter().all(|path| path != &link),
+            "a link is not an existing decoy"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&outside).ok();
     }
 }

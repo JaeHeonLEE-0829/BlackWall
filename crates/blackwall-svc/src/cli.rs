@@ -99,6 +99,13 @@ pub struct CliOptions {
     /// prove that a swapped binary at an allowlisted path loses the user's bypass without
     /// needing a running service and a real canary attack (hardening wave 6).
     pub allowlist_check: Option<PathBuf>,
+    /// Remove one path's decision from the allowlist file and exit
+    /// (`--allowlist-remove <PATH>`, with `--allowlist-file`).
+    ///
+    /// The safe way to drop a stale or compromised entry: the file is read through the same
+    /// tolerant reader the service uses and replaced atomically, so a script never has to
+    /// hand-edit JSON (hardening wave 7).
+    pub allowlist_remove: Option<PathBuf>,
     /// Apply the SCM recovery contract to the installed service and report it, then exit
     /// (`--service-hardening`, `--verify` to read it back).
     pub service_hardening: bool,
@@ -187,6 +194,7 @@ impl Default for CliOptions {
             decoy_heal_check: None,
             exclusion_check: None,
             allowlist_check: None,
+            allowlist_remove: None,
             service_hardening: false,
             service_hardening_verify: false,
             json: false,
@@ -264,12 +272,15 @@ OPTIONS:
     --intel-rules-check <INTEL_DIR>
                              Load INTEL_DIR\rules like a start-up would, roll back to the
                              last known good bundle if it will not load, and report.
-    --doctor                 Self-diagnostics: 11 checks with PASS/WARN/FAIL and a hint.
+    --doctor                 Self-diagnostics: 12 checks with PASS/WARN/FAIL and a hint.
     --no-repair              With --doctor: report corrupt files but repair nothing.
     --decoy-heal-check DIR   Re-create the decoys missing from DIR (as the service does every 5 s).
     --exclusion-check IMAGE  Would this process image be excluded from freezing? (OS/AV/sync/self)
     --allowlist-check IMAGE  What does the allowlist (--allowlist-file) say about IMAGE?
                              (verified / no digest / hash mismatch / unverified / not listed)
+    --allowlist-remove PATH  Remove PATH's decision from the allowlist (--allowlist-file) and
+                             report it. The file is read tolerantly (BOM/UTF-16) and replaced
+                             atomically; a damaged file is never overwritten.
     --service-hardening      Apply the SCM failure-action ladder (5 restarts, non-zero exit counts
                              as a failure) to the installed service and report it.
     --verify                 With --service-hardening: read the SCM configuration back.
@@ -405,6 +416,10 @@ where
             }
             "--allowlist-check" => {
                 options.allowlist_check =
+                    Some(PathBuf::from(take_value(&flag, inline, &mut iter)?));
+            }
+            "--allowlist-remove" => {
+                options.allowlist_remove =
                     Some(PathBuf::from(take_value(&flag, inline, &mut iter)?));
             }
             "--service-hardening" => options.service_hardening = true,
@@ -597,6 +612,41 @@ mod tests {
         );
         assert!(options.json);
         assert_eq!(CliOptions::default().allowlist_check, None);
+    }
+
+    #[test]
+    fn the_allowlist_remove_flag_takes_one_path() {
+        let options = parse_args(&[
+            "--allowlist-remove",
+            "C:\\Tools\\agent.exe",
+            "--allowlist-file",
+            "C:\\Temp\\bwq\\allowlist.json",
+            "--json",
+        ])
+        .expect("parse");
+        assert_eq!(
+            options.allowlist_remove,
+            Some(PathBuf::from("C:\\Tools\\agent.exe"))
+        );
+        assert_eq!(
+            options.allowlist_check, None,
+            "two one-shots are told apart"
+        );
+        assert_eq!(
+            options.allowlist_file,
+            Some(PathBuf::from("C:\\Temp\\bwq\\allowlist.json"))
+        );
+        assert!(options.json);
+        assert_eq!(CliOptions::default().allowlist_remove, None);
+        // A missing value is a usage error, not an empty removal.
+        assert!(parse_args(&["--allowlist-remove"]).is_err());
+    }
+
+    #[test]
+    fn the_help_lists_the_allowlist_commands() {
+        let help = USAGE;
+        assert!(help.contains("--allowlist-check"), "{help}");
+        assert!(help.contains("--allowlist-remove"), "{help}");
     }
 
     #[test]

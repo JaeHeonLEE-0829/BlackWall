@@ -81,6 +81,9 @@ pub fn incident_entries(config: &ServiceConfig) -> Vec<retention::Entry> {
             continue;
         }
         let path = item.path();
+        // A link is not an incident folder: `retention::Entry::read` refuses it, and the
+        // refusal is the point — a prune must not walk (or delete) through a doorway in the
+        // quarantine root (hardening wave 7).
         let is_dir = item.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
         if !is_dir {
             continue;

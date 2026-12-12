@@ -49,6 +49,9 @@ pub struct ThreatBanner {
     pub detail: String,
     /// Freeze state pill.
     pub badge: Badge,
+    /// An extra explanation the user needs to understand the freeze (today: the allowlist
+    /// digest mismatch that let an allowed program be frozen anyway).
+    pub note: Option<String>,
 }
 
 /// One of the four status cards.
@@ -134,6 +137,7 @@ impl DashboardView {
             ));
             super::push_field(&mut out, "headline", Some(&banner.headline));
             super::push_field(&mut out, "detail", Some(&banner.detail));
+            super::push_field(&mut out, "note", banner.note.as_deref());
             out.push('\n');
         } else {
             out.push_str("banner none\n");
@@ -436,6 +440,14 @@ fn banner_for(row: &IncidentRow, incident: Option<&IncidentSummary>) -> ThreatBa
                     Tone::Warn
                 },
             ),
+            note: incident.allowlist.as_ref().map(|row| {
+                format!(
+                    "{} — {}. 허용 목록에서 이 경로를 빼려면 `blackwall-svc --allowlist-remove`를 \
+                     사용하십시오.",
+                    row.headline(),
+                    row.digests()
+                )
+            }),
         },
         None => ThreatBanner {
             pid: row.pid,
@@ -451,6 +463,7 @@ fn banner_for(row: &IncidentRow, incident: Option<&IncidentSummary>) -> ThreatBa
                     .unwrap_or("")
             ),
             badge: Badge::new("동결됨", Tone::Bad),
+            note: None,
         },
     }
 }
@@ -666,6 +679,9 @@ pub fn draw(ui: &mut eframe::egui::Ui, view: &DashboardView) {
                                 .size(11.5)
                                 .color(rgb(theme::MUTED)),
                         );
+                        if let Some(note) = &banner.note {
+                            ui.label(RichText::new(note).size(11.0).color(rgb(theme::WARN)));
+                        }
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         super::badge(ui, &banner.badge);
@@ -1067,6 +1083,89 @@ mod tests {
         let text = view.render_text();
         assert!(text.contains("timeline step=1 at=+0ms"), "{text}");
         assert!(text.contains("timeline step=7 at=+33ms"), "{text}");
+    }
+
+    #[test]
+    fn an_allowlist_mismatch_is_explained_in_the_banner_and_the_timeline() {
+        // The user allowed `agent.exe`; the binary at that path changed, so it was frozen.
+        // The banner has to say that, in those words, or the freeze looks like a false
+        // positive on a program the user themselves cleared (hardening wave 7).
+        let incident = incident::parse(
+            r#"{
+                "schema_version": 1, "pid": 4242, "image_path": "C:\\x\\sim_4242.exe",
+                "score": 100, "severity": "critical", "frozen": true, "latency_ms": 12,
+                "detected_at_ms": 1000, "generated_at_ms": 1500,
+                "signals": [{"code": "canary_modify", "weight": 100, "occurrences": 1}],
+                "allowlist": {
+                    "status": "hash_mismatch",
+                    "image_path": "C:\\Apps\\agent.exe",
+                    "expected_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "actual_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "note": "허용 목록 경로에서 바이너리 해시가 변경되어 차단됨"
+                },
+                "response_steps": ["tree:[4242]", "suspend:4242:ok"]
+            }"#,
+        )
+        .expect("parse");
+
+        let view = build_view_with(
+            &connected(status(vec![frozen(4242, 100, 1_500)], false)),
+            &DashboardInputs {
+                incident: Some(&incident),
+                ..DashboardInputs::default()
+            },
+        );
+
+        let banner = view.banner.as_ref().expect("banner");
+        let note = banner.note.as_deref().expect("the reason is on the banner");
+        assert!(
+            note.contains("허용 목록 경로에서 바이너리 해시가 변경되어 차단됨"),
+            "{note}"
+        );
+        assert!(note.contains("--allowlist-remove"), "{note}");
+        assert!(
+            note.contains("aaaaaaaaaaaa…") && note.contains("bbbbbbbbbbbb…"),
+            "the two digests are on screen: {note}"
+        );
+
+        // signal → allowlist reason → 2 response steps → completion
+        assert_eq!(view.timeline.len(), 5, "{:#?}", view.timeline);
+        assert_eq!(
+            view.timeline[1].text,
+            "허용 목록 경로에서 바이너리 해시가 변경되어 차단됨"
+        );
+        assert_eq!(view.timeline[1].tone, Tone::Bad);
+
+        let text = view.render_text();
+        assert!(
+            text.contains("banner_note=…") || text.contains(" note="),
+            "{text}"
+        );
+        assert!(
+            text.contains("허용 목록 경로에서 바이너리 해시가 변경되어"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn an_ordinary_incident_has_no_banner_note() {
+        let incident = incident::parse(
+            r#"{"schema_version":1,"pid":4242,"frozen":true,"response_steps":["suspend:4242:ok"]}"#,
+        )
+        .expect("parse");
+        let view = build_view_with(
+            &connected(status(vec![frozen(4242, 100, 1_500)], false)),
+            &DashboardInputs {
+                incident: Some(&incident),
+                ..DashboardInputs::default()
+            },
+        );
+        assert_eq!(view.banner.as_ref().expect("banner").note, None);
+        assert!(
+            !view.render_text().contains("allowlist"),
+            "{}",
+            view.render_text()
+        );
     }
 
     #[test]

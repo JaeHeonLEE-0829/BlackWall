@@ -154,10 +154,27 @@ impl DecoyGuard {
             return report;
         }
 
-        let missing: Vec<PathBuf> = canary_deploy::canary_paths(directory)
-            .into_iter()
-            .filter(|path| !path.exists())
-            .collect();
+        // A decoy path occupied by a link is not a missing decoy. Re-creating "through" the
+        // link would write outside the folder the user asked us to protect, so the path is
+        // withheld and named instead (hardening wave 7).
+        let mut missing: Vec<PathBuf> = Vec::new();
+        for path in canary_deploy::canary_paths(directory) {
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) => {
+                    if let Some(kind) = blackwall_core::links::link_kind_of(&meta) {
+                        report
+                            .errors
+                            .push(blackwall_core::links::write_blocked_warning(&path, kind));
+                        report.withheld.push(path);
+                        report.reason.get_or_insert("decoy_path_is_link");
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => missing.push(path),
+                Err(err) => {
+                    report.errors.push(format!("{}: {err}", path.display()));
+                }
+            }
+        }
         if missing.is_empty() {
             return report;
         }
@@ -199,7 +216,14 @@ impl DecoyGuard {
                 report.reason.get_or_insert("restored_by_writer");
             }
         }
-        report.errors = deployed.errors;
+        // The deployer reports the same kind of failure for the same paths (it refuses a
+        // link exactly as this pass does), so the reason is folded in instead of duplicated:
+        // a log line that says the same thing twice reads like two problems.
+        for error in deployed.errors {
+            if !report.errors.contains(&error) {
+                report.errors.push(error);
+            }
+        }
         if !report.healed.is_empty() {
             budget.record(now_ms);
         }
@@ -488,5 +512,70 @@ mod tests {
         assert!(names.iter().any(|name| name == "!00_bw_canary_01.docx"));
         assert!(names.iter().any(|name| name == "zzz_bw_canary_04.txt"));
         assert!(names.iter().all(|name| !name.contains('\\')));
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Hardening wave 7: healing never writes through a link
+    // -----------------------------------------------------------------------------------
+
+    #[cfg(unix)]
+    #[test]
+    fn a_decoy_replaced_by_a_link_is_withheld_and_no_file_appears_outside() {
+        let dir = temp_dir("link");
+        let outside = temp_dir("link-outside");
+        deploy(&dir);
+
+        // The attacker (or a sync client) replaces one decoy with a link to a folder that has
+        // nothing to do with this one.
+        let victim = dir.join("!00_bw_canary_01.docx");
+        std::fs::remove_file(&victim).expect("delete");
+        let target = outside.join("planted.docx");
+        std::os::unix::fs::symlink(&target, &victim).expect("symlink");
+
+        let mut guard = DecoyGuard::new();
+        let report = guard.inspect(&dir, 1_000, deploy);
+
+        assert!(
+            report.healed.is_empty(),
+            "nothing was missing, so nothing should be written: {report:?}"
+        );
+        assert_eq!(report.withheld, vec![victim.clone()]);
+        assert_eq!(report.reason, Some("decoy_path_is_link"));
+        assert_eq!(report.errors.len(), 1, "{report:?}");
+        assert!(report.errors[0].contains("nothing was written"));
+        assert!(!target.exists(), "no file was created through the link");
+        assert!(report.is_interesting(), "the guard must say this out loud");
+
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&outside).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_and_a_genuinely_missing_decoy_are_handled_in_one_pass() {
+        let dir = temp_dir("link-and-missing");
+        let outside = temp_dir("link-and-missing-outside");
+        deploy(&dir);
+
+        let linked = dir.join("!00_bw_canary_02.xlsx");
+        std::fs::remove_file(&linked).expect("delete");
+        std::os::unix::fs::symlink(outside.join("planted.xlsx"), &linked).expect("symlink");
+        let deleted = dir.join("zzz_bw_canary_04.txt");
+        std::fs::remove_file(&deleted).expect("delete");
+
+        let mut guard = DecoyGuard::new();
+        let report = guard.inspect(&dir, 1_000, deploy);
+
+        assert_eq!(
+            report.healed,
+            vec![deleted.clone()],
+            "the real loss is healed"
+        );
+        assert!(report.withheld.contains(&linked), "the link is reported");
+        assert!(!outside.join("planted.xlsx").exists());
+        assert!(blackwall_core::links::is_link(&linked));
+
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&outside).ok();
     }
 }

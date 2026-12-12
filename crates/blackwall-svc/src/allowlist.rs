@@ -356,6 +356,20 @@ impl AllowlistStore {
     /// [`AllowlistStore::check`] with an explicit clock (tests, and callers that already
     /// have one).
     pub fn check_at(&self, image: &Path, now_ms: u64) -> AllowlistMatch {
+        self.evaluate(image, now_ms, true)
+    }
+
+    /// The same verdict, **without** counting it as a detection or storing the mismatch notice.
+    ///
+    /// The response path asks the question the fast path has just answered, to put the reason
+    /// into `incident.json`. Counting that second look would make [`Self::mismatch_count`] mean
+    /// "events" for one caller and "checks" for another — a counter that lies is worse than
+    /// no counter — and the digest is cached, so the quiet look costs no I/O.
+    pub fn verdict_quietly(&self, image: &Path) -> AllowlistMatch {
+        self.evaluate(image, now_ms(), false)
+    }
+
+    fn evaluate(&self, image: &Path, now_ms: u64, count: bool) -> AllowlistMatch {
         let needle = normalise(image);
         if needle.is_empty() {
             return AllowlistMatch::NotListed;
@@ -386,7 +400,9 @@ impl AllowlistStore {
         let metadata = match std::fs::metadata(image) {
             Ok(metadata) => metadata,
             Err(err) => {
-                self.unverified.fetch_add(1, Ordering::Relaxed);
+                if count {
+                    self.unverified.fetch_add(1, Ordering::Relaxed);
+                }
                 return AllowlistMatch::Unverified {
                     reason: blackwall_core::robust::describe_io_error(&err),
                 };
@@ -399,23 +415,29 @@ impl AllowlistStore {
             Some(CachedDigest {
                 sha256: Some(actual),
                 ..
-            }) => self.judge(&entry.image_path, &expected, &actual, now_ms),
+            }) => self.judge(&entry.image_path, &expected, &actual, now_ms, count),
             Some(CachedDigest { sha256: None, .. }) => {
-                self.unverified.fetch_add(1, Ordering::Relaxed);
+                if count {
+                    self.unverified.fetch_add(1, Ordering::Relaxed);
+                }
                 AllowlistMatch::Unverified {
                     reason: "the file could not be read when it was checked".to_string(),
                 }
             }
             None => {
                 let digest = crate::runtime::sha256_file(image);
-                if digest.is_some() {
+                if digest.is_some() && count {
                     self.hashed.fetch_add(1, Ordering::Relaxed);
                 }
                 self.store_digest(&needle, size, modified_ms, digest.clone(), now_ms);
                 match digest {
-                    Some(actual) => self.judge(&entry.image_path, &expected, &actual, now_ms),
+                    Some(actual) => {
+                        self.judge(&entry.image_path, &expected, &actual, now_ms, count)
+                    }
                     None => {
-                        self.unverified.fetch_add(1, Ordering::Relaxed);
+                        if count {
+                            self.unverified.fetch_add(1, Ordering::Relaxed);
+                        }
                         AllowlistMatch::Unverified {
                             reason: "the file could not be read".to_string(),
                         }
@@ -425,22 +447,33 @@ impl AllowlistStore {
         }
     }
 
-    fn judge(&self, image_path: &str, expected: &str, actual: &str, now_ms: u64) -> AllowlistMatch {
+    fn judge(
+        &self,
+        image_path: &str,
+        expected: &str,
+        actual: &str,
+        now_ms: u64,
+        count: bool,
+    ) -> AllowlistMatch {
         if hex_eq(expected, actual) {
-            self.verified.fetch_add(1, Ordering::Relaxed);
+            if count {
+                self.verified.fetch_add(1, Ordering::Relaxed);
+            }
             return AllowlistMatch::Verified {
                 sha256: actual.to_string(),
             };
         }
-        self.mismatches.fetch_add(1, Ordering::Relaxed);
-        let notice = MismatchNotice {
-            image_path: image_path.to_string(),
-            expected: expected.to_string(),
-            actual: actual.to_string(),
-            at_ms: now_ms,
-        };
-        if let Ok(mut slot) = self.last_mismatch.lock() {
-            *slot = Some(notice);
+        if count {
+            self.mismatches.fetch_add(1, Ordering::Relaxed);
+            let notice = MismatchNotice {
+                image_path: image_path.to_string(),
+                expected: expected.to_string(),
+                actual: actual.to_string(),
+                at_ms: now_ms,
+            };
+            if let Ok(mut slot) = self.last_mismatch.lock() {
+                *slot = Some(notice);
+            }
         }
         AllowlistMatch::HashMismatch {
             expected: expected.to_string(),
@@ -583,26 +616,136 @@ impl AllowlistStore {
             .read()
             .map(|entries| entries.clone())
             .map_err(|_| "allowlist lock poisoned".to_string())?;
-        let document = AllowlistFile {
-            version: FORMAT_VERSION,
-            entries,
-        };
-        let body = serde_json::to_vec_pretty(&document)
-            .map_err(|err| format!("serialise allowlist: {err}"))?;
-
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|err| format!("create {}: {err}", parent.display()))?;
-            }
-        }
-        let temporary = path.with_extension("json.tmp");
-        std::fs::write(&temporary, body)
-            .map_err(|err| format!("write {}: {err}", temporary.display()))?;
-        std::fs::rename(&temporary, path)
-            .map_err(|err| format!("rename {}: {err}", path.display()))?;
-        Ok(())
+        write_file(path, &entries)
     }
+}
+
+/// Serialises `entries` and replaces `path` atomically (`<name>.tmp` then rename).
+///
+/// The temporary lives beside the target, so the rename is on one volume: a half-written
+/// allowlist is a file that no longer answers the user's questions, and rename cannot leave
+/// one behind.
+fn write_file(path: &Path, entries: &[AllowlistEntry]) -> Result<(), String> {
+    let document = AllowlistFile {
+        version: FORMAT_VERSION,
+        entries: entries.to_vec(),
+    };
+    let body = serde_json::to_vec_pretty(&document)
+        .map_err(|err| format!("serialise allowlist: {err}"))?;
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|err| format!("create {}: {err}", parent.display()))?;
+        }
+    }
+    let temporary = path.with_extension("json.tmp");
+    std::fs::write(&temporary, body)
+        .map_err(|err| format!("write {}: {err}", temporary.display()))?;
+    std::fs::rename(&temporary, path).map_err(|err| format!("rename {}: {err}", path.display()))
+}
+
+/// What `--allowlist-remove` did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovalOutcome {
+    /// The decision that was removed, when the path was listed.
+    pub removed: Option<AllowlistEntry>,
+    /// Entries left in the file.
+    pub remaining: usize,
+    /// Repairs `sanitize` had to make while reading (duplicates, empty paths).
+    pub notes: Vec<String>,
+    /// `false` when there was no file to begin with (nothing was written either).
+    pub file_existed: bool,
+}
+
+impl RemovalOutcome {
+    /// `true` when a decision is gone.
+    pub fn removed_something(&self) -> bool {
+        self.removed.is_some()
+    }
+}
+
+/// Removes one path's decision **from the file**, atomically, without a running service.
+///
+/// This is the safe way to drop a stale or compromised entry: the alternative is a user (or a
+/// script) editing `allowlist.json` by hand, and a hand edit that loses a bracket silently
+/// re-arms every program the user ever cleared.
+///
+/// The rules that make it safe, in order:
+///
+/// 1. **Never rewrite what could not be read.** A damaged document is returned as an error and
+///    the file is left exactly as it was — the removal would otherwise replace it with just
+///    the entries this parser could salvage. The doctor is the repair path for a damaged file
+///    (it renames it aside, keeping a copy).
+/// 2. **A byte-order mark or UTF-16 copy is still the user's allowlist**, so it is read (that
+///    is what PowerShell 5.1 writes) and written back as clean UTF-8.
+/// 3. **Write once, atomically.** Either the entry is gone or the old file is untouched.
+/// 4. **Matching is the same comparison the detection path uses** (case-insensitive, either
+///    separator, `\\?\` prefix ignored), so "remove the entry that is blocking this program"
+///    removes exactly the entry that was blocking it.
+pub fn remove_from_file(path: &Path, image: &Path) -> Result<RemovalOutcome, String> {
+    let needle = normalise(image);
+    if needle.is_empty() {
+        return Err("the path to remove is empty".to_string());
+    }
+
+    let file_existed = path.is_file();
+    let (entries, notes) = if file_existed {
+        read_file(path)?
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    let before = entries.len();
+    let mut kept = Vec::with_capacity(before);
+    let mut removed = None;
+    for entry in entries {
+        if removed.is_none() && normalise_str(&entry.image_path) == needle {
+            removed = Some(entry);
+        } else {
+            kept.push(entry);
+        }
+    }
+
+    if removed.is_none() {
+        // The read may have repaired duplicates; writing that repair is still a change the
+        // caller did not ask for, so an unlisted path leaves the file alone.
+        return Ok(RemovalOutcome {
+            removed: None,
+            remaining: before,
+            notes,
+            file_existed,
+        });
+    }
+
+    write_file(path, &kept)?;
+    Ok(RemovalOutcome {
+        removed,
+        remaining: kept.len(),
+        notes,
+        file_existed,
+    })
+}
+
+/// Reads and parses an allowlist file, repairing nothing on disk.
+///
+/// Returns the entries (after the same sanitising the store applies) and the notes describing
+/// what had to be repaired.
+fn read_file(path: &Path) -> Result<(Vec<AllowlistEntry>, Vec<String>), String> {
+    let artifact = blackwall_core::robust::read_artifact_text(path).map_err(|err| {
+        format!(
+            "{}: {}",
+            path.display(),
+            blackwall_core::robust::describe_io_error(&err)
+        )
+    })?;
+    let value = blackwall_core::robust::parse_json(&artifact.text)
+        .map_err(|problem| format!("{}: {}", path.display(), problem.describe()))?;
+    let file: AllowlistFile = serde_json::from_value(value)
+        .map_err(|err| format!("{}: not an allowlist document ({err})", path.display()))?;
+    let (entries, mut notes) = sanitize(file.entries);
+    notes.extend(artifact.notes);
+    Ok((entries, notes))
 }
 
 /// Drops empty and duplicate entries, keeps the newest decision per path, and caps the
@@ -1210,6 +1353,143 @@ mod tests {
         assert!(error.contains("empty path"), "{error}");
         assert!(error.contains("duplicate"), "{error}");
 
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Hardening wave 7: `--allowlist-remove` (drop one decision without hand-editing JSON)
+    // -----------------------------------------------------------------------------------
+
+    #[test]
+    fn removing_a_path_takes_only_that_decision_and_keeps_the_rest() {
+        let dir = temp_dir("remove-one");
+        let path = dir.join("allowlist.json");
+        let store = AllowlistStore::load(Some(path.clone()));
+        for (name, digest) in [
+            ("C:/Apps/backup.exe", "aa"),
+            ("C:/Apps/compromised.exe", "bb"),
+            ("C:/Apps/editor.exe", "cc"),
+        ] {
+            store
+                .add(AllowlistEntry::new(name, Some(digest.to_string()), None, 7))
+                .expect("add");
+        }
+
+        let outcome =
+            remove_from_file(&path, Path::new("C:/Apps/compromised.exe")).expect("remove");
+        assert!(outcome.removed_something());
+        assert!(outcome.file_existed);
+        assert_eq!(outcome.remaining, 2);
+        let removed = outcome.removed.expect("entry");
+        assert_eq!(removed.image_path, "C:/Apps/compromised.exe");
+        assert_eq!(removed.sha256.as_deref(), Some("bb"));
+
+        // The file on disk is the authority: reload it and look.
+        let reloaded = AllowlistStore::load(Some(path.clone()));
+        assert_eq!(reloaded.len(), 2);
+        assert!(!reloaded.contains(Path::new("C:/Apps/compromised.exe")));
+        assert!(reloaded.contains(Path::new("C:/Apps/backup.exe")));
+        assert!(reloaded.contains(Path::new("C:/Apps/editor.exe")));
+        assert_eq!(reloaded.load_error(), None);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_removal_matches_like_the_detection_path_does() {
+        let dir = temp_dir("remove-normalise");
+        let path = dir.join("allowlist.json");
+        let store = AllowlistStore::load(Some(path.clone()));
+        store
+            .add(AllowlistEntry::new(r"C:\Apps\Agent.EXE", None, None, 1))
+            .expect("add");
+
+        // Other case, other separator: the same entry the fast path would match.
+        let outcome = remove_from_file(&path, Path::new("c:/apps/agent.exe")).expect("remove");
+        assert!(outcome.removed_something());
+        assert_eq!(AllowlistStore::load(Some(path.clone())).len(), 0);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_path_that_is_not_listed_leaves_the_file_byte_for_byte() {
+        let dir = temp_dir("remove-absent");
+        let path = dir.join("allowlist.json");
+        let store = AllowlistStore::load(Some(path.clone()));
+        store
+            .add(AllowlistEntry::new("C:/Apps/backup.exe", None, None, 1))
+            .expect("add");
+        let before = std::fs::read(&path).expect("read");
+
+        let outcome = remove_from_file(&path, Path::new("C:/Apps/other.exe")).expect("remove");
+        assert!(!outcome.removed_something());
+        assert_eq!(outcome.remaining, 1);
+        assert_eq!(std::fs::read(&path).expect("read"), before);
+
+        // No file at all: still an answer, and no file is created.
+        let missing = dir.join("absent.json");
+        let outcome = remove_from_file(&missing, Path::new("C:/Apps/other.exe")).expect("remove");
+        assert!(!outcome.removed_something());
+        assert!(!outcome.file_existed);
+        assert!(!missing.exists(), "a removal must not create an allowlist");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_bom_or_utf16_file_is_the_users_allowlist_and_is_rewritten_clean() {
+        let dir = temp_dir("remove-bom");
+        let path = dir.join("allowlist.json");
+        let body = "{\"version\":1,\"entries\":[\
+                    {\"image_path\":\"C:/Apps/backup.exe\",\"added_at_ms\":1},\
+                    {\"image_path\":\"C:/Apps/gone.exe\",\"added_at_ms\":2}]}";
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(body.as_bytes());
+        std::fs::write(&path, &bytes).expect("write");
+
+        let outcome = remove_from_file(&path, Path::new("C:/Apps/gone.exe")).expect("remove");
+        assert!(outcome.removed_something());
+        assert_eq!(outcome.remaining, 1);
+
+        // Clean UTF-8 now: no BOM, no leftover decision.
+        let rewritten = std::fs::read(&path).expect("read");
+        assert_ne!(&rewritten[..3], &[0xEF, 0xBB, 0xBF]);
+        let reloaded = AllowlistStore::load(Some(path.clone()));
+        assert_eq!(reloaded.len(), 1);
+        assert!(reloaded.contains(Path::new("C:/Apps/backup.exe")));
+        assert_eq!(reloaded.load_error(), None);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_damaged_file_is_refused_and_left_untouched() {
+        let dir = temp_dir("remove-damaged");
+        let path = dir.join("allowlist.json");
+        let truncated = "{\"version\":1,\"entries\":[{\"image_path\":\"C:/Apps/backup.exe\"";
+        std::fs::write(&path, truncated).expect("write");
+        let before = std::fs::read(&path).expect("read");
+
+        let err = remove_from_file(&path, Path::new("C:/Apps/backup.exe"))
+            .expect_err("a damaged document must not be rewritten");
+        assert!(err.contains("allowlist.json"), "{err}");
+        assert_eq!(std::fs::read(&path).expect("read"), before);
+
+        // An empty file is damage too, not "an allowlist with no entries".
+        std::fs::write(&path, b"").expect("write empty");
+        assert!(remove_from_file(&path, Path::new("C:/Apps/backup.exe")).is_err());
+        assert_eq!(std::fs::read(&path).expect("read"), b"");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_empty_path_is_a_usage_error() {
+        let dir = temp_dir("remove-empty");
+        let path = dir.join("allowlist.json");
+        assert!(remove_from_file(&path, Path::new("")).is_err());
+        assert!(!path.exists());
         std::fs::remove_dir_all(&dir).ok();
     }
 }

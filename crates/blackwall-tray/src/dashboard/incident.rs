@@ -69,6 +69,54 @@ pub struct DumpRow {
     pub full_dump: bool,
 }
 
+/// Why an allowlisted path was frozen anyway (`incident.json` → `allowlist`).
+///
+/// Written by the service when the file at a path the user had cleared is no longer the file
+/// that was cleared. The freeze is correct; the *silence* around it was the bug: a user who
+/// allowed a program and later saw it frozen had nothing on screen that explained why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AllowlistRow {
+    /// Stable reason code (`hash_mismatch`).
+    pub status: String,
+    /// Path the user cleared.
+    pub image_path: String,
+    /// Digest recorded with the decision.
+    pub expected: String,
+    /// Digest of the file that is there now.
+    pub actual: String,
+    /// The service's one-sentence explanation.
+    pub note: String,
+}
+
+impl AllowlistRow {
+    /// `true` when the file at the cleared path is a different binary.
+    pub fn is_hash_mismatch(&self) -> bool {
+        self.status == "hash_mismatch"
+    }
+
+    /// The sentence the banner shows, in the dashboard's Korean.
+    ///
+    /// It is spelled here rather than copied from the service's note so the approved wording
+    /// lives with the screen it appears on; an unknown future reason falls back to the
+    /// service's own note instead of disappearing (the same rule as an unknown check id).
+    pub fn headline(&self) -> &str {
+        if self.is_hash_mismatch() {
+            "허용 목록 경로에서 바이너리 해시가 변경되어 차단됨"
+        } else {
+            &self.note
+        }
+    }
+
+    /// `이전 승인 a1b2c3d4… → 현재 …` — the two digests, abbreviated for one line.
+    pub fn digests(&self) -> String {
+        format!(
+            "이전 승인 {}… → 현재 {}…",
+            self.expected.chars().take(12).collect::<String>(),
+            self.actual.chars().take(12).collect::<String>()
+        )
+    }
+}
+
 /// The parts of `incident.json` the dashboard uses.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IncidentSummary {
@@ -104,6 +152,8 @@ pub struct IncidentSummary {
     pub key_candidates: Option<usize>,
     /// Key-scan failure, when the scan could not run.
     pub key_scan_error: Option<String>,
+    /// Why an allowlisted path was frozen anyway, when that is what happened.
+    pub allowlist: Option<AllowlistRow>,
     /// Quarantine directory recorded by the service.
     pub quarantine_dir: String,
     /// Errors the response recorded.
@@ -266,11 +316,34 @@ pub fn parse(text: &str) -> Result<IncidentSummary, String> {
                 occurrences: signal.occurrences,
             })
             .collect(),
-        steps: document
-            .response_steps
-            .iter()
-            .map(|raw| describe_step(raw))
-            .collect(),
+        steps: {
+            let mut steps: Vec<StepRow> = document
+                .response_steps
+                .iter()
+                .map(|raw| describe_step(raw))
+                .collect();
+            // The allowlist reason is the *first* thing that happened (the bypass was refused
+            // before anything was scored), so it leads the timeline rather than trailing it.
+            if let Some(row) = document.allowlist.as_ref() {
+                let allowlist = AllowlistRow {
+                    status: row.status.clone(),
+                    image_path: row.image_path.clone(),
+                    expected: row.expected_sha256.clone(),
+                    actual: row.actual_sha256.clone(),
+                    note: row.note.clone(),
+                };
+                steps.insert(
+                    0,
+                    StepRow {
+                        raw: format!("allowlist:{}", allowlist.status),
+                        label: allowlist.headline().to_string(),
+                        value: allowlist.digests(),
+                        ok: false,
+                    },
+                );
+            }
+            steps
+        },
         dump: document.dump.map(|dump| DumpRow {
             path: dump.path,
             bytes: dump.bytes_written,
@@ -279,6 +352,13 @@ pub fn parse(text: &str) -> Result<IncidentSummary, String> {
             full_dump: dump.full_dump,
         }),
         key_candidates: document.key_scan.as_ref().map(|scan| scan.candidate_count),
+        allowlist: document.allowlist.map(|section| AllowlistRow {
+            status: section.status,
+            image_path: section.image_path,
+            expected: section.expected_sha256,
+            actual: section.actual_sha256,
+            note: section.note,
+        }),
         key_scan_error: document
             .errors
             .iter()
@@ -411,6 +491,8 @@ struct Document {
     #[serde(default)]
     key_scan: Option<KeyScan>,
     #[serde(default)]
+    allowlist: Option<AllowlistDoc>,
+    #[serde(default)]
     response_steps: Vec<String>,
     #[serde(default)]
     errors: Vec<String>,
@@ -444,6 +526,20 @@ struct Dump {
 struct KeyScan {
     #[serde(default)]
     candidate_count: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct AllowlistDoc {
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    image_path: String,
+    #[serde(default)]
+    expected_sha256: String,
+    #[serde(default)]
+    actual_sha256: String,
+    #[serde(default)]
+    note: String,
 }
 
 #[cfg(test)]
@@ -676,5 +772,72 @@ mod tests {
         assert_eq!(bytes_label(430_080), "420 KB");
         assert_eq!(bytes_label(1_468_006), "1.4 MB");
         assert_eq!(bytes_label(3_221_225_472), "3.0 GB");
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Hardening wave 7: an allowlisted path that was frozen anyway says why
+    // -----------------------------------------------------------------------------------
+
+    /// `SAMPLE` plus the allowlist section the service writes on a digest mismatch.
+    fn sample_with_allowlist(status: &str) -> String {
+        SAMPLE.replace(
+            "\"errors\": []",
+            &format!(
+                "\"allowlist\": {{\"status\": \"{status}\", \
+                 \"image_path\": \"C:\\\\Apps\\\\agent.exe\", \
+                 \"expected_sha256\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", 
+                 \"actual_sha256\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", 
+                 \"note\": \"서비스가 쓴 설명\"}}, \"errors\": []"
+            ),
+        )
+    }
+
+    #[test]
+    fn an_allowlist_mismatch_is_parsed_and_leads_the_timeline() {
+        let incident = parse(&sample_with_allowlist("hash_mismatch")).expect("parse");
+        let row = incident.allowlist.as_ref().expect("allowlist row");
+        assert!(row.is_hash_mismatch());
+        assert_eq!(row.expected, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        assert_eq!(row.actual, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        assert_eq!(
+            row.headline(),
+            "허용 목록 경로에서 바이너리 해시가 변경되어 차단됨"
+        );
+        assert!(row.digests().contains("aaaaaaaaaaaa…"), "{}", row.digests());
+        assert!(row.digests().contains("bbbbbbbbbbbb…"), "{}", row.digests());
+
+        // The reason is the first step: the bypass was refused before anything was scored.
+        let first = incident.steps.first().expect("a step");
+        assert_eq!(first.raw, "allowlist:hash_mismatch");
+        assert_eq!(
+            first.label,
+            "허용 목록 경로에서 바이너리 해시가 변경되어 차단됨"
+        );
+        assert!(!first.ok, "a mismatched allowlist is not a healthy step");
+        assert!(
+            incident
+                .steps
+                .iter()
+                .any(|step| step.raw == "suspend:14820:ok"),
+            "the real response steps are kept"
+        );
+    }
+
+    #[test]
+    fn an_incident_without_the_section_has_no_extra_step() {
+        let incident = parse(SAMPLE).expect("parse");
+        assert!(incident.allowlist.is_none());
+        assert!(!incident
+            .steps
+            .iter()
+            .any(|step| step.raw.starts_with("allowlist:")));
+    }
+
+    #[test]
+    fn an_unknown_allowlist_reason_keeps_the_services_own_words() {
+        let incident = parse(&sample_with_allowlist("future_reason")).expect("parse");
+        let row = incident.allowlist.as_ref().expect("allowlist row");
+        assert!(!row.is_hash_mismatch());
+        assert_eq!(row.headline(), "서비스가 쓴 설명");
     }
 }

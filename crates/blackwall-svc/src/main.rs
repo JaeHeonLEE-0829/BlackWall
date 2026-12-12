@@ -220,6 +220,88 @@ fn allowlist_check(image: &Path, list_file: &Path, json_output: bool) -> u8 {
     0
 }
 
+/// `--allowlist-remove <PATH>`: drop one path's decision from the allowlist file.
+///
+/// The logic lives in [`crate::allowlist::remove_from_file`] so it is the same parser,
+/// comparison and atomic write the running service uses; this function only prints it. Exit
+/// code 0 means "the answer is readable" — including "that path was not listed" (a script
+/// that removes twice must not fail the second time), 2 means the file itself could not be
+/// read or written and nothing was changed.
+fn allowlist_remove(image: &Path, list_file: &Path, json_output: bool) -> u8 {
+    let outcome = match crate::allowlist::remove_from_file(list_file, image) {
+        Ok(outcome) => outcome,
+        Err(reason) => {
+            if json_output {
+                let document = serde_json::json!({
+                    "image": image.display().to_string(),
+                    "allowlist_file": list_file.display().to_string(),
+                    "status": "unreadable",
+                    "removed": false,
+                    "error": reason,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&document).unwrap_or_default()
+                );
+            } else {
+                eprintln!("allowlist_remove status=unreadable error={reason}");
+                eprintln!(
+                    "nothing was changed: a file that cannot be read is not overwritten. Run \
+                     `blackwall-svc --doctor --repair` to set a damaged allowlist aside (a copy \
+                     is kept) and start a clean one."
+                );
+            }
+            return EXIT_CONFIG;
+        }
+    };
+
+    let status = if outcome.removed_something() {
+        "removed"
+    } else if outcome.file_existed {
+        "not_listed"
+    } else {
+        "no_file"
+    };
+    if json_output {
+        let removed = outcome.removed.as_ref();
+        let document = serde_json::json!({
+            "image": image.display().to_string(),
+            "allowlist_file": list_file.display().to_string(),
+            "status": status,
+            "listed": outcome.removed.is_some(),
+            "removed": outcome.removed_something(),
+            "entries": outcome.remaining,
+            "removed_sha256": removed.and_then(|entry| entry.sha256.clone()),
+            "removed_added_at_ms": removed.map(|entry| entry.added_at_ms),
+            "notes": outcome.notes,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&document).unwrap_or_default()
+        );
+    } else {
+        println!("image={}", image.display());
+        println!("allowlist_file={}", list_file.display());
+        println!("status={status}");
+        println!("removed={}", outcome.removed_something());
+        println!("entries={}", outcome.remaining);
+        if let Some(entry) = &outcome.removed {
+            println!("removed_sha256={}", entry.sha256.as_deref().unwrap_or("-"));
+            println!("removed_added_at_ms={}", entry.added_at_ms);
+        }
+        for note in &outcome.notes {
+            println!("note={note}");
+        }
+        if !outcome.removed_something() {
+            println!(
+                "nothing to remove: this path has no allowlist decision (the file was left \
+                 untouched)"
+            );
+        }
+    }
+    0
+}
+
 /// `--service-hardening`: apply (or read back) the SCM recovery contract.
 ///
 /// The plan is printed either way, so a host without the service (a CI runner, a Linux build,
@@ -229,8 +311,11 @@ fn service_hardening(service_name: &str, verify: bool) -> u8 {
     let plan = scm_hardening::RecoveryPlan::blackwall();
     let command = plan.sc_command(service_name);
     if verify {
-        match scm_hardening::observe(service_name) {
-            Some(observed) => println!(
+        // Four honest answers, not one: not this platform, no such service, cannot read it, and
+        // what it holds. `None` used to collapse them into "unavailable", which told a user
+        // with a broken installation the same thing as a Linux build (hardening wave 7).
+        match scm_hardening::query(service_name) {
+            scm_hardening::RecoveryQuery::Configured(observed) => println!(
                 "service_hardening status={} service={} matches={} difference={}",
                 if observed.matches(&plan) {
                     "verified"
@@ -241,9 +326,18 @@ fn service_hardening(service_name: &str, verify: bool) -> u8 {
                 observed.matches(&plan),
                 observed.difference(&plan)
             ),
-            None => println!(
-                "service_hardening status=unavailable service={} (the SCM can only be read on \
-                 Windows with the service installed)",
+            scm_hardening::RecoveryQuery::NotInstalled => println!(
+                "service_hardening status=not_installed service={} (no service is registered, \
+                 so the SCM holds no failure actions yet)",
+                service_name
+            ),
+            scm_hardening::RecoveryQuery::Unreadable(reason) => println!(
+                "service_hardening status=unreadable service={} reason={reason}",
+                service_name
+            ),
+            scm_hardening::RecoveryQuery::WindowsOnly => println!(
+                "service_hardening status=unavailable service={} (the SCM exists only on \
+                 Windows)",
                 service_name
             ),
         }
@@ -345,6 +439,15 @@ fn main() -> ExitCode {
             .clone()
             .unwrap_or_else(config::default_allowlist_path);
         return ExitCode::from(allowlist_check(&image, &list_file, options.json));
+    }
+
+    // One-shot: remove one decision from the allowlist file, atomically (hardening wave 7).
+    if let Some(image) = options.allowlist_remove.clone() {
+        let list_file = options
+            .allowlist_file
+            .clone()
+            .unwrap_or_else(config::default_allowlist_path);
+        return ExitCode::from(allowlist_remove(&image, &list_file, options.json));
     }
 
     // One-shot: what BlackWall asks the SCM to do after a failure (and, on Windows, applying

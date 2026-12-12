@@ -97,6 +97,46 @@ pub struct KeyScanSection {
     pub truncated: bool,
 }
 
+/// Why an **allowlisted** path was frozen anyway (hardening wave 7).
+///
+/// Without this section the user sees a program they personally cleared frozen with score 100
+/// and no explanation: the allowlist decision was recorded for a *different* file at that path,
+/// so it is deliberately not applied. That is the right decision and a terrible experience —
+/// "내가 허용한 프로그램이 왜 동결됐지?" — so the reason travels with the incident instead of
+/// living only in a log line nobody opens.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AllowlistSection {
+    /// Stable reason code; today always `hash_mismatch`.
+    pub status: String,
+    /// Path the user cleared (the path the program ran from).
+    pub image_path: String,
+    /// Digest recorded with the user's decision.
+    pub expected_sha256: String,
+    /// Digest of the file that is there now.
+    pub actual_sha256: String,
+    /// One sentence for the person reading the banner.
+    pub note: String,
+}
+
+impl AllowlistSection {
+    /// `hash_mismatch`: the file at the cleared path is not the file that was cleared.
+    pub fn hash_mismatch(
+        image_path: impl Into<String>,
+        expected_sha256: impl Into<String>,
+        actual_sha256: impl Into<String>,
+    ) -> Self {
+        Self {
+            status: "hash_mismatch".to_string(),
+            image_path: image_path.into(),
+            expected_sha256: expected_sha256.into(),
+            actual_sha256: actual_sha256.into(),
+            note: "허용 목록 경로에서 바이너리 해시가 변경되어 차단됨 — 이전 승인은 다른 \
+                   파일에 대한 것이므로 적용되지 않았습니다."
+                .to_string(),
+        }
+    }
+}
+
 /// Contents of `incident.json`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IncidentDocument {
@@ -142,6 +182,9 @@ pub struct IncidentDocument {
     /// Key-scan summary, when the dump was scanned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_scan: Option<KeyScanSection>,
+    /// Why an allowlisted path was frozen anyway, when that is what happened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowlist: Option<AllowlistSection>,
     /// Ordered response steps (`suspend:4242:ok`, `isolate:4242:ok`, ...).
     pub response_steps: Vec<String>,
     /// Non-fatal errors collected during the response.
@@ -205,6 +248,21 @@ pub fn write_quarantine_artifacts(
     latency_ms: u64,
     now_ms: u64,
 ) -> io::Result<ArtifactReport> {
+    write_quarantine_artifacts_with(directory, alert, outcome, latency_ms, now_ms, None)
+}
+
+/// [`write_quarantine_artifacts`] plus the allowlist verdict that explains the freeze.
+///
+/// Kept as a second entry point so the existing calls (and their tests) do not have to spell
+/// `None`: an incident without an allowlist reason is the normal case.
+pub fn write_quarantine_artifacts_with(
+    directory: &Path,
+    alert: &AlertEvent,
+    outcome: &ResponseOutcome,
+    latency_ms: u64,
+    now_ms: u64,
+    allowlist: Option<&AllowlistSection>,
+) -> io::Result<ArtifactReport> {
     std::fs::create_dir_all(directory)?;
 
     let dump_section = outcome.dump.as_ref().map(dump_section);
@@ -265,6 +323,7 @@ pub fn write_quarantine_artifacts(
         quarantine_dir: directory.display().to_string(),
         dump: dump_section,
         key_scan,
+        allowlist: allowlist.cloned(),
         response_steps: outcome.steps.iter().map(describe_step).collect(),
         errors,
     };

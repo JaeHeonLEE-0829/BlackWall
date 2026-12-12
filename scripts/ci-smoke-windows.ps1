@@ -40,7 +40,7 @@
          a deleted output must be the only file redone, a truncated checkpoint must be a
          warning rather than a failed batch, and `--progress-jsonl` must stream one JSON
          line per finished file on stderr,
-     12. runs `--doctor --json` (eleven checks, versioned document, no failure on a host
+     12. runs `--doctor --json` (twelve checks, versioned document, no failure on a host
          without the driver) and `--sync-feed-only` against a closed port (the real TLS
          transport must report `status=offline` and exit 0); a stale isolation marker must be
          cleaned by the repairing run and left alone by `--no-repair`, and the intel database
@@ -1455,7 +1455,7 @@ try {
         }
     }
 
-    # 10c. Self-diagnostics: eleven checks, a versioned JSON document, and a non-failing run
+    # 10c. Self-diagnostics: twelve checks, a versioned JSON document, and a non-failing run
     #      on a host that has no driver loaded (warnings are not failures).
     $doctorDir = Join-Path $env:TEMP ("BlackWallDoctor_CI_" + $stamp)
     $doctorRun = Invoke-Svc -SvcArgs @(
@@ -1474,7 +1474,7 @@ try {
         $doctorOverall = Get-JsonField -Document $doctorDocument -Name "overall"
         Write-Summary ("[smoke] doctor: schema=" + $doctorSchema + " overall=" + $doctorOverall + " checks=" + $doctorChecks.Count)
         Assert-True -Condition ($doctorSchema -eq 1) -Message ("doctor JSON schema_version is 1 (got " + $doctorSchema + ")") | Out-Null
-        Assert-True -Condition ($doctorChecks.Count -eq 11) -Message ("doctor reported 11 checks (got " + $doctorChecks.Count + ")") | Out-Null
+        Assert-True -Condition ($doctorChecks.Count -eq 12) -Message ("doctor reported 12 checks (got " + $doctorChecks.Count + ")") | Out-Null
         $doctorIds = @()
         foreach ($check in $doctorChecks) {
             $checkId = Get-JsonField -Document $check -Name "id"
@@ -1483,7 +1483,7 @@ try {
             Write-Summary ("[smoke] doctor check: " + $checkId + " = " + $checkStatus)
             Assert-True -Condition (@("PASS", "WARN", "FAIL") -contains [string]$checkStatus) -Message ("doctor check " + $checkId + " has a valid status") | Out-Null
         }
-        foreach ($requiredId in @("kernel-port", "etw", "intel-db", "config-json", "font", "data-dir", "driver-staging", "isolation-state", "retention", "startup-lock", "intel-rules")) {
+        foreach ($requiredId in @("kernel-port", "etw", "intel-db", "config-json", "font", "data-dir", "driver-staging", "isolation-state", "retention", "startup-lock", "intel-rules", "service-recovery")) {
             Assert-True -Condition ($doctorIds -contains $requiredId) -Message ("doctor reports the " + $requiredId + " check") | Out-Null
         }
         # No driver is loaded on a runner, so that check must never claim PASS.
@@ -1491,6 +1491,17 @@ try {
             if ([string](Get-JsonField -Document $check -Name "id") -eq "kernel-port") {
                 $kernelStatus = [string](Get-JsonField -Document $check -Name "status")
                 Assert-True -Condition ($kernelStatus -ne "FAIL") -Message ("kernel-port is a warning, not a failure, when the driver is absent (got " + $kernelStatus + ")") | Out-Null
+            }
+        }
+        # Hardening wave 7: the SCM recovery check. The runner has no installed service, so the
+        # honest answer names `not_installed` (never a PASS on a configuration nobody holds).
+        foreach ($check in $doctorChecks) {
+            if ([string](Get-JsonField -Document $check -Name "id") -eq "service-recovery") {
+                $recoveryStatus = [string](Get-JsonField -Document $check -Name "status")
+                $recoveryDetail = [string](Get-JsonField -Document $check -Name "detail")
+                Write-Summary ("[smoke] doctor service-recovery: " + $recoveryStatus + " " + $recoveryDetail)
+                Assert-True -Condition ($recoveryStatus -eq "WARN") -Message ("service-recovery is a warning on a host without the service (got " + $recoveryStatus + ")") | Out-Null
+                Assert-True -Condition ($recoveryDetail.Contains("not_installed")) -Message ("service-recovery names not_installed instead of guessing: " + $recoveryDetail) | Out-Null
             }
         }
         $doctorCopy = Join-Path $artifactsDir ("doctor-" + $stamp + ".json")
@@ -1950,8 +1961,13 @@ try {
     Assert-True -Condition ($hardeningRun.Output.Contains("command=sc.exe failure BlackWall reset= 86400")) -Message "the plan is printable as an sc.exe command a user can run" | Out-Null
     $verifyRun = Invoke-Svc -SvcArgs @("--service-hardening", "--verify") -Label "service-hardening-verify"
     Assert-True -Condition ($verifyRun.ExitCode -eq 0) -Message ("--service-hardening --verify exited 0 (got " + $verifyRun.ExitCode + ")") | Out-Null
-    $verifyHonest = $verifyRun.Output.Contains("status=unavailable") -or $verifyRun.Output.Contains("status=verified") -or $verifyRun.Output.Contains("status=mismatch")
+    Write-Summary ("[smoke] service hardening verify: " + ($verifyRun.Output -replace "`r?`n", " | "))
+    # Four answers are honest: verified/mismatch (a service is installed), not_installed (this
+    # runner), unreadable (elevation), unavailable (not Windows). Silence or success on a host
+    # with no service is not.
+    $verifyHonest = $verifyRun.Output.Contains("status=not_installed") -or $verifyRun.Output.Contains("status=verified") -or $verifyRun.Output.Contains("status=mismatch") -or $verifyRun.Output.Contains("status=unreadable") -or $verifyRun.Output.Contains("status=unavailable")
     Assert-True -Condition $verifyHonest -Message "reading the configuration back is honest when the SCM cannot answer" | Out-Null
+    Assert-True -Condition (-not $verifyRun.Output.Contains("status=verified")) -Message "a runner with no BlackWall service cannot be verified as configured" | Out-Null
 
     # 10d-octies. Hardening wave 6: an allowlisted path is bound to the binary the user
     #              cleared. One binary in a temp folder is recorded with its SHA-256, checked
@@ -1986,6 +2002,182 @@ try {
         $allowStatus = [string](Get-JsonField -Document $allowDocument -Name "status")
         Assert-True -Condition ($allowBypass -eq $false) -Message ("the JSON verdict keeps the bypass off (got " + $allowBypass + ")") | Out-Null
         Assert-True -Condition ($allowStatus -eq "allowlist_hash_mismatch") -Message ("the JSON status names the mismatch (got " + $allowStatus + ")") | Out-Null
+    }
+
+    # 10d-undecies. Hardening wave 7: `--allowlist-remove` drops one decision, atomically.
+    #
+    #      A stale or compromised entry used to mean hand-editing JSON, and one lost bracket
+    #      re-arms every program the user ever cleared. The removal must read what PowerShell
+    #      5.1 writes (a BOM), keep the other decisions, and refuse to rewrite a damaged file.
+    $removeDir = Join-Path $env:TEMP ("BlackWallAllowRemove_" + $stamp)
+    New-Item -ItemType Directory -Path $removeDir -Force | Out-Null
+    $keepExe = Join-Path $removeDir "keep-me.exe"
+    $dropExe = Join-Path $removeDir "compromised.exe"
+    Copy-Item -LiteralPath $simExe -Destination $keepExe -Force
+    Copy-Item -LiteralPath $simExe -Destination $dropExe -Force
+    $removeList = Join-Path $removeDir "allowlist.json"
+    $removeDocument = @{
+        version = 1
+        entries = @(
+            @{ image_path = $keepExe; added_at_ms = 1 },
+            @{ image_path = $dropExe; added_at_ms = 2 }
+        )
+    } | ConvertTo-Json -Depth 4
+    Set-Content -LiteralPath $removeList -Value $removeDocument -Encoding UTF8
+    $removeBefore = Invoke-Svc -SvcArgs @("--allowlist-check", $dropExe, "--allowlist-file", $removeList) -Label "allowlist-remove-before"
+    Assert-True -Condition ($removeBefore.Output.Contains("bypass=true")) -Message "the entry to remove is listed and bypassing before the removal" | Out-Null
+    $removeRun = Invoke-Svc -SvcArgs @("--allowlist-remove", $dropExe, "--allowlist-file", $removeList, "--json") -Label "allowlist-remove"
+    $removeJson = ConvertFrom-JsonDocument -Text $removeRun.Output
+    Assert-True -Condition ($removeRun.ExitCode -eq 0) -Message ("--allowlist-remove exited 0 (got " + $removeRun.ExitCode + ")") | Out-Null
+    Assert-True -Condition ($null -ne $removeJson) -Message "--allowlist-remove --json printed a document" | Out-Null
+    if ($null -ne $removeJson) {
+        $removeStatus = [string](Get-JsonField -Document $removeJson -Name "status")
+        $removeCount = Get-JsonField -Document $removeJson -Name "entries"
+        Write-Summary ("[smoke] allowlist remove: status=" + $removeStatus + " entries=" + $removeCount)
+        Assert-True -Condition ($removeStatus -eq "removed") -Message ("the removal reports status=removed (got " + $removeStatus + ")") | Out-Null
+        Assert-True -Condition ($removeCount -eq 1) -Message ("one entry is left in the file (got " + $removeCount + ")") | Out-Null
+    }
+    $removeAfter = Invoke-Svc -SvcArgs @("--allowlist-check", $dropExe, "--allowlist-file", $removeList) -Label "allowlist-remove-after"
+    Write-Summary ("[smoke] allowlist check after removal: " + ($removeAfter.Output -replace "`r?`n", " | "))
+    Assert-True -Condition ($removeAfter.Output.Contains("status=not_listed")) -Message "the removed path is no longer listed" | Out-Null
+    Assert-True -Condition ($removeAfter.Output.Contains("bypass=false")) -Message "the removed decision no longer bypasses" | Out-Null
+    $keepAfter = Invoke-Svc -SvcArgs @("--allowlist-check", $keepExe, "--allowlist-file", $removeList) -Label "allowlist-remove-kept"
+    Assert-True -Condition ($keepAfter.Output.Contains("listed=true")) -Message "the other decision survived the removal" | Out-Null
+    Assert-True -Condition ($keepAfter.Output.Contains("bypass=true")) -Message "the other decision still bypasses" | Out-Null
+    $rewrittenBytes = [System.IO.File]::ReadAllBytes($removeList)
+    $bomGone = -not ($rewrittenBytes.Length -ge 3 -and $rewrittenBytes[0] -eq 0xEF -and $rewrittenBytes[1] -eq 0xBB -and $rewrittenBytes[2] -eq 0xBF)
+    Assert-True -Condition $bomGone -Message "the rewritten allowlist is clean UTF-8 (a BOM-prefixed input was read, not refused)" | Out-Null
+    $removeAgain = Invoke-Svc -SvcArgs @("--allowlist-remove", $dropExe, "--allowlist-file", $removeList) -Label "allowlist-remove-again"
+    Assert-True -Condition ($removeAgain.ExitCode -eq 0) -Message ("removing an unlisted path is an answer, not a failure (got " + $removeAgain.ExitCode + ")") | Out-Null
+    Assert-True -Condition ($removeAgain.Output.Contains("removed=false")) -Message "a second removal says removed=false" | Out-Null
+    # A damaged file is refused and left byte-for-byte: nothing is salvaged into a new file.
+    $damagedList = Join-Path $removeDir "damaged.json"
+    Set-Content -LiteralPath $damagedList -Value '{"version":1,"entries":[{"image_path":"C:\\Apps\\x.exe"' -Encoding UTF8
+    $damagedHashBefore = (Get-FileHash -LiteralPath $damagedList -Algorithm SHA256).Hash
+    $damagedRun = Invoke-Svc -SvcArgs @("--allowlist-remove", $dropExe, "--allowlist-file", $damagedList) -Label "allowlist-remove-damaged"
+    $damagedHashAfter = (Get-FileHash -LiteralPath $damagedList -Algorithm SHA256).Hash
+    Write-Summary ("[smoke] allowlist remove (damaged file): exit=" + $damagedRun.ExitCode + " unchanged=" + ($damagedHashBefore -eq $damagedHashAfter))
+    Assert-True -Condition ($damagedRun.ExitCode -ne 0) -Message "a damaged allowlist is a failure, not a silent rewrite" | Out-Null
+    Assert-True -Condition ($damagedHashBefore -eq $damagedHashAfter) -Message "the damaged file is left exactly as it was" | Out-Null
+
+    # 10d-duodecies. Hardening wave 7: links inside a folder are doors out of it.
+    #
+    #      `mklink /J` needs no privilege, so the runner can build the two shapes that used to
+    #      be walked: a junction to a folder outside the scan root, and a junction that points
+    #      back at the scan root (an endless walk). The recovery scan must count both and walk
+    #      neither, and the file outside must stay unread.
+    $linkRoot = Join-Path $env:TEMP ("BlackWallLink_CI_" + $stamp)
+    $linkScan = Join-Path $linkRoot "scan"
+    $linkOutside = Join-Path $linkRoot "outside"
+    New-Item -ItemType Directory -Path $linkScan -Force | Out-Null
+    New-Item -ItemType Directory -Path $linkOutside -Force | Out-Null
+    $linkOutsideFile = Join-Path $linkOutside "not-ours.docx.locked"
+    Set-Content -LiteralPath $linkOutsideFile -Value "a file that is not part of this incident" -Encoding ASCII
+    # A junction needs no privilege, and `New-Item -ItemType Junction` avoids the argument
+    # quoting `cmd /c mklink` would need for a path with spaces.
+    New-Item -ItemType Junction -Path (Join-Path $linkScan "door") -Target $linkOutside -ErrorAction SilentlyContinue | Out-Null
+    New-Item -ItemType Junction -Path (Join-Path $linkScan "loop") -Target $linkScan -ErrorAction SilentlyContinue | Out-Null
+    $doorMade = Test-Path (Join-Path $linkScan "door")
+    $loopMade = Test-Path (Join-Path $linkScan "loop")
+    Write-Summary ("[smoke] junctions: door=" + $doorMade + " loop=" + $loopMade)
+    Assert-True -Condition ($doorMade -and $loopMade) -Message "the runner could create the junctions this check needs" | Out-Null
+    if ($doorMade -and $loopMade) {
+        $linkScanRun = Invoke-Svc -SvcArgs @("--recover", $linkScan, "--recover-scan", $linkScan, "--dry-run", "--json") -Label "recover-junction"
+        $linkDocument = ConvertFrom-JsonDocument -Text $linkScanRun.Output
+        # 0/3/4 are the honest answers of a folder with no keys and no encrypted files; 99 is
+        # the timeout, which is what an endless walk around the `loop` junction would produce.
+        Assert-True -Condition ($linkScanRun.ExitCode -ne 99) -Message ("the scan of a folder full of junctions finishes instead of walking the loop forever (got " + $linkScanRun.ExitCode + ")") | Out-Null
+        Assert-True -Condition (@(0, 3, 4) -contains [int]$linkScanRun.ExitCode) -Message ("the junction scan exits with an answer, not a crash (got " + $linkScanRun.ExitCode + ")") | Out-Null
+        Assert-True -Condition ($null -ne $linkDocument) -Message "--recover --json printed a document for the junction scan" | Out-Null
+        if ($null -ne $linkDocument) {
+            $skippedLinks = Get-JsonField -Document $linkDocument -Name "skipped_links"
+            $scannedFiles = Get-JsonField -Document $linkDocument -Name "files_scanned"
+            $linkWarnings = @(Get-JsonField -Document $linkDocument -Name "warnings")
+            Write-Summary ("[smoke] junction scan: skipped_links=" + $skippedLinks + " files_scanned=" + $scannedFiles)
+            Assert-True -Condition ($skippedLinks -ge 2) -Message ("both junctions are counted as skipped (got " + $skippedLinks + ")") | Out-Null
+            Assert-True -Condition ($scannedFiles -eq 0) -Message ("no file outside the scan root became a candidate (got " + $scannedFiles + ")") | Out-Null
+            $namedJunction = $false
+            foreach ($warning in $linkWarnings) {
+                if ([string]$warning -match "reparse point") { $namedJunction = $true }
+            }
+            Assert-True -Condition $namedJunction -Message "the warning says the link was a reparse point, not a mystery" | Out-Null
+            Assert-True -Condition (Test-Path $linkOutsideFile) -Message "the file outside the folder is untouched" | Out-Null
+        }
+    }
+
+    # 10d-terdecies. Hardening wave 7: the same door in the quarantine root.
+    #
+    #      An incident-shaped junction whose target is older than every retention budget must
+    #      not be pruned: `remove_dir_all` on it would delete the user's folder, not the
+    #      incident. The pass reports nothing to do and the target survives.
+    $pruneRoot = Join-Path $env:TEMP ("BlackWallPrune_CI_" + $stamp)
+    $pruneQuarantine = Join-Path $pruneRoot "Quarantine"
+    $pruneOutside = Join-Path $pruneRoot "outside"
+    New-Item -ItemType Directory -Path $pruneQuarantine -Force | Out-Null
+    New-Item -ItemType Directory -Path $pruneOutside -Force | Out-Null
+    $pruneVictim = Join-Path $pruneOutside "keep-me.txt"
+    Set-Content -LiteralPath $pruneVictim -Value "the user's file" -Encoding ASCII
+    $oldStamp = (Get-Date).AddDays(-400)
+    (Get-Item -LiteralPath $pruneVictim).LastWriteTime = $oldStamp
+    (Get-Item -LiteralPath $pruneOutside).LastWriteTime = $oldStamp
+    New-Item -ItemType Junction -Path (Join-Path $pruneQuarantine "1780000000000-4242") -Target $pruneOutside -ErrorAction SilentlyContinue | Out-Null
+    $pruneJunctionMade = Test-Path (Join-Path $pruneQuarantine "1780000000000-4242")
+    Assert-True -Condition $pruneJunctionMade -Message "the runner could create the quarantine junction" | Out-Null
+    if ($pruneJunctionMade) {
+        $pruneRun = Invoke-Svc -SvcArgs @("--prune-only", "--quarantine-dir", $pruneQuarantine, "--json") -Label "prune-junction"
+        $pruneDocument = ConvertFrom-JsonDocument -Text $pruneRun.Output
+        Assert-True -Condition ($pruneRun.ExitCode -eq 0) -Message ("a junction in the quarantine is ignored, not an error (got " + $pruneRun.ExitCode + ")") | Out-Null
+        if ($null -ne $pruneDocument) {
+            $pruneRemoved = Get-JsonField -Document $pruneDocument -Name "removed"
+            Write-Summary ("[smoke] prune with a junction: removed=" + $pruneRemoved)
+            Assert-True -Condition ($pruneRemoved -eq 0) -Message ("nothing outside the quarantine is removed (got " + $pruneRemoved + ")") | Out-Null
+        }
+        Assert-True -Condition (Test-Path $pruneVictim) -Message "the junction's target survived the retention pass" | Out-Null
+        Assert-True -Condition $pruneJunctionMade -Message "the junction itself was left for the user to see" | Out-Null
+    }
+
+    # 10d-quaterdecies. Hardening wave 7: a decoy path that is a link is never written through.
+    #
+    #      A file symlink at a decoy name, pointing at a document in another folder, is the
+    #      sharpest version: `fs::write` through it would overwrite the user's document with
+    #      decoy bytes, made by BlackWall itself. Creating a symlink needs
+    #      SeCreateSymbolicLinkPrivilege, so a runner that refuses is a SKIP with a line in the
+    #      log rather than a failed smoke.
+    $symlinkDir = Join-Path $env:TEMP ("BlackWallSymlink_CI_" + $stamp)
+    $symlinkOutside = Join-Path $env:TEMP ("BlackWallSymlinkOutside_CI_" + $stamp)
+    New-Item -ItemType Directory -Path $symlinkDir -Force | Out-Null
+    New-Item -ItemType Directory -Path $symlinkOutside -Force | Out-Null
+    $symlinkTarget = Join-Path $symlinkOutside "real-document.docx"
+    Set-Content -LiteralPath $symlinkTarget -Value "the user's real document" -Encoding ASCII
+    $symlinkTargetHash = (Get-FileHash -LiteralPath $symlinkTarget -Algorithm SHA256).Hash
+    $symlinkPath = Join-Path $symlinkDir "!00_bw_canary_01.docx"
+    $symlinkMade = $false
+    try {
+        New-Item -ItemType SymbolicLink -Path $symlinkPath -Target $symlinkTarget -ErrorAction Stop | Out-Null
+        $symlinkMade = $true
+    } catch {
+        Write-Summary ("[smoke] SKIP: a file symlink could not be created on this runner (" + $_.Exception.Message + ")")
+    }
+    if ($symlinkMade) {
+        $symlinkRun = Invoke-Svc -SvcArgs @("--decoy-heal-check", $symlinkDir, "--json") -Label "decoy-heal-symlink"
+        $symlinkDocument = ConvertFrom-JsonDocument -Text $symlinkRun.Output
+        Assert-True -Condition ($symlinkRun.ExitCode -eq 0) -Message ("--decoy-heal-check exited 0 with a link in the folder (got " + $symlinkRun.ExitCode + ")") | Out-Null
+        if ($null -ne $symlinkDocument) {
+            $symlinkHealed = @(Get-JsonField -Document $symlinkDocument -Name "healed")
+            $symlinkWithheld = @(Get-JsonField -Document $symlinkDocument -Name "withheld")
+            $symlinkErrors = @(Get-JsonField -Document $symlinkDocument -Name "errors")
+            $symlinkPresent = Get-JsonField -Document $symlinkDocument -Name "decoys_present_after"
+            Write-Summary ("[smoke] decoy heal with a link: healed=" + $symlinkHealed.Count + " withheld=" + $symlinkWithheld.Count + " present=" + $symlinkPresent)
+            Assert-True -Condition ($symlinkHealed.Count -eq 3) -Message ("the three ordinary decoys are written, the link is not (got " + $symlinkHealed.Count + ")") | Out-Null
+            Assert-True -Condition ($symlinkWithheld.Count -eq 1) -Message ("the linked decoy path is withheld and reported (got " + $symlinkWithheld.Count + ")") | Out-Null
+            $blockedSaid = $false
+            foreach ($symlinkError in $symlinkErrors) {
+                if ([string]$symlinkError -match "nothing was written") { $blockedSaid = $true }
+            }
+            Assert-True -Condition $blockedSaid -Message "the reason names the link: no file was written through it" | Out-Null
+            $symlinkTargetAfter = (Get-FileHash -LiteralPath $symlinkTarget -Algorithm SHA256).Hash
+            Assert-True -Condition ($symlinkTargetAfter -eq $symlinkTargetHash) -Message "the link's target still holds the user's document, not decoy bytes" | Out-Null
+        }
     }
 
     # 11. Attribution method used by the watcher, for the record.
@@ -2165,13 +2357,13 @@ try {
         }
     }
     Assert-True -Condition ($doctorTabRun.Output.Contains("loaded=true")) -Message "the doctor tab loaded a report" | Out-Null
-    Assert-True -Condition ($doctorTabRun.Output.Contains("checks=11")) -Message "the doctor tab shows all eleven checks" | Out-Null
+    Assert-True -Condition ($doctorTabRun.Output.Contains("checks=12")) -Message "the doctor tab shows all twelve checks" | Out-Null
     Assert-True -Condition ($doctorTabRun.Output.Contains("fixed=0")) -Message "the doctor tab reports the auto-fixed count (nothing to fix here)" | Out-Null
     # Korean is built from code points: this file is UTF-8 without a BOM and PowerShell 5.1
     # would read a literal as ANSI mojibake (KH-004).
     $autoFixedLabel = [string]([char]0xC790) + [char]0xB3D9 + " " + [char]0xBCF5 + [char]0xAD6C
     Assert-True -Condition ($doctorTabRun.Output.Contains($autoFixedLabel)) -Message "the doctor tab says the auto-fixed count in Korean" | Out-Null
-    foreach ($doctorCheckId in @("kernel-port", "etw", "intel-db", "config-json", "font", "data-dir", "driver-staging", "isolation-state", "retention", "startup-lock", "intel-rules")) {
+    foreach ($doctorCheckId in @("kernel-port", "etw", "intel-db", "config-json", "font", "data-dir", "driver-staging", "isolation-state", "retention", "startup-lock", "intel-rules", "service-recovery")) {
         Assert-True -Condition ($doctorTabRun.Output.Contains("check id=" + $doctorCheckId + " status=")) -Message ("the doctor tab lists " + $doctorCheckId) | Out-Null
     }
     Assert-True -Condition ($doctorTabRun.Output.Contains("button id=dashboard:doctor_rescan enabled=true")) -Message "the doctor tab offers a rescan" | Out-Null

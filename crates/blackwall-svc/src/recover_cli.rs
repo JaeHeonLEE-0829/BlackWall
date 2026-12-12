@@ -105,6 +105,12 @@ pub struct RecoverDocument {
     pub key_candidates: usize,
     /// Encrypted files examined.
     pub files_scanned: usize,
+    /// Links (symbolic links, junctions, mount points) that were skipped instead of followed.
+    ///
+    /// A folder is not a closed world: one `mklink /J` inside it points at another disk or
+    /// back at the folder itself. Zero here means every walked directory was really inside the
+    /// scan root (hardening wave 7).
+    pub skipped_links: usize,
     /// Files verified by digest.
     pub verified: usize,
     /// Files matched by a guessed layout only.
@@ -513,6 +519,7 @@ fn build_document(
         key_candidates_path: key_path.map(|path| path.display().to_string()),
         key_candidates: scan.key_candidates,
         files_scanned: scan.files_scanned,
+        skipped_links: scan.skipped_links,
         verified: scan.verified(),
         probable: scan.probable(),
         unmatched: scan.unmatched(),
@@ -600,6 +607,13 @@ fn print_human(document: &RecoverDocument) {
     }
     for warning in &document.warnings {
         println!("[recover] warning={warning}");
+    }
+    if document.skipped_links > 0 {
+        println!(
+            "[recover] {} link(s) inside the folder were not followed (symbolic links and \
+             junctions can point anywhere, including back at the folder itself)",
+            document.skipped_links
+        );
     }
     println!(
         "[recover] summary: {} verified, {} probable, {} unmatched, {} written, {} already recovered, {} failed, {} files scanned{}",
@@ -1287,6 +1301,41 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// Hardening wave 7: the CLI document must carry the link count, because the smoke test
+    /// (and a user reading `--recover --json`) proves "nothing outside the folder was walked"
+    /// with a number, not with a promise.
+    #[cfg(unix)]
+    #[test]
+    fn the_document_reports_links_that_were_not_followed() {
+        let dir = temp_dir("links-cli");
+        let outside = temp_dir("links-cli-outside");
+        std::fs::write(
+            outside.join("not-ours.docx.locked"),
+            b"a file that is not part of this incident",
+        )
+        .expect("write");
+        std::os::unix::fs::symlink(&outside, dir.join("door")).expect("symlink");
+        std::os::unix::fs::symlink(&dir, dir.join("loop")).expect("loop");
+
+        let request = RecoverRequest {
+            incident_dir: dir.clone(),
+            dry_run: true,
+            ..RecoverRequest::default()
+        };
+        let document = apply_document(&request);
+        assert_eq!(document.skipped_links, 2);
+        assert_eq!(document.files_scanned, 0, "nothing outside the folder");
+        assert!(document
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("not followed")));
+        let json = serde_json::to_value(&document).expect("json");
+        assert_eq!(json["skipped_links"], 2);
+
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&outside).ok();
+    }
+
     // -----------------------------------------------------------------------------------
     // Hardening wave 3: resumable batches through the CLI
     // -----------------------------------------------------------------------------------
@@ -1317,6 +1366,9 @@ mod tests {
             previous.as_ref(),
         )
         .expect("scan");
+        // The same merge `run` does: the walk's own warnings (unreadable folders, links that
+        // were not followed) belong in the document.
+        warnings.extend(scan.warnings.iter().cloned());
         let applied = apply_scan_with_progress(
             &scan,
             &keys,

@@ -1,6 +1,6 @@
 //! `blackwall-svc --doctor` — preflight, self-diagnostics and the self-healing fallbacks.
 //!
-//! Eleven checks, each answering one question the service needs a "yes" to before it can
+//! Twelve checks, each answering one question the service needs a "yes" to before it can
 //! claim to protect anything:
 //!
 //! | id | question |
@@ -16,6 +16,7 @@
 //! | `retention` | are the logs and the quarantine within their long-run budget? |
 //! | `startup-lock` | does another BlackWall service hold this data folder? |
 //! | `intel-rules` | is the installed YARA rule bundle the one actually compiled, and can it self-heal? |
+//! | `service-recovery` | does the SCM still hold the five-step restart ladder, and can the doctor re-apply it? |
 //!
 //! Two design rules make this honest:
 //!
@@ -304,8 +305,17 @@ fn stamp() -> String {
     format!("{}", now_ms())
 }
 
-/// Runs all eleven checks.
+/// Runs all twelve checks.
 pub fn check_all(env: &DoctorEnv) -> DoctorReport {
+    check_all_with(env, &PlatformRecovery)
+}
+
+/// [`check_all`] with an injectable view of the SCM.
+///
+/// The `service-recovery` check has six outcomes and five of them only exist on Windows, so the
+/// backend is a parameter: the whole decision table is exercised on Linux with a fake that
+/// answers "installed", "drifted", "refused to re-apply" without an SCM (KH-048).
+pub fn check_all_with(env: &DoctorEnv, recovery: &dyn RecoveryBackend) -> DoctorReport {
     let checks = vec![
         check_kernel_port(env),
         check_etw(env),
@@ -318,6 +328,7 @@ pub fn check_all(env: &DoctorEnv) -> DoctorReport {
         check_retention(env),
         check_startup_lock(env),
         check_intel_rules(env),
+        check_service_recovery(env, recovery),
     ];
     let passed = checks
         .iter()
@@ -1525,6 +1536,186 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (if month <= 2 { year + 1 } else { year }, month, day)
 }
 
+/// How the doctor reaches the Service Control Manager.
+///
+/// The same shape the check needs (`query` then, maybe, `reapply`), separated from the Win32
+/// calls so every branch is a unit test on any host.
+pub trait RecoveryBackend {
+    /// What the SCM holds for this service.
+    fn query(&self, service_name: &str) -> crate::scm_hardening::RecoveryQuery;
+    /// Re-applies the recovery plan (the `--repair` pass).
+    fn reapply(&self, service_name: &str) -> Result<(), String>;
+}
+
+/// The real SCM (Windows), or "not this platform".
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PlatformRecovery;
+
+impl RecoveryBackend for PlatformRecovery {
+    fn query(&self, service_name: &str) -> crate::scm_hardening::RecoveryQuery {
+        crate::scm_hardening::query(service_name)
+    }
+
+    fn reapply(&self, service_name: &str) -> Result<(), String> {
+        crate::scm_hardening::reapply(service_name)
+    }
+}
+
+/// 12. Does the SCM still restart the service the way BlackWall asks it to?
+///
+/// The installer writes the ladder once, and after that the SCM — not the MSI — owns it. `sc
+/// failure`, a repair, a group policy or a tampered registry can quietly replace it with the
+/// SCM default (three restarts, non-zero exits ignored), which is exactly the configuration a
+/// service that crashes four times leaves the machine unprotected with. This check asks the
+/// SCM what it holds, compares it against [`crate::scm_hardening::RecoveryPlan::blackwall`],
+/// and re-applies the plan when the run was asked to repair.
+///
+/// Status choice, in one place: a **drift is WARN, not FAIL**. The service is protecting the
+/// machine right now; what is degraded is what happens *after a fourth crash*, and the repair
+/// is one idempotent call that the service also makes itself at every start. A FAIL here would
+/// turn `--doctor` red on a healthy installation whose ladder was edited months ago, and a
+/// red doctor that is not an emergency is a red doctor nobody reads (KH-090).
+fn check_service_recovery(env: &DoctorEnv, recovery: &dyn RecoveryBackend) -> CheckResult {
+    use crate::scm_hardening::{RecoveryPlan, RecoveryQuery, SERVICE_NAME};
+
+    const ID: &str = "service-recovery";
+    const TITLE: &str = "service restart recovery (SCM)";
+
+    let plan = RecoveryPlan::blackwall();
+    let command = plan.sc_command(SERVICE_NAME);
+
+    match recovery.query(SERVICE_NAME) {
+        RecoveryQuery::WindowsOnly => CheckResult::warn(
+            ID,
+            TITLE,
+            format!(
+                "not evaluated (windows_only): the SCM recovery configuration exists only on \
+                 Windows; this build asks for {}",
+                plan.ladder_text()
+            ),
+        )
+        .with_remediation(
+            "on the Windows host, `blackwall-svc --service-hardening --verify` reads the \
+             SCM back and re-applies this ladder",
+        ),
+        RecoveryQuery::NotInstalled => CheckResult::warn(
+            ID,
+            TITLE,
+            format!(
+                "not evaluated (not_installed): no {SERVICE_NAME} service is registered on this \
+                 host, so the SCM holds no failure actions; a console run applies nothing"
+            ),
+        )
+        .with_remediation(
+            "install the MSI (the service applies the ladder at every start), or run \
+             `blackwall-svc --service-hardening` after registering it by hand",
+        ),
+        RecoveryQuery::Unreadable(reason) => CheckResult::warn(
+            ID,
+            TITLE,
+            format!("the SCM configuration could not be read: {reason}"),
+        )
+        .with_remediation(
+            "run the doctor from an elevated prompt (or as LocalSystem) so the service \
+             configuration can be queried: `sc.exe qfailure BlackWall`",
+        ),
+        RecoveryQuery::Configured(observed) if observed.matches(&plan) => CheckResult::pass(
+            ID,
+            TITLE,
+            format!(
+                "the SCM holds the restart ladder ({}), reset {}s, non-zero exit codes count as \
+                 failures",
+                observed.ladder_text(),
+                observed.reset_period_secs
+            ),
+        ),
+        RecoveryQuery::Configured(observed) => {
+            let difference = observed.difference(&plan);
+
+            // Repairing needs both an intent and the right: writing failure actions needs
+            // SERVICE_CHANGE_CONFIG, which a standard user does not have. Re-applying
+            // per user would either fail or, worse, half-succeed.
+            if !env.repair {
+                return CheckResult::warn(
+                    ID,
+                    TITLE,
+                    format!(
+                        "the SCM holds a weaker recovery configuration than BlackWall asks \
+                         for: {difference}"
+                    ),
+                )
+                .with_remediation(
+                    "run `blackwall-svc --service-hardening` (Administrator) to re-apply it, or \
+                     `--doctor --repair`",
+                );
+            }
+            if !env.elevated {
+                return CheckResult::warn(
+                    ID,
+                    TITLE,
+                    format!(
+                        "the SCM holds a weaker recovery configuration than BlackWall asks \
+                         for: {difference}"
+                    ),
+                )
+                .with_remediation(
+                    "re-applying it needs an elevated prompt (Administrator): `blackwall-svc \
+                     --service-hardening`, or run the doctor elevated with --repair",
+                );
+            }
+
+            match recovery.reapply(SERVICE_NAME) {
+                // The report has to describe the state the run left behind, not the state it
+                // found, so the SCM is asked again instead of assuming the write took.
+                Ok(()) => match recovery.query(SERVICE_NAME) {
+                    RecoveryQuery::Configured(after) if after.matches(&plan) => CheckResult::warn(
+                        ID,
+                        TITLE,
+                        format!(
+                            "the SCM held a weaker recovery configuration ({difference}); \
+                                 this run re-applied the ladder ({})",
+                            after.ladder_text()
+                        ),
+                    )
+                    .with_fix(format!(
+                        "re-applied {} (was {difference})",
+                        plan.ladder_text()
+                    )),
+                    RecoveryQuery::Configured(after) => CheckResult::warn(
+                        ID,
+                        TITLE,
+                        format!(
+                            "the ladder was re-applied but the SCM still reads differently: {}",
+                            after.difference(&plan)
+                        ),
+                    )
+                    .with_remediation(format!(
+                        "`{command}` run by hand shows the difference; a group policy may be \
+                         overriding it"
+                    )),
+                    other => CheckResult::warn(
+                        ID,
+                        TITLE,
+                        format!(
+                            "the ladder was re-applied but the SCM could not be read back \
+                             afterwards ({other:?})"
+                        ),
+                    ),
+                },
+                Err(reason) => CheckResult::warn(
+                    ID,
+                    TITLE,
+                    format!(
+                        "the SCM holds a weaker recovery configuration ({difference}) and the \
+                         re-apply failed: {reason}"
+                    ),
+                )
+                .with_remediation(format!("run `{command}` by hand as Administrator")),
+            }
+        }
+    }
+}
+
 /// Runs the doctor, prints the report and returns the process exit code.
 pub fn run(options: &CliOptions) -> u8 {
     let env = DoctorEnv::from_cli(options);
@@ -1658,7 +1849,7 @@ mod tests {
         let report = check_all(&env);
 
         assert_eq!(report.schema_version, DOCTOR_SCHEMA_VERSION);
-        assert_eq!(report.checks.len(), 11);
+        assert_eq!(report.checks.len(), 12);
         assert!(!report.has_failures(), "{:?}", report.checks);
         assert_eq!(find(&report, "font").status, CheckStatus::Pass);
         assert_eq!(find(&report, "data-dir").status, CheckStatus::Pass);
@@ -1677,6 +1868,15 @@ mod tests {
             find(&report, "intel-rules").status,
             CheckStatus::Pass,
             "a fresh install has no bundle, which is the shipped state"
+        );
+        // Wave 7: the twelfth check. On a host without an SCM it says so instead of guessing.
+        assert_eq!(find(&report, "service-recovery").status, CheckStatus::Warn);
+        assert!(
+            find(&report, "service-recovery")
+                .detail
+                .contains("windows_only"),
+            "{:?}",
+            find(&report, "service-recovery")
         );
         assert_eq!(report.overall, CheckStatus::Warn);
         assert_eq!(failure_count(&report), 0);
@@ -1924,7 +2124,7 @@ mod tests {
         let json = serde_json::to_value(&report).expect("json");
         assert_eq!(json["schema_version"], DOCTOR_SCHEMA_VERSION);
         assert_eq!(json["overall"], "WARN");
-        assert_eq!(json["checks"].as_array().map(Vec::len), Some(11));
+        assert_eq!(json["checks"].as_array().map(Vec::len), Some(12));
         let ids: Vec<&str> = json["checks"]
             .as_array()
             .expect("array")
@@ -1944,7 +2144,8 @@ mod tests {
                 "isolation-state",
                 "retention",
                 "startup-lock",
-                "intel-rules"
+                "intel-rules",
+                "service-recovery"
             ]
         );
         assert_eq!(json["checks"][0]["status"], "WARN");
@@ -2554,6 +2755,245 @@ mod tests {
             .expect("intel-rules in the document");
         assert_eq!(rules["fixed"], true);
         assert_eq!(rules["status"], "WARN");
+        std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Hardening wave 7: the `service-recovery` check (SCM read-back and re-apply)
+    // -----------------------------------------------------------------------------------
+
+    use crate::scm_hardening::{FailureAction, ObservedPlan, RecoveryQuery};
+
+    /// A fake SCM: the answer it gives, the answer it gives *after* a successful re-apply, and
+    /// how many times the repair was asked for.
+    struct FakeRecovery {
+        answer: RecoveryQuery,
+        after: Option<RecoveryQuery>,
+        reapply_error: Option<String>,
+        reapplied: std::cell::Cell<usize>,
+        reapply_asked: std::cell::Cell<usize>,
+    }
+
+    impl FakeRecovery {
+        fn answering(answer: RecoveryQuery) -> Self {
+            Self {
+                answer,
+                after: None,
+                reapply_error: None,
+                reapplied: std::cell::Cell::new(0),
+                reapply_asked: std::cell::Cell::new(0),
+            }
+        }
+
+        fn healing_to(mut self, after: RecoveryQuery) -> Self {
+            self.after = Some(after);
+            self
+        }
+
+        fn refusing(mut self, reason: &str) -> Self {
+            self.reapply_error = Some(reason.to_string());
+            self
+        }
+    }
+
+    impl RecoveryBackend for FakeRecovery {
+        fn query(&self, _service_name: &str) -> RecoveryQuery {
+            if self.reapplied.get() > 0 {
+                if let Some(after) = &self.after {
+                    return after.clone();
+                }
+            }
+            self.answer.clone()
+        }
+
+        fn reapply(&self, _service_name: &str) -> Result<(), String> {
+            self.reapply_asked.set(self.reapply_asked.get() + 1);
+            match &self.reapply_error {
+                Some(reason) => Err(reason.clone()),
+                None => {
+                    self.reapplied.set(self.reapplied.get() + 1);
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    fn exact_plan() -> ObservedPlan {
+        let plan = crate::scm_hardening::RecoveryPlan::blackwall();
+        ObservedPlan {
+            ladder: plan.ladder.clone(),
+            reset_period_secs: plan.reset_period_secs,
+            fail_on_nonzero_exit: plan.fail_on_nonzero_exit,
+        }
+    }
+
+    fn drifted_plan() -> ObservedPlan {
+        // What `sc failure BlackWall reset= 86400 actions= restart/5000/restart/5000/restart/5000`
+        // leaves behind — the MSI's three-action baseline.
+        ObservedPlan {
+            ladder: vec![(FailureAction::Restart, 5); 3],
+            reset_period_secs: 86_400,
+            fail_on_nonzero_exit: false,
+        }
+    }
+
+    #[test]
+    fn an_unreadable_scm_answer_is_reported_with_the_command_that_helps() {
+        let env = healthy_env("recovery-windows-only");
+        let check =
+            check_service_recovery(&env, &FakeRecovery::answering(RecoveryQuery::WindowsOnly));
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert!(check.detail.contains("windows_only"), "{}", check.detail);
+        assert!(check.detail.contains("restart/300s"), "{}", check.detail);
+        assert!(check
+            .remediation
+            .as_deref()
+            .unwrap_or("")
+            .contains("--service-hardening"));
+        assert!(!check.fixed);
+
+        let check =
+            check_service_recovery(&env, &FakeRecovery::answering(RecoveryQuery::NotInstalled));
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert!(check.detail.contains("not_installed"), "{}", check.detail);
+
+        let check = check_service_recovery(
+            &env,
+            &FakeRecovery::answering(RecoveryQuery::Unreadable("access denied (5)".to_string())),
+        );
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert!(check.detail.contains("access denied"), "{}", check.detail);
+        assert!(check
+            .remediation
+            .as_deref()
+            .unwrap_or("")
+            .contains("elevated"));
+        std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
+    }
+
+    #[test]
+    fn a_ladder_the_scm_holds_exactly_is_a_pass() {
+        let env = healthy_env("recovery-match");
+        let check = check_service_recovery(
+            &env,
+            &FakeRecovery::answering(RecoveryQuery::Configured(exact_plan())),
+        );
+        assert_eq!(check.status, CheckStatus::Pass);
+        assert!(check.detail.contains("restart/5s"), "{}", check.detail);
+        assert!(check.detail.contains("restart/300s"), "{}", check.detail);
+        assert!(check.detail.contains("non-zero exit"), "{}", check.detail);
+        assert!(!check.fixed);
+        std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
+    }
+
+    #[test]
+    fn a_drifted_ladder_is_repaired_when_the_run_is_elevated_and_allowed_to_repair() {
+        let mut env = healthy_env("recovery-repair");
+        env.elevated = true;
+        let backend = FakeRecovery::answering(RecoveryQuery::Configured(drifted_plan()))
+            .healing_to(RecoveryQuery::Configured(exact_plan()));
+
+        let check = check_service_recovery(&env, &backend);
+
+        assert_eq!(check.status, CheckStatus::Warn, "still worth reporting");
+        assert!(check.fixed, "the run changed the SCM: {check:?}");
+        assert_eq!(backend.reapply_asked.get(), 1);
+        let action = check.action.as_deref().unwrap_or("");
+        assert!(action.contains("re-applied"), "{action}");
+        assert!(
+            action.contains("actions 3/5"),
+            "the old state is recorded: {action}"
+        );
+        assert!(check.detail.contains("restart/300s"), "{}", check.detail);
+        std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
+    }
+
+    #[test]
+    fn a_drifted_ladder_without_permission_is_reported_not_attempted() {
+        for (repair, elevated, expected) in [
+            (true, false, "elevated"),
+            (false, true, "--service-hardening"),
+            (false, false, "--service-hardening"),
+        ] {
+            let mut env = healthy_env("recovery-nofix");
+            env.repair = repair;
+            env.elevated = elevated;
+            let backend = FakeRecovery::answering(RecoveryQuery::Configured(drifted_plan()));
+
+            let check = check_service_recovery(&env, &backend);
+
+            assert_eq!(check.status, CheckStatus::Warn);
+            assert!(!check.fixed, "nothing was changed");
+            assert_eq!(backend.reapply_asked.get(), 0, "no write was attempted");
+            assert!(check.detail.contains("actions 3/5"), "{}", check.detail);
+            assert!(
+                check
+                    .remediation
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains(expected),
+                "repair={repair} elevated={elevated}: {:?}",
+                check.remediation
+            );
+            std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
+        }
+    }
+
+    #[test]
+    fn a_refused_or_ineffective_repair_does_not_claim_to_have_fixed_anything() {
+        let mut env = healthy_env("recovery-refused");
+        env.elevated = true;
+
+        // The SCM refuses the write (a group policy, a locked-down account).
+        let backend = FakeRecovery::answering(RecoveryQuery::Configured(drifted_plan()))
+            .refusing("the SCM refused the recovery ladder (apply_failed)");
+        let check = check_service_recovery(&env, &backend);
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert!(!check.fixed);
+        assert!(check.detail.contains("re-apply failed"), "{}", check.detail);
+        assert!(check
+            .remediation
+            .as_deref()
+            .unwrap_or("")
+            .contains("sc.exe failure BlackWall"));
+
+        // The write was accepted but the SCM still reads differently afterwards: the report
+        // must describe what is there, not what was attempted.
+        let backend = FakeRecovery::answering(RecoveryQuery::Configured(drifted_plan()))
+            .healing_to(RecoveryQuery::Configured(drifted_plan()));
+        let check = check_service_recovery(&env, &backend);
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert!(!check.fixed, "an ineffective repair is not a repair");
+        assert!(
+            check.detail.contains("still reads differently"),
+            "{}",
+            check.detail
+        );
+        std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
+    }
+
+    #[test]
+    fn the_twelfth_check_is_in_the_report_and_its_repair_counts() {
+        let mut env = healthy_env("recovery-report");
+        env.elevated = true;
+        let backend = FakeRecovery::answering(RecoveryQuery::Configured(drifted_plan()))
+            .healing_to(RecoveryQuery::Configured(exact_plan()));
+
+        let report = check_all_with(&env, &backend);
+
+        assert_eq!(report.checks.len(), 12);
+        let check = find(&report, "service-recovery");
+        assert!(check.fixed);
+        assert_eq!(report.fixed, 1, "only the recovery check repaired anything");
+        let json = serde_json::to_value(&report).expect("json");
+        let recovery = json["checks"]
+            .as_array()
+            .expect("array")
+            .iter()
+            .find(|check| check["id"] == "service-recovery")
+            .expect("service-recovery in the document");
+        assert_eq!(recovery["fixed"], true);
+        assert_eq!(recovery["status"], "WARN");
         std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
     }
 }

@@ -24,8 +24,21 @@
 //! independent so `blackwall-svc --service-hardening` prints exactly what would be applied on
 //! any host, and the CI smoke test can assert the ladder without an installed service
 //! (hardening wave 6, KH-086).
+//!
+//! ## Reading it back (hardening wave 7)
+//!
+//! Applying the plan and *knowing* the SCM holds it are two different things. Wave 6 could
+//! only write: [`observe`] existed but answered `None` on every host, so `--doctor` had no way
+//! to tell the user that the ladder had been weakened by `sc failure`, a repair or a tampered
+//! registry — the exact drift the module exists to prevent. `QueryServiceConfig2W` closes that
+//! loop: [`query`] reads the failure actions, their delays and the non-crash flag back from
+//! the SCM, so the doctor's `service-recovery` check compares what is *installed* with what
+//! BlackWall asks for, and `--repair` can re-apply the plan when it has drifted.
 
 use std::fmt;
+
+/// Name the service is registered under (the MSI and [`crate::service`] use the same value).
+pub const SERVICE_NAME: &str = "BlackWall";
 
 /// One failure action the SCM can take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +62,19 @@ impl FailureAction {
             FailureAction::Restart => 1,
             FailureAction::Reboot => 2,
             FailureAction::RunCommand => 3,
+        }
+    }
+
+    /// The inverse of [`FailureAction::code`], for what `QueryServiceConfig2W` returns.
+    ///
+    /// An unknown code maps to `None` *of the SCM's own kind* ("no more actions"), never to a
+    /// panic: a value this build does not know is a value it must report, not crash on.
+    pub const fn from_code(code: u32) -> FailureAction {
+        match code {
+            1 => FailureAction::Restart,
+            2 => FailureAction::Reboot,
+            3 => FailureAction::RunCommand,
+            _ => FailureAction::None,
         }
     }
 
@@ -166,8 +192,44 @@ pub fn apply(service_name: &str) -> String {
 }
 
 /// Reads back what the SCM holds, when this platform can (`--service-hardening --verify`).
+///
+/// `None` now means "nothing could be read" (no SCM, no service, a failed query); the reason
+/// is available from [`query`], which is what the doctor uses to tell those three cases apart.
 pub fn observe(service_name: &str) -> Option<ObservedPlan> {
-    imp::observe(service_name)
+    match query(service_name) {
+        RecoveryQuery::Configured(plan) => Some(plan),
+        _ => None,
+    }
+}
+
+/// What the SCM says about one service's recovery configuration.
+///
+/// Four states, because four different sentences are owed to the user: this is not Windows
+/// (nothing to read), Windows without an installed service (nothing to read *yet*), Windows
+/// with a service the process may not inspect (needs elevation) and Windows with a real
+/// answer. Collapsing them into `Option` is how a doctor ends up telling a CI runner that its
+/// recovery configuration is broken.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecoveryQuery {
+    /// No SCM on this host.
+    WindowsOnly,
+    /// Windows, but no service with this name is registered.
+    NotInstalled,
+    /// Windows and installed, but the configuration could not be read.
+    Unreadable(String),
+    /// What the SCM holds.
+    Configured(ObservedPlan),
+}
+
+/// Reads the SCM recovery configuration of `service_name` (Windows only; elsewhere
+/// [`RecoveryQuery::WindowsOnly`]).
+pub fn query(service_name: &str) -> RecoveryQuery {
+    imp::query(service_name)
+}
+
+/// Re-applies the recovery plan (`--doctor --repair`), returning the SCM's verdict.
+pub fn reapply(service_name: &str) -> Result<(), String> {
+    imp::reapply(service_name)
 }
 
 #[cfg(windows)]
@@ -187,8 +249,12 @@ fn platform_status(_service_name: &str) -> &'static str {
 /// from the plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObservedPlan {
-    /// Number of failure actions the SCM holds.
-    pub actions: usize,
+    /// The failure actions **and** their delays, in the order the SCM applies them.
+    ///
+    /// The delays are part of the contract, not decoration: three restarts five seconds apart
+    /// and three restarts five minutes apart are both "three actions", and only the second
+    /// one lets a service that cannot start stop spinning.
+    pub ladder: Vec<(FailureAction, u32)>,
     /// Reset period in seconds.
     pub reset_period_secs: u32,
     /// Whether a non-zero exit counts as a failure.
@@ -196,18 +262,45 @@ pub struct ObservedPlan {
 }
 
 impl ObservedPlan {
+    /// Number of failure actions the SCM holds.
+    pub fn actions(&self) -> usize {
+        self.ladder.len()
+    }
+
     /// `true` when the SCM holds exactly the plan.
     pub fn matches(&self, plan: &RecoveryPlan) -> bool {
-        self.actions == plan.ladder.len()
+        self.ladder == plan.ladder
             && self.reset_period_secs == plan.reset_period_secs
             && self.fail_on_nonzero_exit == plan.fail_on_nonzero_exit
     }
 
+    /// `restart/5s,restart/15s,…` — the same shape as [`RecoveryPlan::ladder_text`].
+    pub fn ladder_text(&self) -> String {
+        self.ladder
+            .iter()
+            .map(|(action, seconds)| format!("{action}/{seconds}s"))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
     /// Short difference description for the log (`actions 3/5, reset 0/86400`).
+    ///
+    /// The ladder itself is named when it differs, because "3/5 actions" tells the reader how
+    /// much is missing and nothing about *which* restart was dropped.
     pub fn difference(&self, plan: &RecoveryPlan) -> String {
         let mut parts = Vec::new();
-        if self.actions != plan.ladder.len() {
-            parts.push(format!("actions {}/{}", self.actions, plan.ladder.len()));
+        if self.ladder != plan.ladder {
+            parts.push(format!(
+                "actions {}/{} ({} instead of {})",
+                self.ladder.len(),
+                plan.ladder.len(),
+                if self.ladder.is_empty() {
+                    "none".to_string()
+                } else {
+                    self.ladder_text()
+                },
+                plan.ladder_text()
+            ));
         }
         if self.reset_period_secs != plan.reset_period_secs {
             parts.push(format!(
@@ -231,23 +324,33 @@ mod imp {
     use std::ffi::c_void;
 
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::TRUE;
+    use windows::Win32::Foundation::{ERROR_SERVICE_DOES_NOT_EXIST, TRUE};
     use windows::Win32::System::Services::{
-        ChangeServiceConfig2W, CloseServiceHandle, OpenSCManagerW, OpenServiceW, SC_ACTION,
-        SC_MANAGER_CONNECT, SERVICE_CHANGE_CONFIG, SERVICE_CONFIG_FAILURE_ACTIONS,
-        SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, SERVICE_FAILURE_ACTIONSW,
-        SERVICE_FAILURE_ACTIONS_FLAG,
+        ChangeServiceConfig2W, CloseServiceHandle, OpenSCManagerW, OpenServiceW,
+        QueryServiceConfig2W, SC_ACTION, SC_MANAGER_CONNECT, SERVICE_CHANGE_CONFIG,
+        SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
+        SERVICE_FAILURE_ACTIONSW, SERVICE_FAILURE_ACTIONS_FLAG, SERVICE_QUERY_CONFIG,
     };
 
-    use super::RecoveryPlan;
+    use super::{FailureAction, ObservedPlan, RecoveryPlan, RecoveryQuery};
+
+    /// Most failure actions the reader will believe.
+    ///
+    /// The SCM returns `cActions` and a pointer into the buffer it just filled; a corrupted or
+    /// hostile buffer must not turn that number into a `from_raw_parts` of a million entries.
+    const MAX_ACTIONS: u32 = 64;
+
+    fn wide(service_name: &str) -> Vec<u16> {
+        service_name
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect()
+    }
 
     /// Applies the plan; returns the report status (`applied`, `not_installed`, …).
     pub fn apply(service_name: &str) -> Result<&'static str, ()> {
         let plan = RecoveryPlan::blackwall();
-        let wide: Vec<u16> = service_name
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
+        let wide = wide(service_name);
 
         // SAFETY: plain Win32 calls with NUL-terminated names; every handle is closed below.
         unsafe {
@@ -312,20 +415,161 @@ mod imp {
         }
     }
 
-    /// Reads back what the SCM holds (used by `--service-hardening --verify`).
-    pub fn observe(_service_name: &str) -> Option<super::ObservedPlan> {
-        // Reading back needs `QueryServiceConfig2W` and the same structures; the value of the
-        // check is already delivered by applying the plan unconditionally at start-up, so the
-        // reader stays unimplemented rather than untested.
-        None
+    /// Reads back what the SCM holds (hardening wave 7).
+    pub fn query(service_name: &str) -> RecoveryQuery {
+        let wide = wide(service_name);
+
+        // SAFETY: handles are opened and closed here; the query buffers are owned `Vec<u64>`s,
+        // so the pointers the SCM writes stay 8-byte aligned and live until they are read.
+        unsafe {
+            let manager = match OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) {
+                Ok(handle) => handle,
+                Err(err) => {
+                    return RecoveryQuery::Unreadable(format!("cannot open the SCM: {err}"))
+                }
+            };
+            let service = match OpenServiceW(manager, PCWSTR(wide.as_ptr()), SERVICE_QUERY_CONFIG) {
+                Ok(handle) => handle,
+                Err(err) => {
+                    let _ = CloseServiceHandle(manager);
+                    // The SCM reports "no such service" as ERROR_SERVICE_DOES_NOT_EXIST; an
+                    // access-denied answer is a different sentence and must not be folded into
+                    // "not installed" (that is how a broken MSI hides).
+                    if err.code().0 as u32 & 0xFFFF == ERROR_SERVICE_DOES_NOT_EXIST.0 & 0xFFFF {
+                        return RecoveryQuery::NotInstalled;
+                    }
+                    return RecoveryQuery::Unreadable(format!(
+                        "cannot open the service {service_name}: {err}"
+                    ));
+                }
+            };
+
+            let answer = read_plan(service);
+            let _ = CloseServiceHandle(service);
+            let _ = CloseServiceHandle(manager);
+            match answer {
+                Ok(plan) => RecoveryQuery::Configured(plan),
+                Err(reason) => RecoveryQuery::Unreadable(reason),
+            }
+        }
+    }
+
+    /// `QueryServiceConfig2W` for both failure-action levels, in one `ObservedPlan`.
+    unsafe fn read_plan(
+        service: windows::Win32::System::Services::SC_HANDLE,
+    ) -> Result<ObservedPlan, String> {
+        let (ladder, reset_period_secs) = read_failure_actions(service)?;
+        let fail_on_nonzero_exit = read_failure_flag(service)?;
+        Ok(ObservedPlan {
+            ladder,
+            reset_period_secs,
+            fail_on_nonzero_exit,
+        })
+    }
+
+    /// `(ladder in seconds, reset period in seconds)`.
+    unsafe fn read_failure_actions(
+        service: windows::Win32::System::Services::SC_HANDLE,
+    ) -> Result<(Vec<(FailureAction, u32)>, u32), String> {
+        // Ask for the size first: the SCM answers ERROR_INSUFFICIENT_BUFFER and fills `needed`.
+        let mut needed = 0u32;
+        let _ = QueryServiceConfig2W(service, SERVICE_CONFIG_FAILURE_ACTIONS, None, &mut needed);
+        if needed == 0 {
+            // The request failed for a reason other than size; ask again to get the reason.
+            QueryServiceConfig2W(service, SERVICE_CONFIG_FAILURE_ACTIONS, None, &mut needed)
+                .map_err(|err| format!("QueryServiceConfig2W(failure_actions): {err}"))?;
+            return Ok((Vec::new(), 0));
+        }
+
+        let needed = needed as usize;
+        // `Vec<u64>` keeps the buffer aligned for the structures inside it (a `Vec<u8>` does
+        // not, and casting an unaligned buffer to `SERVICE_FAILURE_ACTIONSW` is UB).
+        let mut buffer: Vec<u64> = vec![0u64; needed.div_ceil(8)];
+        let mut used = needed as u32;
+        let words = std::slice::from_raw_parts_mut(buffer.as_mut_ptr() as *mut u8, needed);
+        QueryServiceConfig2W(
+            service,
+            SERVICE_CONFIG_FAILURE_ACTIONS,
+            Some(words),
+            &mut used,
+        )
+        .map_err(|err| format!("QueryServiceConfig2W(failure_actions): {err}"))?;
+
+        let header = &*(buffer.as_ptr() as *const SERVICE_FAILURE_ACTIONSW);
+        let count = header.cActions.min(MAX_ACTIONS);
+        let ladder = if count == 0 || header.lpsaActions.is_null() {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(header.lpsaActions, count as usize)
+                .iter()
+                .map(|action| {
+                    (
+                        FailureAction::from_code(action.Type.0 as u32),
+                        action.Delay / 1_000,
+                    )
+                })
+                .collect()
+        };
+        Ok((ladder, header.dwResetPeriod))
+    }
+
+    /// `SERVICE_CONFIG_FAILURE_ACTIONS_FLAG`: do non-crash failures run the actions?
+    unsafe fn read_failure_flag(
+        service: windows::Win32::System::Services::SC_HANDLE,
+    ) -> Result<bool, String> {
+        let mut flag = SERVICE_FAILURE_ACTIONS_FLAG::default();
+        let mut used = 0u32;
+        let bytes = std::slice::from_raw_parts_mut(
+            &mut flag as *mut SERVICE_FAILURE_ACTIONS_FLAG as *mut u8,
+            std::mem::size_of::<SERVICE_FAILURE_ACTIONS_FLAG>(),
+        );
+        QueryServiceConfig2W(
+            service,
+            SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
+            Some(bytes),
+            &mut used,
+        )
+        .map_err(|err| format!("QueryServiceConfig2W(failure_actions_flag): {err}"))?;
+        Ok(flag.fFailureActionsOnNonCrashFailures.as_bool())
+    }
+
+    /// Re-applies the plan and says why it failed, for the doctor's repair pass.
+    pub fn reapply(service_name: &str) -> Result<(), String> {
+        match apply(service_name) {
+            Ok("applied") => Ok(()),
+            Ok("not_installed") => Err(format!(
+                "the {service_name} service is not installed, so there is no recovery \
+                 configuration to restore"
+            )),
+            Ok("manager_unavailable") => Err(
+                "the Service Control Manager could not be opened (Administrator required)"
+                    .to_string(),
+            ),
+            Ok(other) => Err(format!(
+                "the SCM refused the recovery ladder ({other}); `{}\" re-applies it by hand",
+                RecoveryPlan::blackwall().sc_command(service_name)
+            )),
+            Err(()) => Err("the SCM call failed".to_string()),
+        }
     }
 }
 
 #[cfg(not(windows))]
 mod imp {
+    use super::{RecoveryQuery, SERVICE_NAME};
+
     /// No SCM outside Windows.
-    pub fn observe(_service_name: &str) -> Option<super::ObservedPlan> {
-        None
+    pub fn query(service_name: &str) -> RecoveryQuery {
+        let _ = service_name;
+        RecoveryQuery::WindowsOnly
+    }
+
+    /// No SCM outside Windows.
+    pub fn reapply(service_name: &str) -> Result<(), String> {
+        let _ = service_name;
+        Err(format!(
+            "the SCM recovery configuration of {SERVICE_NAME} exists only on Windows"
+        ))
     }
 }
 
@@ -392,26 +636,83 @@ mod tests {
     #[test]
     fn a_weaker_smc_configuration_is_reported_as_a_difference() {
         let plan = RecoveryPlan::blackwall();
+        // What the MSI leaves behind: three restarts five seconds apart.
         let observed = ObservedPlan {
-            actions: 3,
+            ladder: vec![
+                (FailureAction::Restart, 5),
+                (FailureAction::Restart, 5),
+                (FailureAction::Restart, 5),
+            ],
             reset_period_secs: 86_400,
             fail_on_nonzero_exit: false,
         };
         assert!(!observed.matches(&plan));
+        assert_eq!(observed.actions(), 3);
         let difference = observed.difference(&plan);
         assert!(difference.contains("actions 3/5"), "{difference}");
         assert!(
             difference.contains("non_crash_failures false"),
             "{difference}"
         );
+        // The ladder is named, so the reader can see which restart is missing.
+        assert!(difference.contains("restart/5s"), "{difference}");
+        assert!(difference.contains("restart/300s"), "{difference}");
 
         let exact = ObservedPlan {
-            actions: 5,
+            ladder: plan.ladder.clone(),
             reset_period_secs: 86_400,
             fail_on_nonzero_exit: true,
         };
         assert!(exact.matches(&plan));
         assert_eq!(exact.difference(&plan), "none");
+    }
+
+    #[test]
+    fn the_same_number_of_actions_with_other_delays_is_still_a_difference() {
+        // "Five restarts" is not the contract: a ladder that restarts five times every second
+        // spins a service that cannot start, and this is the case that a count-only comparison
+        // used to call identical.
+        let plan = RecoveryPlan::blackwall();
+        let observed = ObservedPlan {
+            ladder: vec![(FailureAction::Restart, 1); 5],
+            reset_period_secs: 86_400,
+            fail_on_nonzero_exit: true,
+        };
+        assert!(!observed.matches(&plan));
+        let difference = observed.difference(&plan);
+        assert!(difference.contains("actions 5/5"), "{difference}");
+        assert!(difference.contains("restart/1s"), "{difference}");
+    }
+
+    #[test]
+    fn an_unconfigured_service_is_an_empty_ladder_not_an_error() {
+        let plan = RecoveryPlan::blackwall();
+        let observed = ObservedPlan {
+            ladder: Vec::new(),
+            reset_period_secs: 0,
+            fail_on_nonzero_exit: false,
+        };
+        assert!(!observed.matches(&plan));
+        assert_eq!(observed.actions(), 0);
+        let difference = observed.difference(&plan);
+        assert!(
+            difference.contains("(none instead of restart/5s"),
+            "{difference}"
+        );
+    }
+
+    #[test]
+    fn scm_action_codes_round_trip() {
+        for action in [
+            FailureAction::None,
+            FailureAction::Restart,
+            FailureAction::Reboot,
+            FailureAction::RunCommand,
+        ] {
+            assert_eq!(FailureAction::from_code(action.code()), action);
+        }
+        // An unknown code is reported as "the SCM's none", never a panic.
+        assert_eq!(FailureAction::from_code(99), FailureAction::None);
     }
 
     #[test]
@@ -425,6 +726,33 @@ mod tests {
             report.contains("status=") && !report.contains("status=applied")
                 || report.contains("status=applied"),
             "{report}"
+        );
+    }
+
+    #[test]
+    fn reading_back_is_answered_with_a_reason_on_every_platform() {
+        let answer = query("BlackWall");
+        #[cfg(not(windows))]
+        assert_eq!(answer, RecoveryQuery::WindowsOnly);
+        #[cfg(windows)]
+        assert!(
+            matches!(
+                answer,
+                RecoveryQuery::Configured(_)
+                    | RecoveryQuery::NotInstalled
+                    | RecoveryQuery::Unreadable(_)
+            ),
+            "{answer:?}"
+        );
+        // `observe` is the thin compatibility wrapper: a plan or nothing.
+        assert_eq!(
+            observe("BlackWall").is_some(),
+            matches!(query("BlackWall"), RecoveryQuery::Configured(_))
+        );
+        #[cfg(not(windows))]
+        assert!(
+            reapply("BlackWall").is_err(),
+            "no SCM means the repair cannot be done and must say so"
         );
     }
 

@@ -20,6 +20,7 @@
 //! | [`canary`] | Canary file naming, low-entropy decoy content and path matcher |
 //! | [`decoy`] | Decoy-watchdog registry and kill-attempt report shared with the test harness |
 //! | [`key_scanner`] | AES-128/192/256 key-schedule consistency scanner |
+//! | [`links`] | Symbolic links and Windows reparse points that a walk must never follow |
 //! | [`recover`] | Pure-Rust AES decryption, the `BWLK` container and the extracted-key recovery assistant |
 //! | [`robust`] | Reading damaged artifacts: BOM/UTF-16, empty or truncated JSON, key salvage, I/O messages |
 //! | [`singleton`] | One process per role: stale-lock reclamation, PID reuse, unwritable-folder fallback |
@@ -34,6 +35,7 @@ pub mod decoy;
 pub mod entropy;
 pub mod ipc;
 pub mod key_scanner;
+pub mod links;
 pub mod pipeline;
 pub mod recover;
 pub mod retention;
@@ -47,6 +49,7 @@ pub use decoy::{DecoyRecord, KillAttemptReport, RegistryFile};
 pub use entropy::{EntropySample, SampleSpan};
 pub use ipc::{AlertEvent, IpcMessage, SignalHit, StatusSnapshot, UserAction};
 pub use key_scanner::{AesVariant, ScheduleHit};
+pub use links::{is_link, link_at, link_kind_of, LinkKind};
 pub use pipeline::{DefenderPipeline, ResponseOutcome, ResponseStep};
 pub use recover::{AesMode, KeyCandidate, RecoveryScan, RecoveryStatus};
 pub use retention::{

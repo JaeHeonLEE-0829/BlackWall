@@ -38,7 +38,7 @@ use blackwall_core::traits::{
 
 use blackwall_intel::{Answer, ScanDepth};
 
-use crate::allowlist::{AllowlistEntry, AllowlistStore};
+use crate::allowlist::{AllowlistEntry, AllowlistMatch, AllowlistStore};
 use crate::artifacts::{self, ArtifactReport};
 use crate::exclusions::ExclusionTable;
 use crate::intel::IntelService;
@@ -666,8 +666,17 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
         if let Some(dir) = &response.quarantine_dir {
             let mut reported = alert.clone();
             reported.frozen = response.fully_frozen;
-            match artifacts::write_quarantine_artifacts(
-                dir, &reported, &response, latency_ms, now_ms,
+            // Why an allowlisted path was frozen anyway (hardening wave 7): the user's decision
+            // was recorded for another binary, so it does not apply — and that has to be in the
+            // incident, not only in a log line, or the dashboard shows a freeze with no reason.
+            let allowlist_evidence = self.allowlist_evidence(root);
+            match artifacts::write_quarantine_artifacts_with(
+                dir,
+                &reported,
+                &response,
+                latency_ms,
+                now_ms,
+                allowlist_evidence.as_ref(),
             ) {
                 Ok(report) => artifacts = Some(report),
                 Err(err) => artifact_error = Some(err.to_string()),
@@ -730,6 +739,30 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
             artifact_error,
             latency_ms,
         }))
+    }
+
+    /// The allowlist verdict for `root`, when it is the reason this program was not skipped.
+    ///
+    /// `HashMismatch` is checked by the fast path on every event and the freeze happens anyway;
+    /// this reads the same decision a second time (the digest is cached, so it costs nothing) to
+    /// put the *expected* and *actual* digests into the incident. Anything else — verified,
+    /// unlisted, unreadable — has no place in the report.
+    fn allowlist_evidence(&self, root: &ProcessInfo) -> Option<artifacts::AllowlistSection> {
+        if root.image_path.as_os_str().is_empty() {
+            return None;
+        }
+        // The quiet verdict: the fast path has already counted this mismatch, and the report
+        // needs the digests, not a second entry in the audit counter.
+        match self.allowlist.verdict_quietly(&root.image_path) {
+            AllowlistMatch::HashMismatch { expected, actual } => {
+                Some(artifacts::AllowlistSection::hash_mismatch(
+                    root.image_path.display().to_string(),
+                    expected,
+                    actual,
+                ))
+            }
+            _ => None,
+        }
     }
 
     /// Builds a status snapshot for the tray / pipe server.
@@ -2157,6 +2190,71 @@ mod tests {
     }
 
     #[test]
+    fn a_swapped_binary_incident_explains_the_allowlist_mismatch() {
+        // Wave 7: the freeze is right, but a user who cleared this program needs the reason in
+        // the incident — the banner reads `incident.json`, and "frozen for no stated reason"
+        // after "I allowed this" is the report that erodes trust in the tool.
+        let (dir, image) = unique_image("allow_reason", b"the agent the user cleared");
+        let (mut runtime, allowlist) = runtime_with_allowlist(&image, 4244, "allow_reason_q");
+        let expected = sha256_file(&image).expect("digest");
+        allowlist
+            .add(AllowlistEntry::new(
+                image.display().to_string(),
+                Some(expected.clone()),
+                Some("user confirmed".to_string()),
+                1,
+            ))
+            .expect("allowlist");
+
+        std::fs::write(&image, b"a different binary, same path").expect("swap");
+        let verdict = runtime.on_file_event(&canary_event(4244), 2_000);
+        let EventVerdict::Frozen(outcome) = verdict else {
+            panic!("expected a freeze, got {verdict:?}");
+        };
+        let artifacts = outcome.artifacts.expect("the incident was written");
+        let text = std::fs::read_to_string(&artifacts.incident_path).expect("incident");
+        let document: serde_json::Value = serde_json::from_str(&text).expect("json");
+
+        let section = document.get("allowlist").expect("allowlist section");
+        assert_eq!(section["status"], "hash_mismatch");
+        assert_eq!(
+            section["image_path"].as_str(),
+            Some(image.display().to_string().as_str())
+        );
+        assert_eq!(section["expected_sha256"].as_str(), Some(expected.as_str()));
+        assert_ne!(
+            section["actual_sha256"].as_str(),
+            Some(expected.as_str()),
+            "the file that is there now is a different one"
+        );
+        let note = section["note"].as_str().unwrap_or_default();
+        assert!(note.contains("허용 목록"), "{note}");
+        assert!(note.contains("해시가 변경"), "{note}");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_incident_without_an_allowlist_decision_carries_no_section() {
+        let (dir, image) = unique_image("no_reason", b"a program nobody cleared");
+        let (mut runtime, _allowlist) = runtime_with_allowlist(&image, 4245, "no_reason_q");
+
+        let verdict = runtime.on_file_event(&canary_event(4245), 1_000);
+        let EventVerdict::Frozen(outcome) = verdict else {
+            panic!("expected a freeze, got {verdict:?}");
+        };
+        let artifacts = outcome.artifacts.expect("the incident was written");
+        let text = std::fs::read_to_string(&artifacts.incident_path).expect("incident");
+        let document: serde_json::Value = serde_json::from_str(&text).expect("json");
+        assert!(
+            document.get("allowlist").is_none(),
+            "an ordinary detection has nothing to explain: {document}"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn an_allowlisted_path_with_the_same_binary_stays_quiet() {
         let (dir, image) = unique_image("allow_same", b"unchanged bytes");
         let (mut runtime, allowlist) = runtime_with_allowlist(&image, 4243, "allow_same_q");
@@ -2213,9 +2311,15 @@ mod tests {
         config.max_frozen_records = 2;
         config.max_alerts = 2;
         config.max_actions = 1;
+        // PIDs that cannot be this process's own: the runtime always protects `0`,
+        // `MIN_PROTECTED_PID` and `std::process::id()`, and inside a container the test
+        // binary itself can be a two-digit PID (which made a fixed 11..=15 range flaky).
+        let first = std::process::id().max(1_000) + 1_000;
+        let pids = first..first + 5;
+
         let log = CallLog::new();
         let control = MockProcessControl::with_log(log.clone());
-        for pid in 11..=15u32 {
+        for pid in pids.clone() {
             control.tree.borrow_mut().push(ProcessInfo::root(
                 pid,
                 format!("sandbox/sim{pid}.exe"),
@@ -2225,11 +2329,12 @@ mod tests {
         let isolator = MockNetworkIsolator::with_log(log);
         let mut runtime = Runtime::new(config, control, isolator, Box::new(NoFastPathFilter));
 
-        for pid in 11..=15u32 {
-            assert!(matches!(
-                runtime.on_file_event(&canary_event(pid), u64::from(pid)),
-                EventVerdict::Frozen(_)
-            ));
+        for pid in pids.clone() {
+            let verdict = runtime.on_file_event(&canary_event(pid), u64::from(pid));
+            assert!(
+                matches!(verdict, EventVerdict::Frozen(_)),
+                "pid {pid}: {verdict:?}"
+            );
         }
         let stats = runtime.state_stats();
         assert!(stats.handled_pids <= 2, "{stats:?}");
@@ -2244,7 +2349,7 @@ mod tests {
         );
 
         // Two user decisions, one audit slot: the trail stays bounded too.
-        for pid in 11..=12u32 {
+        for pid in first..first + 2 {
             runtime.dispatch(
                 &UserAction::FalsePositiveResume {
                     pid,

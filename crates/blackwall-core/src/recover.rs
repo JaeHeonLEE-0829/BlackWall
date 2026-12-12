@@ -39,6 +39,7 @@ use sha2::{Digest, Sha256};
 
 use crate::entropy::shannon_entropy;
 use crate::key_scanner::{expand_key_with, AesVariant, SBOX};
+use crate::links;
 use crate::robust;
 
 // ---------------------------------------------------------------------------------------
@@ -1008,6 +1009,16 @@ pub struct RecoveryScan {
     pub files: Vec<FileRecovery>,
     /// `true` when a scan bound stopped the walk early.
     pub truncated: bool,
+    /// Links (symbolic links, junctions, mount points) that were skipped instead of
+    /// followed.
+    ///
+    /// A number, not only a warning, because "the scan looked at the folder" and "the scan
+    /// did not walk out of the folder" are different claims: a recovery pass that quietly
+    /// followed a junction into `D:\` would report every file it found there as a candidate
+    /// to rewrite. Zero here means every directory in the result is really inside the scan
+    /// root (hardening wave 7).
+    #[serde(default)]
+    pub skipped_links: usize,
     /// Problems met while walking (unreadable directories, skipped files).
     pub warnings: Vec<String>,
 }
@@ -1158,14 +1169,24 @@ fn is_plausible_plaintext(encrypted: &[u8], plaintext: &[u8], name: &str) -> Opt
     }
 }
 
-/// Walks `root` (depth-limited, no symlink following) and yields regular files whose name
+/// Walks `root` (depth-limited, **no link following**) and yields regular files whose name
 /// looks encrypted.
+///
+/// Two link shapes are refused, and both are counted in `skipped_links`:
+///
+/// * a symbolic link (`entry.file_type().is_symlink()`), which is what a POSIX host and a
+///   Windows `mklink` produce, and
+/// * a Windows reparse point that is *not* a symbolic link — a junction (`mklink /J`) or a
+///   volume mount point — which reports itself as an ordinary directory through
+///   `file_type()` and is therefore the shape that used to be walked into, all the way out of
+///   the folder or around a `loop -> .` circle until the depth limit (hardening wave 7).
 fn walk_encrypted(
     root: &Path,
     depth: usize,
     options: &ScanOptions,
     out: &mut Vec<PathBuf>,
     warnings: &mut Vec<String>,
+    skipped_links: &mut usize,
 ) -> bool {
     if depth > options.max_depth {
         warnings.push(format!(
@@ -1202,10 +1223,31 @@ fn walk_encrypted(
         if file_type.is_symlink() {
             // A recovered-file assistant has no business following links out of the
             // incident directory.
+            *skipped_links += 1;
+            warnings.push(links::not_followed_warning(
+                &path,
+                links::LinkKind::Symbolic,
+            ));
             continue;
         }
         if file_type.is_dir() {
-            truncated |= walk_encrypted(&path, depth + 1, options, out, warnings);
+            // Asked of the entry itself, without following it: a junction answers "a
+            // directory" to `file_type()` and would otherwise be descended into.
+            match links::link_at(&path) {
+                Ok(Some(kind)) => {
+                    *skipped_links += 1;
+                    warnings.push(links::not_followed_warning(&path, kind));
+                    continue;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    // Vanished between the listing and the stat: report and carry on; the
+                    // same entry will not be a candidate any more either.
+                    warnings.push(format!("{}: {err}", path.display()));
+                    continue;
+                }
+            }
+            truncated |= walk_encrypted(&path, depth + 1, options, out, warnings, skipped_links);
             continue;
         }
         if file_type.is_file() && is_encrypted_name(&path) {
@@ -1248,7 +1290,15 @@ pub fn scan_directory_resumable(
 
     let mut paths = Vec::new();
     let mut warnings = Vec::new();
-    let truncated = walk_encrypted(directory, 0, options, &mut paths, &mut warnings);
+    let mut skipped_links = 0usize;
+    let truncated = walk_encrypted(
+        directory,
+        0,
+        options,
+        &mut paths,
+        &mut warnings,
+        &mut skipped_links,
+    );
 
     let mut files = Vec::with_capacity(paths.len());
     for path in paths {
@@ -1302,6 +1352,7 @@ pub fn scan_directory_resumable(
         files_scanned: files.len(),
         files,
         truncated,
+        skipped_links,
         warnings,
     })
 }
@@ -3806,5 +3857,97 @@ mod tests {
             normalise_path(Path::new("/tmp/x/A.DOCX.LOCKED")),
             "/tmp/x/a.docx.locked"
         );
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Hardening wave 7: the scan must not walk out of the folder (links, junctions, loops)
+    // -----------------------------------------------------------------------------------
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_symlink_is_counted_and_not_walked() {
+        let dir = temp_dir("link-skip");
+        let scan_root = dir.join("incident");
+        fs::create_dir_all(&scan_root).expect("scan root");
+
+        // One real candidate inside the folder: the scan must still see it.
+        fs::write(
+            scan_root.join("inside.docx.locked"),
+            encrypt_container(&FIPS_KEY_256, AesMode::Ctr, &[0u8; IV_LEN], &decoy_docx())
+                .expect("encrypt"),
+        )
+        .expect("write");
+
+        // And a doorway to a folder full of files that are none of this incident's business.
+        let outside = dir.join("outside");
+        fs::create_dir_all(&outside).expect("outside");
+        for index in 0..3 {
+            fs::write(
+                outside.join(format!("secret{index}.docx.locked")),
+                b"not ours",
+            )
+            .expect("write");
+        }
+        std::os::unix::fs::symlink(&outside, scan_root.join("door")).expect("symlink");
+
+        let scan = scan_directory(&scan_root, &[], &ScanOptions::default()).expect("scan");
+
+        assert_eq!(scan.skipped_links, 1, "one link, reported as a number");
+        assert_eq!(
+            scan.files_scanned,
+            1,
+            "only the file inside the folder: {:?}",
+            scan.files.iter().map(|file| &file.path).collect::<Vec<_>>()
+        );
+        assert!(scan.files[0].path.ends_with("inside.docx.locked"));
+        assert!(
+            scan.warnings
+                .iter()
+                .any(|warning| warning.contains("door") && warning.contains("not followed")),
+            "the warning must name the link: {:?}",
+            scan.warnings
+        );
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_loop_terminates_the_scan() {
+        let dir = temp_dir("link-loop");
+        // `scan/loop -> scan`: a walker that follows it never comes back.
+        std::os::unix::fs::symlink(&dir, dir.join("loop")).expect("symlink");
+
+        let scan = scan_directory(&dir, &[], &ScanOptions::default()).expect("scan finished");
+
+        assert_eq!(scan.skipped_links, 1);
+        assert_eq!(scan.files_scanned, 0);
+        assert!(
+            !scan.truncated,
+            "the loop is refused, not walked until a limit"
+        );
+        assert!(scan
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("symbolic link")));
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_symlink_is_not_a_candidate() {
+        let dir = temp_dir("link-dangling");
+        // Points outside the folder at something that does not exist: reading through it
+        // would be a read the user never offered, and writing through it would be worse.
+        std::os::unix::fs::symlink(dir.join("missing-target.docx"), dir.join("a.docx.locked"))
+            .expect("symlink");
+
+        let scan = scan_directory(&dir, &[], &ScanOptions::default()).expect("scan");
+        assert_eq!(scan.skipped_links, 1);
+        assert_eq!(scan.files_scanned, 0);
+        assert!(scan.files.is_empty());
+
+        fs::remove_dir_all(&dir).ok();
     }
 }
