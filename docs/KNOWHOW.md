@@ -78,6 +78,14 @@
 | [KH-057](#kh-057-파이프-access-denied는-재시도-대상이-아니다--읽기만-backoff-액션은-절대-재시도-금지) | 파이프 `ACCESS_DENIED`는 재시도 대상이 아니다 — 읽기만 backoff, 액션은 절대 재시도 금지 | `crates/blackwall-tray/src/pipe_client.rs`, `main.rs` | `#windows-api`, `#ui`, `#security` | 2026-12-12 |
 | [KH-058](#kh-058-복구-위저드의-대상-폴더는-증거로-채운다--사건-기록--실제-locked-파일--추정) | 복구 위저드의 대상 폴더는 증거로 채운다 — 사건 기록 → 실제 .locked 파일 → 추정 | `crates/blackwall-tray/src/dashboard/hint.rs`, `recover.rs` | `#ui`, `#rust`, `#vm-test` | 2026-12-12 |
 | [KH-059](#kh-059-이-컨테이너에서는-pwsh가-시작되지-않는다--etcpasswd-부재-ast-검증은-ci에-맡긴다) | 이 컨테이너에서는 `pwsh`가 시작되지 않는다 — `/etc/passwd` 부재, AST 검증은 CI에 맡긴다 | `scripts/ci-smoke-windows.ps1` | `#tooling`, `#vm-test` | 2026-12-12 |
+| [KH-060](#kh-060-로그-파일을-못-여는-것은-서비스가-죽을-이유가-아니다--콘솔-폴백-스테일-락-중복-기동) | 로그 파일을 못 여는 것은 서비스가 죽을 이유가 아니다 — 콘솔 폴백·스테일 락·중복 기동 | `crates/blackwall-svc/src/{logging,main,instance,preflight}.rs`, `crates/blackwall-core/src/singleton.rs` | `#tooling` `#rust` `#vm-test` | 2026-12-12 |
+| [KH-061](#kh-061-호스트-격리는-기억이-아니라-기록으로-끝낸다--마커--부트-시-잔여-정리---unisolate) | 호스트 격리는 "기억"이 아니라 "기록"으로 끝낸다 — 마커·부트 시 잔여 정리·`--unisolate` | `crates/blackwall-svc/src/{isolation,wfp,action_service}.rs` | `#wfp` `#security` `#windows-api` | 2026-12-12 |
+| [KH-062](#kh-062-프리플라이트는-시작을-막지-않는다--warn--조치-문장-디스크가-없으면-덤프도-줄인다) | 프리플라이트는 시작을 막지 않는다 — WARN + 조치 문장, 디스크가 없으면 덤프도 줄인다 | `crates/blackwall-svc/src/{preflight,hygiene}.rs`, `crates/blackwall-core/src/retention.rs` | `#tooling` `#performance` `#vm-test` | 2026-12-12 |
+| [KH-063](#kh-063-powershell에는-백슬래시-이스케이프가-없다--정규식은-작은따옴표로-주석은-먼저-걷어낸다) | PowerShell에는 백슬래시 이스케이프가 없다 — 정규식은 작은따옴표로, 주석은 먼저 걷어낸다 | `scripts/ci-smoke-windows.ps1` | `#tooling` `#vm-test` | 2026-12-12 |
+| [KH-064](#kh-064-디코이-이벤트-폭주는-한-번의-폴이다--약한-귀속은-시간-간격으로-세고-io-델타는-파일-크기를-덮어야-한다) | 디코이 이벤트 폭주는 한 번의 폴이다 — 약한 귀속은 시간 간격으로 세고 I/O 델타는 파일 크기를 덮어야 한다 | `crates/blackwall-svc/src/watcher.rs`, `scripts/ci-smoke-windows.ps1` | `#security` `#vm-test` `#windows-api` | 2026-12-12 |
+| [KH-065](#kh-065-windows-058의-fwpm_filter_enum_template0는-정확하다-바인딩을-추측으로-고치면-0xc0000005가-난다) | `windows` 0.58의 `FWPM_FILTER_ENUM_TEMPLATE0`는 정확하다 — 바인딩을 추측으로 고치면 0xC0000005가 난다 | `crates/blackwall-svc/src/wfp.rs` | `#windows-api` `#rust` | 2026-12-12 |
+| [KH-066](#kh-066-파이프-서버는-응답을-flush한-뒤에-인스턴스를-닫는다--disconnectnamedpipe는-버퍼를-버린다) | 파이프 서버는 응답을 flush한 뒤에 인스턴스를 닫는다 — `DisconnectNamedPipe`는 버퍼를 버린다 | `crates/blackwall-svc/src/pipe_server.rs`, `crates/blackwall-tray/src/pipe_client.rs` | `#windows-api` `#vm-test` `#security` | 2026-12-12 |
+| [KH-067](#kh-067-fwpmfiltercreateenumhandle0의-actionmask0은-아무것도-매치하지-않는다) | `FwpmFilterCreateEnumHandle0`의 `actionMask=0`은 "아무것도 매치하지 않는다" | `crates/blackwall-svc/src/wfp.rs` | `#windows-api` `#wfp` | 2026-12-12 |
 
 ---
 
@@ -911,3 +919,96 @@
 - **상황 / 증상**: `.toolchain/pwsh`(7.4.6)가 들어 있는데도 `pwsh -NoProfile -Command "…"`가 `No such file or directory`를 여러 번 찍고 `The shell cannot be started. A failure occurred during initialization:`로 종료 코드 70을 낸다. `pwsh --version`만 정상이다. 원인은 이 샌드박스에 **`/etc/passwd`가 없고**(`getpwuid` 실패) `/etc`가 쓰기 불가라 만들 수도 없다는 것 — .NET 호스트가 사용자 정보를 못 읽어 초기화에 실패한다.
 - **검증된 해결책**: 로컬에서는 ① 문자열/주석을 제외한 **괄호 균형 검사**(Python)로 구조를 확인하고 ② PowerShell 문법의 최종 판정은 CI의 `Test-PowerShellSyntax`(AST 파서)에 맡긴다. 즉 KH-033의 "CI 첫 스텝 AST 검증"이 이 환경에서 유일한 문법 게이트다. 새 스크립트는 CI에서 먼저 문법을 통과시키고 나서 스모크 로직을 신뢰한다.
 - **재발 방지 주의사항**: 이 컨테이너에서 PowerShell 스크립트를 "실행해 봤다"고 말하지 말 것. 검증 계층을 정확히 말한다(Tier 1은 Rust만, PowerShell은 Tier 2).
+
+### [KH-060] 로그 파일을 못 여는 것은 서비스가 죽을 이유가 아니다 — 콘솔 폴백·스테일 락·중복 기동
+
+- **작성일**: 2026-12-12
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/{logging,main,instance,preflight,config}.rs`, `crates/blackwall-core/src/singleton.rs`
+- **태그**: `#tooling` `#rust` `#vm-test`
+- **상황 / 증상**: ① `Logger::new`가 실패하면 서비스가 `EXIT_CONFIG`로 종료했고, SCM은 `ServiceConfig`의 재시작 정책(1·2·3차 5초)에 따라 같은 실패를 세 번 반복하는 **크래시 루프**를 돌았다 — 로그 파일 하나가 잠겨 있을 뿐인데 보호가 멈춘다. ② 같은 데이터 폴더로 두 번째 `blackwall-svc --console`을 띄우면 조용히 두 인스턴스가 같은 격리 폴더·파이프·디코이 레지스트리를 두고 다퉜다. ③ 반대로 크래시 뒤 남은 락 파일을 "있으니 거부"로 처리하면 사용자는 자기 백신을 다시 켤 수 없다.
+- **검증된 해결책**:
+  - 로거는 **콘솔 폴백**: 실패 시 `Logger::stdout`으로 계속 돌고 `WARN log_file_unavailable detail=… fallback="console only"`를 남긴다. 보호 루프는 그대로 시작한다.
+  - `blackwall_core::singleton`이 단일 인스턴스 규칙을 데이터로 갖는다: 파일 없음→획득, PID 없음/다른 이미지(PID 재사용)/0바이트·절단·상위 스키마→**회수**, 같은 이미지의 살아 있는 PID→**중복**(exit 0 + `WARN already_running`). 락 파일은 `<격리폴더>/state/blackwall-svc.lock`, 해제는 "내 토큰이 남아 있을 때만" 지우므로 새 인스턴스의 락을 옛 인스턴스가 지우지 않는다. 11개 단위 테스트 + 스모크(같은 폴더 두 번째 기동 → exit 0·`already_running`·첫 인스턴스 생존).
+  - 트레이도 같은 가드를 쓴다(`%LOCALAPPDATA%\BlackWall\statelackwall-tray.lock`): 두 번째 실행은 아이콘을 만들지 않고 성공 종료. `--instance-hold <ms>`(테스트 전용)로 **두 개의 실제 프로세스**로 CI에서 증명한다(`instance=duplicate` → 홀더 종료 후 `instance=acquired`).
+  - `--log-file`을 아예 주지 않으면 로테이션 정책(8 MiB × 3 + 14일)을 `Logger::new`가 직접 적용한다.
+- **재발 방지 주의사항**: 보호 프로그램의 기동 경로에서 "설정이 마음에 안 듦"은 종료 사유가 아니다. 종료는 **보호가 불가능할 때만**(예: `--watch-dir`이 없음) 쓰고, 나머지는 WARN + 폴백 + 조치 문장으로 처리한다. 락 파일은 언제나 "회수 가능"을 기본값으로 설계한다.
+
+### [KH-061] 호스트 격리는 "기억"이 아니라 "기록"으로 끝낸다 — 마커·부트 시 잔여 정리·`--unisolate`
+
+- **작성일**: 2026-12-12
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/{isolation,wfp,action_service,main}.rs`, `crates/blackwall-tray/src/{dashboard/overview,dashboard/hint}.rs`
+- **태그**: `#wfp` `#security` `#windows-api`
+- **상황 / 증상**: WFP 필터는 동적 세션(`FWPM_SESSION_FLAG_DYNAMIC`)이라 프로세스가 죽으면 사라진다. 그러나 ① 서비스가 **살아 있으나 멈춘** 경우(교착·디버거·드라이버 지연) 핸들이 열린 채라 격리가 유지되고, 파이프가 응답하지 않으니 트레이로도 풀 수 없다 — 사용자는 인터넷 없이 남는다. ② 재시작 뒤에는 "직전 프로세스가 격리 중이었는지"를 알 방법이 없어 잔여 필터를 인지하지 못한다.
+- **검증된 해결책**:
+  - 격리를 **걸기 전에** `<격리폴더>/state/host_isolation.json`에 의도를 적고(사유·시각·필터 수·PID), **모두 해제한 뒤** 지운다. 원자적 tmp→rename.
+  - 기동 시 마커가 있으면(=직전에 격리 중 사망) **이 프로세스가 필터를 걸기 전에 존재하는 BlackWall 필터는 정의상 잔여**이므로 정적 세션에서 열거·삭제하고 `WARN stale_isolation_cleared filters_removed=N`을 남긴다. 필터를 먼저 지우고 서브레이어를 지운다(`FWP_E_IN_USE` 회피).
+  - `blackwall-svc --unisolate`(별칭 `--clear-isolation`, `--dry-run`/`--json`): 관리자 권한만 있으면 되고 **서비스·트레이·파이프가 없어도** 동작한다. 실측: 실행 중인 서비스의 세션 필터 **12개를 다른 프로세스가 삭제**(`filters_removed=12`, `status=clean`)했다.
+  - 살아 있는 서비스는 2초마다 마커를 확인하는 **조정(reconcile)** 을 한다: 마커가 사라졌으면 자기 상태를 해제로 바꾸고 `WARN isolation_reconciled`를 남긴다(빨간 방패가 유령 필터를 가리키지 않게).
+  - 격리 시도마다 서브레이어를 다시 추가한다(외부 `--unisolate`가 서브레이어를 지웠어도 다음 격리가 동작 — 스모크가 "격리 → 외부 해제 → 재격리"로 확인).
+- **재발 방지 주의사항**: "네트워크를 막는 기능"은 반드시 ① 세션 스코프로 저절로 풀리고 ② 파일로 의도를 남기고 ③ 사용자가 서비스 없이 실행할 수 있는 해제 명령을 갖는다. 이 세 가지 중 하나라도 없으면 그 기능은 사용자를 볼모로 잡는다.
+
+### [KH-062] 프리플라이트는 시작을 막지 않는다 — WARN + 조치 문장, 디스크가 없으면 덤프도 줄인다
+
+- **작성일**: 2026-12-12
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/{preflight,hygiene}.rs`, `crates/blackwall-core/src/retention.rs`
+- **태그**: `#tooling` `#performance` `#vm-test`
+- **상황 / 증상**: 데이터 폴더가 읽기 전용(ACL 복원·다른 계정 설치), `state` 폴더만 쓰기 불가, `intel` 폴더 권한 오류, 허용목록 폴더 잠김 — 각각이 "덤프는 되는데 사건 기록이 안 됨" 같은 절반의 보호를 만들었고, 로그에는 아무 흔적이 없었다. 또 디스크가 거의 찬 상태에서 128 MiB 덤프를 쓰려다 실패하면 **키를 잃는다**.
+- **검증된 해결책**:
+  - `preflight::check`가 5개 경로(격리·state·intel·허용목록 부모·로그 파일)를 **쓰기 프로브 파일**로 검사하고, 각 항목에 `id` + `detail` + `remediation`을 붙여 WARN으로 남긴다. 실패해도 기동은 계속된다(`data_dir_readonly`, `state_dir_readonly`, `intel_dir_readonly`, `allowlist_unwritable`, `log_unwritable`).
+  - `RetentionPolicy::disk_reserve_bytes`(512 MiB)와 `dump_allowance(requested, free, reserve)`로 **덤프 상한을 여유 공간에 맞춘다**(1 MiB 미만이면 덤프 생략). 여유 공간을 모르는 플랫폼(Linux 테스트)은 요청값을 그대로 쓴다.
+  - 장기 운용 상한: 사건 폴더(개수 60·2 GiB·365일, **최신 5개는 항상 보존**), `*.corrupt-*` 백업(최신 3개·45일), 로그(8 MiB × 3 + 14일), **1시간 유예**(지금 쓰는 사건은 절대 건드리지 않음), 사용자가 복구한 평문(`Recovered`)은 **삭제하지 않고 집계만**. 기동 시 + 6시간마다, 그리고 `--prune-only [--json]`로 즉시.
+  - `--doctor`가 10검사로 늘었다: `isolation-state`, `retention`, `startup-lock`(스테일 락은 WARN, 실패 아님).
+- **재발 방지 주의사항**: "장기 운용" 기능은 삭제 규칙보다 **보존 규칙**이 먼저다(최신 N·유예·사용자 산출물 제외). 그리고 디스크를 쓰는 모든 경로(덤프·복구·로그)는 "남은 공간"을 입력으로 받아야 한다.
+
+### [KH-063] PowerShell에는 백슬래시 이스케이프가 없다 — 정규식은 작은따옴표로, 주석은 먼저 걷어낸다
+
+- **작성일**: 2026-12-12
+- **관련 크레이트/파일**: `scripts/ci-smoke-windows.ps1`
+- **태그**: `#tooling` `#vm-test`
+- **상황 / 증상**: MSI 정적 감사에서 `"...Target=\"blackwall-tray\.exe\""`라고 썼더니 PowerShell은 `"`를 이스케이프로 보지 않아 **문자열이 거기서 끝나고**, 스크립트 전체가 `ParserError: Unexpected token`으로 **실행조차 되지 않았다**(run 48990776606, 줄 478). 이 환경에서는 `pwsh`를 실행할 수 없어(KH-059) 로컬 검증으로는 잡히지 않았다.
+- **검증된 해결책**:
+  - 정규식은 **작은따옴표**(`'...\...'`)로 쓴다. 작은따옴표 안에서는 백슬래시가 그대로 정규식에 전달되고 `"`도 자유롭게 쓸 수 있다.
+  - XML 주석을 먼저 제거한 뒤 감사한다: `[regex]::Replace($text, '(?s)<!--.*?-->', '')`. 주석은 "우리는 blackwall-svc.exe를 강제 종료하지 않는다"처럼 **찾는 문자열 자체를 언급**하므로, 주석을 남기면 감사가 거짓 실패한다.
+  - Python 구조 린트(`/workspace/tools/pslint.py`)가 ASCII·괄호 균형을 보지만, **escape 오류는 CI의 AST 파서가 유일한 게이트**다. 큰 스크립트 수정 뒤에는 반드시 CI에서 첫 스텝을 통과시키고 나서 스모크 결과를 믿는다.
+- **재발 방지 주의사항**: PowerShell 문자열 안에 `\"`를 쓰지 말 것. 비ASCII 문자(em dash·한글)도 ANSI 해석 위험이 있으므로 스크립트에는 ASCII만 쓴다.
+
+### [KH-064] 디코이 이벤트 폭주는 한 번의 폴이다 — 약한 귀속은 시간 간격으로 세고 I/O 델타는 파일 크기를 덮어야 한다
+
+- **작성일**: 2026-12-12
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/watcher.rs`, `scripts/ci-smoke-windows.ps1`, `crates/blackwall-svc/src/cli.rs`
+- **태그**: `#security` `#vm-test` `#windows-api`
+- **상황 / 증상**: run 48991600439에서 서비스가 **CI 러너 자신의 `Runner.Worker.exe`(pid 980)** 를 12초 만에 동결했고, 러너가 진행 보고를 못 하게 되어 잡이 취소됐다. 원인 두 가지: ① 무결성 스캐너는 디코이마다 이벤트를 내고 메인 루프는 이벤트마다 **각자의 밀리초**를 찍는데, 게이트가 "서로 다른 타임스탬프 = 서로 다른 폴"로 세어 3 ms 안의 4개 이벤트를 4폴로 인정했다. ② `io_delta_owner`가 **4 KiB 이상**이면 후보로 인정해, 백그라운드에서 8 KiB를 쓴 러너가 12 KiB 디코이의 범인으로 지목됐다.
+- **검증된 해결책**:
+  - `WeakAttributionGate::MIN_POLL_GAP_MS = 400`: 두 번째 폴은 **400 ms 이상 떨어져야** 인정한다(무결성 스캔 주기 500 ms보다 짧고, 한 버스트(수 ms)보다 훨씬 길다). 실제 암호화기는 계속 쓰므로 다음 스캔에서 정상적으로 동결된다.
+  - `io_delta_owner(expected_bytes)`: 후보의 델타가 **현재 파일 크기 이상**이어야 한다(읽을 수 없으면 기존 4 KiB 하한). "남의 백그라운드 트래픽"이 이 디코이의 증거가 되지 않게 한다.
+  - 테스트 하네스 전용 `--protect-pid <N>`(반복): 스모크가 자기 PowerShell과 모든 `Runner.Worker` PID를 넘겨 절대 동결되지 않게 한다. **러너는 스스로 [오탐: 재개]를 누를 수 없다** — 이는 제품이 아니라 러너의 성질이므로 제품 기본값을 바꾸지 않는다.
+- **재발 방지 주의사항**: 약한 증거(휴리스틱)로 무고한 프로세스를 멈추는 설계는 "폴 수"를 셀 때 **시간 간격**을 함께 봐야 한다. 이벤트 수 ≠ 관측 횟수다. 그리고 I/O 카운터 같은 공유 지표는 **대상 파일의 크기**로 정규화해야 의미가 생긴다.
+
+### [KH-065] `windows` 0.58의 `FWPM_FILTER_ENUM_TEMPLATE0`는 정확하다 — 바인딩을 추측으로 고치면 0xC0000005가 난다
+
+- **작성일**: 2026-12-12
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/wfp.rs`
+- **태그**: `#windows-api` `#rust`
+- **상황 / 증상**: `FwpmFilterCreateEnumHandle0`가 `FWP_E_NEVER_MATCH`(0x80320033)를 돌려주자, 바인딩이 `providerData`를 빠뜨렸다고 **추측**하고 `#[repr(C)]` 구조체를 직접 선언해(80바이트, 크기 단언까지) 넘겼다. 결과는 그 호출에서의 **0xC0000005**(run 48996485942). 공식 문서(`fwpmtypes.h`)를 확인하니 `FWPM_FILTER_ENUM_TEMPLATE0`는 정확히 바인딩이 선언한 9개 필드이고, `providerData`는 `FWPM_FILTER0`/`FWPM_PROVIDER0`의 멤버다.
+- **검증된 해결책**: 바인딩 구조체를 그대로 쓰고, 실제 원인인 `actionMask`를 고친다(KH-067). **레이아웃을 손으로 재정의하기 전에 헤더(learn.microsoft.com 또는 fwpmtypes.h)를 먼저 읽는다.** 추측으로 만든 C 레이아웃은 `const _: () = assert!(size_of == N)` 같은 단언으로도 검증되지 않는다 — 크기만 맞고 오프셋이 틀리면 더 조용히, 더 나쁘게 깨진다.
+- **재발 방지 주의사항**: FFI 구조체가 이상하다고 느껴지면 ① 공식 헤더 확인 ② 문서화된 필드 의미 확인(여기서는 `actionMask`) ③ 그래도 필요하면 `C_ASSERT`/오프셋 주석 + 실기 검증. "바인딩이 틀렸을 것"이라는 가설은 마지막에 둔다.
+
+### [KH-066] 파이프 서버는 응답을 flush한 뒤에 인스턴스를 닫는다 — `DisconnectNamedPipe`는 버퍼를 버린다
+
+- **작성일**: 2026-12-12
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/pipe_server.rs`, `crates/blackwall-tray/src/pipe_client.rs`, `scripts/ci-smoke-windows.ps1`
+- **태그**: `#windows-api` `#vm-test` `#security`
+- **상황 / 증상**: `terminate`가 서비스 로그에는 `accepted=true terminate:8872:ok`로 남았는데 트레이는 "service closed the pipe before replying"으로 실패했고, 스모크가 액션을 재시도해 **이미 죽은 PID에 두 번째 terminate**를 보내 `Access is denied`가 났다(run 48994167520). 서버는 응답을 `WriteFile`한 직후 `DisconnectNamedPipe`를 호출하는데, 이 API는 **클라이언트가 아직 읽지 않은 데이터를 버린다**. 클라이언트는 자기 write가 끝난 뒤에야 읽으므로, 바쁜 순간에는 이 경쟁에서 진다.
+- **검증된 해결책**:
+  - 서버가 `WriteFile` 성공 후 **`FlushFileBuffers(pipe)`** 를 호출한다. 블로킹 파이프에서 이 호출은 클라이언트가 버퍼를 다 읽을 때까지 기다린다 → 응답 유실 없음.
+  - 스모크/클라이언트 쪽도 원칙을 지킨다: **액션은 절대 자동 재시도하지 않는다**(KH-057). 재시도는 읽기 전용 명령에만. 응답을 잃은 액션은 "결과를 확인하라"로 보고해야 한다.
+- **재발 방지 주의사항**: 요청-응답 파이프에서 "썼다"와 "전달됐다"는 다르다. 서버는 닫기 전에 flush(또는 클라이언트 종료 대기)하고, 클라이언트는 부작용 있는 요청을 재전송하지 않는다.
+
+### [KH-067] `FwpmFilterCreateEnumHandle0`의 `actionMask=0`은 "아무것도 매치하지 않는다"
+
+- **작성일**: 2026-12-12
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/wfp.rs`
+- **태그**: `#windows-api` `#wfp`
+- **상황 / 증상**: 템플릿의 `actionMask`를 0으로 두고 호출하니 모든 레이어에서 `FWP_E_NEVER_MATCH`(0x80320033). `flags`나 `layerKey` 문제로 오진하기 쉬웠다.
+- **검증된 해결책**: 문서상 `actionMask`는 "필터의 action type에 이 비트가 하나라도 포함된 필터만 반환"이고, **`0xFFFFFFFF`가 'action type 무시'** 를 뜻한다. 즉 0은 "어떤 필터도 매치하지 않음"이다. `ACTION_MASK_IGNORE = 0xFFFF_FFFF` + `numFilterConditions = 0`(문서: "0이면 모든 필터가 매치")이면 해당 레이어의 모든 필터를 열거한다. 실측: `--unisolate`가 12개 필터를 열거·삭제.
+- **재발 방지 주의사항**: WFP 열거 API는 "0 = 제한 없음"이 아니라 **"0 = 매치 없음"** 인 필드가 있다. 열거가 비어 보이면 먼저 마스크/플래그 의미를 문서에서 확인한다.

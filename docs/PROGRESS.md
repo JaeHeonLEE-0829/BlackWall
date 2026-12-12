@@ -8,12 +8,12 @@
 
 | 항목 | 현재 값 |
 | :--- | :--- |
-| **현재 Phase** | Phase 1 완료(Milestone 1~3) → Phase 2 완료(Milestone 1~3) → **Phase 3 진행 중**: **Milestone 1**(커널 미니필터 + `ObRegisterCallbacks` 프로세스 보호 + 통신 포트) 완료, **Milestone 2**(스레드 핸들 보호 + 테스트 서명 + MSI 드라이버 스테이징) 완료, **Milestone 3**(추출 키 복구 어시스턴트 + `--doctor` 7항목 자가진단·자기치유 + WinHTTP 실제 TLS·재시도·오프라인 폴백) 완료, **Phase 3 후속 — 3탭 대시보드 UI 개편** 완료, **하드닝 Wave 1**(설치·기동·복구·장애 복원력: 손상 아티팩트 방어 + 파일 단위 실패 격리 + 파이프 오류 분류·비차단 UI + 복구 위저드 대상 폴더 자동 탐색) 완료 — 커널 실기 로드/차단 검증만 `[PENDING_WINDOWS_HOST_VERIFY]` |
+| **현재 Phase** | Phase 1 완료(Milestone 1~3) → Phase 2 완료(Milestone 1~3) → **Phase 3 진행 중**: **Milestone 1**(커널 미니필터 + `ObRegisterCallbacks` 프로세스 보호 + 통신 포트) 완료, **Milestone 2**(스레드 핸들 보호 + 테스트 서명 + MSI 드라이버 스테이징) 완료, **Milestone 3**(추출 키 복구 어시스턴트 + `--doctor` 7항목 자가진단·자기치유 + WinHTTP 실제 TLS·재시도·오프라인 폴백) 완료, **Phase 3 후속 — 3탭 대시보드 UI 개편** 완료, **하드닝 Wave 1**(설치·기동·복구·장애 복원력: 손상 아티팩트 방어 + 파일 단위 실패 격리 + 파이프 오류 분류·비차단 UI + 복구 위저드 대상 폴더 자동 탐색) 완료, **하드닝 Wave 2**(네트워크 격리 영구 고립 방지 + 서비스 기동·중복 실행 복구 + 장기 운용 상한 + MSI 업그레이드/제거 안전성) 완료 — 커널 실기 로드/차단 검증만 `[PENDING_WINDOWS_HOST_VERIFY]` |
 | **에이전트 상태** | `ACTIVE` (가능한 상태: `ACTIVE` / `WAITING_QUOTA_RESET` / `BLOCKED`) |
-| **마지막 완료 커밋** | `6749917` (Run [48985455479](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48985455479) **두 잡 PASS** — Linux 1분 04초 / Windows 6분 35초) — 하드닝 Wave 1 최종(허용 목록·디코이 레지스트리까지 `robust` 적용). 코드 `01e5883` → `d922c72`(스모크 `-LiteralPath`) → `ecae522`(빈 파일 경고 중복 제거) → `6749917`(allowlist/registry BOM), 문서 `4c0db1b`·`e428c8a`·`b38b23e` |
-| **현재 진행 중 작업** | 없음 (작업 트리 `CLEAN`) — 하드닝 Wave 1 완료, Wave 2 대기 |
-| **다음 예정 작업** | **하드닝 Wave 2 — 기동·설치·장기 운용**: ① 서비스 기동 실패 시나리오(포트 점유·데이터 폴더 권한·드라이버 미로드·레지스트리 손상) 자동 진단과 1줄 복구 ② MSI 설치/업그레이드/제거 실패 롤백 검증(설치 중 파일 잠김·재부팅 필요 상태) ③ 장기 운용: 로그 무한 증가·quarantine 폴더 폭증·allowlist 무결성에 대한 상한과 자동 정리 정책 ④ 덤프 크기/키 후보 상한 하에서의 복구 위저드 대용량 폴더 UX(진행률·부분 결과 저장) ⑤ Wave 1의 `robust`를 `allowlist.json`·`registry.json`·`intel.db` 읽기 경로로 확대 ⑥ VM 실기: `testsigning` 드라이버 로드·`taskkill` 차단·Driver Verifier 24시간(`[PENDING_WINDOWS_HOST_VERIFY]`) ⑦ 유휴 RAM 실측·클린 VM 1클릭 설치(`[PENDING_WINDOWS_HOST_VERIFY]`) |
-| **마지막 업데이트 (KST)** | `2026-12-12 23:35 KST` |
+| **마지막 완료 커밋** | `b0c7897` (Run [48997656802](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48997656802) **두 잡 PASS** — Linux 45초 / Windows 9분 15초) — 하드닝 Wave 2 코드 최종(`actionMask=0xFFFFFFFF`). 코드 `bcc2ec4`(Wave 2 본체) → `f31fefe`(스모크 정규식 파싱) → `4deb192`(약한 귀속 폭주·I/O 델타) → `6741bd3`(EnumTemplate 레이아웃 오진) → `4884fc3`(파이프 응답 유실·추적) → `d48c5c4`(진단) → `b0c7897`(actionMask) |
+| **현재 진행 중 작업** | 없음 (작업 트리 `CLEAN`) — 하드닝 Wave 2 완료, Wave 3 대기 |
+| **다음 예정 작업** | **하드닝 Wave 3 — 실사용 시나리오·복구 UX·업데이트 경로**: ① 대용량 폴더 복구 위저드 UX(진행률·부분 결과 저장·중단 후 재개) ② 업데이트 피드 활성화(릴리스 서버 URL·Ed25519 공개키·룰 번들)와 실패 시 롤백 ③ `intel.db` 스키마 마이그레이션·다운그레이드 보호 ④ `--doctor --repair`가 격리 잔여 필터·손상 상태까지 한 번에 정리 ⑤ 트레이 토스트 알림(동결·격리 즉시 통지, 현재는 아이콘 색만) ⑥ VM 실기: `testsigning` 드라이버 로드·`taskkill` 차단·Driver Verifier 24시간·유휴 RAM·1클릭 설치(`[PENDING_WINDOWS_HOST_VERIFY]`) ⑦ 실사용 24시간 관찰(오탐률·유휴 CPU/RAM) |
+| **마지막 업데이트 (KST)** | `2026-12-13 01:45 KST` |
 
 ### 환경 및 검증 경계 (2026-12-11, 사용자와 합의된 전제)
 
@@ -208,15 +208,64 @@
 | **도달 한도 유형** | `-` (`Daily` / `Weekly` / `Both`) |
 | **추정 사용률 (%)** | `-` |
 | **다음 초기화 예정 시각 (KST)** | `-` |
-| **안정 커밋 해시 (`main`)** | `6749917` (하드닝 Wave 1 최종 — Run 48985455479 두 잡 PASS, BOM/0바이트/절단 키파일·잠긴 파일 포함 배치·한글 이름·BOM 허용 목록 보존·MSI 4,317,184B) |
+| **안정 커밋 해시 (`main`)** | `b0c7897` (하드닝 Wave 2 최종 — Run 48997656802 두 잡 PASS, `--unisolate` 12필터 삭제·마커 정리·서비스 조정, `--prune-only` 4건 정리, 중복 기동 2종, doctor 10검사, MSI 4,358,144B) |
 | **작업 트리 청결 여부** | `CLEAN` |
-| **재개 시 첫 번째 실행 지시** | `1) AGENTS.md, docs/PROGRESS.md, docs/KNOWHOW.md(KH-037~059) 읽기 -> 2) Tier 1(fmt/clippy/test host+msvc, CC/AR/링커=.toolchain/bin, CC_x86_64_pc_windows_msvc=/bin/false) 재실행 -> 3) 하드닝 Wave 2 착수(서비스 기동 실패 진단·MSI 롤백·장기 운용 상한) 또는 VM 실기 검증(testsigning 드라이버 로드·taskkill 차단)` |
+| **재개 시 첫 번째 실행 지시** | `1) AGENTS.md, docs/PROGRESS.md, docs/KNOWHOW.md(KH-037~067) 읽기 -> 2) Tier 1(fmt/clippy/test host+msvc, CC/AR/링커=.toolchain/bin, CC_x86_64_pc_windows_msvc=/bin/false) 재실행 -> 3) 하드닝 Wave 3 착수(복구 위저드 대용량 UX·업데이트 피드·intel 스키마 마이그레이션·트레이 토스트) 또는 VM 실기 검증(testsigning 드라이버 로드·taskkill 차단)` |
 
 ---
 
 ## 3. 누적 커밋 및 UI·실검증 보고 아카이브
 
 > 기능 구현 → 코드검증 → 실검증 완료 시마다 아래 형식으로 최상단에 최신 커밋 보고를 누적 기록하십시오. UI 스크린샷은 반드시 `docs/reports/screenshots/YYYYMMDD_<slug>.png`에 저장·커밋한 뒤 상대 경로로 첨부합니다.
+
+### [2026-12-13 01:45 KST] `bcc2ec4`…`b0c7897` — 하드닝 Wave 2: 네트워크 고립 방지 · 기동 복원력 · 장기 운용 상한 · MSI 안전성
+
+- **Phase / 마일스톤**: Phase 3 후속 — 사용자 지시("아직 제 컴퓨터에서 시험할 때가 아니니 … 온갖 상황과 오류에 대비해서 대책을 만들고 시험하고 업데이트해주세요")에 따른 **하드닝 Wave 2**. 이번 Wave의 질문은 "탐지가 되나"가 아니라 **"보호 기능 자체가 고장 났을 때 사용자가 무엇을 잃나"** 였다.
+- **주요 변경점**:
+  - `crates/blackwall-svc/src/isolation.rs` (신규, 12 tests): 격리 **의도 마커** `<격리폴더>/state/host_isolation.json`(원자적 tmp→rename, BOM/0바이트/절단/상위 스키마는 "손상=의심"으로 처리), `MarkerRead`, `EscapeReport`(text/JSON, 종료 코드 0/1/3), `FilterPurger` 주입식 오케스트레이터. `blackwall-svc --unisolate`(별칭 `--clear-isolation`)가 관리자 권한만으로 — 서비스·트레이·파이프 없이 — 잔여 필터를 지운다.
+  - `crates/blackwall-svc/src/wfp.rs` (+`purge_blackwall_filters`): **정적(비동적) 세션**으로 엔진을 열어 다른 프로세스의 세션 필터까지 **레이어별 열거**(`FwpmFilterEnum0`) 후 삭제, 서브레이어 삭제, 실패는 항목별 보고. 격리 시도마다 서브레이어를 재추가해 외부 정리 뒤에도 재격리가 가능하다.
+  - `crates/blackwall-svc/src/{action_service,main}.rs`: 격리/해제 시 마커 기록·삭제, 기동 시 **스테일 격리 청소**(`WARN stale_isolation_cleared`), 실행 중 **2초 조정**(`isolation_reconciled`), 종료 시 격리 해제.
+  - `crates/blackwall-core/src/singleton.rs` (신규, 11 tests): 단일 인스턴스 규칙 — 살아있는 같은 이미지=PID 중복, 죽은 PID/PID 재사용/손상 파일=**회수**, 폴더 쓰기 불가=가드 없이 기동. 토큰 기반 해제로 옛 홀더가 새 락을 지우지 않는다. `crates/blackwall-svc/src/instance.rs`·`crates/blackwall-tray/src/instance.rs`가 각각 서비스/트레이에 배선(트레이: 두 번째 실행은 성공 종료, `--instance-hold`/`--instance-status`로 CI 실증).
+  - `crates/blackwall-core/src/retention.rs` (신규, 12 tests) + `crates/blackwall-svc/src/hygiene.rs`: 사건 폴더(60개·2 GiB·365일, **최신 5개 항상 보존**), `*.corrupt-*`(최신 3개·45일), 로그 로테이션(8 MiB×3+14일), **1시간 유예**, `Recovered` 평문은 삭제 금지, `dump_allowance`(여유 공간 기반 덤프 상한), `--prune-only [--json]`, 기동+6시간 주기 실행.
+  - `crates/blackwall-svc/src/preflight.rs` (신규, 5 tests): 격리·state·intel·허용목록·로그 5경로 쓰기 프로브 → `WARN` + 조치 문장. **로그 파일 실패는 종료가 아니라 콘솔 폴백**(크래시 루프 제거).
+  - `crates/blackwall-svc/src/doctor.rs`: 7 → **10검사**(`isolation-state`, `retention`, `startup-lock`).
+  - `crates/blackwall-svc/src/watcher.rs`: 약한 귀속 게이트에 **최소 폴 간격 400 ms**, I/O 델타 후보는 **대상 파일 크기 이상**을 요구, 테스트 전용 `--protect-pid`로 하네스 PID 보호 — 러너 자신을 동결해 잡이 취소되던 결함(KH-064).
+  - `crates/blackwall-svc/src/pipe_server.rs`: 응답 `WriteFile` 후 **`FlushFileBuffers`** — `DisconnectNamedPipe`가 읽지 않은 응답을 버려 성공한 액션의 응답이 유실되던 결함(KH-066).
+  - `installer/BlackWall.wxs`: `util:CloseApplication`(트레이만, 10초 후 종료) + `MajorUpgrade IgnoreRemoveFailure="yes"` + 설치 폴더 `RemoveFolder On="uninstall"`. **`blackwall-svc.exe`는 강제 종료하지 않는다**(동결된 프로세스가 그대로 남는다). 어떤 컴포넌트도 `allowlist.json`을 소유하지 않아 제거 후에도 사용자 결정이 남는다.
+  - `scripts/vm-test/run-e2e.ps1`: 제거 전 테스트 드라이버 언로드(`fltmc unload`), **제거 후 데이터 보존 검사**(`allowlist.json`·격리 사건 `incident.json`).
+  - `scripts/ci-smoke-windows.ps1`: 정적 감사(정규식으로 MSI 안전 속성 검증), 하네스 PID 보호, `--unisolate` E2E, `--prune-only` E2E, 중복 기동 2종, doctor 10검사.
+- **코드 검증 결과 (Tier 1, Linux 로컬)**:
+  - `cargo fmt --all -- --check`: PASS
+  - `cargo clippy --workspace --all-targets -- -D warnings`: PASS
+  - `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings`: PASS (`CC_x86_64_pc_windows_msvc=/bin/false`)
+  - `cargo check --workspace --target x86_64-pc-windows-msvc`: PASS
+  - `cargo test --workspace`: PASS — **619 passed, 0 failed** (core 120→**144** + intel 97 + sim 28 + svc 205→**239** + tray 108→**111**+1 ignored), 신규 **59개**. Windows 네이티브는 svc +2·tray +2로 **623 passed**.
+- **실검증 결과 (Tier 2, `windows-latest`) — Run [48997656802](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48997656802) (`b0c7897`), 두 잡 PASS**:
+
+  | 스모크 어서션 (Wave 2 신규) | 실측값 |
+  | :--- | :--- |
+  | 격리 마커 기록 | PASS — `state\host_isolation.json` 생성(사유·시각·필터 12·PID) |
+  | **`--unisolate --json` (실행 중인 서비스의 세션 필터를 다른 프로세스가 삭제)** | PASS — exit 0, `status=clean`, `filters_found=12`, `filters_removed=12`, `marker_cleared=true` |
+  | 마커 파일 정리 | PASS — 실행 후 파일 없음 |
+  | 실행 중 서비스의 조정 | PASS — `--status`가 `host_isolated=false`로 바뀜(트레이 조작 없이) |
+  | 외부 정리 후 재격리 | PASS — `host_isolate accepted=true`, 마커 재생성 |
+  | `--prune-only --json` | PASS — `removed=4`(오래된 사건 3 + 오래된 백업 1), `incidents_left=5`, 최신 사건 `incident.json` 보존, 백업 3개 유지 |
+  | 같은 데이터 폴더 두 번째 기동 | PASS — exit 0, `already_running`, 첫 서비스 생존 |
+  | 트레이 중복 실행(두 실제 프로세스) | PASS — `instance=duplicate` → 홀더 종료 후 `instance=acquired` |
+  | MSI 정적 안전 감사 | PASS — 트레이 `CloseApplication`·`TerminateProcess=1`·`IgnoreRemoveFailure=yes`·`Stop="both"`·`RemoveFolder On=uninstall`, **`blackwall-svc.exe` 강제 종료 없음**, `allowlist.json` 미소유 |
+  | doctor 10검사 | PASS — `checks=10`(`isolation-state`·`retention`·`startup-lock` 포함), 스모크 JSON·트레이 탭 모두 |
+  | 기존 전 항목(카나리·동결·덤프·키 복구·복구 어시스턴트·오프라인 피드·ETW·디코이·3탭 뷰모델·IPC 액션) | 전부 PASS, MSI **4,358,144 B**(드라이버 스테이징), 드라이버 서명 `Valid`(21504 B) |
+  - 잡 소요: `linux-cross-check` 45초 / `windows-build-and-test` **9분 15초**
+  - **CI 반복 이력(수정 근거, 6회)**: `48990776606` PowerShell 정규식 파싱 오류(스크립트 전체 미실행) → `48991600439` **러너 `Runner.Worker.exe` 오탐 동결**(잡 10분 후 취소, KH-064) → `48993061486` `--unisolate` `FWP_E_NEVER_MATCH`·`--prune-only` 기대값 오류 → `48994167520` `--unisolate` 0xC0000005·terminate 응답 유실(KH-066) → `48995245865` 0xC0000005 재현 → `48996485942` 추적 추가로 `FwpmFilterCreateEnumHandle0` 지점 특정 → `48997656802` 전 항목 PASS
+- **UI / 실행 화면 캡처**: 창 실물은 여전히 `[PENDING_WINDOWS_UI_CAPTURE]`. 이번 Wave의 UI 표면은 텍스트/CLI로 검증된다 — `--unisolate` 진행 로그(stderr), `--prune-only` JSON, `--instance-status`, 그리고 트레이 오프라인 카드의 안내 문구("인터넷이 막혀 있다면 `blackwall-svc --unisolate` 실행").
+- **`[PENDING_WINDOWS_HOST_VERIFY]` 항목(기존 + 이번 Wave)**:
+  1. 실제로 격리된 PC에서 **서비스를 강제 종료한 뒤** `--unisolate`가 필터를 지우는지(스모크는 살아 있는 서비스로 검증)
+  2. 재부팅 직후 `stale_isolation_cleared`가 실제로 찍히는지(마커를 남기고 전원 차단)
+  3. MSI **업그레이드/제거 실기**: 트레이 실행 중 설치 → `CloseApplication` 동작, 제거 후 `%ProgramData%\BlackWall`의 사용자 데이터 보존(`run-e2e.ps1` 절차)
+  4. 1년치 로그·사건 폴더를 흉내 낸 뒤 `--prune-only` 실측 시간
+  5. 나머지는 기존 항목(드라이버 로드·taskkill 차단·유휴 RAM·1클릭 설치)
+- **신규 등록 노하우**: `KH-060`(로그 실패는 종료가 아니다·스테일 락 회수), `KH-061`(격리는 기록으로 끝낸다), `KH-062`(프리플라이트는 시작을 막지 않는다), `KH-063`(PowerShell 정규식은 작은따옴표·주석 먼저), `KH-064`(이벤트 폭주=1폴·I/O 델타는 파일 크기), `KH-065`(바인딩 레이아웃을 추측으로 고치지 말 것), `KH-066`(응답 flush 후 닫기), `KH-067`(`actionMask=0`은 매치 없음)
+- **Wave 3 제안**: ① 복구 위저드 대용량 폴더 UX(진행률·부분 결과 저장·재개) ② 업데이트 피드 활성화(릴리스 URL·Ed25519·룰 번들)와 롤백 ③ `intel.db` 스키마 마이그레이션/다운그레이드 보호 ④ `--doctor --repair`가 격리 잔여·손상 상태까지 정리 ⑤ 트레이 토스트 알림 ⑥ VM 실기 검증(`[PENDING_WINDOWS_HOST_VERIFY]`) ⑦ 실사용 24시간 관찰.
 
 ### [2026-12-12 22:49 KST] `01e5883`(+`d922c72`) — 하드닝 Wave 1: 극한 예외·오류 방어 (설치·기동·복구·장애 복원력)
 
