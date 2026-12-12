@@ -230,13 +230,14 @@
   - `crates/blackwall-tray/src/dashboard/run.rs` (+1 test): `--recover`/`--doctor` 자식에 **데드라인**(기본 600초, `BLACKWALL_SVC_TIMEOUT_SECS`)과 stdout/stderr 동시 배수 스레드, 초과 시 kill + `timed_out` 사유.
   - `crates/blackwall-tray/src/dashboard/hint.rs` (신규, 9 tests) + `recover.rs` (+2 tests): 복구 위저드가 **대상 폴더를 스스로 채운다** — ① `incident.json` `scan_roots`/`watch_dir`(기록된 사실) ② `BLACKWALL_RECOVER_SCAN` ③ 실제로 `*.locked`가 있는 사용자 폴더(문서→OneDrive 문서→바탕 화면→`%HOMEDRIVE%%HOMEPATH%`) ④ 증거가 없으면 "추정"으로 표시. 사용자가 고치면 `scan_auto=false`로 **다시 덮어쓰지 않는다**. 실패 행은 `복구 실패` 배지.
   - `crates/blackwall-tray/src/dashboard/incident.rs` (+2 tests): `incident.json`도 `robust`로 읽어 BOM·절단을 사유와 함께 처리.
+  - `crates/blackwall-svc/src/allowlist.rs`·`doctor.rs`·`crates/blackwall-core/src/decoy.rs` (+2 tests): `allowlist.json`·`registry.json`도 `robust` 경유로 읽는다. 두 파일은 손상 판정 시 **옮기고 빈 파일로 다시 쓰는** 복구 경로가 있어, BOM 하나가 사용자의 오탐 허용 목록을 통째로 지울 수 있었다. 스모크 10c-bis가 BOM 허용 목록에서 `config-json` status ≠ FAIL과 파일 보존을 확인한다.
   - `scripts/ci-smoke-windows.ps1` (10b-ter 신규): 실제 시뮬레이터 twin과 실제 키로 **BOM 키파일·0바이트 키파일·절단 키파일·FileShare.None으로 잠근 파일·한글/공백/대괄호/# 이름**을 Windows 실기에서 검증.
 - **코드 검증 결과 (Tier 1, Linux 로컬)**:
   - `cargo fmt --all -- --check`: PASS
   - `cargo clippy --workspace --all-targets -- -D warnings`: PASS
   - `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings`: PASS (`CC_x86_64_pc_windows_msvc=/bin/false`)
   - `cargo check --workspace --target x86_64-pc-windows-msvc`: PASS
-  - `cargo test --workspace`: PASS — **556 passed, 0 failed** (core 98→**119** + intel 97 + sim 28 + svc 199→**204** + tray 88→**108**), 신규 **46개**
+  - `cargo test --workspace`: PASS — **558 passed, 0 failed** (core 98→**120** + intel 97 + sim 28 + svc 199→**205** + tray 88→**108**), 신규 **48개**
 - **실검증 결과 (Tier 2, `windows-latest`) — Run [48981149709](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48981149709) (`d922c72`), 두 잡 PASS**:
   | 스모크 어서션 (Wave 1 신규) | 실측값 |
   | :--- | :--- |

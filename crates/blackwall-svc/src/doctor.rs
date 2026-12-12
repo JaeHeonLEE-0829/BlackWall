@@ -522,23 +522,27 @@ enum JsonState {
 }
 
 fn inspect_allowlist(path: &Path) -> JsonState {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
+    // `robust` first: a byte-order mark is a formatting detail, and the repair path below
+    // *moves the file aside and rewrites it empty* — so misreading a BOM as corruption would
+    // throw away the user's answered false positives.
+    let text = match blackwall_core::robust::read_artifact_text(path) {
+        Ok(artifact) => artifact.text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return JsonState::Missing,
-        Err(err) => return JsonState::Corrupt(err.to_string()),
-    };
-    match serde_json::from_str::<serde_json::Value>(&text) {
-        Ok(value) => {
-            let entries = value
-                .get("entries")
-                .and_then(|entries| entries.as_array())
-                .map(|entries| entries.len());
-            match entries {
-                Some(count) => JsonState::Valid(count),
-                None => JsonState::Corrupt("the document has no 'entries' array".to_string()),
-            }
+        Err(err) => {
+            return JsonState::Corrupt(blackwall_core::robust::describe_io_error(&err));
         }
-        Err(err) => JsonState::Corrupt(err.to_string()),
+    };
+    let value = match blackwall_core::robust::parse_json(&text) {
+        Ok(value) => value,
+        Err(problem) => return JsonState::Corrupt(problem.describe()),
+    };
+    match value
+        .get("entries")
+        .and_then(|entries| entries.as_array())
+        .map(|entries| entries.len())
+    {
+        Some(count) => JsonState::Valid(count),
+        None => JsonState::Corrupt("the document has no 'entries' array".to_string()),
     }
 }
 

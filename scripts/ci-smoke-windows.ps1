@@ -1250,6 +1250,42 @@ try {
         }
     }
 
+    # 10c-bis. A BOM-prefixed allowlist must be *read*, not "repaired": the doctor's repair
+    #          path moves a corrupt allowlist aside and rewrites it empty, which would throw
+    #          away every false-positive answer the user gave.
+    $bomDoctorDir = Join-Path $env:TEMP ("BlackWallDoctorBom_CI_" + $stamp)
+    New-Item -ItemType Directory -Path $bomDoctorDir -Force | Out-Null
+    $bomAllowlist = Join-Path $bomDoctorDir "allowlist.json"
+    $allowlistText = '{"version":1,"entries":[{"image_path":"C:\\Apps\\backup.exe","added_at_ms":7}]}'
+    $allowlistBytes = [System.Text.Encoding]::UTF8.GetBytes($allowlistText)
+    $allowlistWithBom = New-Object byte[] ($allowlistBytes.Length + 3)
+    $allowlistWithBom[0] = 0xEF; $allowlistWithBom[1] = 0xBB; $allowlistWithBom[2] = 0xBF
+    [System.Array]::Copy($allowlistBytes, 0, $allowlistWithBom, 3, $allowlistBytes.Length)
+    [System.IO.File]::WriteAllBytes($bomAllowlist, $allowlistWithBom)
+    $bomDoctorRun = Invoke-Svc -SvcArgs @(
+        "--doctor", "--json", "--no-repair",
+        "--intel-dir", (Join-Path $bomDoctorDir "intel"),
+        "--quarantine-dir", (Join-Path $bomDoctorDir "Quarantine"),
+        "--allowlist-file", $bomAllowlist,
+        "--watch-dir", $SandboxDir
+    ) -Label "doctor-bom-allowlist"
+    $bomDoctorDocument = ConvertFrom-JsonDocument -Text $bomDoctorRun.Output
+    Assert-True -Condition ($null -ne $bomDoctorDocument) -Message "the BOM allowlist run printed a doctor document" | Out-Null
+    if ($null -ne $bomDoctorDocument) {
+        $bomConfigStatus = ""
+        $bomConfigDetail = ""
+        foreach ($check in @(Get-JsonField -Document $bomDoctorDocument -Name "checks")) {
+            if ([string](Get-JsonField -Document $check -Name "id") -eq "config-json") {
+                $bomConfigStatus = [string](Get-JsonField -Document $check -Name "status")
+                $bomConfigDetail = [string](Get-JsonField -Document $check -Name "detail")
+            }
+        }
+        Write-Summary ("[smoke] doctor config-json with a BOM allowlist: status=" + $bomConfigStatus + " detail=" + $bomConfigDetail)
+        Assert-True -Condition ($bomConfigStatus -ne "FAIL") -Message ("a BOM-prefixed allowlist is read, not reported as corrupt (status " + $bomConfigStatus + ")") | Out-Null
+    }
+    $bomAllowlistSurvived = (Test-Path -LiteralPath $bomAllowlist) -and ((Get-Content -LiteralPath $bomAllowlist -Raw) -match "backup\.exe")
+    Assert-True -Condition $bomAllowlistSurvived -Message "the user's allowlist entries survived the check (the file was not moved aside)" | Out-Null
+
     # 10d. Real TLS transport + graceful offline fallback, on a machine with no feed server:
     #      every attempt fails, the outcome says `offline`, and the exit code stays 0.
     $syncRun = Invoke-Svc -SvcArgs @(
@@ -1648,6 +1684,7 @@ finally {
     if (Test-Path $doctorDir) { Remove-DirectoryWithRetry -Path $doctorDir }
     if (Test-Path $trayDoctorDir) { Remove-DirectoryWithRetry -Path $trayDoctorDir }
     if (Test-Path $resilienceDir) { Remove-DirectoryWithRetry -Path $resilienceDir }
+    if (Test-Path $bomDoctorDir) { Remove-DirectoryWithRetry -Path $bomDoctorDir }
 
     if ($script:failures -eq 0) {
         Write-Summary ("[smoke] packaging: driver staged in the MSI=" + $script:msiDriverStaged + " msi_bytes=" + $script:msiBytes + " driver_dir=" + $script:driverStagingDir)

@@ -99,16 +99,41 @@ impl AllowlistStore {
             return store;
         }
 
-        match std::fs::read_to_string(&path) {
-            Ok(text) => match serde_json::from_str::<AllowlistFile>(&text) {
-                Ok(file) => {
-                    if let Ok(mut entries) = store.entries.write() {
-                        *entries = file.entries;
+        // A byte-order mark or UTF-16 encoding must not cost the user their allowlist: losing
+        // it means their answered false-positive questions are asked again (a resumed backup
+        // agent gets frozen a second time). The document is read through `robust`, and any
+        // repair is recorded so the log still shows what the file looked like.
+        match blackwall_core::robust::read_artifact_text(&path) {
+            Ok(artifact) => {
+                let parsed = blackwall_core::robust::parse_json(&artifact.text)
+                    .map_err(|problem| problem.describe())
+                    .and_then(|value| {
+                        serde_json::from_value::<AllowlistFile>(value)
+                            .map_err(|err| err.to_string())
+                    });
+                match parsed {
+                    Ok(file) => {
+                        if let Ok(mut entries) = store.entries.write() {
+                            *entries = file.entries;
+                        }
+                        if !artifact.notes.is_empty() {
+                            store.load_error = Some(format!(
+                                "{}: read despite damage ({})",
+                                path.display(),
+                                artifact.notes.join("; ")
+                            ));
+                        }
                     }
+                    Err(reason) => store.load_error = Some(format!("{}: {reason}", path.display())),
                 }
-                Err(err) => store.load_error = Some(format!("{}: {err}", path.display())),
-            },
-            Err(err) => store.load_error = Some(format!("{}: {err}", path.display())),
+            }
+            Err(err) => {
+                store.load_error = Some(format!(
+                    "{}: {}",
+                    path.display(),
+                    blackwall_core::robust::describe_io_error(&err)
+                ))
+            }
         }
         store
     }
@@ -337,6 +362,42 @@ mod tests {
         let reloaded = AllowlistStore::load(Some(path));
         assert_eq!(reloaded.len(), 1);
         assert!(reloaded.load_error().is_none());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_bom_or_utf16_allowlist_is_still_the_users_allowlist() {
+        // Both shapes come out of Windows tooling (`Out-File`, `Set-Content`), and losing the
+        // entries here would ask the user the same false-positive question twice.
+        let dir = temp_dir("bom");
+        let path = dir.join("allowlist.json");
+        let document =
+            br#"{"version":1,"entries":[{"image_path":"C:/Apps/backup.exe","added_at_ms":7}]}"#;
+
+        let mut bom = vec![0xEF, 0xBB, 0xBF];
+        bom.extend_from_slice(document);
+        std::fs::write(&path, bom).expect("write");
+        let store = AllowlistStore::load(Some(path.clone()));
+        assert_eq!(store.len(), 1, "the BOM did not cost the entry");
+        assert!(store.contains(Path::new("c:/apps/BACKUP.exe")));
+        assert!(
+            store
+                .load_error()
+                .is_some_and(|error| error.contains("despite damage")),
+            "the repair is reported: {:?}",
+            store.load_error()
+        );
+
+        let text = String::from_utf8(document.to_vec()).expect("utf8");
+        let mut utf16 = vec![0xFF, 0xFE];
+        for unit in text.encode_utf16() {
+            utf16.extend_from_slice(&unit.to_le_bytes());
+        }
+        std::fs::write(&path, utf16).expect("write");
+        let store = AllowlistStore::load(Some(path));
+        assert_eq!(store.len(), 1, "UTF-16 is decoded");
+        assert!(store.contains(Path::new("C:/Apps/backup.exe")));
 
         std::fs::remove_dir_all(&dir).ok();
     }

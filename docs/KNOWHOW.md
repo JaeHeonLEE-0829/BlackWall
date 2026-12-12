@@ -854,7 +854,8 @@
   - `parse_json`: BOM/공백을 무시하고, 실패하면 serde의 line/column을 **바이트 오프셋 + 앞뒤 24자 스니펫**으로 바꿔 "어디서 끊겼는지"를 말한다.
   - `salvage_hex_values`: 파싱이 불가능한 문서에서도 `"key_hex":"…"` 값을 32/48/64 hex만 골라 살vage한다. 살vage된 값은 어디까지나 **후보**이며, `BWLK` 다이제스트가 일치해야만 복구로 인정된다(안전 경계 유지).
   - 로더는 "손상 = Err"를 버리고 "손상 = 경고 + 가능한 만큼 로드"로 바꿨다. `key_candidates.json`이 0바이트면 종료 코드 3(키 없음)과 함께 **이유가 warnings에 남는다**.
-- **재발 방지 주의사항**: 사건 아티팩트를 읽는 코드에 `read_to_string`/`from_str`을 직접 쓰지 말 것. 새 아티팩트(hwp·csv·sqlite 덤프 목록 등)도 `robust`를 통해 읽고, "손상"과 "없음"과 "새 버전"을 서로 다른 메시지로 구분한다.
+- **같은 방어를 `allowlist.json`·`registry.json`에도 적용했다(같은 커밋)**: 두 파일은 손상 시 **파괴적 복구** 경로가 있다 — `--doctor`가 "corrupt"로 판정하면 파일을 `.corrupt-<stamp>`로 옮기고 **빈 파일로 다시 쓴다**. BOM 하나로 그 판정이 나면 사용자가 답해 둔 오탐 허용 목록이 통째로 사라진다. 그래서 `AllowlistStore::load`·`doctor::inspect_allowlist`·`decoy::read_registry`를 모두 `robust` 경유로 바꿨다: BOM/UTF-16은 읽히고, 수리 사실은 `load_error`("read despite damage (…)")와 스모크(`config-json` status ≠ FAIL, 파일이 그대로 남아 있음)로 확인한다.
+- **재발 방지 주의사항**: 사건 아티팩트를 읽는 코드에 `read_to_string`/`from_str`을 직접 쓰지 말 것. 새 아티팩트(hwp·csv·sqlite 덤프 목록 등)도 `robust`를 통해 읽고, "손상"과 "없음"과 "새 버전"을 서로 다른 메시지로 구분한다. **특히 "손상 → 옮기고 새로 쓴다"는 복구 루틴 앞에는 반드시 BOM/인코딩 관용 리더를 둔다.**
 
 ### [KH-056] 복구 배치는 파일 단위로 실패해야 한다 — 잠긴 파일 하나가 나머지를 막지 않게
 

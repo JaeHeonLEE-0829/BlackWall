@@ -88,9 +88,20 @@ pub fn read_registry(path: &Path) -> Result<Vec<DecoyRecord>, String> {
     if !path.is_file() {
         return Ok(Vec::new());
     }
-    let bytes = std::fs::read(path).map_err(|err| format!("{}: {err}", path.display()))?;
+    // Read through `robust`: a byte-order mark or UTF-16 output from PowerShell must not turn
+    // a perfectly good registry into "corrupt", because the doctor's repair path would then
+    // move it aside and reset the decoy list.
+    let artifact = crate::robust::read_artifact_text(path).map_err(|err| {
+        format!(
+            "{}: {}",
+            path.display(),
+            crate::robust::describe_io_error(&err)
+        )
+    })?;
+    let value = crate::robust::parse_json(&artifact.text)
+        .map_err(|problem| format!("{}: {}", path.display(), problem.describe()))?;
     let file: RegistryFile =
-        serde_json::from_slice(&bytes).map_err(|err| format!("{}: {err}", path.display()))?;
+        serde_json::from_value(value).map_err(|err| format!("{}: {err}", path.display()))?;
     Ok(file.decoys)
 }
 
@@ -234,5 +245,33 @@ mod tests {
             r"C:\Windows\System32\taskkill.exe"
         )));
         assert!(!is_decoy_image(Path::new("blackwall-wd-1.exe.bak")));
+    }
+
+    #[test]
+    fn a_bom_does_not_turn_the_registry_into_corruption() {
+        let dir = std::env::temp_dir().join(format!(
+            "bw_decoy_bom_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("registry.json");
+        write_registry(&path, &[], 11).expect("write");
+        let bytes = std::fs::read(&path).expect("read");
+
+        let mut bom = vec![0xEF, 0xBB, 0xBF];
+        bom.extend_from_slice(&bytes);
+        std::fs::write(&path, bom).expect("write");
+        assert!(
+            read_registry(&path).is_ok(),
+            "a BOM-prefixed registry still reads"
+        );
+
+        std::fs::write(&path, b"{not json").expect("write");
+        assert!(read_registry(&path).is_err(), "real damage is still damage");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
