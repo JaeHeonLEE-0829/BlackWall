@@ -24,7 +24,10 @@
 //! tested on Linux; `tray_win` only pushes strings into menu items.
 //!
 //! The same binary is also the headless client the Windows CI smoke test uses
-//! (`--status`, `--print-menu`, `--action …`).
+//! (`--status`, `--print-menu`, `--print-dashboard`, `--print-recover`, `--print-doctor`,
+//! `--action …`). Every headless command accepts `--out <PATH>`, which writes the report to
+//! a file instead of stdout: a GUI-launched tool has no console to redirect, and a caller
+//! that polls for a report should not have to own the child's stdout pipe.
 
 mod dashboard;
 mod model;
@@ -60,19 +63,40 @@ fn main() -> ExitCode {
         }
     };
 
-    match options.command {
+    // Every headless command collects its report here and it is written once, so `--out`
+    // and stdout behave identically (and a failure to write is reported like any other).
+    let mut report = String::new();
+    let code = match &options.command {
         Command::Help => {
-            print!("{}", options::USAGE);
+            report.push_str(options::USAGE);
             ExitCode::SUCCESS
         }
-        Command::PrintMenu => print_menu(),
-        Command::PrintDashboard => print_dashboard(),
-        Command::PrintRecover { incident, scan } => print_recover(&incident, scan.as_deref()),
-        Command::PrintDoctor => print_doctor(),
-        Command::Status => print_status(),
-        Command::Action(action) => send_action(&action),
-        Command::Tray => run_tray(),
+        Command::PrintMenu => print_menu(&mut report),
+        Command::PrintDashboard => print_dashboard(&mut report),
+        Command::PrintRecover { incident, scan } => {
+            print_recover(&mut report, incident, scan.as_deref())
+        }
+        Command::PrintDoctor => print_doctor(&mut report),
+        Command::Status => print_status(&mut report),
+        Command::Action(action) => send_action(&mut report, action),
+        Command::Tray => return run_tray(),
+    };
+
+    match options.out.as_deref() {
+        Some(path) => {
+            if let Err(err) = std::fs::write(path, &report) {
+                eprintln!("[tray] cannot write {}: {err}", path.display());
+                return ExitCode::from(EXIT_UNAVAILABLE);
+            }
+        }
+        None => print!("{report}"),
     }
+    if let Some(path) = options.out.as_deref() {
+        // Still tell a human where the report went (this line is on stderr on purpose: the
+        // file is the report, stdout stays empty).
+        eprintln!("[tray] report written to {}", path.display());
+    }
+    code
 }
 
 /// Dumps the context menu model exactly as the tray would build it.
@@ -80,7 +104,7 @@ fn main() -> ExitCode {
 /// A menu built from a failed status fetch would say "service unreachable" and silently
 /// drop every action row, so a missing snapshot is reported as exit code 3 and the caller
 /// (the smoke script, a human, systemd-style retry) can try again.
-fn print_menu() -> ExitCode {
+fn print_menu(report: &mut String) -> ExitCode {
     let state = match live_state_checked() {
         Ok(state) => state,
         Err(message) => {
@@ -89,9 +113,9 @@ fn print_menu() -> ExitCode {
         }
     };
     let menu = model::build_menu(&state);
-    print!("{}", menu.render_text());
-    println!("shield={}", state.shield().name());
-    println!("connected={}", state.connected);
+    report.push_str(&menu.render_text());
+    report.push_str(&format!("shield={}\n", state.shield().name()));
+    report.push_str(&format!("connected={}\n", state.connected));
     ExitCode::SUCCESS
 }
 
@@ -101,7 +125,7 @@ fn print_menu() -> ExitCode {
 /// can be read), so the banner and the timeline are real. The other two tabs need a child
 /// process, so they have their own dumps ([`print_recover`], [`print_doctor`]) and are
 /// reported here as not yet loaded.
-fn print_dashboard() -> ExitCode {
+fn print_dashboard(report: &mut String) -> ExitCode {
     let state = match live_state_checked() {
         Ok(state) => state,
         Err(message) => {
@@ -120,9 +144,9 @@ fn print_dashboard() -> ExitCode {
             recover: Some(&recover),
         },
     );
-    print!("{}", view.render_text());
-    println!("recover loaded=false");
-    println!("doctor loaded=false");
+    report.push_str(&view.render_text());
+    report.push_str("recover loaded=false\n");
+    report.push_str("doctor loaded=false\n");
     ExitCode::SUCCESS
 }
 
@@ -130,7 +154,11 @@ fn print_dashboard() -> ExitCode {
 ///
 /// This is the same code path the window's `[미리보기 (Dry-Run)]` button takes: the same
 /// argument vector, the same parser, the same view model — only the drawing is missing.
-fn print_recover(incident: &std::path::Path, scan: Option<&std::path::Path>) -> ExitCode {
+fn print_recover(
+    report: &mut String,
+    incident: &std::path::Path,
+    scan: Option<&std::path::Path>,
+) -> ExitCode {
     let runner = dashboard::run::ProcessRunner;
     let program = dashboard::run::svc_program();
     let mut wizard = dashboard::RecoverView::new().with_incident(&incident.display().to_string());
@@ -142,7 +170,7 @@ fn print_recover(incident: &std::path::Path, scan: Option<&std::path::Path>) -> 
         return ExitCode::from(EXIT_USAGE);
     };
     let view = dashboard::run::run_recover(&runner, &program, &request);
-    print!("{}", view.render_text());
+    report.push_str(&view.render_text());
     if view.error.is_some() {
         ExitCode::from(EXIT_UNAVAILABLE)
     } else {
@@ -151,11 +179,11 @@ fn print_recover(incident: &std::path::Path, scan: Option<&std::path::Path>) -> 
 }
 
 /// Runs `--doctor --no-repair` and prints its view model (no window).
-fn print_doctor() -> ExitCode {
+fn print_doctor(report: &mut String) -> ExitCode {
     let runner = dashboard::run::ProcessRunner;
     let program = dashboard::run::svc_program();
     let view = dashboard::run::run_doctor(&runner, &program, false);
-    print!("{}", view.render_text());
+    report.push_str(&view.render_text());
     if view.error.is_some() {
         ExitCode::from(EXIT_UNAVAILABLE)
     } else {
@@ -164,11 +192,12 @@ fn print_doctor() -> ExitCode {
 }
 
 /// Prints the service status snapshot as JSON.
-fn print_status() -> ExitCode {
+fn print_status(report: &mut String) -> ExitCode {
     match fetch_status() {
         Ok(status) => match serde_json::to_string_pretty(&status) {
             Ok(json) => {
-                println!("{json}");
+                report.push_str(&json);
+                report.push('\n');
                 ExitCode::SUCCESS
             }
             Err(err) => {
@@ -184,15 +213,15 @@ fn print_status() -> ExitCode {
 }
 
 /// Sends one user decision and reports whether the service executed it.
-fn send_action(action: &UserAction) -> ExitCode {
+fn send_action(report: &mut String, action: &UserAction) -> ExitCode {
     match send(action) {
         Ok(ActionReply::Confirmed(result)) => {
-            println!("action={}", result.action);
+            report.push_str(&format!("action={}\n", result.action));
             if let Some(pid) = result.pid {
-                println!("pid={pid}");
+                report.push_str(&format!("pid={pid}\n"));
             }
-            println!("accepted={}", result.accepted);
-            println!("detail={}", result.detail);
+            report.push_str(&format!("accepted={}\n", result.accepted));
+            report.push_str(&format!("detail={}\n", result.detail));
             if result.accepted {
                 ExitCode::SUCCESS
             } else {
@@ -201,10 +230,13 @@ fn send_action(action: &UserAction) -> ExitCode {
         }
         Ok(ActionReply::Unconfirmed(status)) => {
             // An older service (protocol 1) only ever answers with a status snapshot.
-            println!("action={}", action.name());
-            println!("accepted=unknown");
-            println!("detail=service_replied_with_status_only(protocol 1)");
-            println!("frozen_processes={}", status.frozen_processes.len());
+            report.push_str(&format!("action={}\n", action.name()));
+            report.push_str("accepted=unknown\n");
+            report.push_str("detail=service_replied_with_status_only(protocol 1)\n");
+            report.push_str(&format!(
+                "frozen_processes={}\n",
+                status.frozen_processes.len()
+            ));
             ExitCode::from(EXIT_REFUSED)
         }
         Err(message) => {

@@ -52,6 +52,12 @@ pub enum Command {
 pub struct Options {
     /// Selected command.
     pub command: Command,
+    /// Write the report here instead of stdout (`--out <PATH>`).
+    ///
+    /// A tool started from the tray has no console to redirect, and a caller that waits for a
+    /// report should not have to own the child's stdout pipe: with `--out` the file is the
+    /// report and stdout stays empty (KH-054).
+    pub out: Option<PathBuf>,
 }
 
 /// Usage text.
@@ -67,7 +73,10 @@ USAGE:
                                          Run the recovery dry run and print its view model
     blackwall-tray --print-doctor        Run --doctor and print its view model
     blackwall-tray --action <NAME> [--pid <N>] [--no-whitelist] [--note <TEXT>]
+    blackwall-tray <COMMAND> --out <PATH>
     blackwall-tray --help
+
+    --out <PATH>             Write the report to PATH instead of stdout (any command).
 
 ACTIONS:
     false-positive-resume   Resume a frozen process, lift its WFP block and allowlist it
@@ -93,6 +102,7 @@ where
     let mut recover_dir: Option<PathBuf> = None;
     let mut scan_dir: Option<PathBuf> = None;
     let mut print_doctor = false;
+    let mut out: Option<PathBuf> = None;
     let mut iter = args.into_iter();
 
     while let Some(arg) = iter.next() {
@@ -133,6 +143,13 @@ where
             "--note" => {
                 note = Some(take_value(&flag, inline, &mut iter)?);
             }
+            "--out" => {
+                let value = take_value(&flag, inline, &mut iter)?;
+                if value.trim().is_empty() {
+                    return Err("--out expects a file path".to_string());
+                }
+                out = Some(PathBuf::from(value));
+            }
             "--no-whitelist" => add_to_whitelist = false,
             other => return Err(format!("unknown argument '{other}'")),
         }
@@ -141,6 +158,7 @@ where
     if help {
         return Ok(Options {
             command: Command::Help,
+            out: None,
         });
     }
 
@@ -159,9 +177,11 @@ where
                     incident,
                     scan: scan_dir,
                 },
+                out,
             }),
             (None, true) if scan_dir.is_none() => Ok(Options {
                 command: Command::PrintDoctor,
+                out,
             }),
             (None, true) => Err("--scan-dir only applies to --print-recover".to_string()),
             (None, false) => Err("--scan-dir needs --print-recover".to_string()),
@@ -185,7 +205,7 @@ where
         }
     };
 
-    Ok(Options { command })
+    Ok(Options { command, out })
 }
 
 fn set_once(command: &mut Option<Command>, value: Command, flag: &str) -> Result<(), String> {
@@ -404,6 +424,21 @@ mod tests {
             parse_args(&["--print-recover"]).is_err(),
             "needs a directory"
         );
+    }
+
+    #[test]
+    fn a_report_can_be_written_to_a_file() {
+        let options =
+            parse_args(&["--print-dashboard", "--out", "C:\\Temp\\dash.txt"]).expect("parse");
+        assert_eq!(options.command, Command::PrintDashboard);
+        assert_eq!(options.out, Some(PathBuf::from("C:\\Temp\\dash.txt")));
+
+        let absent = parse_args(&["--status"]).expect("parse");
+        assert_eq!(absent.out, None, "stdout stays the default");
+
+        assert!(parse_args(&["--status", "--out"]).is_err(), "needs a path");
+        assert!(parse_args(&["--status", "--out", "  "]).is_err());
+        assert!(parse_args(&["--help", "--out", "x"]).is_ok());
     }
 
     #[test]

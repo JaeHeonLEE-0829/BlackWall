@@ -219,35 +219,35 @@ function Get-JsonField {
 function Invoke-Tray {
     # Runs blackwall-tray.exe in headless mode and returns @{ ExitCode; Output }.
     #
-    # The child is started and *waited for with a deadline*: calling it with `&` blocks the
-    # script until the process exits, so a wedged child would hang the whole CI step
-    # (KH-021, KH-022). Exit code 3 means "service unreachable"; a single retry keeps the
-    # smoke honest without hiding a service that is really down.
+    # The tray writes its report itself with `--out <PATH>`, so PowerShell never owns a stdout
+    # pipe for it (KH-054). Before this, `Start-Process -RedirectStandardOutput` sat for 40
+    # minutes on one call although the tray had already written its complete reply: the copy
+    # loop waits for every inherited handle, not for the process. The child is waited for with
+    # a deadline (KH-021, KH-022), because a wedged child must not hang the step; exit code 3
+    # means "service unreachable" and a single retry keeps the smoke honest.
     param([string[]]$TrayArgs)
     $text = ""
     $code = 3
     for ($attempt = 1; $attempt -le 3; $attempt++) {
         $script:traySeq = $script:traySeq + 1
         $outPath = Join-Path $artifactsDir ("tray-" + $stamp + "-" + $script:traySeq + ".log")
-        $errPath = $outPath + ".err"
+        if (Test-Path $outPath) {
+            Remove-Item -Path $outPath -Force -ErrorAction SilentlyContinue
+        }
+        $reportArgs = @($TrayArgs) + @("--out", $outPath)
         # Start-Process joins -ArgumentList with spaces and does not quote, so an argument
         # with a space (a --note) would be split into several arguments. Quote it here.
         $quotedArgs = @()
-        foreach ($trayArg in $TrayArgs) {
+        foreach ($trayArg in $reportArgs) {
             if ($trayArg -match '\s') { $quotedArgs += ('"' + $trayArg + '"') } else { $quotedArgs += $trayArg }
         }
         $argLine = $quotedArgs -join " "
-        $child = Start-Process -FilePath $trayExe -ArgumentList $argLine -PassThru -NoNewWindow -RedirectStandardOutput $outPath -RedirectStandardError $errPath
+        $child = Start-Process -FilePath $trayExe -ArgumentList $argLine -PassThru -NoNewWindow
         if ($null -eq $child) {
             $text = "failed to start blackwall-tray.exe"
             $code = 3
             break
         }
-        # Poll `HasExited` with an explicit deadline instead of `WaitForExit(15000)`: the
-        # int overload blocks while the redirect readers PowerShell owns are still draining,
-        # which showed up once as a 40-minute silent hang after the terminate action. The
-        # child had written its whole reply by then, so nothing about the tray was wrong: the
-        # wait was (KH-054, the same discipline as KH-022's pipe deadlines).
         $waitDeadline = (Get-Date).AddMilliseconds(15000)
         while ((Get-Date) -lt $waitDeadline -and -not $child.HasExited) {
             Start-Sleep -Milliseconds 50
@@ -260,11 +260,11 @@ function Invoke-Tray {
             break
         }
         Start-Sleep -Milliseconds 50
-        # The redirect copy can still hold the file for a moment after the child exits.
         for ($readAttempt = 1; $readAttempt -le 5; $readAttempt++) {
             try {
-                if (Test-Path $outPath) { $text = (Get-Content -Path $outPath -Raw -Encoding UTF8 -ErrorAction Stop) }
-                if (Test-Path $errPath) { $text = $text + (Get-Content -Path $errPath -Raw -Encoding UTF8 -ErrorAction Stop) }
+                if (Test-Path $outPath) {
+                    $text = (Get-Content -Path $outPath -Raw -Encoding UTF8 -ErrorAction Stop)
+                }
                 break
             } catch {
                 Start-Sleep -Milliseconds 200
