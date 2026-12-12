@@ -2096,11 +2096,16 @@ try {
             Write-Summary ("[smoke] junction scan: skipped_links=" + $skippedLinks + " files_scanned=" + $scannedFiles)
             Assert-True -Condition ($skippedLinks -ge 2) -Message ("both junctions are counted as skipped (got " + $skippedLinks + ")") | Out-Null
             Assert-True -Condition ($scannedFiles -eq 0) -Message ("no file outside the scan root became a candidate (got " + $scannedFiles + ")") | Out-Null
-            $namedJunction = $false
-            foreach ($warning in $linkWarnings) {
-                if ([string]$warning -match "reparse point") { $namedJunction = $true }
+            foreach ($linkWarning in $linkWarnings) {
+                Write-Summary ("[smoke] junction warning: " + [string]$linkWarning)
             }
-            Assert-True -Condition $namedJunction -Message "the warning says the link was a reparse point, not a mystery" | Out-Null
+            # `std` reports a junction as a symbolic link on Windows, so the warning may name
+            # either; what it must never do is skip the folder silently.
+            $namedLink = $false
+            foreach ($linkWarning in $linkWarnings) {
+                if ([string]$linkWarning -match "not followed") { $namedLink = $true }
+            }
+            Assert-True -Condition $namedLink -Message "each skipped link is named in the warnings, not skipped silently" | Out-Null
             Assert-True -Condition (Test-Path $linkOutsideFile) -Message "the file outside the folder is untouched" | Out-Null
         }
     }

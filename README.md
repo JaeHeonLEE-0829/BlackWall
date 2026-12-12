@@ -40,9 +40,12 @@ blackwall-svc --recover "…\<incident>" --recover-scan "C:\Users\me\Documents" 
 # 중단된 복구를 이어서 (끝난 파일은 다시 읽지 않습니다) + 진행률을 기계가 읽는 JSON 줄로
 blackwall-svc --recover "…\<incident>" --recover-output "C:\Recovered" --resume --progress-jsonl --json
 
-# 자가진단 10항목 (PASS/WARN/FAIL + 조치 힌트, 기계 판독 JSON)
+# 자가진단 12항목 (PASS/WARN/FAIL + 조치 힌트, 기계 판독 JSON, --repair로 자기치유)
 blackwall-svc --doctor
 blackwall-svc --doctor --json
+
+# 허용 목록에서 항목 하나만 안전하게 제거 (원자적 쓰기 · BOM/UTF-16 읽기 · 손상 파일은 거부)
+blackwall-svc --allowlist-remove "C:\Tools\agent.exe" --json
 
 # 위협 인텔리전스 1회 동기화 (실제 TLS = WinHTTP/Schannel, 실패하면 조용히 오프라인)
 blackwall-svc --sync-feed-only
@@ -52,6 +55,9 @@ blackwall-svc --sync-feed-only
 - `--doctor`는 없는 선택 요소(커널 드라이버·폰트·드라이버 스테이징)를 `FAIL`이 아니라 `WARN`으로 보고합니다. 손상된 DB·설정 파일만 `<이름>.corrupt-<시각>`으로 옮기고 새로 만듭니다(`--no-repair`로 끔). 다른 프로세스가 잡고 있는 `intel.db`는 **손상이 아니라 `busy`** 로 보고하고 아무것도 옮기지 않으며, 새 버전이 만든 스키마(`user_version`이 더 높음)는 옛 빌드가 되돌려 쓰지 않고 열기를 거부합니다. 이전 실행이 남긴 **격리 마커·잔여 필터**는 살아있는 서비스가 소유하지 않았을 때만 정리하고 `FIXED`로 보고합니다.
 - 복구는 중단·재개가 안전합니다: 출력 폴더의 `recover_checkpoint.json`이 파일마다 갱신되고, `--resume`은 그 기록을 그대로 믿지 않고 **암호화 파일 크기·mtime과 기록된 평문의 SHA-256을 다시 확인**한 뒤 끝난 파일만 건너뜁니다. 체크포인트가 깨져 있으면 경고만 하고 처음부터 하며, 사본을 만들지 않습니다.
 - 피드 동기화는 `--sync-feed-url`로 미러·오프라인 번들을 가리킬 수 있고, 서비스 기동 시에는 `--sync-feed`가 같은 일을 합니다.
+- `--doctor`의 마지막 검사(`service-recovery`)는 SCM의 재시작 사다리를 **읽어서** 비교합니다(`QueryServiceConfig2W`). `sc failure`나 그룹 정책이 사다리를 약화시킨 상태는 `WARN`, 권한이 있는 `--repair` 실행에서 다시 적용되면 `FIXED`입니다.
+- 허용 목록에 있는 경로의 **바이너리 해시가 바뀌면** 그 결정은 적용되지 않고 평소대로 동결되며, 사건 기록(`incident.json`)·대시보드 배너·타임라인에 "허용 목록 경로에서 바이너리 해시가 변경되어 차단됨"으로 남습니다.
+- 복구·보존·디코이 배치는 폴더 안의 **심볼릭 링크와 정션(리파스 포인트)을 따라가지 않습니다**(`skipped_links`로 보고). 폴더 밖으로 나가는 순회와 무한 루프를 함께 막습니다.
 
 ---
 

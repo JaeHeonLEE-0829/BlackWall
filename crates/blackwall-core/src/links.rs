@@ -11,23 +11,32 @@
 //!    link. A walker that follows it never finishes, and the pass that was supposed to
 //!    protect the machine instead pins a core until it is killed.
 //!
-//! On POSIX a link is a link: `symlink_metadata` reports `is_symlink()`. Windows has two
-//! spellings of the same idea and only one of them is a "symbolic link":
+//! On POSIX a link is a link: `symlink_metadata` reports `is_symlink()`. Windows has more
+//! spellings of the same idea, and `std` reports them as follows (measured, not assumed — the
+//! Windows runner says so in hardening wave 7's smoke test):
 //!
-//! | entry | `file_type().is_symlink()` | `FILE_ATTRIBUTE_REPARSE_POINT` |
-//! | :--- | :---: | :---: |
-//! | symbolic link (file or directory) | **true** | true |
-//! | junction (`mklink /J`) | **false** | true |
-//! | volume mount point | **false** | true |
-//! | OneDrive placeholder / dedup file | false | true |
+//! | entry | `file_type().is_symlink()` | `is_dir()` | `FILE_ATTRIBUTE_REPARSE_POINT` |
+//! | :--- | :---: | :---: | :---: |
+//! | symbolic link (file or directory) | true | false | true |
+//! | junction (`mklink /J`) | **true** | **false** | true |
+//! | volume mount point | true | false | true |
+//! | OneDrive placeholder / dedup file / appexeclink | **false** | false | true |
 //!
-//! A junction reports itself as an ordinary directory, so `is_symlink()` alone is exactly
-//! the check that lets `mklink /J loops loops` spin forever — the gap this module closes
-//! (hardening wave 7). The reparse attribute is read from `symlink_metadata`, so nothing is
-//! opened and nothing is followed to answer the question.
+//! Two things follow, and both matter:
+//!
+//! 1. `std` treats a junction as a link, so `is_symlink()` protects a walker on this version of
+//!    Rust — but that is a *property of the standard library*, not of the file system, and it
+//!    was not true of every past version. The reparse attribute is the file system's own answer
+//!    and is checked as well, because the remaining reparse tags (cloud placeholders,
+//!    deduplicated files) are **not** reported as symlinks at all.
+//! 2. The failure mode this module exists for is a walker that asks `fs::metadata()` (which
+//!    *follows*) or plain `is_dir()` instead of `symlink_metadata`/`DirEntry::file_type` (which
+//!    do not). `metadata()` on a junction returns the target directory, so `is_dir()` is true,
+//!    the walk descends, and a `loop -> .` junction never comes back. That was the real gap in
+//!    the retention pass, which sized and planned folders with `metadata()`.
 //!
 //! Everything here is a pure `std` check and compiles (and is tested) on Linux; the Windows
-//! attribute branch is exercised by the Windows CI smoke test, which creates a real junction.
+//! attribute branch is exercised by the Windows CI smoke test, which creates real junctions.
 
 use std::fs::{self, Metadata};
 use std::io;
@@ -56,19 +65,27 @@ impl LinkKind {
     }
 
     /// Human-readable form for a warning that has to explain itself.
+    ///
+    /// On Windows `std` reports junctions and volume mount points as symbolic links, so the
+    /// sentence names them: a user who created a `mklink /J` should not be told about a
+    /// "symbolic link" that they never made.
     pub const fn describe(self) -> &'static str {
         match self {
+            #[cfg(windows)]
+            LinkKind::Symbolic => "a symbolic link or junction",
+            #[cfg(not(windows))]
             LinkKind::Symbolic => "a symbolic link",
-            LinkKind::ReparsePoint => "a reparse point (junction or mount point)",
+            LinkKind::ReparsePoint => "a reparse point that is not a symbolic link",
         }
     }
 }
 
 /// Classifies metadata that was read **without following links**.
 ///
-/// The caller must pass `symlink_metadata` (or a `DirEntry::metadata` from a walker that does
-/// not follow — `DirEntry::file_type` on Unix), never `metadata`: the latter follows the link
-/// and answers about the target, which is the question this module exists to avoid.
+/// The caller must pass `symlink_metadata` (or a `DirEntry::file_type`), never `metadata`: the
+/// latter follows the link and answers about the target, which is the question this module
+/// exists to avoid. On Windows `is_symlink()` already covers junctions and mount points; the
+/// attribute check catches the reparse tags `std` does not call links.
 pub fn link_kind_of(metadata: &Metadata) -> Option<LinkKind> {
     if metadata.file_type().is_symlink() {
         return Some(LinkKind::Symbolic);
@@ -221,6 +238,12 @@ mod tests {
 
         let junction = not_followed_warning(path, LinkKind::ReparsePoint);
         assert!(junction.contains("reparse point"), "{junction}");
+        assert!(junction.contains("not followed"), "{junction}");
+        // The wording is precise per platform: Windows names junctions, POSIX does not.
+        #[cfg(windows)]
+        assert!(LinkKind::Symbolic.describe().contains("junction"));
+        #[cfg(not(windows))]
+        assert_eq!(LinkKind::Symbolic.describe(), "a symbolic link");
 
         let blocked = write_blocked_warning(path, LinkKind::ReparsePoint);
         assert!(blocked.contains("nothing was written"), "{blocked}");

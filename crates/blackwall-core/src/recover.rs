@@ -1174,12 +1174,14 @@ fn is_plausible_plaintext(encrypted: &[u8], plaintext: &[u8], name: &str) -> Opt
 ///
 /// Two link shapes are refused, and both are counted in `skipped_links`:
 ///
-/// * a symbolic link (`entry.file_type().is_symlink()`), which is what a POSIX host and a
-///   Windows `mklink` produce, and
-/// * a Windows reparse point that is *not* a symbolic link — a junction (`mklink /J`) or a
-///   volume mount point — which reports itself as an ordinary directory through
-///   `file_type()` and is therefore the shape that used to be walked into, all the way out of
-///   the folder or around a `loop -> .` circle until the depth limit (hardening wave 7).
+/// * a symbolic link (`entry.file_type().is_symlink()`) — on Windows this also covers a
+///   junction (`mklink /J`) and a volume mount point, which `std` reports as links, and
+/// * a reparse point that `std` does *not* call a link (cloud placeholder, deduplicated file,
+///   appexeclink) — read from `symlink_metadata`, never from `metadata()`.
+///
+/// The question is always asked of the entry itself. `fs::metadata()` follows the link and
+/// answers about the target, so a walker built on it descends into `loop -> .` forever — the
+/// reason the count exists as well as the skip (hardening wave 7).
 fn walk_encrypted(
     root: &Path,
     depth: usize,
