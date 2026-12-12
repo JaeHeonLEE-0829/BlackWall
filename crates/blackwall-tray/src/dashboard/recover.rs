@@ -239,12 +239,31 @@ impl RecoverView {
             return;
         }
         self.incident_dir = dir.to_string();
-        self.output_dir = default_output_dir(Path::new(dir)).display().to_string();
+        self.retarget();
+    }
+
+    /// Forgets a previous run and recomputes the output folder from the current input.
+    ///
+    /// Called whenever the user edits a path in the window: showing yesterday's file list
+    /// under a new folder name would invite pressing apply for the wrong incident.
+    pub fn retarget(&mut self) {
+        let incident = self.incident_dir.trim();
+        self.output_dir = if incident.is_empty() {
+            String::new()
+        } else {
+            default_output_dir(Path::new(incident))
+                .display()
+                .to_string()
+        };
         self.loaded = false;
         self.applying = false;
         self.files.clear();
         self.keys.clear();
         self.written = 0;
+        self.verified = 0;
+        self.probable = 0;
+        self.unmatched = 0;
+        self.files_scanned = 0;
         self.summary = "사건 폴더를 지정하면 추출 키로 열 수 있는 파일을 확인합니다.".to_string();
         self.error = None;
         self.rebuild_buttons();
@@ -1023,6 +1042,35 @@ mod tests {
         view.scan_dir = r"C:\Users\me\Documents".to_string();
         view.set_incident(r"C:\ProgramData\BlackWall\Quarantine\inc_1765500000000_14820");
         assert_eq!(view.scan_dir, r"C:\Users\me\Documents");
+    }
+
+    #[test]
+    fn editing_the_folder_forgets_the_previous_run() {
+        let mut view = RecoverView::new().with_incident("C:\\q\\inc_1_14820");
+        view.apply_document(&document(), String::new(), false);
+        assert!(view.loaded && !view.files.is_empty());
+        let old_output = view.output_dir.clone();
+
+        view.incident_dir = "C:\\q\\inc_2_777".to_string();
+        view.retarget();
+        assert!(!view.loaded);
+        assert!(view.files.is_empty(), "a stale file list must not survive");
+        assert_eq!(view.verified, 0);
+        assert_ne!(view.output_dir, old_output);
+        assert!(view.output_dir.ends_with("inc_2_777"));
+        assert!(
+            !view
+                .buttons
+                .iter()
+                .find(|button| button.id == "dashboard:recover_apply")
+                .expect("apply")
+                .enabled
+        );
+
+        view.incident_dir = String::new();
+        view.retarget();
+        assert_eq!(view.output_dir, "");
+        assert!(view.hint_line().is_none());
     }
 
     #[test]

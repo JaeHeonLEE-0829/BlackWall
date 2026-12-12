@@ -1115,6 +1115,151 @@ mod tests {
         assert_eq!(file_safe("doctor-20261212.json"), "doctor-20261212.json");
     }
 
+    /// Prints the three tabs' view models with realistic data.
+    ///
+    /// Ignored by default: it is not an assertion, it is how
+    /// `docs/reports/screenshots/20261212_*` are generated on a Linux host (there is no
+    /// window here). Run with `--ignored --nocapture` and pipe the three sections apart.
+    #[test]
+    #[ignore = "preview generator: cargo test -p blackwall-tray -- --ignored --nocapture"]
+    fn preview_dumps_the_three_tabs() {
+        use blackwall_core::ipc::{FrozenProcess, PROTOCOL_VERSION};
+
+        let dump_dir = std::env::temp_dir().join(format!(
+            "bw_preview_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dump_dir).expect("dir");
+        let quarantine = dump_dir.join("inc_1765500000000_14820");
+        std::fs::create_dir_all(&quarantine).expect("quarantine");
+        std::fs::write(
+            quarantine.join("key_candidates.json"),
+            r#"{"schema_version":1,"pid":14820,"candidate_count":1,"candidates":[
+                {"offset":1024,"variant":"AES-256","key_len":32,"schedule_len":240,
+                 "key_hex":"4a9f00112233445566778899aabbc812"}]}"#,
+        )
+        .expect("keys");
+
+        let mut state = TrayState::disconnected("preview");
+        state.apply_status(StatusSnapshot {
+            protocol_version: PROTOCOL_VERSION,
+            service_version: "0.1.0".to_string(),
+            protected: true,
+            host_isolated: false,
+            uptime_secs: 7_530,
+            frozen_processes: vec![FrozenProcess {
+                pid: 14820,
+                group_id: 14_820,
+                image_path: r"C:\BlackWallSandbox\blackwall-sim.exe".to_string(),
+                score: 125,
+                frozen_at_ms: 1_765_500_000_033,
+                // Windows-style for the picture: this is what the service reports.
+                dump_path: Some(
+                    r"C:\ProgramData\BlackWall\Quarantine\inc_1765500000000_14820\fast_rw_dump.bin"
+                        .to_string(),
+                ),
+            }],
+            active_alerts: 1,
+            watched_directories: vec![r"C:\BlackWallSandbox".to_string()],
+            captured_at_ms: 1_765_500_030_000,
+        });
+
+        let incident = incident::parse(
+            r#"{
+                "schema_version": 1, "pid": 14820,
+                "image_path": "C:\\BlackWallSandbox\\blackwall-sim.exe",
+                "score": 125, "severity": "critical", "frozen": true, "latency_ms": 33,
+                "detected_at_ms": 1765500000000, "generated_at_ms": 1765500000033,
+                "suspended_pids": [14820, 14821],
+                "signals": [{"code": "canary_modify", "weight": 100, "occurrences": 3},
+                            {"code": "entropy_spike", "weight": 25, "occurrences": 1}],
+                "dump": {"path": "C:\\q\\fast_rw_dump.bin", "bytes_written": 1468006,
+                         "regions": 1200, "elapsed_ms": 9, "full_dump": false},
+                "key_scan": {"path": "C:\\q\\key_candidates.json", "candidate_count": 1},
+                "response_steps": ["tree:[14820, 14821]", "suspend:14820:ok",
+                                   "isolate:14820:ok",
+                                   "dump:14820:1468006:C:\\q\\fast_rw_dump.bin"],
+                "errors": []
+            }"#,
+        )
+        .expect("incident");
+
+        let doctor_document = serde_json::json!({
+            "schema_version": 1, "generated_at_ms": 1765500030000u64, "platform": "windows",
+            "elevated": true, "overall": "WARN", "passed": 5, "warned": 2, "failed": 0,
+            "checks": [
+                {"id": "kernel-port", "status": "WARN", "detail": "blackwall_flt.sys not loaded (user-mode fallback active)"},
+                {"id": "etw", "status": "PASS", "detail": "Kernel-Process/File session open"},
+                {"id": "intel-db", "status": "PASS", "detail": "quick_check ok, 48210 IOCs cached"},
+                {"id": "config-json", "status": "PASS", "detail": "allowlist.json, registry.json parseable"},
+                {"id": "font", "status": "PASS", "detail": "malgun.ttf found"},
+                {"id": "data-dir", "status": "PASS", "detail": "4/4 decoys intact"},
+                {"id": "driver-staging", "status": "WARN", "detail": "blackwall_flt.sys staged but not loaded"}
+            ]
+        });
+        let doctor = DoctorView::from_document(&doctor_document, "0.3s".to_string());
+
+        let mut recover = RecoverView::new().with_incident(&quarantine.display().to_string());
+        recover.apply_document(
+            &serde_json::json!({
+                "schema_version": 1,
+                "incident_dir": quarantine.display().to_string(),
+                "scan_dir": quarantine.display().to_string(),
+                "dry_run": true, "key_candidates": 1, "files_scanned": 3,
+                "key_candidates_path": quarantine.join("key_candidates.json").display().to_string(),
+                "verified": 2, "probable": 1, "unmatched": 0, "written": 0,
+                "files": [
+                    {"path": "C:\\BlackWallSandbox\\report_2026_q4.docx.locked",
+                     "status": "VERIFIED", "method": "container", "key_index": 0,
+                     "mode": "CBC", "key_variant": "AES-256",
+                     "encrypted_bytes": 1468050, "plaintext_bytes": 1468006,
+                     "plaintext_magic": "PK/DOCX", "suggested_name": "report_2026_q4.docx"},
+                    {"path": "C:\\BlackWallSandbox\\budget_sheet.xlsx.locked",
+                     "status": "VERIFIED", "method": "container", "key_index": 0,
+                     "mode": "CBC", "key_variant": "AES-256",
+                     "encrypted_bytes": 430080, "plaintext_bytes": 430000,
+                     "plaintext_magic": "PK/XLSX", "suggested_name": "budget_sheet.xlsx"},
+                    {"path": "C:\\BlackWallSandbox\\design_notes.pdf.enc",
+                     "status": "PROBABLE", "method": "raw_cbc", "key_index": 0,
+                     "mode": "CBC", "encrypted_bytes": 911360, "plaintext_bytes": 911000,
+                     "plaintext_magic": "%PDF-1.", "suggested_name": "design_notes.pdf",
+                     "note": "형식 서명만 일치"}
+                ],
+                "warnings": []
+            }),
+            "0.4s".to_string(),
+            false,
+        );
+
+        // Example paths a reader can recognise (the key file is still read from the temp dir).
+        recover.incident_dir =
+            r"C:\ProgramData\BlackWall\Quarantine\inc_1765500000000_14820".to_string();
+        recover.scan_dir = r"C:\Users\dev\Documents".to_string();
+        recover.output_dir =
+            r"C:\Users\dev\AppData\Local\BlackWall\Recovered\inc_1765500000000_14820".to_string();
+
+        let overview = build_view_with(
+            &state,
+            &DashboardInputs {
+                incident: Some(&incident),
+                doctor: Some(&doctor),
+                recover: Some(&recover),
+            },
+        );
+        println!("===== overview =====");
+        print!("{}", overview.render_text());
+        println!("===== recover =====");
+        print!("{}", recover.render_text());
+        println!("===== doctor =====");
+        print!("{}", doctor.render_text());
+        println!("===== end =====");
+        std::fs::remove_dir_all(&dump_dir).ok();
+    }
+
     #[cfg(not(windows))]
     #[test]
     fn opening_the_dashboard_outside_windows_explains_the_limit() {

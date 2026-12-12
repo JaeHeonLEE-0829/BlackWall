@@ -301,10 +301,9 @@ pub fn build_view_with(state: &TrayState, inputs: &DashboardInputs<'_>) -> Dashb
     let buttons = vec![
         ActionButton::new(
             format!("dashboard:resume:{}", target_pid.unwrap_or(0)),
-            match target {
-                Some(row) => format!("오탐: 재개 · {} (PID {})", row.image, row.pid),
-                None => "오탐: 재개".to_string(),
-            },
+            // The banner names the process, so the action bar keeps the short label the
+            // approved mockup shows; five buttons and a long image name do not fit in 880px.
+            "오탐: 재개".to_string(),
             target.is_some() && state.connected,
             DashboardAction::Resume {
                 pid: target_pid.unwrap_or(0),
@@ -313,10 +312,7 @@ pub fn build_view_with(state: &TrayState, inputs: &DashboardInputs<'_>) -> Dashb
         ),
         ActionButton::new(
             format!("dashboard:terminate:{}", target_pid.unwrap_or(0)),
-            match target {
-                Some(row) => format!("프로세스 종료 · {} (PID {})", row.image, row.pid),
-                None => "프로세스 종료".to_string(),
-            },
+            "프로세스 종료".to_string(),
             target.is_some() && state.connected,
             DashboardAction::Terminate {
                 pid: target_pid.unwrap_or(0),
@@ -377,7 +373,7 @@ pub fn build_view_with(state: &TrayState, inputs: &DashboardInputs<'_>) -> Dashb
 fn recover_label(recover: Option<&RecoverView>) -> String {
     match recover {
         Some(view) if view.loaded && view.verified + view.probable > 0 => format!(
-            "추출 키로 파일 복구 → (복구 가능 {}건)",
+            "추출 키로 파일 복구 → ({}건)",
             view.verified + view.probable
         ),
         _ => "추출 키로 파일 복구 →".to_string(),
@@ -1185,7 +1181,7 @@ mod tests {
             .find(|button| button.id == "dashboard:recover:4242")
             .expect("recovery button");
         assert!(
-            button.label.contains("복구 가능 1건"),
+            button.label.contains("(1건)"),
             "the first tab shows what the wizard found: {}",
             button.label
         );
