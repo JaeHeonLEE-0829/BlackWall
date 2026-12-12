@@ -622,6 +622,85 @@ pub fn digest_hex(sha256: &[u8; 32]) -> String {
     hex_encode(sha256)
 }
 
+/// Result of checking a database file's structural integrity.
+///
+/// The doctor reports all three states differently: a missing database is normal before the
+/// first run, `Ok` means `PRAGMA quick_check` returned `ok`, and `Corrupt` carries SQLite's
+/// own complaint so the log says *why* rather than just "broken".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DbHealth {
+    /// No database file yet (first run, or the user deleted it).
+    Missing,
+    /// `PRAGMA quick_check` said `ok`.
+    Ok,
+    /// The file exists but SQLite rejected it (or the pragma itself failed).
+    Corrupt(String),
+}
+
+impl DbHealth {
+    /// One-word state, for logs and JSON.
+    pub const fn name(&self) -> &'static str {
+        match self {
+            DbHealth::Missing => "missing",
+            DbHealth::Ok => "ok",
+            DbHealth::Corrupt(_) => "corrupt",
+        }
+    }
+}
+
+/// Runs `PRAGMA quick_check` against an existing database file.
+///
+/// `Connection::open` succeeds on a non-database file (SQLite is lazy), so the pragma is
+/// what actually reads the header and decides.
+pub fn quick_check(path: &Path) -> DbHealth {
+    if !path.is_file() {
+        return DbHealth::Missing;
+    }
+    let conn = match Connection::open(path) {
+        Ok(conn) => conn,
+        Err(err) => return DbHealth::Corrupt(err.to_string()),
+    };
+    match conn.query_row("PRAGMA quick_check", [], |row| row.get::<_, String>(0)) {
+        Ok(text) if text.eq_ignore_ascii_case("ok") => DbHealth::Ok,
+        Ok(text) => DbHealth::Corrupt(text),
+        Err(err) => DbHealth::Corrupt(err.to_string()),
+    }
+}
+
+/// Moves a corrupt database (plus its WAL sidecars) aside and creates a fresh one.
+///
+/// The old file is **never deleted**: it is renamed to `<name>.corrupt-<stamp>` so a user
+/// can still hand it to someone for analysis. Returns the path the database was moved to.
+pub fn quarantine_and_rebuild(path: &Path, stamp: &str) -> Result<PathBuf, IntelError> {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| DB_FILE_NAME.to_string());
+    let parent = path.parent().map(Path::to_path_buf).unwrap_or_default();
+    let backup = parent.join(format!("{name}.corrupt-{stamp}"));
+
+    if path.is_file() {
+        std::fs::rename(path, &backup)?;
+    }
+    // `-wal` / `-shm`: leaving a stale WAL next to a fresh database would resurrect the
+    // corruption on the next open.
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = parent.join(format!("{name}{suffix}"));
+        if sidecar.is_file() {
+            let _ = std::fs::rename(
+                &sidecar,
+                parent.join(format!("{name}{suffix}.corrupt-{stamp}")),
+            );
+        }
+    }
+
+    // Recreate the schema immediately: a doctor run that leaves the service without a
+    // database would just move the failure to the next start-up.
+    let fresh = ThreatDb::open(path)?;
+    drop(fresh);
+    Ok(backup)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

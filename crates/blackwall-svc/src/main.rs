@@ -32,6 +32,7 @@ mod authz;
 mod canary_deploy;
 mod cli;
 mod config;
+mod doctor;
 mod dumper;
 mod etw;
 mod flt_port;
@@ -39,6 +40,7 @@ mod freezer;
 mod intel;
 mod logging;
 mod pipe_server;
+mod recover_cli;
 mod runtime;
 mod watchdog;
 mod watcher;
@@ -91,6 +93,32 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    // The recovery assistant runs from the same binary so the installer ships one tool and
+    // the user works with the quarantine folder they already have.
+    if let Some(incident_dir) = options.recover_dir.clone() {
+        let request = recover_cli::RecoverRequest {
+            incident_dir,
+            scan_dir: options.recover_scan_dir.clone(),
+            dry_run: options.dry_run,
+            json: options.json,
+            output_dir: options.recover_output_dir.clone(),
+            backup_dir: options.recover_backup_dir.clone(),
+            accept_probable: options.accept_probable,
+            extra_keys: options.recover_keys.clone(),
+            overwrite: options.overwrite,
+        };
+        return ExitCode::from(recover_cli::run(&request));
+    }
+
+    // Self-diagnostics report and exit; they never start the protection loop.
+    if options.doctor {
+        return ExitCode::from(doctor::run(&options));
+    }
+
+    if options.feed_sync_only {
+        return ExitCode::from(run_feed_sync_only(&options));
+    }
+
     // A decoy watchdog process: no detection, no files, no network. It exists so that an
     // attacker who goes after BlackWall has something harmless to kill (TDD 3.1).
     if options.decoy {
@@ -124,6 +152,38 @@ fn main() -> ExitCode {
 /// Runs the detection loop until `stop` is set (or `--max-seconds` elapses).
 ///
 /// Shared by `--console` and the SCM entry point. Returns the process exit code.
+/// `--sync-feed-only`: one Tier 1 sync, report it, exit. No service loop, no watcher.
+///
+/// Used by the Windows smoke test to prove the offline fallback on a machine with no
+/// network access (three attempts against a closed port, then `status=offline`, exit 0).
+fn run_feed_sync_only(options: &CliOptions) -> u8 {
+    let intel_dir = options
+        .intel_dir
+        .clone()
+        .unwrap_or_else(config::default_intel_dir);
+    let now = (now_ms() / 1_000) as i64;
+    let service = IntelService::open(intel_dir.clone(), now);
+    if let Some(detail) = service.open_error() {
+        eprintln!("[sync] intel_db_fallback detail={detail}");
+    }
+    let outcome = service.sync_tier1_over_tls(
+        options.feed_sync_url.as_deref(),
+        Duration::from_millis(options.feed_sync_timeout_ms),
+        options.feed_sync_attempts,
+        now,
+    );
+    println!(
+        "[sync] intel_dir={} tls_supported={} {}",
+        intel_dir.display(),
+        blackwall_intel::transport::TlsHttpTransport::is_supported(),
+        outcome.summary()
+    );
+    match outcome.status {
+        intel::FeedSyncStatus::Error => 1,
+        _ => 0,
+    }
+}
+
 pub(crate) fn run_service_loop(options: &CliOptions, stop: Arc<AtomicBool>) -> u8 {
     let logger = match Logger::new(options.log_file.clone(), options.verbose) {
         Ok(logger) => Arc::new(logger),
@@ -200,6 +260,25 @@ pub(crate) fn run_service_loop(options: &CliOptions, stop: Arc<AtomicBool>) -> u
     ));
     if let Some(detail) = intel.open_error() {
         logger.warn("intel_db_fallback", &[("detail", detail.to_string())]);
+    }
+
+    // 3c. Optional Tier 1 feed sync over the real TLS transport (WinHTTP/Schannel on
+    //     Windows). A failure is a warning, never a start-up failure: the local IOC set is
+    //     the offline-first path, and a laptop that is on a plane must still be protected.
+    if options.feed_sync {
+        let outcome = intel.sync_tier1_over_tls(
+            options.feed_sync_url.as_deref(),
+            Duration::from_millis(options.feed_sync_timeout_ms),
+            options.feed_sync_attempts,
+            (now_ms() / 1_000) as i64,
+        );
+        let fields = [("detail", outcome.summary())];
+        match outcome.status {
+            intel::FeedSyncStatus::Ok | intel::FeedSyncStatus::NotModified => {
+                logger.info("intel_sync", &fields)
+            }
+            _ => logger.warn("intel_sync_offline", &fields),
+        }
     }
     runtime.set_intel(intel.clone());
 

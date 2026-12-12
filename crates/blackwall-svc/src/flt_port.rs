@@ -669,6 +669,50 @@ pub fn run_reader(
     }
 }
 
+/// Result of a doctor probe of the kernel communication port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortProbe {
+    /// `\BlackWallFltPort` accepted a connection (the driver is loaded and filtering).
+    Connected,
+    /// The port does not exist: the driver is not loaded. This is a supported state, not
+    /// an error - the user-mode pipeline runs without it.
+    NotLoaded,
+    /// No minifilter exists on this platform.
+    Unsupported,
+    /// The port exists but the call failed for another reason (access denied, a protocol
+    /// mismatch).
+    Failed(PortError),
+}
+
+impl PortProbe {
+    /// Short state name for logs and JSON.
+    pub const fn name(&self) -> &'static str {
+        match self {
+            PortProbe::Connected => "connected",
+            PortProbe::NotLoaded => "not_loaded",
+            PortProbe::Unsupported => "unsupported_platform",
+            PortProbe::Failed(_) => "failed",
+        }
+    }
+}
+
+/// Connects to the kernel port, then closes it again (doctor only).
+///
+/// This deliberately does **not** send a policy: a diagnostic run must not change how the
+/// driver treats I/O. `FilterConnectCommunicationPort` itself proves both that the filter
+/// is loaded and that the caller passes the port's ACL.
+pub fn probe_kernel_port() -> PortProbe {
+    match platform::PlatformPort::connect() {
+        Ok(port) => {
+            port.close();
+            PortProbe::Connected
+        }
+        Err(PortError::Unavailable) => PortProbe::NotLoaded,
+        Err(PortError::UnsupportedPlatform) => PortProbe::Unsupported,
+        Err(err) => PortProbe::Failed(err),
+    }
+}
+
 /// Starts the bridge: connects, sends the policy, then reads events on a worker thread.
 ///
 /// Returns `Err(PortError::Unavailable)` when the driver is not loaded - the caller logs

@@ -58,6 +58,38 @@ pub struct CliOptions {
     pub verbose: bool,
     /// Upper bound for `fast_rw_dump.bin` per process.
     pub max_dump_mb: u64,
+    /// Run the extracted-key recovery assistant against this incident directory.
+    pub recover_dir: Option<PathBuf>,
+    /// Recovery: directory to scan for encrypted files (default: the incident directory).
+    pub recover_scan_dir: Option<PathBuf>,
+    /// Recovery: report only, write nothing.
+    pub dry_run: bool,
+    /// Recovery: write recovered files here (mirroring the incident directory).
+    pub recover_output_dir: Option<PathBuf>,
+    /// Recovery: move the encrypted original here after a verified write.
+    pub recover_backup_dir: Option<PathBuf>,
+    /// Recovery: also write `probable` (guessed layout) matches.
+    pub accept_probable: bool,
+    /// Recovery: replace an existing target instead of picking a `.recovered` name.
+    pub overwrite: bool,
+    /// Recovery: extra candidate keys, as hex (repeatable).
+    pub recover_keys: Vec<String>,
+    /// Machine-readable output (`--recover --json`, `--doctor --json`).
+    pub json: bool,
+    /// Run the self-diagnostics (`--doctor`).
+    pub doctor: bool,
+    /// Doctor: report problems but repair nothing.
+    pub no_repair: bool,
+    /// Run one abuse.ch Tier 1 sync at start-up (service mode does this by default).
+    pub feed_sync: bool,
+    /// Run one Tier 1 sync and exit (no service loop).
+    pub feed_sync_only: bool,
+    /// Override the Tier 1 feed URL (mirrors, offline bundles, smoke tests).
+    pub feed_sync_url: Option<String>,
+    /// Per-attempt HTTP timeout for the feed sync, milliseconds.
+    pub feed_sync_timeout_ms: u64,
+    /// How many times one feed request is attempted before falling back to offline.
+    pub feed_sync_attempts: u32,
     /// Print usage and exit.
     pub help: bool,
 }
@@ -86,6 +118,22 @@ impl Default for CliOptions {
             log_file: None,
             verbose: false,
             max_dump_mb: 128,
+            recover_dir: None,
+            recover_scan_dir: None,
+            dry_run: false,
+            recover_output_dir: None,
+            recover_backup_dir: None,
+            accept_probable: false,
+            overwrite: false,
+            recover_keys: Vec::new(),
+            json: false,
+            doctor: false,
+            no_repair: false,
+            feed_sync: false,
+            feed_sync_only: false,
+            feed_sync_url: None,
+            feed_sync_timeout_ms: 10_000,
+            feed_sync_attempts: 3,
             help: false,
         }
     }
@@ -98,6 +146,9 @@ blackwall-svc - BlackWall defence service
 USAGE:
     blackwall-svc --console --watch-dir <DIR> [--watch-dir <DIR> ...] [OPTIONS]
     blackwall-svc --service
+    blackwall-svc --recover <INCIDENT_DIR> [--dry-run] [OPTIONS]
+    blackwall-svc --doctor [--json] [--no-repair]
+    blackwall-svc --sync-feed-only [--sync-feed-url <URL>]
 
 OPTIONS:
     --console                Run in the foreground (development / E2E / CI).
@@ -122,6 +173,23 @@ OPTIONS:
     --log-file <PATH>        Append the service log to this file.
     --max-dump-mb <N>        Cap fast_rw_dump.bin at N MiB (default 128).
     --verbose                Log every observed file event.
+    --recover <DIR>          Recover encrypted files using key_candidates.json in DIR.
+    --recover-scan <DIR>     With --recover: scan DIR for encrypted files (default: DIR of --recover).
+    --dry-run                With --recover: report what is recoverable, write nothing.
+    --recover-output <DIR>   With --recover: write plaintext here instead of in place.
+    --recover-backup <DIR>   With --recover: move the encrypted original here after success.
+    --accept-probable        With --recover: also write guessed-layout matches.
+    --overwrite              With --recover: replace an existing target file.
+    --recover-key <HEX>      Extra candidate key (repeatable).
+    --json                   Machine-readable output for --recover / --doctor.
+    --doctor                 Self-diagnostics: 7 checks with PASS/WARN/FAIL and a hint.
+    --no-repair              With --doctor: report corrupt files but repair nothing.
+    --sync-feed              Run one abuse.ch Tier 1 sync before the service loop.
+    --sync-feed-only         Run one Tier 1 sync and exit (CI/offline check).
+    --sync-feed-url <URL>    Override the Tier 1 feed URL.
+    --sync-feed-timeout-ms <N>
+                             Per-attempt HTTP timeout in milliseconds (default 10000).
+    --sync-feed-attempts <N> Attempts per request before the offline fallback (default 3).
     --help                   Show this message.
 
 The service never terminates a process on its own: a critical score suspends the
@@ -179,6 +247,49 @@ where
                     Some(PathBuf::from(take_value(&flag, inline, &mut iter)?));
             }
             "--verbose" => options.verbose = true,
+            "--dry-run" => options.dry_run = true,
+            "--accept-probable" => options.accept_probable = true,
+            "--overwrite" => options.overwrite = true,
+            "--json" => options.json = true,
+            "--doctor" => options.doctor = true,
+            "--no-repair" => options.no_repair = true,
+            "--sync-feed" => options.feed_sync = true,
+            "--sync-feed-only" => {
+                options.feed_sync_only = true;
+                options.feed_sync = true;
+            }
+            "--recover" => {
+                options.recover_dir = Some(PathBuf::from(take_value(&flag, inline, &mut iter)?));
+            }
+            "--recover-scan" => {
+                options.recover_scan_dir =
+                    Some(PathBuf::from(take_value(&flag, inline, &mut iter)?));
+            }
+            "--recover-output" => {
+                options.recover_output_dir =
+                    Some(PathBuf::from(take_value(&flag, inline, &mut iter)?));
+            }
+            "--recover-backup" => {
+                options.recover_backup_dir =
+                    Some(PathBuf::from(take_value(&flag, inline, &mut iter)?));
+            }
+            "--recover-key" => {
+                options
+                    .recover_keys
+                    .push(take_value(&flag, inline, &mut iter)?);
+            }
+            "--sync-feed-url" => {
+                options.feed_sync_url = Some(take_value(&flag, inline, &mut iter)?);
+            }
+            "--sync-feed-timeout-ms" => {
+                options.feed_sync_timeout_ms =
+                    parse_number(&flag, inline, &mut iter)?.clamp(100, 120_000);
+            }
+            "--sync-feed-attempts" => {
+                options.feed_sync_attempts = u32::try_from(parse_number(&flag, inline, &mut iter)?)
+                    .unwrap_or(1)
+                    .clamp(1, 10);
+            }
             "--watch-dir" => {
                 options
                     .watch_dirs
@@ -341,6 +452,79 @@ mod tests {
             Some(PathBuf::from("C:\\Temp\\bwq\\intel"))
         );
         assert_eq!(CliOptions::default().intel_dir, None);
+    }
+
+    #[test]
+    fn recovery_flags_are_parsed() {
+        let options = parse_args(&[
+            "--recover",
+            "C:\\ProgramData\\BlackWall\\Quarantine\\1765000000000-4242",
+            "--dry-run",
+            "--recover-output",
+            "C:\\Recovered",
+            "--recover-backup",
+            "C:\\Recovered\\enc",
+            "--accept-probable",
+            "--overwrite",
+            "--recover-key",
+            "00112233445566778899aabbccddeeff",
+            "--recover-key",
+            "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+            "--json",
+        ])
+        .expect("parse");
+        assert_eq!(
+            options.recover_dir,
+            Some(PathBuf::from(
+                "C:\\ProgramData\\BlackWall\\Quarantine\\1765000000000-4242"
+            ))
+        );
+        assert!(options.dry_run && options.accept_probable && options.overwrite && options.json);
+        assert_eq!(
+            options.recover_output_dir,
+            Some(PathBuf::from("C:\\Recovered"))
+        );
+        assert_eq!(
+            options.recover_backup_dir,
+            Some(PathBuf::from("C:\\Recovered\\enc"))
+        );
+        assert_eq!(options.recover_keys.len(), 2);
+        assert!(!options.has_mode(), "recovery is not a service mode");
+    }
+
+    #[test]
+    fn doctor_and_feed_flags_are_parsed() {
+        let options = parse_args(&["--doctor", "--json", "--no-repair"]).expect("parse");
+        assert!(options.doctor && options.json && options.no_repair);
+        assert_eq!(options.feed_sync_timeout_ms, 10_000);
+
+        let feed = parse_args(&[
+            "--sync-feed-only",
+            "--sync-feed-url",
+            "http://127.0.0.1:1/feed.json",
+            "--sync-feed-timeout-ms",
+            "300",
+            "--sync-feed-attempts",
+            "2",
+        ])
+        .expect("parse");
+        assert!(feed.feed_sync_only && feed.feed_sync);
+        assert_eq!(
+            feed.feed_sync_url.as_deref(),
+            Some("http://127.0.0.1:1/feed.json")
+        );
+        assert_eq!(feed.feed_sync_timeout_ms, 300);
+        assert_eq!(feed.feed_sync_attempts, 2);
+
+        // Clamped, because a 0 attempt count would mean "never try".
+        let clamped = parse_args(&["--sync-feed-attempts", "0", "--sync-feed-timeout-ms", "1"])
+            .expect("parse");
+        assert_eq!(clamped.feed_sync_attempts, 1);
+        assert_eq!(clamped.feed_sync_timeout_ms, 100);
+
+        let defaults = parse_args(&[]).expect("parse");
+        assert!(!defaults.doctor && !defaults.feed_sync && !defaults.feed_sync_only);
+        assert!(!defaults.json);
     }
 
     #[test]

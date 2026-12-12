@@ -158,6 +158,55 @@ impl IntelService {
         Ok(report)
     }
 
+    /// Runs one Tier 1 sync through the **real** TLS transport.
+    ///
+    /// Three things matter here and each is observable in the returned outcome:
+    /// a per-attempt timeout, retry-with-backoff for transient failures, and a graceful
+    /// offline fallback (`Offline`) that leaves the cached IOC set untouched instead of
+    /// failing the caller. An HTTP status the server really answered is not a transport
+    /// failure, so it is not retried (see [`blackwall_intel::transport::RetryingTransport`]).
+    pub fn sync_tier1_over_tls(
+        &self,
+        url: Option<&str>,
+        timeout: Duration,
+        attempts: u32,
+        now: i64,
+    ) -> FeedSyncOutcome {
+        use blackwall_intel::transport::{RetryPolicy, RetryingTransport, TlsHttpTransport};
+
+        let transport = RetryingTransport::with_policy(
+            TlsHttpTransport::new().with_timeout(timeout),
+            RetryPolicy {
+                attempts: attempts.max(1),
+                backoff: Duration::from_millis(250),
+            },
+        );
+        let mut client = blackwall_intel::AbuseChClient::new(transport);
+        if let Some(url) = url {
+            client = client.with_tier1_url(url);
+        }
+
+        let result = self.sync_tier1(&client, now);
+        let stats = client.transport().stats();
+        let status = match &result {
+            Ok(report) if report.not_modified => FeedSyncStatus::NotModified,
+            Ok(_) => FeedSyncStatus::Ok,
+            Err(IntelError::Transport(_)) => FeedSyncStatus::Offline,
+            Err(_) => FeedSyncStatus::Error,
+        };
+        FeedSyncOutcome {
+            status,
+            attempts: stats.attempts,
+            transport_failures: stats.failures,
+            inserted: result
+                .as_ref()
+                .map(|report| report.hashes_inserted as usize)
+                .unwrap_or(0),
+            etag: result.as_ref().ok().and_then(|report| report.etag.clone()),
+            detail: result.err().map(|err| err.to_string()),
+        }
+    }
+
     /// Most recent incidents, newest first (tray timeline / diagnostics).
     pub fn recent_incidents(
         &self,
@@ -195,6 +244,68 @@ impl IntelService {
 
     /// Default scan deadline used by the runtime (kept here so tests can read it).
     pub const SCAN_TIMEOUT: Duration = blackwall_intel::yara_engine::DEFAULT_SCAN_TIMEOUT;
+}
+
+/// How one feed sync ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeedSyncStatus {
+    /// The feed was fetched and merged.
+    Ok,
+    /// The feed had not changed (`304`): no writes were needed.
+    NotModified,
+    /// No answer after every attempt. The cached IOCs stay in force.
+    Offline,
+    /// The server answered with something we cannot use (bad JSON, HTTP error).
+    Error,
+}
+
+impl FeedSyncStatus {
+    /// Name used in the log line and in `--sync-feed-only` output.
+    pub const fn name(self) -> &'static str {
+        match self {
+            FeedSyncStatus::Ok => "ok",
+            FeedSyncStatus::NotModified => "not_modified",
+            FeedSyncStatus::Offline => "offline",
+            FeedSyncStatus::Error => "error",
+        }
+    }
+
+    /// `true` when the cached intelligence is still valid (everything but `Error`).
+    pub const fn keeps_cache(self) -> bool {
+        !matches!(self, FeedSyncStatus::Error)
+    }
+}
+
+/// Result of one [`IntelService::sync_tier1_over_tls`] call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeedSyncOutcome {
+    /// How it ended.
+    pub status: FeedSyncStatus,
+    /// HTTP attempts made (including retries).
+    pub attempts: u64,
+    /// Attempts that ended in a transport error.
+    pub transport_failures: u64,
+    /// New digests merged into the store.
+    pub inserted: usize,
+    /// ETag the server reported, when it sent one.
+    pub etag: Option<String>,
+    /// Error text, when something went wrong.
+    pub detail: Option<String>,
+}
+
+impl FeedSyncOutcome {
+    /// One-line `key=value` summary for the service log and the CLI.
+    pub fn summary(&self) -> String {
+        format!(
+            "status={} attempts={} transport_failures={} inserted={} etag={} detail={}",
+            self.status.name(),
+            self.attempts,
+            self.transport_failures,
+            self.inserted,
+            self.etag.as_deref().unwrap_or("-"),
+            self.detail.as_deref().unwrap_or("-")
+        )
+    }
 }
 
 #[cfg(test)]
@@ -298,6 +409,42 @@ mod tests {
         assert_eq!(incidents[0].action_taken, "FROZEN_DUMPED_ISOLATED");
         let stats = service.stats();
         assert_eq!(stats.db_lookups, 0, "recording is not a lookup");
+    }
+
+    #[test]
+    fn the_offline_fallback_reports_itself_instead_of_failing() {
+        // On this host `TlsHttpTransport` has no TLS stack, which is exactly the
+        // "no network" path: every attempt fails, the outcome says so, and the cached IOC
+        // set is declared still valid.
+        let dir = temp_dir("offline");
+        let service = IntelService::open(dir.join("intel"), 0);
+        let outcome = service.sync_tier1_over_tls(
+            Some("https://127.0.0.1:1/feed.json"),
+            Duration::from_millis(200),
+            2,
+            0,
+        );
+        assert_eq!(outcome.status, FeedSyncStatus::Offline);
+        assert_eq!(outcome.attempts, 2, "both attempts were made");
+        assert_eq!(outcome.transport_failures, 1);
+        assert_eq!(outcome.inserted, 0);
+        assert!(outcome.detail.is_some());
+        assert!(outcome.status.keeps_cache());
+        assert!(outcome.summary().contains("status=offline"));
+        assert!(outcome.summary().contains("attempts=2"));
+        assert_eq!(service.ioc_count(), 0, "no IOCs were invented");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn feed_sync_status_names_are_stable() {
+        assert_eq!(FeedSyncStatus::Ok.name(), "ok");
+        assert_eq!(FeedSyncStatus::NotModified.name(), "not_modified");
+        assert_eq!(FeedSyncStatus::Offline.name(), "offline");
+        assert_eq!(FeedSyncStatus::Error.name(), "error");
+        assert!(FeedSyncStatus::Ok.keeps_cache());
+        assert!(FeedSyncStatus::NotModified.keeps_cache());
+        assert!(!FeedSyncStatus::Error.keeps_cache());
     }
 
     #[test]

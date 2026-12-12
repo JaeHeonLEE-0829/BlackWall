@@ -81,6 +81,22 @@ pub fn privilege(_pipe: ()) -> ClientPrivilege {
     ClientPrivilege::Unknown
 }
 
+/// `true` when **this** process holds an elevated token.
+///
+/// The doctor uses it as the precondition for the ETW `Kernel-Process` session and for
+/// touching `%ProgramData%\BlackWall` ACLs. On other platforms it is always `false`, and
+/// the doctor reports the check as not evaluated rather than pretending it passed.
+#[cfg(windows)]
+pub fn process_is_elevated() -> bool {
+    imp::process_is_elevated()
+}
+
+/// `true` when **this** process holds an elevated token (never, off Windows).
+#[cfg(not(windows))]
+pub fn process_is_elevated() -> bool {
+    false
+}
+
 #[cfg(windows)]
 mod imp {
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -153,6 +169,34 @@ mod imp {
         } else {
             ClientPrivilege::StandardUser
         }
+    }
+
+    /// `true` when the current process token is elevated.
+    pub fn process_is_elevated() -> bool {
+        use windows::Win32::System::Threading::GetCurrentProcess;
+
+        let mut token = HANDLE::default();
+        // SAFETY: `GetCurrentProcess` returns a pseudo handle and `token` is a valid
+        // out-parameter.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.is_err() {
+            return false;
+        }
+        let token = OwnedHandle(token);
+
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut returned: u32 = 0;
+        let size = std::mem::size_of::<TOKEN_ELEVATION>() as u32;
+        // SAFETY: the buffer and its declared size match `TOKEN_ELEVATION`.
+        let status = unsafe {
+            GetTokenInformation(
+                token.0,
+                TokenElevation,
+                Some(&mut elevation as *mut _ as *mut std::ffi::c_void),
+                size,
+                &mut returned,
+            )
+        };
+        status.is_ok() && elevation.TokenIsElevated != 0
     }
 }
 

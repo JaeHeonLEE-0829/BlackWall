@@ -1,0 +1,675 @@
+//! `blackwall-svc --recover` — the extracted-key file recovery assistant (CLI side).
+//!
+//! The platform-independent work lives in [`blackwall_core::recover`]; this module is the
+//! glue the user (and the Windows smoke test) actually drives:
+//!
+//! ```text
+//! blackwall-svc --recover "C:\ProgramData\BlackWall\Quarantine\<incident>" --dry-run
+//! blackwall-svc --recover "…\<incident>" --recover-output C:\Recovered --json
+//! ```
+//!
+//! * `--dry-run` answers "which file can be recovered with which candidate key" and writes
+//!   nothing at all,
+//! * the default is to write every *verified* file (a `BWLK` container whose digest
+//!   matched) and to refuse `probable` matches unless `--accept-probable` is given,
+//! * `--json` prints one machine-readable document. Its schema is versioned
+//!   ([`RECOVER_SCHEMA_VERSION`]) because the dashboard reads it.
+//!
+//! Exit codes: `0` a file was (or, in a dry run, could be) recovered, `3` no candidate keys
+//! were found, `4` nothing was recoverable, `2` usage error.
+
+use std::path::PathBuf;
+
+use blackwall_core::recover::{
+    apply_scan, load_candidates, scan_directory, AesMode, ApplyOptions, ApplyReport, KeyCandidate,
+    KeySource, RecoveryMethod, RecoveryScan, RecoveryStatus, ScanOptions,
+};
+use serde::Serialize;
+
+/// Version of the `--json` document below.
+pub const RECOVER_SCHEMA_VERSION: u32 = 1;
+
+/// Everything `--recover` needs from the command line.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecoverRequest {
+    /// Incident/quarantine directory holding `key_candidates.json`.
+    pub incident_dir: PathBuf,
+    /// Directory to scan for encrypted files (defaults to `incident_dir`).
+    ///
+    /// The two are separate on purpose: the key candidates live in the quarantine folder
+    /// while the encrypted files are wherever the user's documents are.
+    pub scan_dir: Option<PathBuf>,
+    /// Report only; never write.
+    pub dry_run: bool,
+    /// Print the machine-readable document instead of the human report.
+    pub json: bool,
+    /// Write recovered files here (mirroring the incident directory).
+    pub output_dir: Option<PathBuf>,
+    /// Move the encrypted original here after a successful recovery.
+    pub backup_dir: Option<PathBuf>,
+    /// Also write `probable` matches (guessed layout, no digest to prove it).
+    pub accept_probable: bool,
+    /// Extra keys from `--recover-key <HEX>`, tried before the file's candidates.
+    pub extra_keys: Vec<String>,
+    /// Replace an existing target file instead of choosing a `.recovered` name.
+    pub overwrite: bool,
+}
+
+/// Exit codes, mirrored in `USAGE`.
+pub const EXIT_OK: u8 = 0;
+/// Usage error (the caller already validated the flags; kept for completeness).
+pub const EXIT_USAGE: u8 = 2;
+/// `key_candidates.json` was missing or empty.
+pub const EXIT_NO_KEYS: u8 = 3;
+/// Keys were available but no file could be recovered.
+pub const EXIT_NOTHING: u8 = 4;
+
+/// Machine-readable output of one `--recover` run.
+#[derive(Debug, Clone, Serialize)]
+pub struct RecoverDocument {
+    /// Schema version of this document.
+    pub schema_version: u32,
+    /// Incident directory the key candidates came from.
+    pub incident_dir: String,
+    /// Directory that was scanned for encrypted files.
+    pub scan_dir: String,
+    /// `true` when nothing was written.
+    pub dry_run: bool,
+    /// `key_candidates.json` that was read, when it existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_candidates_path: Option<String>,
+    /// Number of candidate keys tried.
+    pub key_candidates: usize,
+    /// Encrypted files examined.
+    pub files_scanned: usize,
+    /// Files verified by digest.
+    pub verified: usize,
+    /// Files matched by a guessed layout only.
+    pub probable: usize,
+    /// Files no key could open.
+    pub unmatched: usize,
+    /// Files written by this run (empty in a dry run).
+    pub written: usize,
+    /// Where the plaintext went, when it went somewhere.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_dir: Option<String>,
+    /// Where encrypted originals were moved, when they were.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backup_dir: Option<String>,
+    /// Per-file scan results.
+    pub files: Vec<FileEntry>,
+    /// Problems met while walking or writing.
+    pub warnings: Vec<String>,
+}
+
+/// One file, flattened for the UI.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct FileEntry {
+    /// Encrypted file.
+    pub path: String,
+    /// Result of the match.
+    pub status: &'static str,
+    /// How the plaintext was produced.
+    pub method: &'static str,
+    /// Candidate key that worked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_index: Option<usize>,
+    /// AES variant of that key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_variant: Option<String>,
+    /// Block mode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Encrypted size.
+    pub encrypted_bytes: u64,
+    /// Plaintext size.
+    pub plaintext_bytes: u64,
+    /// SHA-256 of the plaintext (= of the written file after a successful apply).
+    pub plaintext_sha256: String,
+    /// Recognised plaintext signature.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plaintext_magic: Option<String>,
+    /// Entropy before recovery.
+    pub entropy_before: f64,
+    /// Entropy after recovery.
+    pub entropy_after: f64,
+    /// Name the plaintext should have.
+    pub suggested_name: String,
+    /// Where the plaintext was written (empty in a dry run or when it was not written).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_path: Option<String>,
+    /// Where the encrypted original was moved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backup_path: Option<String>,
+    /// Caveat about this file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Collects the candidate keys: `key_candidates.json` first, then `--recover-key` extras.
+fn gather_keys(request: &RecoverRequest) -> (Vec<KeyCandidate>, Option<PathBuf>, Vec<String>) {
+    let mut warnings = Vec::new();
+    let loaded = match load_candidates(&request.incident_dir) {
+        Ok(loaded) => loaded,
+        Err(err) => {
+            warnings.push(format!("key_candidates.json: {err}"));
+            Default::default()
+        }
+    };
+    let mut candidates = loaded.candidates;
+    warnings.extend(loaded.warnings);
+
+    for (position, hex) in request.extra_keys.iter().enumerate() {
+        match KeyCandidate::from_hex(candidates.len(), hex, KeySource::CommandLine, None) {
+            Some(candidate) => {
+                if candidates
+                    .iter()
+                    .any(|existing| existing.hex == candidate.hex)
+                {
+                    warnings.push(format!("--recover-key #{position} is a duplicate, skipped"));
+                    continue;
+                }
+                candidates.push(candidate);
+            }
+            None => warnings.push(format!(
+                "--recover-key #{position} is not 16/24/32 bytes of hex, skipped"
+            )),
+        }
+    }
+
+    (candidates, loaded.path, warnings)
+}
+
+/// Runs one recovery request. Prints the human report or the JSON document.
+pub fn run(request: &RecoverRequest) -> u8 {
+    let (keys, key_path, mut warnings) = gather_keys(request);
+
+    let scan_root = request
+        .scan_dir
+        .clone()
+        .unwrap_or_else(|| request.incident_dir.clone());
+    let scan_root_display = scan_root.display().to_string();
+
+    // The `--json` document is the whole output: a machine parsing stdout must not have to
+    // strip a banner first.
+    if !request.json {
+        println!("[recover] incident_dir={}", request.incident_dir.display());
+        println!("[recover] scan_dir={scan_root_display}");
+        match &key_path {
+            Some(path) => println!("[recover] key_candidates={}", path.display()),
+            None => println!("[recover] key_candidates=missing"),
+        }
+        println!(
+            "[recover] mode={} keys={} output={} backup={}",
+            if request.dry_run {
+                "dry-run"
+            } else {
+                "recover"
+            },
+            keys.len(),
+            request
+                .output_dir
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "in-place".to_string()),
+            request
+                .backup_dir
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "keep".to_string()),
+        );
+    }
+
+    let scan = match scan_directory(&scan_root, &keys, &ScanOptions::default()) {
+        Ok(scan) => scan,
+        Err(err) => {
+            eprintln!("[recover] cannot scan {scan_root_display}: {err}");
+            return EXIT_USAGE;
+        }
+    };
+    warnings.extend(scan.warnings.iter().cloned());
+
+    let applied = if request.dry_run {
+        None
+    } else {
+        Some(apply_scan(
+            &scan,
+            &keys,
+            &ApplyOptions {
+                output_dir: request.output_dir.clone(),
+                accept_probable: request.accept_probable,
+                backup_dir: request.backup_dir.clone(),
+                overwrite: request.overwrite,
+            },
+        ))
+    };
+
+    let document = build_document(
+        request,
+        &scan,
+        key_path.as_ref(),
+        &applied,
+        &warnings,
+        &scan_root_display,
+    );
+
+    if request.json {
+        match serde_json::to_string_pretty(&document) {
+            Ok(text) => println!("{text}"),
+            Err(err) => {
+                eprintln!("[recover] cannot serialise the report: {err}");
+                return EXIT_USAGE;
+            }
+        }
+    } else {
+        print_human(&document);
+    }
+
+    if keys.is_empty() {
+        return EXIT_NO_KEYS;
+    }
+    if document.written > 0 || (request.dry_run && document.verified + document.probable > 0) {
+        return EXIT_OK;
+    }
+    EXIT_NOTHING
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_document(
+    request: &RecoverRequest,
+    scan: &RecoveryScan,
+    key_path: Option<&PathBuf>,
+    applied: &Option<ApplyReport>,
+    warnings: &[String],
+    scan_root: &str,
+) -> RecoverDocument {
+    let files = scan
+        .files
+        .iter()
+        .map(|file| {
+            let written = applied.as_ref().and_then(|report| {
+                report
+                    .recovered
+                    .iter()
+                    .find(|applied| applied.encrypted_path == file.path)
+            });
+            FileEntry {
+                path: file.path.display().to_string(),
+                status: file.status.name(),
+                method: file.method.name(),
+                key_index: file.key_index,
+                key_variant: file.key_variant.clone(),
+                mode: file.mode.clone(),
+                encrypted_bytes: file.encrypted_bytes,
+                plaintext_bytes: file.plaintext_bytes,
+                plaintext_sha256: file.plaintext_sha256.clone(),
+                plaintext_magic: file.plaintext_magic.clone(),
+                entropy_before: round(file.entropy_before),
+                entropy_after: round(file.entropy_after),
+                suggested_name: file.suggested_name.clone(),
+                output_path: written.map(|applied| applied.output_path.display().to_string()),
+                backup_path: written.and_then(|applied| {
+                    applied
+                        .backup_path
+                        .as_ref()
+                        .map(|path| path.display().to_string())
+                }),
+                note: file.note.clone(),
+            }
+        })
+        .collect::<Vec<_>>();
+
+    let mut warnings = warnings.to_vec();
+    if let Some(report) = applied {
+        for (path, reason) in &report.failed {
+            warnings.push(format!("{}: {reason}", path.display()));
+        }
+    }
+
+    RecoverDocument {
+        schema_version: RECOVER_SCHEMA_VERSION,
+        incident_dir: request.incident_dir.display().to_string(),
+        scan_dir: scan_root.to_string(),
+        dry_run: request.dry_run,
+        key_candidates_path: key_path.map(|path| path.display().to_string()),
+        key_candidates: scan.key_candidates,
+        files_scanned: scan.files_scanned,
+        verified: scan.verified(),
+        probable: scan.probable(),
+        unmatched: scan.unmatched(),
+        written: applied.as_ref().map_or(0, |report| report.recovered.len()),
+        output_dir: request
+            .output_dir
+            .as_ref()
+            .map(|path| path.display().to_string()),
+        backup_dir: request
+            .backup_dir
+            .as_ref()
+            .map(|path| path.display().to_string()),
+        files,
+        warnings,
+    }
+}
+
+fn round(value: f64) -> f64 {
+    (value * 100.0).round() / 100.0
+}
+
+fn print_human(document: &RecoverDocument) {
+    for file in &document.files {
+        println!(
+            "[recover] {} path={} key={} variant={} mode={} encrypted={}B plaintext={}B entropy={:.2}->{:.2} name={} sha256={}",
+            file.status,
+            file.path,
+            file
+                .key_index
+                .map(|index| format!("key#{index}"))
+                .unwrap_or_else(|| "key=-".to_string()),
+            file.key_variant.as_deref().unwrap_or("-"),
+            file.mode.as_deref().unwrap_or("-"),
+            file.encrypted_bytes,
+            file.plaintext_bytes,
+            file.entropy_before,
+            file.entropy_after,
+            file.suggested_name,
+            if file.plaintext_sha256.is_empty() {
+                "-"
+            } else {
+                &file.plaintext_sha256
+            }
+        );
+        if let Some(output) = &file.output_path {
+            println!("[recover]   wrote={output}");
+        }
+        if let Some(backup) = &file.backup_path {
+            println!("[recover]   moved={backup}");
+        }
+        if let Some(note) = &file.note {
+            println!("[recover]   note={note}");
+        }
+    }
+    for warning in &document.warnings {
+        println!("[recover] warning={warning}");
+    }
+    println!(
+        "[recover] summary: {} verified, {} probable, {} unmatched, {} written, {} files scanned{}",
+        document.verified,
+        document.probable,
+        document.unmatched,
+        document.written,
+        document.files_scanned,
+        if document.dry_run { " (dry run)" } else { "" }
+    );
+    if document.written == 0 && !document.dry_run && document.verified + document.probable > 0 {
+        println!("[recover] nothing was written; re-run without --dry-run to write it");
+    }
+}
+
+/// Small helper used by tests and the dashboard: does this status mean "safe to write"?
+pub fn is_writable(status: RecoveryStatus) -> bool {
+    matches!(status, RecoveryStatus::Verified)
+}
+
+/// Human label for a method, exposed for the dashboard's view model.
+pub fn method_label(method: RecoveryMethod) -> &'static str {
+    match method {
+        RecoveryMethod::Container => "exact (container digest)",
+        RecoveryMethod::RawCbc => "guessed CBC layout",
+        RecoveryMethod::RawCtr => "guessed CTR layout",
+        RecoveryMethod::None => "none",
+    }
+}
+
+/// Mode label, exposed for the dashboard's view model.
+pub fn mode_label(mode: AesMode) -> &'static str {
+    mode.name()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blackwall_core::recover::{encrypt_container, sha256_hex, CONTAINER_HEADER_LEN};
+
+    const KEY: [u8; 32] = [
+        0x42, 0x6c, 0x61, 0x63, 0x6b, 0x57, 0x61, 0x6c, 0x6c, 0x53, 0x69, 0x6d, 0x4b, 0x65, 0x79,
+        0x32, 0x36, 0x30, 0x2d, 0x64, 0x65, 0x74, 0x65, 0x72, 0x6d, 0x69, 0x6e, 0x69, 0x73, 0x74,
+        0x69, 0x63,
+    ];
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "bw_svc_recover_{}_{}_{}",
+            std::process::id(),
+            name,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    /// Builds an incident directory with one verified-file candidate.
+    fn incident(name: &str) -> (PathBuf, Vec<u8>) {
+        let dir = temp_dir(name);
+        let plaintext = {
+            let mut bytes = b"PK\x03\x04".to_vec();
+            bytes.extend(std::iter::repeat_n(b'A', 4_096));
+            bytes
+        };
+        std::fs::write(
+            dir.join("!00_bw_canary_01.docx.locked"),
+            encrypt_container(&KEY, AesMode::Cbc, &[1u8; 16], &plaintext).expect("encrypt"),
+        )
+        .expect("write");
+        let document = format!(
+            r#"{{"schema_version":1,"pid":42,"candidate_count":1,"candidates":[{{"offset":1024,"variant":"AES-256","key_hex":"{}"}}]}}"#,
+            KEY.iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        );
+        std::fs::write(dir.join("key_candidates.json"), document).expect("write");
+        (dir, plaintext)
+    }
+
+    #[test]
+    fn a_dry_run_reports_without_writing() {
+        let (dir, plaintext) = incident("dry");
+        let request = RecoverRequest {
+            incident_dir: dir.clone(),
+            dry_run: true,
+            ..RecoverRequest::default()
+        };
+        assert_eq!(run(&request), EXIT_OK);
+        assert!(!dir.join("!00_bw_canary_01.docx").exists());
+        assert!(dir.join("!00_bw_canary_01.docx.locked").is_file());
+
+        let scan = scan_directory(
+            &dir,
+            &[KeyCandidate::from_hex(
+                0,
+                &blackwall_core::recover::hex_encode(&KEY),
+                KeySource::KeyCandidatesFile,
+                None,
+            )
+            .expect("candidate")],
+            &ScanOptions::default(),
+        )
+        .expect("scan");
+        assert_eq!(scan.verified(), 1);
+        assert_eq!(scan.files[0].plaintext_sha256, sha256_hex(&plaintext));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_json_document_has_a_stable_shape() {
+        let (dir, _) = incident("json");
+        let request = RecoverRequest {
+            incident_dir: dir.clone(),
+            dry_run: false,
+            json: true,
+            output_dir: Some(dir.join("out")),
+            ..RecoverRequest::default()
+        };
+        assert_eq!(run(&request), EXIT_OK);
+
+        // Run again with the same request and check the produced document directly: the
+        // first run already wrote the file, so build the document from a fresh scan.
+        let keys = gather_keys(&request).0;
+        let scan = scan_directory(&dir, &keys, &ScanOptions::default()).expect("scan");
+        let document = build_document(
+            &request,
+            &scan,
+            None,
+            &None,
+            &[],
+            &dir.display().to_string(),
+        );
+        let json = serde_json::to_value(&document).expect("json");
+        assert_eq!(json["schema_version"], RECOVER_SCHEMA_VERSION);
+        assert_eq!(json["dry_run"], false);
+        assert_eq!(json["verified"], 1);
+        assert!(json["files"][0]["path"]
+            .as_str()
+            .unwrap_or_default()
+            .ends_with(".locked"));
+        assert_eq!(json["files"][0]["status"], "VERIFIED");
+        assert_eq!(json["files"][0]["method"], "container");
+        assert_eq!(json["files"][0]["key_index"], 0);
+        assert_eq!(json["key_candidates"], 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn missing_key_candidates_exits_three() {
+        let dir = temp_dir("nokeys");
+        std::fs::write(
+            dir.join("a.docx.locked"),
+            encrypt_container(&KEY, AesMode::Cbc, &[2u8; 16], b"PK\x03\x04payload")
+                .expect("encrypt"),
+        )
+        .expect("write");
+        let request = RecoverRequest {
+            incident_dir: dir.clone(),
+            dry_run: true,
+            ..RecoverRequest::default()
+        };
+        assert_eq!(run(&request), EXIT_NO_KEYS);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn nothing_recoverable_exits_four() {
+        let dir = temp_dir("nothing");
+        std::fs::write(dir.join("a.docx.locked"), b"not a container at all").expect("write");
+        let document = format!(
+            r#"{{"candidates":[{{"key_hex":"{}"}}]}}"#,
+            blackwall_core::recover::hex_encode(&KEY)
+        );
+        std::fs::write(dir.join("key_candidates.json"), document).expect("write");
+        let request = RecoverRequest {
+            incident_dir: dir.clone(),
+            dry_run: true,
+            ..RecoverRequest::default()
+        };
+        assert_eq!(run(&request), EXIT_NOTHING);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn recover_writes_the_plaintext_and_moves_the_original_when_asked() {
+        let (dir, plaintext) = incident("apply");
+        let out = dir.join("out");
+        let backup = dir.join("enc");
+        let request = RecoverRequest {
+            incident_dir: dir.clone(),
+            output_dir: Some(out.clone()),
+            backup_dir: Some(backup.clone()),
+            ..RecoverRequest::default()
+        };
+        assert_eq!(run(&request), EXIT_OK);
+        let written = out.join("!00_bw_canary_01.docx");
+        assert_eq!(std::fs::read(&written).expect("read"), plaintext);
+        assert!(backup.join("!00_bw_canary_01.docx.locked").is_file());
+        assert!(!dir.join("!00_bw_canary_01.docx.locked").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn keys_and_files_can_live_in_different_directories() {
+        // The realistic layout: key_candidates.json in the quarantine incident folder, the
+        // encrypted documents in the folder they were encrypted in.
+        let (incident_dir, plaintext) = incident("split");
+        // Outside the incident folder: that is the point of `--recover-scan`.
+        let documents = incident_dir.with_file_name(format!(
+            "{}-documents",
+            incident_dir
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&documents).expect("documents");
+        std::fs::rename(
+            incident_dir.join("!00_bw_canary_01.docx.locked"),
+            documents.join("!00_bw_canary_01.docx.locked"),
+        )
+        .expect("move");
+
+        let request = RecoverRequest {
+            incident_dir: incident_dir.clone(),
+            scan_dir: Some(documents.clone()),
+            output_dir: Some(incident_dir.join("out")),
+            ..RecoverRequest::default()
+        };
+        assert_eq!(run(&request), EXIT_OK);
+        assert_eq!(
+            std::fs::read(incident_dir.join("out").join("!00_bw_canary_01.docx")).expect("read"),
+            plaintext
+        );
+
+        // Without --recover-scan the incident folder has no encrypted file to find.
+        let default_scan = RecoverRequest {
+            incident_dir: incident_dir.clone(),
+            dry_run: true,
+            ..RecoverRequest::default()
+        };
+        assert_eq!(run(&default_scan), EXIT_NOTHING);
+        std::fs::remove_dir_all(&incident_dir).ok();
+    }
+
+    #[test]
+    fn extra_command_line_keys_are_tried_too() {
+        let (dir, plaintext) = incident("extra");
+        // Remove the file's own candidates: only the extra key can open it.
+        std::fs::write(dir.join("key_candidates.json"), r#"{"candidates":[]}"#).expect("write");
+        let request = RecoverRequest {
+            incident_dir: dir.clone(),
+            dry_run: true,
+            extra_keys: vec!["zz".to_string(), blackwall_core::recover::hex_encode(&KEY)],
+            ..RecoverRequest::default()
+        };
+        assert_eq!(run(&request), EXIT_OK);
+
+        let (keys, _, warnings) = gather_keys(&request);
+        assert_eq!(keys.len(), 1);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("not 16/24/32 bytes"));
+
+        let scan = scan_directory(&dir, &keys, &ScanOptions::default()).expect("scan");
+        assert_eq!(scan.files[0].plaintext_sha256, sha256_hex(&plaintext));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn labels_and_status_helpers_are_explicit() {
+        assert!(is_writable(RecoveryStatus::Verified));
+        assert!(!is_writable(RecoveryStatus::Probable));
+        assert_eq!(
+            method_label(RecoveryMethod::Container),
+            "exact (container digest)"
+        );
+        assert_eq!(mode_label(AesMode::Ctr), "CTR");
+        assert_eq!(CONTAINER_HEADER_LEN, 64);
+    }
+}

@@ -232,6 +232,11 @@ impl<T: HttpTransport> AbuseChClient<T> {
         self.tier2_key.is_some()
     }
 
+    /// The transport this client was built with (retry counters, recorded requests).
+    pub fn transport(&self) -> &T {
+        &self.transport
+    }
+
     /// One Tier 1 sync: conditional `GET`, parse, upsert, prune, remember the ETag.
     ///
     /// The whole function is idempotent: running it twice against an unchanged feed performs
