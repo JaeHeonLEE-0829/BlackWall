@@ -378,6 +378,9 @@ mod imp {
     const FWP_FILTER_ENUM_FLAG_INCLUDE_DISABLED: u32 = 0x0000_0010;
     /// How many filters one `FwpmFilterEnum0` round returns.
     const ENUM_BATCH: u32 = 128;
+    /// Upper bound on enumeration rounds per layer (128 filters each; a machine with
+    /// thousands of firewall rules is still far below this).
+    const MAX_ENUM_ROUNDS: usize = 512;
 
     /// `FWPM_FILTER_ENUM_TEMPLATE0` with the `providerData` field Windows expects.
     ///
@@ -663,6 +666,10 @@ mod imp {
     pub fn purge(dry_run: bool) -> Result<crate::isolation::PurgeOutcome, OsError> {
         use std::ffi::c_void;
 
+        // Progress goes to stderr (the report owns stdout): this command is run by a user
+        // who is cut off from the internet, and a silent two-second pause is indistinguishable
+        // from a freeze. It also makes a crash point visible in the service log.
+        eprintln!("[unisolate] opening the WFP engine (static session)");
         let engine = open_engine_with(0)?;
         let mut outcome = crate::isolation::PurgeOutcome {
             dry_run,
@@ -676,7 +683,13 @@ mod imp {
         //    filters at are enumerated explicitly. Ids are deduplicated in case a filter is
         //    reported under more than one layer.
         for layer in FilterLayer::ALL {
+            eprintln!("[unisolate] enumerating {} filters", layer.name());
             let mut ids = collect_filter_ids(engine.handle, layer)?;
+            eprintln!(
+                "[unisolate] {}: {} BlackWall filter(s) at this layer",
+                layer.name(),
+                ids.len()
+            );
             for id in ids.drain(..) {
                 if !outcome.filter_ids.contains(&id) {
                     outcome.filter_ids.push(id);
@@ -707,6 +720,10 @@ mod imp {
         }
 
         // 3. Delete the filters.
+        eprintln!(
+            "[unisolate] deleting {} filter(s)",
+            outcome.filter_ids.len()
+        );
         for id in outcome.filter_ids.clone() {
             // SAFETY: the id came from a filter WFP listed in this session.
             let status = unsafe { FwpmFilterDeleteById0(engine.handle, id) };
@@ -720,6 +737,7 @@ mod imp {
         // 4. Delete the sub-layer. FWP_E_IN_USE means a filter survived step 3 and the
         //    next attempt (or the reboot) takes it; that is reported, not hidden.
         if outcome.sublayer_present {
+            eprintln!("[unisolate] deleting the BlackWall sub-layer");
             // SAFETY: the key is ours and the handle is live.
             let status = unsafe { FwpmSubLayerDeleteByKey0(engine.handle, &SUBLAYER_KEY) };
             if status == 0 || status == FWP_E_SUBLAYER_NOT_FOUND {
@@ -758,7 +776,9 @@ mod imp {
         }
 
         let mut ids = Vec::new();
-        loop {
+        // A bounded loop: the enumerator is documented to advance, but "documented" is not a
+        // reason to spin forever inside the command a locked-out user runs (KH-021).
+        for _round in 0..MAX_ENUM_ROUNDS {
             let mut entries: *mut *mut FWPM_FILTER0 = std::ptr::null_mut();
             let mut returned: u32 = 0;
             // SAFETY: valid engine/enumer handles and out-parameters WFP fills in.
@@ -776,7 +796,7 @@ mod imp {
                     format!("{status:#x} at {}", layer.name()),
                 ));
             }
-            if returned == 0 {
+            if returned == 0 || entries.is_null() {
                 break;
             }
             if !entries.is_null() {

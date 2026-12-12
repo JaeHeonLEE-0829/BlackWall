@@ -178,7 +178,7 @@ mod imp {
     use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
     use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
     use windows::Win32::Storage::FileSystem::{
-        ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, PIPE_ACCESS_DUPLEX,
+        FlushFileBuffers, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, PIPE_ACCESS_DUPLEX,
     };
     use windows::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, NAMED_PIPE_MODE,
@@ -403,8 +403,23 @@ mod imp {
 
         // SAFETY: our own frame buffer, written into the connected pipe.
         let mut written: u32 = 0;
+        let wrote = unsafe { WriteFile(handle, Some(&frame), Some(&mut written), None) };
+        if wrote.is_err() {
+            return;
+        }
+
+        // Deliver before the instance is torn down. `DisconnectNamedPipe` (in the accept
+        // loop) discards data the client has not read yet, and the client reads the reply
+        // *after* its write completes — a few microseconds that a busy machine can stretch.
+        // A lost reply after a *successful* action is the worst outcome this protocol can
+        // produce: the user presses [프로세스 종료] again and is told "Access is denied",
+        // or believes the isolation was not lifted. On a blocking pipe `FlushFileBuffers`
+        // waits until the client has drained the buffer, which is exactly the guarantee
+        // needed here (KH-066). The client always reads and has its own 5 s deadline, so
+        // this cannot wait forever on one of our own clients.
+        // SAFETY: the handle is a connected pipe owned by this loop.
         unsafe {
-            let _ = WriteFile(handle, Some(&frame), Some(&mut written), None);
+            let _ = FlushFileBuffers(handle);
         }
     }
 

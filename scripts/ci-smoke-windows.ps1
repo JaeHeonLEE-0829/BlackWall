@@ -219,6 +219,10 @@ function Get-JsonField {
 function Invoke-Tray {
     # Runs blackwall-tray.exe in headless mode and returns @{ ExitCode; Output }.
     #
+    # An *action* is never retried: the service may have executed it even when the reply was
+    # lost, and pressing "terminate" twice is how a live process gets a second, refused
+    # termination (KH-057, KH-066). Only reads are retried.
+    #
     # The tray writes its report itself with `--out <PATH>`, so PowerShell never owns a stdout
     # pipe for it (KH-054). Before this, `Start-Process -RedirectStandardOutput` sat for 40
     # minutes on one call although the tray had already written its complete reply: the copy
@@ -228,7 +232,10 @@ function Invoke-Tray {
     param([string[]]$TrayArgs)
     $text = ""
     $code = 3
-    for ($attempt = 1; $attempt -le 3; $attempt++) {
+    $isAction = ($TrayArgs -contains "--action")
+    $maxAttempts = 1
+    if (-not $isAction) { $maxAttempts = 3 }
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
         $script:traySeq = $script:traySeq + 1
         $outPath = Join-Path $artifactsDir ("tray-" + $stamp + "-" + $script:traySeq + ".log")
         if (Test-Path $outPath) {
