@@ -233,6 +233,23 @@ impl DoctorView {
         line
     }
 
+    /// `자동 복구 N건 …` — the auto-fix line the panel shows and the dump carries.
+    ///
+    /// `None` before a run: a number nobody measured is worse than no number.
+    pub fn fixed_line(&self) -> Option<String> {
+        if !self.loaded {
+            return None;
+        }
+        Some(if self.fixed > 0 {
+            format!(
+                "자동 복구 {}건 — 이번 실행에서 고친 항목입니다.",
+                self.fixed
+            )
+        } else {
+            "자동 복구 0건 — 고칠 것이 없었습니다.".to_string()
+        })
+    }
+
     /// Where the export went, for the action bar.
     pub fn export_line(&self) -> Option<String> {
         self.last_export
@@ -297,6 +314,9 @@ impl DoctorView {
             "summary={}\n",
             super::one_line(&self.summary_line())
         ));
+        if let Some(fixed) = self.fixed_line() {
+            out.push_str(&format!("fixed_line={}\n", super::one_line(&fixed)));
+        }
         for check in &self.checks {
             out.push_str(&format!(
                 "check id={} status={} badge={} tone={} title={}",
@@ -552,20 +572,11 @@ pub fn draw(ui: &mut eframe::egui::Ui, view: &DoctorView) {
 
             // `자동 복구 N건` — the number the summary and `--print-doctor` carry, shown as
             // its own line so the user sees what the repair pass actually changed.
-            if view.loaded {
-                let (text, tone) = if view.fixed > 0 {
-                    (
-                        format!(
-                            "자동 복구 {}건 — 이번 실행에서 고친 항목입니다.",
-                            view.fixed
-                        ),
-                        super::Tone::Good,
-                    )
+            if let Some(text) = view.fixed_line() {
+                let tone = if view.fixed > 0 {
+                    super::Tone::Good
                 } else {
-                    (
-                        "자동 복구 0건 — 고칠 것이 없었습니다.".to_string(),
-                        super::Tone::Neutral,
-                    )
+                    super::Tone::Neutral
                 };
                 ui.label(RichText::new(text).size(11.5).color(rgb(tone.rgb())));
                 ui.add_space(6.0);
@@ -692,6 +703,11 @@ mod tests {
             .expect("export");
         assert!(!export.enabled, "nothing to export before a run");
         assert!(view.render_text().contains("check none"));
+        assert!(
+            !view.render_text().contains("fixed_line="),
+            "no run, no count"
+        );
+        assert!(view.fixed_line().is_none());
     }
 
     #[test]
@@ -791,6 +807,10 @@ mod tests {
         );
         let text = view.render_text();
         assert!(text.contains("fixed=2"), "{text}");
+        assert!(
+            text.contains("fixed_line=자동 복구 2건 — 이번 실행에서 고친 항목입니다."),
+            "{text}"
+        );
         assert!(
             text.contains("check id=intel-db status=WARN badge=WARN tone=warn title="),
             "{text}"
