@@ -10,10 +10,10 @@
 | :--- | :--- |
 | **현재 Phase** | Phase 1 완료(Milestone 1~3) → Phase 2 완료(Milestone 1~3) → **Phase 3 진행 중**: **Milestone 1**(커널 미니필터 + `ObRegisterCallbacks` 프로세스 보호 + 통신 포트) 완료, **Milestone 2**(스레드 핸들 보호 + 테스트 서명 + MSI 드라이버 스테이징) 완료, **Milestone 3**(추출 키 복구 어시스턴트 + `--doctor` 7항목 자가진단·자기치유 + WinHTTP 실제 TLS·재시도·오프라인 폴백) 완료 — 커널 실기 로드/차단 검증만 `[PENDING_WINDOWS_HOST_VERIFY]` |
 | **에이전트 상태** | `ACTIVE` (가능한 상태: `ACTIVE` / `WAITING_QUOTA_RESET` / `BLOCKED`) |
-| **마지막 완료 커밋** | `1a5e8f5` — Phase 3 Milestone 3, Run [48946632977](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48946632977) **두 잡 PASS**. 기능 커밋 `a13957f`(core 복구 엔진) · `f0c27ca`(시뮬레이터 실제 암호문) · `b60298c`(svc 복구 CLI·doctor·TLS), 수정 `ebd5d13`/`0ac32f1`/`1a5e8f5`. 스모크에서 **복구 4건 바이트 일치**, doctor 7검사(`overall=WARN`, exit 0), TLS `status=offline`·`attempts=2`, 드라이버 21,504B(서명 PASS), MSI **4,243,456B** |
+| **마지막 완료 커밋** | `692b60f` (문서) / 기능 `1a5e8f5` — Phase 3 Milestone 3, Run [48946632977](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48946632977) **두 잡 PASS**, 문서 Run [48948528616](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48948528616) PASS. 기능 커밋 `a13957f`(core 복구 엔진) · `f0c27ca`(시뮬레이터 실제 암호문) · `b60298c`(svc 복구 CLI·doctor·TLS), 수정 `ebd5d13`/`0ac32f1`/`1a5e8f5`. 스모크에서 **복구 4건 바이트 일치**, doctor 7검사(`overall=WARN`, exit 0), TLS `status=offline`·`attempts=2`, 드라이버 21,504B(서명 PASS), MSI **4,243,456B** |
 | **현재 진행 중 작업** | 없음 (작업 트리 `CLEAN`) |
 | **다음 예정 작업** | ① 대시보드 UI 개편(사용자가 확정한 디자인 반영 — `--doctor --json`/`--recover --json`이 그 화면의 데이터源) ② 추출 키 복구를 대시보드에서 실행하는 버튼(현재는 CLI 전용) ③ 압데이트 피드 활성화: 릴리스 서버 URL·Ed25519 공개키·룰 번들 발행이 정해져야 `Updater` 호출 지점을 만들 수 있다(현재 `Updater`는 전송 계층만 실제) ④ VM 실기: `testsigning` 드라이버 로드·`taskkill` 차단·스레드 suspend 거부·Driver Verifier 24시간 ⑤ EV/Attestation 인증서로 실제 MS 서명 제출(수동 릴리스) ⑥ 유휴 RAM 실측·클린 VM 1클릭 설치(`[PENDING_WINDOWS_HOST_VERIFY]`) |
-| **마지막 업데이트 (KST)** | `2026-12-12 16:45 KST` |
+| **마지막 업데이트 (KST)** | `2026-12-12 17:00 KST` |
 
 ### 환경 및 검증 경계 (2026-12-11, 사용자와 합의된 전제)
 
@@ -276,7 +276,8 @@
 | `77a8484` | [48944125074](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48944125074) | PASS | FAIL | 테스트 1건 — 경로 구분자 |
 | `ebd5d13` | [48944685396](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48944685396) | PASS | FAIL | 테스트 1건 — 승격 여부 단정 |
 | `0ac32f1` | [48945269514](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48945269514) | PASS | FAIL | 빌드·테스트 전부 PASS, 스모크 3건 — verbatim 경로·`True` 비교 |
-| `1a5e8f5` | [48946632977](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48946632977) | PASS | **PASS** | **최종 `main`** — 복구 4건 바이트 일치, doctor 7검사 exit 0, TLS 오프라인 폴백 exit 0, 스모크 전 항목 PASS |
+| `1a5e8f5` | [48946632977](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48946632977) | PASS | **PASS** | **기능 최종 `main`** — 복구 4건 바이트 일치, doctor 7검사 exit 0, TLS 오프라인 폴백 exit 0, 스모크 전 항목 PASS (Linux 59초 / Windows 16분 41초) |
+| `692b60f` | [48948528616](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48948528616) | PASS | PASS | 문서 커밋(코드 무변경) — 두 잡 PASS(Linux 61초 / Windows 7분 19초). **최종 `main`** |
 
 - **UI / 실행 화면 캡처**: 화면이 없는 기능이므로 ① CI Run URL ② `ci-artifacts/`의 `doctor-*.json`·`recover-*.log`·`recovered-*` 사본 ③ 대시보드가 소비할 JSON 스키마(아래)로 대체한다.
 
