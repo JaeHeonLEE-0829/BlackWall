@@ -74,6 +74,12 @@ pub struct CliOptions {
     pub overwrite: bool,
     /// Recovery: extra candidate keys, as hex (repeatable).
     pub recover_keys: Vec<String>,
+    /// Recovery: folder that holds the resume checkpoint (`recover_checkpoint.json`).
+    pub recover_checkpoint: Option<PathBuf>,
+    /// Recovery: trust (and re-verify) the checkpoint so finished files are skipped.
+    pub resume: bool,
+    /// Recovery: print one JSON progress object per line on stderr.
+    pub progress_jsonl: bool,
     /// Recovery: only act on these encrypted files (repeatable; empty means all).
     ///
     /// The dashboard's recovery wizard lets the user untick files in the preview, and the
@@ -142,6 +148,9 @@ impl Default for CliOptions {
             overwrite: false,
             recover_keys: Vec::new(),
             recover_only: Vec::new(),
+            recover_checkpoint: None,
+            resume: false,
+            progress_jsonl: false,
             json: false,
             doctor: false,
             unisolate: false,
@@ -204,6 +213,10 @@ OPTIONS:
     --overwrite              With --recover: replace an existing target file.
     --recover-key <HEX>      Extra candidate key (repeatable).
     --recover-only <PATH>    With --recover: only act on this encrypted file (repeatable).
+    --recover-checkpoint <DIR>
+                             With --recover: keep recover_checkpoint.json in DIR.
+    --resume                 With --recover: skip files a previous run finished (re-verified).
+    --progress-jsonl         With --recover: one JSON progress object per line on stderr.
     --json                   Machine-readable output for --recover / --doctor.
     --doctor                 Self-diagnostics: 10 checks with PASS/WARN/FAIL and a hint.
     --no-repair              With --doctor: report corrupt files but repair nothing.
@@ -319,6 +332,12 @@ where
                     .recover_keys
                     .push(take_value(&flag, inline, &mut iter)?);
             }
+            "--recover-checkpoint" => {
+                options.recover_checkpoint =
+                    Some(PathBuf::from(take_value(&flag, inline, &mut iter)?));
+            }
+            "--resume" => options.resume = true,
+            "--progress-jsonl" => options.progress_jsonl = true,
             "--recover-only" => {
                 options
                     .recover_only
@@ -548,6 +567,29 @@ mod tests {
             "the wizard's ticked files arrive in order"
         );
         assert!(!options.has_mode(), "recovery is not a service mode");
+        assert!(!options.resume && !options.progress_jsonl && options.recover_checkpoint.is_none());
+    }
+
+    #[test]
+    fn the_resume_flags_are_parsed() {
+        let options = parse_args(&[
+            "--recover",
+            "C:\\q\\inc_1",
+            "--recover-output",
+            "C:\\Recovered",
+            "--recover-checkpoint",
+            "C:\\Recovered\\state",
+            "--resume",
+            "--progress-jsonl",
+            "--json",
+        ])
+        .expect("parse");
+        assert!(options.resume);
+        assert!(options.progress_jsonl);
+        assert_eq!(
+            options.recover_checkpoint,
+            Some(PathBuf::from("C:\\Recovered\\state"))
+        );
     }
 
     #[test]

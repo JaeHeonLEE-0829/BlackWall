@@ -36,6 +36,8 @@ use crate::model::image_name;
 
 /// File the service writes the candidate keys into (`artifacts::KEY_CANDIDATES_FILE`).
 pub const KEY_CANDIDATES_FILE: &str = "key_candidates.json";
+/// Resume checkpoint the service keeps in the output folder (`recover::CHECKPOINT_FILE`).
+pub const CHECKPOINT_FILE: &str = "recover_checkpoint.json";
 /// Tab title.
 pub const TITLE: &str = "추출 키 복구 위저드";
 
@@ -52,6 +54,8 @@ pub struct RecoverRequestModel {
     pub output_dir: Option<PathBuf>,
     /// Act only on these encrypted files (empty = everything the scan finds).
     pub only: Vec<PathBuf>,
+    /// Ask the service to skip files a previous run already finished.
+    pub resume: bool,
 }
 
 impl RecoverRequestModel {
@@ -77,7 +81,24 @@ impl RecoverRequestModel {
             args.push("--recover-only".to_string());
             args.push(path.display().to_string());
         }
+        // A dry run writes nothing, and `--resume` is about a batch that writes.
+        if self.resume && !self.dry_run {
+            args.push("--resume".to_string());
+        }
         args
+    }
+
+    /// Where the service keeps this run's resume checkpoint.
+    ///
+    /// The wizard polls this file while the child runs: it is the only live progress the
+    /// tray can read without a streaming pipe, and it is written by the same process that
+    /// does the work (so it cannot disagree with the result).
+    pub fn checkpoint_path(&self) -> Option<PathBuf> {
+        if self.dry_run {
+            return None;
+        }
+        let output = self.output_dir.clone()?;
+        Some(output.join(CHECKPOINT_FILE))
     }
 }
 
@@ -153,6 +174,37 @@ impl RecoverFileRow {
     }
 }
 
+/// Live progress of an apply pass, read from the service's resume checkpoint.
+///
+/// The wizard cannot parse the child's stdout until it exits, so progress comes from the
+/// checkpoint file the child rewrites after every finished file. That is what lets the
+/// window show "12 / 40 …" while a large folder is being recovered, and it never blocks the
+/// frame: the file is small and belongs to the app's own output folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoverProgress {
+    /// Files finished so far.
+    pub done: usize,
+    /// Files the batch was asked to handle.
+    pub total: usize,
+    /// `true` when the checkpoint says the batch ran to the end.
+    pub complete: bool,
+}
+
+impl RecoverProgress {
+    /// `30%` (0 when the total is unknown).
+    pub fn percent(&self) -> usize {
+        (self.done * 100)
+            .checked_div(self.total)
+            .unwrap_or(0)
+            .min(100)
+    }
+
+    /// `진행 12/40 (30%)`.
+    pub fn line(&self) -> String {
+        format!("진행 {}/{} ({}%)", self.done, self.total, self.percent())
+    }
+}
+
 /// Tab 2's view model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecoverView {
@@ -201,6 +253,14 @@ pub struct RecoverView {
     pub error: Option<String>,
     /// How long the last run took (`0.4s`).
     pub elapsed: String,
+    /// Files a previous run had already recovered (proved by digest).
+    pub already_done: usize,
+    /// `true` when the last run trusted (and re-verified) a resume checkpoint.
+    pub resumed: bool,
+    /// The checkpoint file the last run used.
+    pub checkpoint: Option<String>,
+    /// Live progress while an apply pass is running (read from the checkpoint).
+    pub progress: Option<RecoverProgress>,
     /// Buttons, in draw order.
     pub buttons: Vec<ActionButton>,
 }
@@ -237,6 +297,10 @@ impl RecoverView {
             warnings: Vec::new(),
             error: None,
             elapsed: String::new(),
+            already_done: 0,
+            resumed: false,
+            checkpoint: None,
+            progress: None,
             buttons: Vec::new(),
         };
         view.rebuild_buttons();
@@ -375,6 +439,9 @@ impl RecoverView {
             dry_run: !apply,
             output_dir,
             only,
+            // An apply pass always offers to resume: the batch most likely to be run twice
+            // is the one that was interrupted.
+            resume: apply,
         })
     }
 
@@ -419,6 +486,13 @@ impl RecoverView {
         self.written = number(document, "written");
         self.failed = number(document, "failed");
         self.key_candidates = number(document, "key_candidates");
+        self.already_done = number(document, "already_done");
+        self.resumed = document
+            .get("resumed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        self.checkpoint = text(document, "checkpoint_path");
+        self.progress = None;
 
         let previous: Vec<(String, bool)> = self
             .files
@@ -490,6 +564,55 @@ impl RecoverView {
         self.summary = self.summary_line_for_run();
         self.rebuild_buttons();
     }
+    /// Folds one resume checkpoint into live progress (called while the child runs).
+    ///
+    /// A checkpoint that is missing, half-written (the service writes `tmp` → rename, so
+    /// this should not happen) or from another schema is simply ignored: progress is
+    /// decoration until the document arrives.
+    pub fn apply_progress_document(&mut self, document: &Value) {
+        if document
+            .get("schema_version")
+            .and_then(Value::as_u64)
+            .is_none()
+        {
+            return;
+        }
+        let entries = document
+            .get("entries")
+            .and_then(Value::as_array)
+            .map(|entries| entries.len())
+            .unwrap_or(0);
+        let total = number(document, "files_total").max(entries);
+        let complete = document
+            .get("complete")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let progress = RecoverProgress {
+            done: entries,
+            total,
+            complete,
+        };
+        // Only ever move forward: a stale read must not make the bar jump backwards.
+        if self
+            .progress
+            .as_ref()
+            .is_some_and(|current| current.done > progress.done)
+        {
+            return;
+        }
+        self.summary = if complete {
+            format!("복구 완료 — {} (결과를 정리하는 중)", progress.line())
+        } else {
+            format!("복구 중 — {}", progress.line())
+        };
+        self.progress = Some(progress);
+    }
+
+    /// Live progress line for the footer, when a batch is running.
+    pub fn progress_line(&self) -> Option<String> {
+        self.progress.as_ref().map(RecoverProgress::line)
+    }
+
     /// Records a failed run.
     pub fn mark_failed(&mut self, error: String) {
         self.loaded = false;
@@ -530,6 +653,14 @@ impl RecoverView {
         if self.failed > 0 {
             line.push_str(&format!(" · 실패 {}건", self.failed));
         }
+        if self.already_done > 0 {
+            // Said plainly: the user must be able to tell "nothing happened" from "nothing
+            // needed to happen".
+            line.push_str(&format!(
+                " · 이전 실행에서 이미 복구됨 {}건",
+                self.already_done
+            ));
+        }
         line
     }
 
@@ -564,6 +695,16 @@ impl RecoverView {
             "recover verified={} probable={} unmatched={} written={} failed={} files_scanned={} dry_run={} key_candidates={}\n",
             self.verified, self.probable, self.unmatched, self.written, self.failed,
             self.files_scanned, self.dry_run, self.key_candidates
+        ));
+        out.push_str(&format!(
+            "recover already_done={} resumed={} checkpoint={}\n",
+            self.already_done,
+            self.resumed,
+            super::one_line(self.checkpoint.as_deref().unwrap_or("-"))
+        ));
+        out.push_str(&format!(
+            "progress={}\n",
+            super::one_line(&self.progress_line().unwrap_or_else(|| "none".to_string()))
         ));
         out.push_str(&format!(
             "summary={}\n",
@@ -677,11 +818,17 @@ impl RecoverView {
     }
 
     fn summary_line_for_run(&self) -> String {
-        let tail = if self.failed > 0 {
+        let mut tail = if self.failed > 0 {
             format!(" · 읽기/쓰기 실패 {}건 (해당 파일만 건너뜀)", self.failed)
         } else {
             String::new()
         };
+        if self.already_done > 0 {
+            tail.push_str(&format!(
+                " · 이전 실행에서 이미 복구됨 {}건 (다시 쓰지 않음)",
+                self.already_done
+            ));
+        }
         if self.dry_run {
             format!(
                 "복구 대상 암호화 파일 (Dry-Run 미리보기 완료 — 복구 가능 {}건 · 손상 {}건){tail}",
@@ -900,6 +1047,33 @@ pub fn draw(ui: &mut eframe::egui::Ui, view: &mut RecoverView) {
         view.summary.clone()
     };
     panel(ui, title, &mut |ui| {
+        // Live progress while the batch runs: the checkpoint is the only source that moves
+        // before the child exits (see `RecoverView::apply_progress_document`).
+        if let Some(progress) = &view.progress {
+            let tone = if progress.complete {
+                theme::GOOD
+            } else {
+                theme::ACCENT
+            };
+            ui.label(
+                RichText::new(format!(
+                    "{}{}",
+                    progress.line(),
+                    if progress.complete {
+                        " — 결과를 정리하는 중"
+                    } else {
+                        " — 중단해도 이어서 복구할 수 있습니다"
+                    }
+                ))
+                .size(12.5)
+                .color(rgb(tone)),
+            );
+            ui.add(
+                egui::ProgressBar::new(progress.percent() as f32 / 100.0)
+                    .desired_width(ui.available_width()),
+            );
+            ui.add_space(6.0);
+        }
         if view.files.is_empty() {
             let text = if view.loaded {
                 "복구 가능한 암호화 파일이 없습니다."
@@ -1251,6 +1425,7 @@ mod tests {
                 r"C:\Users\me\AppData\Local\BlackWall\Recovered\inc_1",
             )),
             only: Vec::new(),
+            resume: false,
         };
         let args = request.args();
         assert_eq!(
@@ -1390,6 +1565,131 @@ mod tests {
         assert_eq!(
             view.request(false).expect("request").scan_dir,
             Some(PathBuf::from(r"C:\Users\me\Documents"))
+        );
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Hardening wave 3: live progress and resume state
+    // -----------------------------------------------------------------------------------
+
+    #[test]
+    fn an_apply_pass_asks_to_resume_and_a_dry_run_does_not() {
+        let mut view = RecoverView::new().with_incident(r"C:\q\inc_1");
+        let dry = view.request(false).expect("dry request");
+        assert!(!dry.resume);
+        assert!(!dry.args().contains(&"--resume".to_string()));
+        assert!(dry.checkpoint_path().is_none(), "a dry run writes nothing");
+
+        let apply = view.request(true).expect("apply request");
+        assert!(apply.resume);
+        assert!(apply.args().contains(&"--resume".to_string()));
+        let checkpoint = apply.checkpoint_path().expect("checkpoint path");
+        assert!(
+            checkpoint.ends_with(CHECKPOINT_FILE),
+            "{}",
+            checkpoint.display()
+        );
+
+        // The user's own folder choosing a preview keeps that a preview.
+        view.set_applying(true);
+        assert!(view.request(true).expect("apply").resume);
+    }
+
+    #[test]
+    fn a_checkpoint_document_becomes_live_progress() {
+        let mut view = RecoverView::new().with_incident(r"C:\q\inc_1");
+        view.set_applying(true);
+        let checkpoint = serde_json::json!({
+            "schema_version": 1,
+            "scan_dir": "C:\\Users\\me\\Documents",
+            "fingerprint": "abc",
+            "complete": false,
+            "files_total": 40,
+            "entries": [
+                {"encrypted_path": "C:\\Users\\me\\Documents\\a.docx.locked", "encrypted_bytes": 10,
+                 "output_path": "C:\\out\\a.docx", "plaintext_sha256": "00", "plaintext_bytes": 8},
+                {"encrypted_path": "C:\\Users\\me\\Documents\\b.docx.locked", "encrypted_bytes": 10,
+                 "output_path": "C:\\out\\b.docx", "plaintext_sha256": "00", "plaintext_bytes": 8}
+            ]
+        });
+        view.apply_progress_document(&checkpoint);
+        let progress = view.progress.clone().expect("progress");
+        assert_eq!(progress.done, 2);
+        assert_eq!(progress.total, 40);
+        assert_eq!(progress.percent(), 5);
+        assert!(!progress.complete);
+        assert_eq!(view.progress_line().as_deref(), Some("진행 2/40 (5%)"));
+        assert!(view.summary.contains("복구 중"), "{}", view.summary);
+        assert!(view.render_text().contains("progress=진행 2/40"));
+
+        // A stale read (fewer entries) never moves the bar backwards.
+        let stale = serde_json::json!({"schema_version": 1, "files_total": 40, "entries": []});
+        view.apply_progress_document(&stale);
+        assert_eq!(view.progress.as_ref().expect("progress").done, 2);
+
+        // A document that is not a checkpoint is ignored rather than panicking.
+        view.apply_progress_document(&serde_json::json!({"hello": "world"}));
+        assert_eq!(view.progress.as_ref().expect("progress").done, 2);
+    }
+
+    #[test]
+    fn a_finished_document_reports_the_files_a_previous_run_recovered() {
+        let mut view = RecoverView::new().with_incident(r"C:\q\inc_1");
+        view.apply_progress_document(&serde_json::json!({
+            "schema_version": 1, "files_total": 3, "complete": false,
+            "entries": [{"encrypted_path": "a", "encrypted_bytes": 1, "output_path": "b",
+                         "plaintext_sha256": "00"}]
+        }));
+        view.apply_document(
+            &serde_json::json!({
+                "schema_version": 1,
+                "incident_dir": "C:\\q\\inc_1",
+                "scan_dir": "C:\\Users\\me\\Documents",
+                "dry_run": false,
+                "key_candidates": 1,
+                "files_scanned": 3,
+                "verified": 3,
+                "probable": 0,
+                "unmatched": 0,
+                "written": 1,
+                "already_done": 2,
+                "resumed": true,
+                "checkpoint_path": "C:\\out\\recover_checkpoint.json",
+                "failed": 0,
+                "files": [
+                    {"path": "C:\\d\\a.docx.locked", "status": "VERIFIED", "method": "container",
+                     "suggested_name": "a.docx", "already_recovered": true},
+                    {"path": "C:\\d\\b.docx.locked", "status": "VERIFIED", "method": "container",
+                     "suggested_name": "b.docx", "already_recovered": true},
+                    {"path": "C:\\d\\c.docx.locked", "status": "VERIFIED", "method": "container",
+                     "suggested_name": "c.docx"}
+                ],
+                "warnings": []
+            }),
+            "0.4s".to_string(),
+            true,
+        );
+
+        assert_eq!(view.already_done, 2);
+        assert!(view.resumed);
+        assert_eq!(
+            view.checkpoint.as_deref(),
+            Some("C:\\out\\recover_checkpoint.json")
+        );
+        assert!(view.progress.is_none(), "the run is over");
+        assert!(
+            view.summary_line().contains("이미 복구됨 2건"),
+            "{}",
+            view.summary_line()
+        );
+        let text = view.render_text();
+        assert!(
+            text.contains("recover already_done=2 resumed=true"),
+            "{text}"
+        );
+        assert!(
+            text.contains("checkpoint=C:\\out\\recover_checkpoint.json"),
+            "{text}"
         );
     }
 }

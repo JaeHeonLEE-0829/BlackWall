@@ -562,11 +562,23 @@ impl StatusJob {
 struct Job {
     rx: std::sync::mpsc::Receiver<Result<serde_json::Value, String>>,
     started: std::time::Instant,
+    /// Resume checkpoint to read while the child runs (the apply pass only).
+    checkpoint: Option<std::path::PathBuf>,
+    /// When the checkpoint was last read, so a frame loop at 60 Hz does four reads a second
+    /// instead of sixty.
+    last_progress_read: std::time::Instant,
 }
 
 #[cfg(windows)]
 impl Job {
     fn spawn(work: impl FnOnce() -> Result<serde_json::Value, String> + Send + 'static) -> Self {
+        Self::spawn_with_checkpoint(work, None)
+    }
+
+    fn spawn_with_checkpoint(
+        work: impl FnOnce() -> Result<serde_json::Value, String> + Send + 'static,
+        checkpoint: Option<std::path::PathBuf>,
+    ) -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(work());
@@ -574,7 +586,28 @@ impl Job {
         Self {
             rx,
             started: std::time::Instant::now(),
+            checkpoint,
+            last_progress_read: std::time::Instant::now(),
         }
+    }
+
+    /// The child's checkpoint, at most every 250 ms.
+    ///
+    /// The file is a few kilobytes in the app's own output folder (never on a network share:
+    /// the wizard's default output is `%LOCALAPPDATA%\BlackWall`), and it is written
+    /// atomically after every file, so a read either sees a whole checkpoint or none.
+    fn poll_checkpoint(&mut self) -> Option<serde_json::Value> {
+        let path = self.checkpoint.as_ref()?;
+        if self.last_progress_read.elapsed() < std::time::Duration::from_millis(250) {
+            return None;
+        }
+        self.last_progress_read = std::time::Instant::now();
+        let metadata = std::fs::metadata(path).ok()?;
+        if metadata.len() > 4 * 1024 * 1024 {
+            return None;
+        }
+        let text = std::fs::read_to_string(path).ok()?;
+        serde_json::from_str(&text).ok()
     }
 
     /// `Some(result)` once the worker finished.
@@ -730,9 +763,11 @@ impl DashboardApp {
         } else {
             "추출 키로 암호화 파일을 미리 확인하는 중…".to_string()
         });
-        self.recover_job = Some(Job::spawn(move || {
-            run::recover_json(&run::ProcessRunner, &program, &request)
-        }));
+        let checkpoint = request.checkpoint_path();
+        self.recover_job = Some(Job::spawn_with_checkpoint(
+            move || run::recover_json(&run::ProcessRunner, &program, &request),
+            checkpoint,
+        ));
     }
 
     fn poll_jobs(&mut self) {
@@ -751,6 +786,21 @@ impl DashboardApp {
                 }
                 self.doctor_job = None;
                 self.footer = Some(self.doctor.summary_line());
+                self.rebuild();
+            }
+        }
+
+        // While the apply pass runs, its resume checkpoint is the live progress: read it on
+        // this thread (it is small and local) and show it, so a folder of a thousand files
+        // is not a frozen window with a spinner.
+        if self.recover_job.is_some() {
+            let progress = self
+                .recover_job
+                .as_mut()
+                .and_then(|job| job.poll_checkpoint());
+            if let Some(document) = progress {
+                self.recover.apply_progress_document(&document);
+                self.footer = Some(self.recover.summary_line());
                 self.rebuild();
             }
         }

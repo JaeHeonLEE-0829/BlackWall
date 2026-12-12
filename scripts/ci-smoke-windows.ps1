@@ -36,10 +36,16 @@
      11. runs the extracted-key recovery assistant against the incident folder and the
          sandbox: `--recover --dry-run --json` must verify the simulator's encrypted twins
          without writing anything, and `--recover` must produce files whose SHA-256 equals
-         the plaintext the simulator encrypted,
-     12. runs `--doctor --json` (seven checks, versioned document, no failure on a host
+         the plaintext the simulator encrypted; a second `--resume` run must write nothing,
+         a deleted output must be the only file redone, a truncated checkpoint must be a
+         warning rather than a failed batch, and `--progress-jsonl` must stream one JSON
+         line per finished file on stderr,
+     12. runs `--doctor --json` (ten checks, versioned document, no failure on a host
          without the driver) and `--sync-feed-only` against a closed port (the real TLS
-         transport must report `status=offline` and exit 0),
+         transport must report `status=offline` and exit 0); a stale isolation marker must be
+         cleaned by the repairing run and left alone by `--no-repair`, and the intel database
+         must be "busy" (not "corrupt") while another process holds it, and be quarantined
+         and rebuilt when it really is garbage,
      13. last, builds the MSI with `wix` (v5 toolset installed on demand through `dotnet
          tool install`; a runner that cannot obtain it offline is a SKIP, never a
          failure) and passes `-d DriverDir`, so the installer stages the exact signed
@@ -326,10 +332,13 @@ function Invoke-Svc {
         Write-Summary ("[smoke] WARNING: blackwall-svc " + $argLine + " did not exit within " + $TimeoutMs + "ms")
         return @{ ExitCode = 99; Output = "timeout" }
     }
-    $text = ""
-    if (Test-Path $outPath) { $text = (Get-Content -Path $outPath -Raw -Encoding UTF8) }
-    if (Test-Path $errPath) { $text = $text + (Get-Content -Path $errPath -Raw -Encoding UTF8) }
-    return @{ ExitCode = $child.ExitCode; Output = $text }
+    $stdoutText = ""
+    $stderrText = ""
+    if (Test-Path $outPath) { $stdoutText = (Get-Content -Path $outPath -Raw -Encoding UTF8) }
+    if (Test-Path $errPath) { $stderrText = (Get-Content -Path $errPath -Raw -Encoding UTF8) }
+    # `Output` stays the concatenation every caller already uses; the two halves are returned
+    # separately because `--progress-jsonl` writes JSON lines to stderr (KH-068).
+    return @{ ExitCode = $child.ExitCode; Output = ($stdoutText + $stderrText); Stdout = $stdoutText; Stderr = $stderrText }
 }
 
 function ConvertFrom-JsonDocument {
@@ -1254,6 +1263,140 @@ try {
         }
     }
 
+    # 10b-quater. Hardening wave 3: a batch that is interrupted must finish where it stopped.
+    #
+    #             Four claims on the real binary:
+    #               1. an apply pass leaves `recover_checkpoint.json` and prints one JSON
+    #                  progress line per file on stderr (`--progress-jsonl`),
+    #               2. a second `--resume` run writes nothing at all and says why,
+    #               3. a recovered file the user deleted is redone — and only that one,
+    #               4. a truncated checkpoint is a warning, not a failed recovery (and it never
+    #                  duplicates a file).
+    if ($null -ne $latest -and $null -ne $keyCandidatesPath -and $presentTargets.Count -ge 1) {
+        $resumeRoot = Join-Path $env:TEMP ("BlackWallResume_CI_" + $stamp)
+        $resumeIncident = Join-Path $resumeRoot "incident"
+        $resumeScan = Join-Path $resumeRoot "scan"
+        $resumeOut = Join-Path $resumeRoot "recovered"
+        New-Item -ItemType Directory -Path $resumeIncident -Force | Out-Null
+        New-Item -ItemType Directory -Path $resumeScan -Force | Out-Null
+        Copy-Item -Path $keyCandidatesPath -Destination (Join-Path $resumeIncident "key_candidates.json") -Force
+
+        $resumeSource = [string](Get-JsonField -Document $presentTargets[0] -Name "encrypted_path")
+        if ($resumeSource.StartsWith("\\?\")) { $resumeSource = $resumeSource.Substring(4) }
+        $resumeNames = @("resume-a.docx", "resume-b.docx", "resume-c.docx")
+        foreach ($resumeName in $resumeNames) {
+            Copy-Item -Path $resumeSource -Destination (Join-Path $resumeScan ($resumeName + ".locked")) -Force
+        }
+
+        # (1) First pass: three files, one JSON document on stdout, progress lines on stderr.
+        $resumeFirst = Invoke-Svc -SvcArgs @(
+            "--recover", $resumeIncident,
+            "--recover-scan", $resumeScan,
+            "--recover-output", $resumeOut,
+            "--progress-jsonl", "--json"
+        ) -Label "recover-resume-1"
+        $resumeFirstDocument = ConvertFrom-JsonDocument -Text $resumeFirst.Stdout
+        Assert-True -Condition ($null -ne $resumeFirstDocument) -Message "--recover --progress-jsonl still prints exactly one JSON document on stdout" | Out-Null
+        $resumeFirstWritten = Get-JsonField -Document $resumeFirstDocument -Name "written"
+        $progressLines = @(($resumeFirst.Stderr -split "`r?`n") | Where-Object { $_ -match '"phase":"file"' })
+        Write-Summary ("[smoke] resume pass 1: exit=" + $resumeFirst.ExitCode + " written=" + $resumeFirstWritten + " progress_lines=" + $progressLines.Count)
+        Assert-True -Condition ($resumeFirst.ExitCode -eq 0) -Message ("the first apply pass exited 0 (got " + $resumeFirst.ExitCode + ")") | Out-Null
+        Assert-True -Condition ($resumeFirstWritten -eq 3) -Message ("the first pass recovered all three files (got " + $resumeFirstWritten + ")") | Out-Null
+        Assert-True -Condition ($progressLines.Count -ge 3) -Message ("--progress-jsonl printed one line per completed file (" + $progressLines.Count + ")") | Out-Null
+        Assert-True -Condition ($resumeFirst.Stderr.Contains('"event":"progress"')) -Message "every progress line is tagged event=progress" | Out-Null
+        Assert-True -Condition ($resumeFirst.Stderr.Contains('"phase":"finished"')) -Message "--progress-jsonl printed a finished line" | Out-Null
+        $checkpointPath = Join-Path $resumeOut "recover_checkpoint.json"
+        Assert-True -Condition (Test-Path $checkpointPath) -Message "the apply pass left recover_checkpoint.json in its output folder" | Out-Null
+
+        # (2) Second pass with --resume: no read, no write, no duplicate copy.
+        $resumeSecond = Invoke-Svc -SvcArgs @(
+            "--recover", $resumeIncident,
+            "--recover-scan", $resumeScan,
+            "--recover-output", $resumeOut,
+            "--resume", "--json"
+        ) -Label "recover-resume-2"
+        $resumeSecondDocument = ConvertFrom-JsonDocument -Text $resumeSecond.Stdout
+        Assert-True -Condition ($null -ne $resumeSecondDocument) -Message "--recover --resume printed a JSON document" | Out-Null
+        if ($null -ne $resumeSecondDocument) {
+            $resumeSecondWritten = Get-JsonField -Document $resumeSecondDocument -Name "written"
+            $resumeSecondDone = Get-JsonField -Document $resumeSecondDocument -Name "already_done"
+            $resumeSecondResumed = Get-JsonField -Document $resumeSecondDocument -Name "resumed"
+            $resumeSecondCheckpoint = [string](Get-JsonField -Document $resumeSecondDocument -Name "checkpoint_path")
+            Write-Summary ("[smoke] resume pass 2: exit=" + $resumeSecond.ExitCode + " written=" + $resumeSecondWritten + " already_done=" + $resumeSecondDone + " resumed=" + $resumeSecondResumed)
+            Assert-True -Condition ($resumeSecond.ExitCode -eq 0) -Message ("a resumed pass that has nothing to do exits 0, not 4 (got " + $resumeSecond.ExitCode + ")") | Out-Null
+            Assert-True -Condition ($resumeSecondWritten -eq 0) -Message ("the resumed pass wrote nothing (got " + $resumeSecondWritten + ")") | Out-Null
+            Assert-True -Condition ($resumeSecondDone -eq 3) -Message ("the resumed pass proved all three files done (got " + $resumeSecondDone + ")") | Out-Null
+            Assert-True -Condition ($resumeSecondResumed -eq $true) -Message "the document says it resumed from a checkpoint" | Out-Null
+            Assert-True -Condition ($resumeSecondCheckpoint.EndsWith("recover_checkpoint.json")) -Message ("the document names the checkpoint it used: " + $resumeSecondCheckpoint) | Out-Null
+        }
+        $duplicates = @(Get-ChildItem -Path $resumeOut -Filter "*.recovered*" -ErrorAction SilentlyContinue)
+        Assert-True -Condition ($duplicates.Count -eq 0) -Message ("no duplicate copy was created (" + $duplicates.Count + ")") | Out-Null
+        $resumeHashesOk = 0
+        foreach ($resumeName in $resumeNames) {
+            $resumePath = Join-Path $resumeOut $resumeName
+            if (Test-Path -LiteralPath $resumePath) {
+                $resumeHash = (Get-FileHash -LiteralPath $resumePath -Algorithm SHA256).Hash.ToLower()
+                $expectedResumeHash = ([string](Get-JsonField -Document $presentTargets[0] -Name "plaintext_sha256")).ToLower()
+                if ($resumeHash -eq $expectedResumeHash) { $resumeHashesOk = $resumeHashesOk + 1 }
+            }
+        }
+        Assert-True -Condition ($resumeHashesOk -eq 3) -Message ("every recovered file still matches the original plaintext (" + $resumeHashesOk + "/3)") | Out-Null
+
+        # (3) The user deleted one recovered file: the checkpoint's proof fails, so exactly
+        #     that file is written again and the other two are still skipped.
+        $deletedName = $resumeNames[1]
+        Remove-Item -LiteralPath (Join-Path $resumeOut $deletedName) -Force -ErrorAction SilentlyContinue
+        $resumeThird = Invoke-Svc -SvcArgs @(
+            "--recover", $resumeIncident,
+            "--recover-scan", $resumeScan,
+            "--recover-output", $resumeOut,
+            "--resume", "--json"
+        ) -Label "recover-resume-3"
+        $resumeThirdDocument = ConvertFrom-JsonDocument -Text $resumeThird.Stdout
+        if ($null -ne $resumeThirdDocument) {
+            $resumeThirdWritten = Get-JsonField -Document $resumeThirdDocument -Name "written"
+            $resumeThirdDone = Get-JsonField -Document $resumeThirdDocument -Name "already_done"
+            Write-Summary ("[smoke] resume pass 3 (one file deleted): exit=" + $resumeThird.ExitCode + " written=" + $resumeThirdWritten + " already_done=" + $resumeThirdDone)
+            Assert-True -Condition ($resumeThirdWritten -eq 1) -Message ("only the deleted file was written again (got " + $resumeThirdWritten + ")") | Out-Null
+            Assert-True -Condition ($resumeThirdDone -eq 2) -Message ("the other two were still proved done (got " + $resumeThirdDone + ")") | Out-Null
+        }
+        Assert-True -Condition (Test-Path -LiteralPath (Join-Path $resumeOut $deletedName)) -Message ("the deleted file is back on disk: " + $deletedName) | Out-Null
+
+        # (4) A truncated checkpoint is a warning: the batch still does the right thing and
+        #     never writes a duplicate.
+        Set-Content -Path $checkpointPath -Value '{"schema_version":1,"entries":[{"encrypted' -Encoding utf8 -NoNewline
+        $resumeFourth = Invoke-Svc -SvcArgs @(
+            "--recover", $resumeIncident,
+            "--recover-scan", $resumeScan,
+            "--recover-output", $resumeOut,
+            "--resume", "--json"
+        ) -Label "recover-resume-4"
+        $resumeFourthDocument = ConvertFrom-JsonDocument -Text $resumeFourth.Stdout
+        Assert-True -Condition ($null -ne $resumeFourthDocument) -Message "a truncated checkpoint still produces a JSON document" | Out-Null
+        if ($null -ne $resumeFourthDocument) {
+            $resumeFourthWritten = Get-JsonField -Document $resumeFourthDocument -Name "written"
+            $resumeFourthFailed = Get-JsonField -Document $resumeFourthDocument -Name "failed"
+            $resumeFourthWarnings = @(Get-JsonField -Document $resumeFourthDocument -Name "warnings")
+            $checkpointMentioned = $false
+            foreach ($warning in $resumeFourthWarnings) {
+                if ([string]$warning -match "recover_checkpoint") { $checkpointMentioned = $true }
+            }
+            Write-Summary ("[smoke] resume pass 4 (truncated checkpoint): exit=" + $resumeFourth.ExitCode + " written=" + $resumeFourthWritten + " failed=" + $resumeFourthFailed + " warnings=" + $resumeFourthWarnings.Count)
+            Assert-True -Condition ($resumeFourth.ExitCode -eq 0) -Message ("a truncated checkpoint does not fail the run (got " + $resumeFourth.ExitCode + ")") | Out-Null
+            Assert-True -Condition ($resumeFourthWritten -eq 0) -Message ("nothing is written twice (got " + $resumeFourthWritten + ")") | Out-Null
+            Assert-True -Condition ($resumeFourthFailed -eq 0) -Message ("no file is reported as failed (got " + $resumeFourthFailed + ")") | Out-Null
+            Assert-True -Condition $checkpointMentioned -Message "the warning names the damaged checkpoint" | Out-Null
+        }
+        $duplicatesAfter = @(Get-ChildItem -Path $resumeOut -Filter "*.recovered*" -ErrorAction SilentlyContinue)
+        Assert-True -Condition ($duplicatesAfter.Count -eq 0) -Message ("still no duplicate copy (" + $duplicatesAfter.Count + ")") | Out-Null
+        # A checkpoint that could not be parsed is rebuilt by that run, so the next one resumes.
+        Assert-True -Condition (Test-Path $checkpointPath) -Message "the damaged checkpoint was replaced by a fresh one" | Out-Null
+        if (Test-Path $checkpointPath) {
+            $checkpointText = Get-Content -Path $checkpointPath -Raw -Encoding UTF8
+            Assert-True -Condition ($checkpointText.Contains("schema_version")) -Message "the fresh checkpoint is a real document" | Out-Null
+        }
+    }
+
     # 10c. Self-diagnostics: seven checks, a versioned JSON document, and a non-failing run
     #      on a host that has no driver loaded (warnings are not failures).
     $doctorDir = Join-Path $env:TEMP ("BlackWallDoctor_CI_" + $stamp)
@@ -1335,6 +1478,81 @@ try {
     $bomAllowlistSurvived = (Test-Path -LiteralPath $bomAllowlist) -and ((Get-Content -LiteralPath $bomAllowlist -Raw) -match "backup\.exe")
     Assert-True -Condition $bomAllowlistSurvived -Message "the user's allowlist entries survived the check (the file was not moved aside)" | Out-Null
 
+    # 10c-ter. Hardening wave 3: `--doctor` cleans a stale isolation nobody owns, and only
+    #          then. The marker names a pid that cannot be running — exactly what a service
+    #          killed while isolated leaves behind — so the leftover filters and the marker
+    #          must go, and the report must say FIXED.
+    $isoRoot = Join-Path $env:TEMP ("BlackWallIsolation_CI_" + $stamp)
+    $isoQuarantine = Join-Path $isoRoot "Quarantine"
+    $isoStateDir = Join-Path $isoQuarantine "state"
+    New-Item -ItemType Directory -Path $isoStateDir -Force | Out-Null
+    $isoMarker = Join-Path $isoStateDir "host_isolation.json"
+    $isoMarkerText = '{"schema_version":1,"active":true,"engaged_at_ms":1700000000000,"reason":"tray_button","source":"tray","filter_count":12,"service_pid":2147483632}'
+    Set-Content -Path $isoMarker -Value $isoMarkerText -Encoding utf8
+
+    # (a) --no-repair: report only. The marker must survive.
+    $isoKeepRun = Invoke-Svc -SvcArgs @(
+        "--doctor", "--json", "--no-repair",
+        "--intel-dir", (Join-Path $isoRoot "intel"),
+        "--quarantine-dir", $isoQuarantine,
+        "--allowlist-file", (Join-Path $isoRoot "allowlist.json")
+    ) -Label "doctor-isolation-norepair"
+    $isoKeepDocument = ConvertFrom-JsonDocument -Text $isoKeepRun.Stdout
+    Assert-True -Condition ($null -ne $isoKeepDocument) -Message "--doctor --no-repair printed a doctor document" | Out-Null
+    $isoKeepStatus = ""
+    $isoKeepAction = ""
+    if ($null -ne $isoKeepDocument) {
+        foreach ($isoCheck in @(Get-JsonField -Document $isoKeepDocument -Name "checks")) {
+            if ([string](Get-JsonField -Document $isoCheck -Name "id") -eq "isolation-state") {
+                $isoKeepStatus = [string](Get-JsonField -Document $isoCheck -Name "status")
+                $isoKeepAction = [string](Get-JsonField -Document $isoCheck -Name "action")
+            }
+        }
+        Write-Summary ("[smoke] doctor isolation --no-repair: status=" + $isoKeepStatus)
+        Assert-True -Condition ($isoKeepStatus -eq "WARN") -Message ("a leftover isolation is a WARN, never a FAIL (got " + $isoKeepStatus + ")") | Out-Null
+        Assert-True -Condition ($isoKeepAction.Length -eq 0) -Message "--no-repair changed nothing" | Out-Null
+    }
+    Assert-True -Condition (Test-Path $isoMarker) -Message "--no-repair left the marker alone" | Out-Null
+
+    # (b) The repairing run (what the tray's 자가진단 tab runs) clears it.
+    $isoFixRun = Invoke-Svc -SvcArgs @(
+        "--doctor", "--json",
+        "--intel-dir", (Join-Path $isoRoot "intel"),
+        "--quarantine-dir", $isoQuarantine,
+        "--allowlist-file", (Join-Path $isoRoot "allowlist.json")
+    ) -Label "doctor-isolation-repair"
+    $isoFixDocument = ConvertFrom-JsonDocument -Text $isoFixRun.Stdout
+    Assert-True -Condition ($null -ne $isoFixDocument) -Message "the repairing --doctor printed a doctor document" | Out-Null
+    $isoFixStatus = ""
+    $isoFixAction = ""
+    $isoFixDetail = ""
+    if ($null -ne $isoFixDocument) {
+        foreach ($isoCheck in @(Get-JsonField -Document $isoFixDocument -Name "checks")) {
+            if ([string](Get-JsonField -Document $isoCheck -Name "id") -eq "isolation-state") {
+                $isoFixStatus = [string](Get-JsonField -Document $isoCheck -Name "status")
+                $isoFixAction = [string](Get-JsonField -Document $isoCheck -Name "action")
+                $isoFixDetail = [string](Get-JsonField -Document $isoCheck -Name "detail")
+            }
+        }
+        Write-Summary ("[smoke] doctor isolation repair: status=" + $isoFixStatus + " action=" + $isoFixAction)
+        Assert-True -Condition ($isoFixStatus -eq "WARN") -Message ("the repaired isolation is still reported as a WARN (got " + $isoFixStatus + ")") | Out-Null
+        Assert-True -Condition ($isoFixAction.StartsWith("FIXED")) -Message ("the action says FIXED: " + $isoFixAction) | Out-Null
+        Assert-True -Condition ($isoFixDetail.Contains("FIXED")) -Message ("the detail says FIXED: " + $isoFixDetail) | Out-Null
+    }
+    Assert-True -Condition (-not (Test-Path $isoMarker)) -Message "the doctor removed the stale isolation marker" | Out-Null
+
+    # (c) A marker whose owner is alive must never be touched: no service is running here,
+    #     but the same code path protects a live freeze (unit tests cover the live case, this
+    #     one proves the marker is *only* removed when it is stale).
+    Set-Content -Path $isoMarker -Value $isoMarkerText -Encoding utf8
+    $isoSecondRun = Invoke-Svc -SvcArgs @(
+        "--doctor", "--json",
+        "--intel-dir", (Join-Path $isoRoot "intel"),
+        "--quarantine-dir", $isoQuarantine,
+        "--allowlist-file", (Join-Path $isoRoot "allowlist.json")
+    ) -Label "doctor-isolation-again"
+    Assert-True -Condition (-not (Test-Path $isoMarker)) -Message "a second run cleans another stale marker" | Out-Null
+
     # 10d. Real TLS transport + graceful offline fallback, on a machine with no feed server:
     #      every attempt fails, the outcome says `offline`, and the exit code stays 0.
     $syncRun = Invoke-Svc -SvcArgs @(
@@ -1351,6 +1569,98 @@ try {
     if ($syncRun.Output.Contains("status=offline")) {
         Assert-True -Condition ($syncRun.Output.Contains("attempts=2")) -Message "offline path retried exactly twice" | Out-Null
         Assert-True -Condition ($syncRun.Output.Contains("tls_supported=")) -Message "the sync reported whether the TLS transport is compiled in" | Out-Null
+    }
+
+    # 10d-bis. Hardening wave 3: the intel database under contention and damage.
+    #
+    #           The distinction this proves is the one that protects the user's data: a file
+    #           another process holds open is "busy" (wait, do nothing), never "corrupt" (the
+    #           repair would move a perfectly good IOC database aside). A garbage file, on the
+    #           other hand, is still quarantined — never deleted — and rebuilt.
+    $intelDirPath = Join-Path $doctorDir "intel"
+    $intelDbPath = Join-Path $intelDirPath "blackwall_intel.db"
+    Assert-True -Condition (Test-Path $intelDbPath) -Message ("the offline sync created the intel database: " + $intelDbPath) | Out-Null
+    if (Test-Path $intelDbPath) {
+        $intelQuarantine = Join-Path $intelDirPath "smoke-quarantine"
+        $intelAllowlist = Join-Path $intelDirPath "smoke-allowlist.json"
+
+        # (a) Held open with an exclusive share mode: another process has it.
+        $intelHolder = $null
+        try {
+            $intelHolder = [System.IO.File]::Open($intelDbPath, 'Open', 'ReadWrite', 'None')
+            $intelBusyRun = Invoke-Svc -SvcArgs @(
+                "--doctor", "--json",
+                "--intel-dir", $intelDirPath,
+                "--quarantine-dir", $intelQuarantine,
+                "--allowlist-file", $intelAllowlist
+            ) -Label "doctor-intel-busy"
+        } finally {
+            if ($null -ne $intelHolder) { $intelHolder.Close() }
+        }
+        $intelBusyDocument = ConvertFrom-JsonDocument -Text $intelBusyRun.Stdout
+        Assert-True -Condition ($null -ne $intelBusyDocument) -Message "a locked intel database still produces a doctor document" | Out-Null
+        $intelBusyStatus = ""
+        $intelBusyDetail = ""
+        if ($null -ne $intelBusyDocument) {
+            foreach ($intelCheck in @(Get-JsonField -Document $intelBusyDocument -Name "checks")) {
+                if ([string](Get-JsonField -Document $intelCheck -Name "id") -eq "intel-db") {
+                    $intelBusyStatus = [string](Get-JsonField -Document $intelCheck -Name "status")
+                    $intelBusyDetail = [string](Get-JsonField -Document $intelCheck -Name "detail")
+                }
+            }
+            Write-Summary ("[smoke] intel-db held open: status=" + $intelBusyStatus + " detail=" + $intelBusyDetail)
+            Assert-True -Condition ($intelBusyStatus -eq "WARN") -Message ("a database another process holds is a WARN, not a FAIL/corrupt (got " + $intelBusyStatus + ")") | Out-Null
+            Assert-True -Condition ((-not $intelBusyDetail.Contains("corrupt")) -or $intelBusyDetail.Contains("nothing was changed")) -Message ("the detail does not call a locked database corrupt: " + $intelBusyDetail) | Out-Null
+        }
+        $busyBackups = @(Get-ChildItem -Path $intelDirPath -Filter "blackwall_intel.db.corrupt-*" -ErrorAction SilentlyContinue)
+        Assert-True -Condition ($busyBackups.Count -eq 0) -Message ("a locked database was not moved aside (" + $busyBackups.Count + " backups)") | Out-Null
+        Assert-True -Condition (Test-Path $intelDbPath) -Message "the database file is still where it was" | Out-Null
+
+        # (b) A garbage file: quarantined (kept!) and rebuilt.
+        Set-Content -Path $intelDbPath -Value "this is not a database" -Encoding ascii
+        $intelGarbageRun = Invoke-Svc -SvcArgs @(
+            "--doctor", "--json",
+            "--intel-dir", $intelDirPath,
+            "--quarantine-dir", $intelQuarantine,
+            "--allowlist-file", $intelAllowlist
+        ) -Label "doctor-intel-garbage"
+        $intelGarbageDocument = ConvertFrom-JsonDocument -Text $intelGarbageRun.Stdout
+        Assert-True -Condition ($null -ne $intelGarbageDocument) -Message "a corrupt intel database still produces a doctor document" | Out-Null
+        $intelGarbageStatus = ""
+        $intelGarbageAction = ""
+        if ($null -ne $intelGarbageDocument) {
+            foreach ($intelCheck in @(Get-JsonField -Document $intelGarbageDocument -Name "checks")) {
+                if ([string](Get-JsonField -Document $intelCheck -Name "id") -eq "intel-db") {
+                    $intelGarbageStatus = [string](Get-JsonField -Document $intelCheck -Name "status")
+                    $intelGarbageAction = [string](Get-JsonField -Document $intelCheck -Name "action")
+                }
+            }
+            Write-Summary ("[smoke] intel-db corrupt: status=" + $intelGarbageStatus + " action=" + $intelGarbageAction)
+            Assert-True -Condition ($intelGarbageStatus -eq "WARN") -Message ("the rebuilt database is reported as a WARN (got " + $intelGarbageStatus + ")") | Out-Null
+            Assert-True -Condition ($intelGarbageAction.Contains("corrupt-")) -Message ("the action names the quarantine file: " + $intelGarbageAction) | Out-Null
+        }
+        $garbageBackups = @(Get-ChildItem -Path $intelDirPath -Filter "blackwall_intel.db.corrupt-*" -ErrorAction SilentlyContinue)
+        Assert-True -Condition ($garbageBackups.Count -ge 1) -Message ("the corrupt database was kept as a backup (" + $garbageBackups.Count + ")") | Out-Null
+        Assert-True -Condition (Test-Path $intelDbPath) -Message "a fresh database was created in its place" | Out-Null
+
+        # (c) The rebuilt database passes the very next check.
+        $intelHealRun = Invoke-Svc -SvcArgs @(
+            "--doctor", "--json",
+            "--intel-dir", $intelDirPath,
+            "--quarantine-dir", $intelQuarantine,
+            "--allowlist-file", $intelAllowlist
+        ) -Label "doctor-intel-healed"
+        $intelHealDocument = ConvertFrom-JsonDocument -Text $intelHealRun.Stdout
+        $intelHealStatus = ""
+        if ($null -ne $intelHealDocument) {
+            foreach ($intelCheck in @(Get-JsonField -Document $intelHealDocument -Name "checks")) {
+                if ([string](Get-JsonField -Document $intelCheck -Name "id") -eq "intel-db") {
+                    $intelHealStatus = [string](Get-JsonField -Document $intelCheck -Name "status")
+                }
+            }
+            Write-Summary ("[smoke] intel-db after the rebuild: status=" + $intelHealStatus)
+            Assert-True -Condition ($intelHealStatus -eq "PASS") -Message ("the rebuilt database passes quick_check (got " + $intelHealStatus + ")") | Out-Null
+        }
     }
 
     # 11. Attribution method used by the watcher, for the record.

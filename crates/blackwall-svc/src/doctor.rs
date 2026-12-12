@@ -372,37 +372,109 @@ fn check_etw(env: &DoctorEnv) -> CheckResult {
     }
 }
 
-/// 3. `intel.db` integrity, with the backup-and-rebuild fallback.
+/// 3. `intel.db` integrity, schema version and concurrency.
+///
+/// Five outcomes need five different answers, and conflating them is how a security tool
+/// destroys data: a *busy* database (the service or a feed sync is writing) must never be
+/// called corrupt, and a database from a *newer* build must never be migrated backwards.
 fn check_intel_db(env: &DoctorEnv) -> CheckResult {
-    use blackwall_intel::db::{quarantine_and_rebuild, quick_check, DbHealth};
+    use blackwall_intel::db::{
+        quarantine_and_rebuild, quick_check, rebuild_schema, DbHealth, BUSY_TIMEOUT_MS,
+    };
+
+    const ID: &str = "intel-db";
+    const TITLE: &str = "threat-intel database";
 
     match quick_check(&env.intel_db) {
         DbHealth::Ok => CheckResult::pass(
-            "intel-db",
-            "threat-intel database",
+            ID,
+            TITLE,
             format!("PRAGMA quick_check: ok ({})", env.intel_db.display()),
         ),
         DbHealth::Missing => CheckResult::warn(
-            "intel-db",
-            "threat-intel database",
+            ID,
+            TITLE,
             format!(
                 "no database yet at {} (created on first start; detection runs from an empty set meanwhile)",
                 env.intel_db.display()
             ),
         ),
+        // Not a defect: the write lock belongs to another BlackWall process, and waiting is
+        // the correct answer. Reported so the user knows why the detail is missing.
+        // Not a defect: another process (the service, a feed sync, a backup tool) holds the
+        // file. Calling that "corrupt" is how a doctor destroys a good database.
+        DbHealth::Busy(detail) => CheckResult::warn(
+            ID,
+            TITLE,
+            format!(
+                "another process is using {} ({detail}): nothing was read and nothing was changed",
+                env.intel_db.display()
+            ),
+        )
+        .with_remediation(format!(
+            "nothing to do — every connection waits up to {BUSY_TIMEOUT_MS} ms for the lock; re-run --doctor when the sync, the service or the other program is done"
+        )),
+        DbHealth::SchemaNewer { found } => {
+            let detail = format!(
+                "{} was written by a newer BlackWall (schema {found} > {}): this build cannot read it",
+                env.intel_db.display(),
+                blackwall_intel::db::SCHEMA_VERSION
+            );
+            if !env.repair {
+                return CheckResult::fail(ID, TITLE, detail).with_remediation(
+                    "update BlackWall to the version that wrote this database, or re-run without --no-repair to move it aside and rebuild it from the feed",
+                );
+            }
+            match quarantine_and_rebuild(&env.intel_db, &stamp()) {
+                Ok(backup) => CheckResult::warn(ID, TITLE, detail).with_action(format!(
+                    "FIXED: moved the newer database aside to {} and rebuilt an empty one; the IOC set returns with the next feed sync",
+                    backup.display()
+                )),
+                Err(err) => CheckResult::fail(
+                    ID,
+                    TITLE,
+                    format!("{detail}; the rebuild failed: {err}"),
+                )
+                .with_remediation(
+                    "stop the service, move the database aside yourself, then start it again",
+                ),
+            }
+        }
+        DbHealth::MissingTables(tables) => {
+            let detail = format!(
+                "{} is missing {}",
+                env.intel_db.display(),
+                tables.join(", ")
+            );
+            if !env.repair {
+                return CheckResult::fail(ID, TITLE, detail)
+                    .with_remediation("re-run without --no-repair to recreate the missing tables (no row is touched)");
+            }
+            match rebuild_schema(&env.intel_db) {
+                Ok(()) => CheckResult::warn(ID, TITLE, detail).with_action(
+                    "FIXED: recreated the missing table(s) with CREATE TABLE IF NOT EXISTS; every stored indicator was kept",
+                ),
+                Err(err) => CheckResult::fail(
+                    ID,
+                    TITLE,
+                    format!("{detail}; recreating them failed: {err}"),
+                )
+                .with_remediation("stop the service, then re-run --doctor"),
+            }
+        }
         DbHealth::Corrupt(reason) => {
             if !env.repair {
                 return CheckResult::fail(
-                    "intel-db",
-                    "threat-intel database",
+                    ID,
+                    TITLE,
                     format!("corrupt ({}): {reason}", env.intel_db.display()),
                 )
                 .with_remediation("re-run without --no-repair to quarantine it and rebuild");
             }
             match quarantine_and_rebuild(&env.intel_db, &stamp()) {
                 Ok(backup) => CheckResult::warn(
-                    "intel-db",
-                    "threat-intel database",
+                    ID,
+                    TITLE,
                     format!(
                         "was corrupt ({reason}); a fresh database was created at {}",
                         env.intel_db.display()
@@ -410,8 +482,8 @@ fn check_intel_db(env: &DoctorEnv) -> CheckResult {
                 )
                 .with_action(format!("moved the corrupt file to {}", backup.display())),
                 Err(err) => CheckResult::fail(
-                    "intel-db",
-                    "threat-intel database",
+                    ID,
+                    TITLE,
                     format!("corrupt and the rebuild failed: {err}"),
                 )
                 .with_remediation(
@@ -775,40 +847,302 @@ fn check_driver_staging(env: &DoctorEnv) -> CheckResult {
     }
 }
 
-/// 8. Host isolation left behind by a previous run.
+/// File name of the service image, for the "is a live service holding this folder?" test.
+const SERVICE_IMAGE: &str = if cfg!(windows) {
+    "blackwall-svc.exe"
+} else {
+    "blackwall-svc"
+};
+
+/// Who might still own a leftover isolation.
 ///
-/// The WFP filters live in a dynamic session and die with the process, so this check cannot
-/// look at them (that needs the WFP engine and elevation). What it *can* read is the marker:
-/// a marker that exists means the previous run died while isolated, which the next start
-/// cleans up and which the user should know about — being cut off from the internet with no
-/// explanation is the worst possible surprise for a security tool.
+/// `--doctor` may only clean an isolation nobody owns. A service that is alive with this
+/// data folder may be *enforcing* the freeze the user asked for, and lifting it behind their
+/// back would open the network again at the worst possible moment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IsolationOwner {
+    /// The pid the marker names, when it is alive and runs the service image.
+    pub marker_service_pid: Option<u32>,
+    /// A live service holds this data folder (from the instance lock).
+    pub lock_service_pid: Option<u32>,
+}
+
+impl IsolationOwner {
+    /// The live service that may own the isolation, if any.
+    pub(crate) fn live_pid(&self) -> Option<u32> {
+        self.lock_service_pid.or(self.marker_service_pid)
+    }
+}
+
+/// Reads the instance lock and says which pid holds this data folder, if one does.
+pub(crate) fn live_lock_holder(env: &DoctorEnv) -> Option<u32> {
+    use blackwall_core::singleton::{self, InstanceRecord};
+
+    let config = crate::config::ServiceConfig::for_maintenance(&CliOptions {
+        quarantine_dir: Some(env.quarantine_root.clone()),
+        ..CliOptions::default()
+    });
+    let path = crate::instance::lock_path(&config);
+    let text = blackwall_core::robust::read_artifact_text(&path).ok()?;
+    let record = InstanceRecord::parse(&text.text).ok()?;
+    match crate::instance::process_image(record.pid) {
+        Some(image) if singleton::same_image(&image, SERVICE_IMAGE) => Some(record.pid),
+        _ => None,
+    }
+}
+
+/// 8. Host isolation left behind by a previous run, and the filters it left behind.
+///
+/// The WFP filters live in a dynamic session and die with the process, but three cases leave
+/// them behind or leave the *intent* behind: a service that was killed while isolated, a
+/// session held by a process this build knows nothing about, and a marker whose owner died.
+/// With a repair enabled (`--doctor`, not `--no-repair`) the doctor now performs the same
+/// cleanup `--unisolate` does — but only when no live service owns this data folder — and
+/// says `FIXED` in the report.
 fn check_isolation_state(env: &DoctorEnv) -> CheckResult {
-    let marker = crate::isolation::IsolationMarker::new(&env.quarantine_root);
-    match marker.read() {
-        crate::isolation::MarkerRead::Missing => CheckResult::pass(
-            "isolation-state",
-            "host isolation state",
-            format!("no isolation recorded at {}", marker.path().display()),
-        ),
-        crate::isolation::MarkerRead::Active(state) => CheckResult::warn(
-            "isolation-state",
-            "host isolation state",
-            format!(
-                "a previous run (pid {}) isolated the host {} s ago: {}. The next start removes any leftover filters",
-                state.service_pid,
-                state.age_ms(now_ms()) / 1000,
-                state.reason
+    use crate::isolation::{FilterPurger, IsolationMarker, MarkerRead, PlatformPurger};
+
+    let marker = IsolationMarker::new(&env.quarantine_root);
+    let read = marker.read();
+    let owner = IsolationOwner {
+        marker_service_pid: match &read {
+            MarkerRead::Active(state)
+                if crate::instance::process_image(state.service_pid).is_some_and(|image| {
+                    blackwall_core::singleton::same_image(&image, SERVICE_IMAGE)
+                }) =>
+            {
+                Some(state.service_pid)
+            }
+            _ => None,
+        },
+        lock_service_pid: live_lock_holder(env),
+    };
+    let purger: &dyn FilterPurger = &PlatformPurger;
+    check_isolation_state_with(env, &marker, read, &owner, purger)
+}
+
+/// The decision itself, with the purger injected so the whole table is testable on Linux.
+pub(crate) fn check_isolation_state_with(
+    env: &DoctorEnv,
+    marker: &crate::isolation::IsolationMarker,
+    read: crate::isolation::MarkerRead,
+    owner: &IsolationOwner,
+    purger: &dyn crate::isolation::FilterPurger,
+) -> CheckResult {
+    use crate::isolation::MarkerRead;
+
+    const ID: &str = "isolation-state";
+    const TITLE: &str = "host isolation state";
+
+    match &read {
+        MarkerRead::Missing => match stray_filter_state(env, owner, purger) {
+            StrayState::Nothing => CheckResult::pass(
+                ID,
+                TITLE,
+                format!(
+                    "no isolation recorded at {} and no BlackWall filter is installed",
+                    marker.path().display()
+                ),
             ),
-        )
-        .with_remediation(
-            "run `blackwall-svc --unisolate` from an elevated prompt now, or reboot (the filters are session-scoped)",
-        ),
-        crate::isolation::MarkerRead::Damaged { detail } => CheckResult::warn(
-            "isolation-state",
-            "host isolation state",
-            format!("the isolation marker at {} is unreadable: {detail}", marker.path().display()),
-        )
-        .with_remediation("run `blackwall-svc --unisolate` to clear any leftover filter and the marker"),
+            StrayState::NotEvaluated(detail) => CheckResult::pass(
+                ID,
+                TITLE,
+                format!("no isolation recorded at {} ({detail})", marker.path().display()),
+            ),
+            StrayState::OwnedByLiveService(pid) => CheckResult::warn(
+                ID,
+                TITLE,
+                format!(
+                    "no marker, but BlackWall filters belong to the live service (pid {pid}): nothing was changed"
+                ),
+            ),
+            StrayState::Found(count) if !env.repair => CheckResult::warn(
+                ID,
+                TITLE,
+                format!(
+                    "{count} BlackWall filter(s) are installed with no isolation marker and no live service: they are stale"
+                ),
+            )
+            .with_remediation(
+                "re-run without --no-repair to remove them, or run `blackwall-svc --unisolate`",
+            ),
+            StrayState::Found(count) => match purger.purge(false) {
+                Ok(outcome) => CheckResult::warn(
+                    ID,
+                    TITLE,
+                    format!(
+                        "no marker, but {count} stale BlackWall filter(s) were installed; FIXED — removed {} and the sub-layer",
+                        outcome.removed()
+                    ),
+                )
+                .with_action(format!(
+                    "FIXED: removed {} stale BlackWall filter(s) that no service owned",
+                    outcome.removed()
+                )),
+                Err(detail) => CheckResult::fail(
+                    ID,
+                    TITLE,
+                    format!("{count} stale BlackWall filter(s) could not be removed: {detail}"),
+                )
+                .with_remediation("run `blackwall-svc --unisolate` from an elevated prompt"),
+            },
+        },
+        MarkerRead::Active(state) if !state.active => {
+            // A marker written just before it was deleted: the isolation is over, the file is
+            // residue.
+            if !env.repair {
+                return CheckResult::pass(
+                    ID,
+                    TITLE,
+                    format!(
+                        "the marker at {} records a finished isolation and is left for you to remove",
+                        marker.path().display()
+                    ),
+                );
+            }
+            match marker.clear() {
+                Ok(_) => CheckResult::pass(
+                    ID,
+                    TITLE,
+                    format!(
+                        "the marker at {} recorded a finished isolation",
+                        marker.path().display()
+                    ),
+                )
+                .with_action("FIXED: removed the finished-isolation marker"),
+                Err(err) => CheckResult::warn(
+                    ID,
+                    TITLE,
+                    format!(
+                        "the marker at {} records a finished isolation but could not be removed: {}",
+                        marker.path().display(),
+                        blackwall_core::robust::describe_io_error(&err)
+                    ),
+                ),
+            }
+        }
+        stale => {
+            let description = match &read {
+                MarkerRead::Active(state) => format!(
+                    "a previous run (pid {}, reason {}, {} s ago) isolated the host",
+                    state.service_pid,
+                    state.reason,
+                    state.age_ms(now_ms()) / 1000
+                ),
+                MarkerRead::Damaged { detail } => format!(
+                    "the isolation marker at {} is unreadable ({detail}), so any BlackWall filter counts as stale",
+                    marker.path().display()
+                ),
+                MarkerRead::Missing => String::new(),
+            };
+            let _ = stale;
+
+            if let Some(pid) = owner.live_pid() {
+                return CheckResult::warn(
+                    ID,
+                    TITLE,
+                    format!(
+                        "{description}: a live BlackWall service (pid {pid}) is holding this data folder, so nothing was changed"
+                    ),
+                )
+                .with_remediation(
+                    "lift it deliberately: the tray's host-isolation button, or `blackwall-svc --unisolate`",
+                );
+            }
+
+            if !env.repair {
+                return CheckResult::warn(ID, TITLE, format!("{description}: nothing was changed"))
+                    .with_remediation(
+                        "re-run without --no-repair to remove the leftover filters and the marker, or run `blackwall-svc --unisolate`",
+                    );
+            }
+
+            let report = crate::isolation::run_escape(
+                marker,
+                purger,
+                env.elevated,
+                false,
+                now_ms(),
+            );
+            match report.status.as_str() {
+                "clean" => CheckResult::warn(
+                    ID,
+                    TITLE,
+                    format!(
+                        "{description}: FIXED — removed {} filter(s), {} the marker",
+                        report.filters_removed,
+                        if report.marker_cleared {
+                            "cleared"
+                        } else {
+                            "kept"
+                        }
+                    ),
+                )
+                .with_action(format!(
+                    "FIXED: removed {} stale BlackWall filter(s){}",
+                    report.filters_removed,
+                    if report.marker_cleared {
+                        " and the isolation marker"
+                    } else {
+                        ""
+                    }
+                )),
+                "not_elevated" => CheckResult::warn(
+                    ID,
+                    TITLE,
+                    format!("{description}: not cleaned because this process is not elevated"),
+                )
+                .with_remediation(
+                    "run from an elevated prompt (Start-Process blackwall-svc -Verb RunAs -ArgumentList '--doctor'), or run `blackwall-svc --unisolate` elevated — that is the same cleanup and it never needs the service",
+                ),
+                _ => CheckResult::fail(
+                    ID,
+                    TITLE,
+                    format!(
+                        "{description}: the cleanup did not finish ({}): {}",
+                        report.status,
+                        report.errors.join("; ")
+                    ),
+                )
+                .with_remediation(
+                    "run `blackwall-svc --unisolate` from an elevated prompt; it never needs the service to be running",
+                ),
+            }
+        }
+    }
+}
+
+/// What an unowned, marker-less host looks like.
+enum StrayState {
+    /// No BlackWall filter anywhere.
+    Nothing,
+    /// The check could not run here (no WFP on this host, or no Administrator).
+    NotEvaluated(String),
+    /// Filters exist and belong to a live service.
+    OwnedByLiveService(u32),
+    /// Filters exist and nothing owns them.
+    Found(usize),
+}
+
+/// Asks the engine (read-only) whether BlackWall filters exist without a marker.
+fn stray_filter_state(
+    env: &DoctorEnv,
+    owner: &IsolationOwner,
+    purger: &dyn crate::isolation::FilterPurger,
+) -> StrayState {
+    if !env.is_windows() {
+        return StrayState::NotEvaluated("WFP filters are Windows-only".to_string());
+    }
+    if !env.elevated {
+        return StrayState::NotEvaluated("enumerating WFP filters needs Administrator".to_string());
+    }
+    match purger.purge(true) {
+        Ok(outcome) if outcome.filter_ids.is_empty() => StrayState::Nothing,
+        Ok(outcome) => match owner.lock_service_pid {
+            Some(pid) => StrayState::OwnedByLiveService(pid),
+            None => StrayState::Found(outcome.filter_ids.len()),
+        },
+        Err(detail) => StrayState::NotEvaluated(detail),
     }
 }
 
@@ -1410,5 +1744,266 @@ mod tests {
         // developer shell usually is not. Assert the resolver, not the answer.
         assert_eq!(env.elevated, authz::process_is_elevated());
         assert_eq!(env.watch_dirs.len(), 1);
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Hardening wave 3: --doctor cleans a stale isolation nobody owns
+    // -----------------------------------------------------------------------------------
+
+    /// A purger that records what it was asked and answers with a fixed outcome.
+    struct RecordingPurger {
+        found: usize,
+        fail: Option<String>,
+        calls: std::cell::RefCell<Vec<bool>>,
+    }
+
+    impl RecordingPurger {
+        fn new(found: usize) -> Self {
+            Self {
+                found,
+                fail: None,
+                calls: std::cell::RefCell::new(Vec::new()),
+            }
+        }
+
+        fn failing(detail: &str) -> Self {
+            Self {
+                found: 0,
+                fail: Some(detail.to_string()),
+                calls: std::cell::RefCell::new(Vec::new()),
+            }
+        }
+
+        fn calls(&self) -> Vec<bool> {
+            self.calls.borrow().clone()
+        }
+    }
+
+    impl crate::isolation::FilterPurger for RecordingPurger {
+        fn purge(&self, dry_run: bool) -> Result<crate::isolation::PurgeOutcome, String> {
+            self.calls.borrow_mut().push(dry_run);
+            if let Some(detail) = &self.fail {
+                return Err(detail.clone());
+            }
+            Ok(crate::isolation::PurgeOutcome {
+                filter_ids: (1..=self.found as u64).collect(),
+                removed: if dry_run { 0 } else { self.found },
+                sublayer_present: self.found > 0,
+                sublayer_removed: !dry_run && self.found > 0,
+                failures: Vec::new(),
+                dry_run,
+            })
+        }
+    }
+
+    fn marker_env(name: &str) -> (DoctorEnv, crate::isolation::IsolationMarker) {
+        let mut env = healthy_env(name);
+        env.elevated = true;
+        std::fs::create_dir_all(&env.quarantine_root).expect("quarantine");
+        let marker = crate::isolation::IsolationMarker::new(&env.quarantine_root);
+        (env, marker)
+    }
+
+    /// A pid that cannot be running (the marker of a service that was killed).
+    const DEAD_PID: u32 = 0x7FFF_FFF0;
+
+    #[test]
+    fn a_stale_isolation_is_cleaned_and_reported_as_fixed() {
+        let (env, marker) = marker_env("iso-stale");
+        let state = crate::isolation::IsolationState {
+            service_pid: DEAD_PID,
+            ..crate::isolation::IsolationState::engaged("tray_button", "tray", 12, 1_000)
+        };
+        marker.write(&state).expect("marker");
+
+        let purger = RecordingPurger::new(12);
+        let result = check_isolation_state_with(
+            &env,
+            &marker,
+            marker.read(),
+            &IsolationOwner {
+                marker_service_pid: None,
+                lock_service_pid: None,
+            },
+            &purger,
+        );
+
+        assert_eq!(result.id, "isolation-state");
+        assert_eq!(result.status, CheckStatus::Warn, "{result:?}");
+        assert!(result.detail.contains("FIXED"), "{}", result.detail);
+        let action = result.action.unwrap_or_default();
+        assert!(action.starts_with("FIXED"), "{action}");
+        assert!(action.contains("12"), "{action}");
+        assert!(!marker.exists(), "the marker is gone");
+        assert_eq!(purger.calls(), vec![false], "one real purge, no dry run");
+    }
+
+    #[test]
+    fn a_live_service_keeps_its_isolation() {
+        let (env, marker) = marker_env("iso-live");
+        marker
+            .write(&crate::isolation::IsolationState::engaged(
+                "tray_button",
+                "tray",
+                12,
+                1_000,
+            ))
+            .expect("marker");
+        let purger = RecordingPurger::new(12);
+        let result = check_isolation_state_with(
+            &env,
+            &marker,
+            marker.read(),
+            &IsolationOwner {
+                marker_service_pid: Some(4_242),
+                lock_service_pid: None,
+            },
+            &purger,
+        );
+
+        assert_eq!(result.status, CheckStatus::Warn);
+        assert!(
+            result.detail.contains("nothing was changed"),
+            "{}",
+            result.detail
+        );
+        assert!(result.detail.contains("4242"), "{}", result.detail);
+        assert!(result.action.is_none(), "nothing was changed");
+        assert!(marker.exists(), "the live service still owns its isolation");
+        assert!(purger.calls().is_empty(), "the filters were not touched");
+    }
+
+    #[test]
+    fn without_repair_a_stale_isolation_is_only_reported() {
+        let (mut env, marker) = marker_env("iso-norepair");
+        env.repair = false;
+        marker
+            .write(&crate::isolation::IsolationState::engaged(
+                "tray_button",
+                "tray",
+                12,
+                1_000,
+            ))
+            .expect("marker");
+        let purger = RecordingPurger::new(12);
+        let result = check_isolation_state_with(
+            &env,
+            &marker,
+            marker.read(),
+            &IsolationOwner {
+                marker_service_pid: None,
+                lock_service_pid: None,
+            },
+            &purger,
+        );
+
+        assert_eq!(result.status, CheckStatus::Warn);
+        assert!(result.action.is_none());
+        assert!(result
+            .remediation
+            .unwrap_or_default()
+            .contains("--unisolate"));
+        assert!(marker.exists(), "no-repair means no-repair");
+        assert!(purger.calls().is_empty());
+    }
+
+    #[test]
+    fn a_damaged_marker_is_cleaned_too() {
+        let (env, marker) = marker_env("iso-damaged");
+        std::fs::create_dir_all(marker.path().parent().expect("state dir")).expect("state dir");
+        std::fs::write(marker.path(), b"").expect("empty marker");
+
+        let purger = RecordingPurger::new(3);
+        let result = check_isolation_state_with(
+            &env,
+            &marker,
+            marker.read(),
+            &IsolationOwner {
+                marker_service_pid: None,
+                lock_service_pid: None,
+            },
+            &purger,
+        );
+        assert_eq!(result.status, CheckStatus::Warn);
+        assert!(result.detail.contains("FIXED"), "{}", result.detail);
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn a_failed_cleanup_is_a_failure_with_a_reason() {
+        let (env, marker) = marker_env("iso-fail");
+        marker
+            .write(&crate::isolation::IsolationState::engaged(
+                "tray_button",
+                "tray",
+                12,
+                1_000,
+            ))
+            .expect("marker");
+        let purger = RecordingPurger::failing("FWP_E_ACCESS_DENIED");
+        let result = check_isolation_state_with(
+            &env,
+            &marker,
+            marker.read(),
+            &IsolationOwner {
+                marker_service_pid: None,
+                lock_service_pid: None,
+            },
+            &purger,
+        );
+        assert_eq!(result.status, CheckStatus::Fail);
+        assert!(
+            result.detail.contains("FWP_E_ACCESS_DENIED"),
+            "{}",
+            result.detail
+        );
+        assert!(
+            marker.exists(),
+            "the marker stays so the next start retries"
+        );
+    }
+
+    #[test]
+    fn a_stray_filter_without_a_marker_is_removed_on_windows() {
+        let (mut env, marker) = marker_env("iso-stray");
+        // Pretend to be an elevated Windows host: the check is WFP-only.
+        env.platform = "windows".to_string();
+        let purger = RecordingPurger::new(4);
+        let result = check_isolation_state_with(
+            &env,
+            &marker,
+            marker.read(),
+            &IsolationOwner {
+                marker_service_pid: None,
+                lock_service_pid: None,
+            },
+            &purger,
+        );
+        assert_eq!(result.status, CheckStatus::Warn);
+        assert!(result.detail.contains("FIXED"), "{}", result.detail);
+        assert_eq!(
+            purger.calls(),
+            vec![true, false],
+            "one read-only enumeration, then the removal"
+        );
+    }
+
+    #[test]
+    fn a_clean_host_says_so_without_touching_the_engine() {
+        let (env, marker) = marker_env("iso-clean");
+        let purger = RecordingPurger::new(0);
+        let result = check_isolation_state_with(
+            &env,
+            &marker,
+            marker.read(),
+            &IsolationOwner {
+                marker_service_pid: None,
+                lock_service_pid: None,
+            },
+            &purger,
+        );
+        // On this (non-Windows) host the stray check is not evaluated at all.
+        assert_eq!(result.status, CheckStatus::Pass);
+        assert!(purger.calls().is_empty());
     }
 }

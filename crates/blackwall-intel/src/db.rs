@@ -28,6 +28,24 @@ pub const CACHE_SIZE_KIB: i64 = -2000;
 /// Current schema version written into `PRAGMA user_version`.
 pub const SCHEMA_VERSION: i64 = 1;
 
+/// How long one statement waits for the other BlackWall processes' write lock.
+///
+/// Three processes may touch this file at once — the service, `--doctor`, `--sync-feed-only`
+/// — and WAL allows a single writer. A transient `SQLITE_BUSY` must never surface as a
+/// detection failure, so every connection waits instead of failing fast.
+pub const BUSY_TIMEOUT_MS: u64 = 5_000;
+
+/// Tables this version requires. A missing one is repaired, not treated as corruption:
+/// `CREATE TABLE IF NOT EXISTS` cannot resurrect a row, only the table it lived in.
+pub const REQUIRED_TABLES: [&str; 6] = [
+    "ioc_hashes",
+    "ioc_network",
+    "yara_bundles",
+    "whitelist",
+    "incidents",
+    "sync_meta",
+];
+
 /// One binary indicator from `ioc_hashes`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HashIoc {
@@ -153,7 +171,19 @@ impl ThreatDb {
     }
 
     fn prepare(conn: Connection, path: Option<PathBuf>) -> Result<Self, IntelError> {
-        conn.busy_timeout(std::time::Duration::from_millis(1_000))?;
+        // First, before anything that writes the file: wait rather than fail on a busy
+        // database.
+        conn.busy_timeout(std::time::Duration::from_millis(BUSY_TIMEOUT_MS))?;
+        // Then read the schema marker *before* a pragma can rewrite the header. A database
+        // written by a newer BlackWall must not be migrated (or, worse, stamped back to our
+        // version) by an older build: that is how a downgrade silently corrupts data.
+        let found: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if found > SCHEMA_VERSION {
+            return Err(IntelError::SchemaTooNew {
+                found,
+                supported: SCHEMA_VERSION,
+            });
+        }
         // WAL keeps readers from blocking the single writer and survives a crash without
         // losing committed IOCs; `synchronous = NORMAL` is the WAL-appropriate durability
         // level for a rebuildable cache (TDD 3.3.A).
@@ -166,11 +196,13 @@ impl ThreatDb {
         conn.pragma_update(None, "foreign_keys", "ON")?;
 
         let db = Self { conn, path };
-        db.apply_schema()?;
+        db.apply_schema(found < SCHEMA_VERSION)?;
         Ok(db)
     }
 
-    fn apply_schema(&self) -> Result<(), IntelError> {
+    /// Creates whatever is missing. The version marker is stamped only when this build has
+    /// actually brought an older file up to date.
+    fn apply_schema(&self, stamp_version: bool) -> Result<(), IntelError> {
         self.conn.execute_batch(
             r"
             CREATE TABLE IF NOT EXISTS ioc_hashes (
@@ -230,14 +262,24 @@ impl ThreatDb {
             CREATE INDEX IF NOT EXISTS idx_incidents_created   ON incidents(created_at DESC);
             ",
         )?;
-        self.conn
-            .pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        if stamp_version {
+            self.conn
+                .pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
         Ok(())
     }
 
     /// Path of the database file, `None` for the in-memory variant.
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
+    }
+
+    /// How long this connection waits for a lock, in milliseconds.
+    pub fn busy_timeout_ms(&self) -> Result<i64, IntelError> {
+        let millis: i64 = self
+            .conn
+            .pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
+        Ok(millis)
     }
 
     /// `PRAGMA user_version` (schema migration marker).
@@ -622,19 +664,31 @@ pub fn digest_hex(sha256: &[u8; 32]) -> String {
     hex_encode(sha256)
 }
 
-/// Result of checking a database file's structural integrity.
+/// Result of checking a database file's structural integrity and schema.
 ///
-/// The doctor reports all three states differently: a missing database is normal before the
-/// first run, `Ok` means `PRAGMA quick_check` returned `ok`, and `Corrupt` carries SQLite's
-/// own complaint so the log says *why* rather than just "broken".
+/// The doctor reports every state differently: a missing database is normal before the
+/// first run, `Ok` means `PRAGMA quick_check` returned `ok` *and* the schema is one this
+/// build understands, `Busy` means another BlackWall process holds the write lock (retry,
+/// never "repair": quarantining a perfectly good database because a sync was running would
+/// throw away the user's IOC set), `SchemaNewer` means a downgrade, and `MissingTables`
+/// means a table the queries need is gone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DbHealth {
     /// No database file yet (first run, or the user deleted it).
     Missing,
-    /// `PRAGMA quick_check` said `ok`.
+    /// `PRAGMA quick_check` said `ok` and the schema is current (or older and migratable).
     Ok,
     /// The file exists but SQLite rejected it (or the pragma itself failed).
     Corrupt(String),
+    /// Another process holds the write lock; nothing was read.
+    Busy(String),
+    /// The file's `user_version` is newer than this build supports (a downgrade).
+    SchemaNewer {
+        /// Version found in the file.
+        found: i64,
+    },
+    /// Tables this build needs are absent.
+    MissingTables(Vec<String>),
 }
 
 impl DbHealth {
@@ -644,27 +698,109 @@ impl DbHealth {
             DbHealth::Missing => "missing",
             DbHealth::Ok => "ok",
             DbHealth::Corrupt(_) => "corrupt",
+            DbHealth::Busy(_) => "busy",
+            DbHealth::SchemaNewer { .. } => "schema_newer",
+            DbHealth::MissingTables(_) => "missing_tables",
         }
     }
+
+    /// The reason, when there is one worth showing.
+    pub fn detail(&self) -> Option<String> {
+        match self {
+            DbHealth::Corrupt(detail) | DbHealth::Busy(detail) => Some(detail.clone()),
+            DbHealth::SchemaNewer { found } => {
+                Some(format!("schema {found} is newer than {SCHEMA_VERSION}"))
+            }
+            DbHealth::MissingTables(tables) => Some(format!("missing: {}", tables.join(", "))),
+            DbHealth::Missing | DbHealth::Ok => None,
+        }
+    }
+}
+
+/// `true` when the failure means "someone else has the file", not "the file is broken".
+///
+/// `SQLITE_BUSY` / `SQLITE_LOCKED` are the lock codes; `SQLITE_CANTOPEN` is what Windows
+/// returns when another process (a backup tool, an antivirus, a second BlackWall) holds the
+/// file with an exclusive share mode — exactly the case a doctor must never call corruption,
+/// because its "repair" would move a perfectly good database aside.
+fn is_busy_error(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy)
+            | Some(rusqlite::ErrorCode::DatabaseLocked)
+            | Some(rusqlite::ErrorCode::CannotOpen)
+    )
 }
 
 /// Runs `PRAGMA quick_check` against an existing database file.
 ///
 /// `Connection::open` succeeds on a non-database file (SQLite is lazy), so the pragma is
-/// what actually reads the header and decides.
+/// what actually reads the header and decides. The schema is checked in the same pass, in
+/// the order that matters: integrity first (a garbage file cannot even be asked about
+/// tables), then the version, then the tables.
 pub fn quick_check(path: &Path) -> DbHealth {
+    quick_check_with_timeout(path, BUSY_TIMEOUT_MS)
+}
+
+/// [`quick_check`] with an explicit lock wait (tests, and a doctor that must not hang).
+pub fn quick_check_with_timeout(path: &Path, busy_ms: u64) -> DbHealth {
     if !path.is_file() {
         return DbHealth::Missing;
     }
     let conn = match Connection::open(path) {
         Ok(conn) => conn,
+        Err(err) if is_busy_error(&err) => return DbHealth::Busy(err.to_string()),
         Err(err) => return DbHealth::Corrupt(err.to_string()),
     };
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(busy_ms));
+
     match conn.query_row("PRAGMA quick_check", [], |row| row.get::<_, String>(0)) {
-        Ok(text) if text.eq_ignore_ascii_case("ok") => DbHealth::Ok,
-        Ok(text) => DbHealth::Corrupt(text),
+        Ok(text) if text.eq_ignore_ascii_case("ok") => {}
+        Ok(text) => return DbHealth::Corrupt(text),
+        Err(err) if is_busy_error(&err) => return DbHealth::Busy(err.to_string()),
+        Err(err) => return DbHealth::Corrupt(err.to_string()),
+    }
+
+    let found: i64 = match conn.pragma_query_value(None, "user_version", |row| row.get(0)) {
+        Ok(found) => found,
+        Err(err) if is_busy_error(&err) => return DbHealth::Busy(err.to_string()),
+        Err(err) => return DbHealth::Corrupt(err.to_string()),
+    };
+    if found > SCHEMA_VERSION {
+        return DbHealth::SchemaNewer { found };
+    }
+
+    match missing_tables(&conn) {
+        Ok(missing) if missing.is_empty() => DbHealth::Ok,
+        Ok(missing) => DbHealth::MissingTables(missing),
+        Err(err) if is_busy_error(&err) => DbHealth::Busy(err.to_string()),
         Err(err) => DbHealth::Corrupt(err.to_string()),
     }
+}
+
+/// Tables from [`REQUIRED_TABLES`] that the file does not have.
+pub fn missing_tables(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+    let mut statement = conn.prepare("SELECT name FROM sqlite_master WHERE type = 'table'")?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+    let mut present = Vec::new();
+    for row in rows {
+        present.push(row?);
+    }
+    Ok(REQUIRED_TABLES
+        .iter()
+        .filter(|required| !present.iter().any(|name| name.as_str() == **required))
+        .map(|name| (*name).to_string())
+        .collect())
+}
+
+/// Creates any missing table (and, when the file is older, stamps the current version).
+///
+/// This is the doctor's repair for `MissingTables` and for a staler version: it never
+/// deletes data and never touches a file from a newer build (see [`ThreatDb::open`]).
+pub fn rebuild_schema(path: &Path) -> Result<(), IntelError> {
+    let db = ThreatDb::open(path)?;
+    drop(db);
+    Ok(())
 }
 
 /// Moves a corrupt database (plus its WAL sidecars) aside and creates a fresh one.
@@ -1006,5 +1142,177 @@ mod tests {
             )
             .expect_err("must fail");
         assert!(err.to_string().contains("expected 32"), "{err}");
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Hardening wave 3: concurrency and schema/downgrade protection
+    // -----------------------------------------------------------------------------------
+
+    #[test]
+    fn every_connection_waits_five_seconds_for_the_write_lock() {
+        let dir = temp_dir("busy-timeout");
+        let db = ThreatDb::open(dir.join(DB_FILE_NAME)).expect("open");
+        assert_eq!(
+            db.busy_timeout_ms().expect("timeout"),
+            BUSY_TIMEOUT_MS as i64
+        );
+        assert_eq!(BUSY_TIMEOUT_MS, 5_000);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn four_writers_on_one_file_never_fail_with_busy() {
+        let dir = temp_dir("concurrent");
+        let path = dir.join(DB_FILE_NAME);
+        // Create the schema first so the threads do not race on the first write.
+        drop(ThreatDb::open(&path).expect("open"));
+
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for worker in 0..4u8 {
+                let path = path.clone();
+                handles.push(scope.spawn(move || {
+                    let db = ThreatDb::open(&path).expect("each thread opens its own connection");
+                    for step in 0..25u8 {
+                        let seed = worker.wrapping_mul(25).wrapping_add(step);
+                        db.upsert_hash(&hash_ioc(seed, "Concurrent"))
+                            .unwrap_or_else(|err| panic!("worker {worker} step {step}: {err}"));
+                    }
+                }));
+            }
+            for handle in handles {
+                handle.join().expect("worker finished");
+            }
+        });
+
+        let db = ThreatDb::open(&path).expect("reopen");
+        assert_eq!(db.hash_count().expect("count"), 100);
+        assert_eq!(db.journal_mode().expect("mode"), "wal");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_database_from_a_newer_version_is_refused_and_left_untouched() {
+        let dir = temp_dir("schema-newer");
+        let path = dir.join(DB_FILE_NAME);
+        drop(ThreatDb::open(&path).expect("open"));
+
+        {
+            let conn = Connection::open(&path).expect("raw open");
+            conn.pragma_update(None, "user_version", 99i64)
+                .expect("stamp");
+        }
+
+        let error = ThreatDb::open(&path).expect_err("a downgrade must be refused");
+        assert_eq!(
+            error,
+            crate::IntelError::SchemaTooNew {
+                found: 99,
+                supported: SCHEMA_VERSION
+            }
+        );
+        assert!(error.to_string().contains("newer BlackWall"), "{error}");
+
+        // The file still says 99: the older build did not stamp it back.
+        let conn = Connection::open(&path).expect("raw open");
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .expect("version");
+        assert_eq!(version, 99);
+        // And the doctor calls it a newer schema, not corruption.
+        assert_eq!(quick_check(&path), DbHealth::SchemaNewer { found: 99 });
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_missing_table_is_recreated_and_the_rows_are_kept() {
+        let dir = temp_dir("schema-missing");
+        let path = dir.join(DB_FILE_NAME);
+        {
+            let db = ThreatDb::open(&path).expect("open");
+            db.upsert_hash(&hash_ioc(7, "Kept")).expect("insert");
+        }
+        {
+            let conn = Connection::open(&path).expect("raw open");
+            conn.execute_batch("DROP TABLE sync_meta;").expect("drop");
+        }
+        assert_eq!(
+            quick_check(&path),
+            DbHealth::MissingTables(vec!["sync_meta".to_string()])
+        );
+
+        let db = ThreatDb::open(&path).expect("reopen repairs the schema");
+        assert_eq!(db.schema_version().expect("version"), SCHEMA_VERSION);
+        db.put_sync_meta(&SyncMeta {
+            feed_key: "tier1_feed".to_string(),
+            etag: None,
+            last_sync_at: 1,
+            status: "ok".to_string(),
+        })
+        .expect("the table is back");
+        assert_eq!(db.hash_count().expect("count"), 1, "no IOC was lost");
+        assert_eq!(quick_check(&path), DbHealth::Ok);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_locked_database_is_busy_not_corrupt() {
+        let dir = temp_dir("busy");
+        let path = dir.join(DB_FILE_NAME);
+        drop(ThreatDb::open(&path).expect("open"));
+
+        // A rollback journal plus an exclusive lock blocks readers deterministically; the
+        // point of the test is that the doctor must never call this "corrupt" and quarantine
+        // a database another BlackWall process is simply writing.
+        let holder = Connection::open(&path).expect("holder");
+        holder
+            .pragma_update(None, "journal_mode", "DELETE")
+            .expect("journal mode");
+        holder
+            .execute_batch("BEGIN EXCLUSIVE; INSERT INTO sync_meta (feed_key, etag, last_sync_at, status) VALUES ('lock', NULL, 0, 'ok');")
+            .expect("exclusive lock");
+
+        let health = quick_check_with_timeout(&path, 50);
+        assert!(
+            matches!(health, DbHealth::Busy(_)),
+            "expected busy, got {health:?}"
+        );
+        assert_eq!(health.name(), "busy");
+        let _ = holder.execute_batch("ROLLBACK;");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_garbage_file_is_corrupt_and_quarantining_it_rebuilds_an_older_schema() {
+        let dir = temp_dir("garbage");
+        let path = dir.join(DB_FILE_NAME);
+        std::fs::write(&path, b"not a database at all").expect("write");
+        assert!(matches!(quick_check(&path), DbHealth::Corrupt(_)));
+        assert_eq!(quick_check(&path).name(), "corrupt");
+
+        let backup = quarantine_and_rebuild(&path, "1").expect("rebuild");
+        assert!(backup.is_file(), "the damaged file is kept");
+        assert_eq!(quick_check(&path), DbHealth::Ok);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_older_schema_version_is_migrated_and_stamped() {
+        let dir = temp_dir("schema-older");
+        let path = dir.join(DB_FILE_NAME);
+        drop(ThreatDb::open(&path).expect("open"));
+        {
+            // A pre-versioning file: tables present, `user_version` still 0.
+            let conn = Connection::open(&path).expect("raw open");
+            conn.pragma_update(None, "user_version", 0i64)
+                .expect("reset");
+        }
+        let db = ThreatDb::open(&path).expect("migrate");
+        assert_eq!(db.schema_version().expect("version"), SCHEMA_VERSION);
+        assert_eq!(
+            db.busy_timeout_ms().expect("timeout"),
+            BUSY_TIMEOUT_MS as i64
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

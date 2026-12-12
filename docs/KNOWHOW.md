@@ -86,6 +86,11 @@
 | [KH-065](#kh-065-windows-058의-fwpm_filter_enum_template0는-정확하다-바인딩을-추측으로-고치면-0xc0000005가-난다) | `windows` 0.58의 `FWPM_FILTER_ENUM_TEMPLATE0`는 정확하다 — 바인딩을 추측으로 고치면 0xC0000005가 난다 | `crates/blackwall-svc/src/wfp.rs` | `#windows-api` `#rust` | 2026-12-12 |
 | [KH-066](#kh-066-파이프-서버는-응답을-flush한-뒤에-인스턴스를-닫는다--disconnectnamedpipe는-버퍼를-버린다) | 파이프 서버는 응답을 flush한 뒤에 인스턴스를 닫는다 — `DisconnectNamedPipe`는 버퍼를 버린다 | `crates/blackwall-svc/src/pipe_server.rs`, `crates/blackwall-tray/src/pipe_client.rs` | `#windows-api` `#vm-test` `#security` | 2026-12-12 |
 | [KH-067](#kh-067-fwpmfiltercreateenumhandle0의-actionmask0은-아무것도-매치하지-않는다) | `FwpmFilterCreateEnumHandle0`의 `actionMask=0`은 "아무것도 매치하지 않는다" | `crates/blackwall-svc/src/wfp.rs` | `#windows-api` `#wfp` | 2026-12-12 |
+| [KH-068](#kh-068-진행률-jsonl은-stderr로-보낸다--stdout은-문서-하나로-남긴다) | 진행률 JSONL은 stderr로 보낸다 — stdout은 문서 하나로 남긴다 | `crates/blackwall-svc/src/recover_cli.rs`, `scripts/ci-smoke-windows.ps1` | `#tooling` `#vm-test` | 2026-12-13 |
+| [KH-069](#kh-069-재개-체크포인트는-기억이-아니라-증명이다--크기mtime출력-다이제스트-재검증) | 재개 체크포인트는 "기억"이 아니라 "증명"이다 — 크기·mtime·출력 다이제스트 재검증 | `crates/blackwall-core/src/recover.rs` | `#security` `#rust` | 2026-12-13 |
+| [KH-070](#kh-070-sqlite-cantopen은-고장이-아니라-다른-프로세스다--의사는-busy를-corrupt로-부르면-안-된다) | SQLite `CANTOPEN`은 고장이 아니라 "다른 프로세스"다 — 의사는 busy를 corrupt로 부르면 안 된다 | `crates/blackwall-intel/src/db.rs`, `crates/blackwall-svc/src/doctor.rs` | `#rust` `#vm-test` `#security` | 2026-12-13 |
+| [KH-071](#kh-071-user_version은-읽고-나서-써라--다운그레이드가-스키마를-되돌려-찍는-문제) | `user_version`은 읽고 나서 써라 — 다운그레이드가 스키마를 되돌려 찍는 문제 | `crates/blackwall-intel/src/db.rs` | `#rust` `#security` | 2026-12-13 |
+| [KH-072](#kh-072-격리-정리는-소유자가-없을-때만--살아있는-서비스를-대신-풀어주지-않는다) | 격리 정리는 소유자가 없을 때만 — 살아있는 서비스를 대신 풀어주지 않는다 | `crates/blackwall-svc/src/doctor.rs`, `isolation.rs` | `#wfp` `#security` `#vm-test` | 2026-12-13 |
 
 ---
 
@@ -1012,3 +1017,66 @@
 - **상황 / 증상**: 템플릿의 `actionMask`를 0으로 두고 호출하니 모든 레이어에서 `FWP_E_NEVER_MATCH`(0x80320033). `flags`나 `layerKey` 문제로 오진하기 쉬웠다.
 - **검증된 해결책**: 문서상 `actionMask`는 "필터의 action type에 이 비트가 하나라도 포함된 필터만 반환"이고, **`0xFFFFFFFF`가 'action type 무시'** 를 뜻한다. 즉 0은 "어떤 필터도 매치하지 않음"이다. `ACTION_MASK_IGNORE = 0xFFFF_FFFF` + `numFilterConditions = 0`(문서: "0이면 모든 필터가 매치")이면 해당 레이어의 모든 필터를 열거한다. 실측: `--unisolate`가 12개 필터를 열거·삭제.
 - **재발 방지 주의사항**: WFP 열거 API는 "0 = 제한 없음"이 아니라 **"0 = 매치 없음"** 인 필드가 있다. 열거가 비어 보이면 먼저 마스크/플래그 의미를 문서에서 확인한다.
+
+### [KH-068] 진행률 JSONL은 stderr로 보낸다 — stdout은 문서 하나로 남긴다
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/recover_cli.rs`, `scripts/ci-smoke-windows.ps1`
+- **태그**: `#tooling` `#vm-test`
+- **상황 / 증상**: `--recover --json`은 "stdout에 JSON 문서 하나"라는 계약을 갖는데, 여기에 진행률 줄을 섞으면 사람이 읽는 CLI도, JSON을 파싱하는 트레이·스모크도 깨진다. 스모크의 `ConvertFrom-JsonDocument`는 **출력 전체에서 첫 `{`부터 마지막 `}`까지** 잘라 파싱하므로, stdout+stderr를 합친 문자열에 JSON 줄이 섞이면 문서가 잘린다.
+- **검증된 해결책**:
+  - 진행률(`--progress-jsonl`)은 **stderr에 한 줄씩** 쓴다. stdout에는 최종 문서만 남는다.
+  - `Invoke-Svc`가 `Stdout`/`Stderr`를 **따로** 돌려주게 해서, 진행률을 검사하는 어서션은 `$run.Stderr`, 문서를 파싱하는 어서션은 `$run.Stdout`을 쓴다(`Output`은 두 개의 합으로 유지해 기존 호출부를 건드리지 않는다).
+  - 사람용 모드(`--json` 없음)에서도 진행률은 stderr로 보내 stdout의 보고서를 깨끗하게 유지한다.
+- **재발 방지 주의사항**: 기계가 읽는 출력에 진행률을 넣고 싶으면 **다른 스트림**으로 보낸다. 한 스트림에 두 형식을 섞는 순간 파서가 조용히 오작동한다.
+
+### [KH-069] 재개 체크포인트는 "기억"이 아니라 "증명"이다 — 크기·mtime·출력 다이제스트 재검증
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `crates/blackwall-core/src/recover.rs`
+- **태그**: `#security` `#rust`
+- **상황 / 증상**: 대용량 폴더 복구는 파일당 후보 키 수만큼 복호화를 시도하므로, 1,000개 중 900개에서 중단되면 나머지 100개를 위해 900개를 다시 계산한다. 그렇다고 "체크포인트에 있으면 건너뛴다"로 만들면, 사용자가 이미 복구한 파일을 **지웠거나 고쳤거나**, 같은 이름의 다른 파일이 생겼을 때 조용히 건너뛰어 "복구됐다는데 파일이 없다"가 된다.
+- **검증된 해결책**: 체크포인트(`recover_checkpoint.json`)는 **최적화일 뿐 권위가 아니다.** `RecoveryCheckpoint::proof()`가 매번 디스크에서 세 가지를 다시 확인한다.
+  1. 암호화 파일 크기가 기록과 같고, (기록했으면) mtime도 같다.
+  2. 기록된 평문 경로가 실제로 존재하고,
+  3. **그 파일의 SHA-256이 기록된 다이제스트와 같다.**
+  하나라도 어긋나면 그 파일은 "다시 작업"이다. 항목은 성공한 파일에 대해서만, **파일마다** `tmp`→rename으로 기록하므로 중단·강제 종료·정전에도 마지막으로 성공한 지점까지 남는다. 지문(fingerprint: 키 집합·출력 폴더·옵션·스캔 폴더)이 다른 체크포인트는 신뢰하지 않고 경고 후 처음부터 한다. 손상된 체크포인트는 경고일 뿐 실패가 아니다.
+- **재발 방지 주의사항**: "이미 했다"를 기억으로 판단하는 캐시는 반드시 **출력물 자체를 다시 해시**해 확인한다. 특히 사용자의 문서를 다루는 도구에서는 "건너뜀"이 "잃어버림"이 되기 쉽다.
+
+### [KH-070] SQLite `CANTOPEN`은 고장이 아니라 "다른 프로세스"다 — 의사는 busy를 corrupt로 부르면 안 된다
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `crates/blackwall-intel/src/db.rs`, `crates/blackwall-svc/src/doctor.rs`
+- **태그**: `#rust` `#vm-test` `#security`
+- **상황 / 증상**: `blackwall_intel.db`에는 서비스·`--doctor`·`--sync-feed-only`가 동시에 접근할 수 있다. 예전 `quick_check()`는 아무 분류 없이 `Connection::open`/`PRAGMA quick_check` 오류를 전부 `Corrupt`로 돌려주었고, `--doctor`(repair)는 `Corrupt`를 보면 **파일을 옆으로 옮기고 새로 만든다**. 즉 피드 동기화가 쓰는 중이거나 백신·백업 도구가 파일을 잡고 있으면 **멀쩡한 IOC 데이터베이스를 격리**해 버린다.
+- **검증된 해결책**:
+  - 모든 연결에 `busy_timeout = 5000`을 **가장 먼저** 적용한다(1,000ms는 짧았다). WAL이라 쓰기는 직렬화되지만 읽기는 막히지 않는다.
+  - 오류를 분류한다: `ErrorCode::DatabaseBusy`/`DatabaseLocked`/`CannotOpen`은 `DbHealth::Busy`(WARN, "아무것도 읽지 않았고 아무것도 바꾸지 않았다"), 그 외만 `Corrupt`.
+  - Windows에서 다른 프로세스가 `FileShare.None`으로 잡은 파일은 SQLite가 **`SQLITE_CANTOPEN`** 으로 보고한다 — 이것도 busy다. 스모크가 `[System.IO.File]::Open(...,'None')`으로 실제로 이 경로를 검증한다.
+- **재발 방지 주의사항**: "읽지 못했다"와 "깨졌다"는 다르다. 자동 복구(격리·재생성)를 실행하는 조건은 **내용이 실제로 손상됐다는 증거**뿐이어야 한다.
+
+### [KH-071] `user_version`은 읽고 나서 써라 — 다운그레이드가 스키마를 되돌려 찍는 문제
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `crates/blackwall-intel/src/db.rs`
+- **태그**: `#rust` `#security`
+- **상황 / 증상**: 예전 `ThreatDb::open()`은 `CREATE TABLE IF NOT EXISTS`를 실행한 뒤 **무조건** `PRAGMA user_version = 1`을 썼다. 새 버전이 `user_version=2`로 만든 파일을 옛 빌드가 열면, 옛 빌드는 자기가 아는 테이블만 만들고 버전을 **1로 되돌려 찍는다**. 그 뒤 새 빌드는 "마이그레이션 완료"로 오판해 자기 스키마를 건너뛰고, 파일은 두 버전이 섞인 상태가 된다 — 조용한 손상이다.
+- **검증된 해결책**:
+  - `journal_mode` 같은 **파일을 쓰는 pragma보다 먼저** `user_version`을 읽는다.
+  - `found > SCHEMA_VERSION`이면 `IntelError::SchemaTooNew { found, supported }`로 **열기를 거부**하고 파일을 건드리지 않는다(단위 테스트가 파일의 `user_version`이 99 그대로인지 확인).
+  - `found < SCHEMA_VERSION`일 때만 마이그레이션하고 그때만 스탬프한다.
+  - 필수 테이블이 사라진 경우(`DbHealth::MissingTables`)는 `CREATE TABLE IF NOT EXISTS`로 **행을 건드리지 않고** 표만 되살린다.
+  - 의사(repair)는 `SchemaNewer`를 만나면 파일을 `*.corrupt-<stamp>`로 옆으로 옮기고 새로 만든다(삭제하지 않는다) — 업데이트로 되돌릴 수 있게.
+- **재발 방지 주의사항**: 스키마 마커는 **읽기 전용 계약**으로 먼저 확인하고, 쓰기는 "내가 실제로 올렸을 때"만.
+
+### [KH-072] 격리 정리는 소유자가 없을 때만 — 살아있는 서비스를 대신 풀어주지 않는다
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/doctor.rs`, `crates/blackwall-svc/src/isolation.rs`
+- **태그**: `#wfp` `#security` `#vm-test`
+- **상황 / 증상**: `--unisolate`(수동 탈출구)는 사용자가 명시적으로 실행하므로 항상 옳다. 그러나 `--doctor`가 자동으로 같은 정리를 하면, **사용자가 방금 건 격리**를 서비스가 살아있는 동안 풀어버려 네트워크가 다시 열린다. 반대로 마커만 보고 WARN만 내면, 서비스가 격리 중에 죽어 남은 필터를 사용자가 직접 `--unisolate`를 쳐야만 치울 수 있다.
+- **검증된 해결책**: 소유권을 **두 신호로** 확인한 뒤에만 정리한다.
+  1. 마커가 지목한 `service_pid`가 살아있고 이미지가 `blackwall-svc.exe`인가,
+  2. 인스턴스 락(`state/blackwall-svc.lock`)이 가리키는 서비스가 살아있는가.
+  둘 다 없으면 **stale**이므로 `run_escape`(필터 열거·삭제 + 마커 정리)를 실행하고 리포트에 `FIXED`를 남긴다. `--no-repair`는 절대 바꾸지 않고, 권한이 없으면(`not_elevated`) WARN + 승격 안내, 정리 실패는 FAIL + `--unisolate` 안내. 마커가 없을 때도 엔진을 **읽기 전용 열거**(`dry_run`)해 남은 필터가 있는지 확인하고, 없으면 아무것도 하지 않는다.
+- **재발 방지 주의사항**: 자동 복구가 "보안 상태를 약화"시키는 도구라면, 실행 조건은 **소유자가 죽었다는 증거**여야 한다. 살아있는 프로세스가 소유한 상태는 사용자만 풀 수 있다.

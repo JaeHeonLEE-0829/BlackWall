@@ -978,6 +978,11 @@ pub struct FileRecovery {
     /// Why the file is unmatched, or any caveat about the match.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// `true` when a previous run already wrote this plaintext and its digest still matches
+    /// the resume checkpoint. The row is kept (the user should see that the file is done)
+    /// but it is not written again.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub already_recovered: bool,
     /// Why this file could not even be examined or written (`None` when it was).
     ///
     /// A locked, read-only or vanished file is *evidence*, not a reason to abort: the scan
@@ -1005,6 +1010,16 @@ pub struct RecoveryScan {
     pub truncated: bool,
     /// Problems met while walking (unreadable directories, skipped files).
     pub warnings: Vec<String>,
+}
+
+impl RecoveryScan {
+    /// Files the previous run had already recovered (proved by digest, not remembered).
+    pub fn already_recovered(&self) -> usize {
+        self.files
+            .iter()
+            .filter(|file| file.already_recovered)
+            .count()
+    }
 }
 
 impl RecoveryScan {
@@ -1036,6 +1051,23 @@ impl RecoveryScan {
     pub fn is_recoverable(&self) -> bool {
         self.verified() + self.probable() > 0
     }
+}
+
+/// `skip_serializing_if` helper: a `false` flag is left out of the document.
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Comparison key for a path: lower case, `/` separators, no verbatim (`\\?\`) prefix.
+///
+/// The same file reaches this module as `C:\Users\…` from `incident.json`, as
+/// `\\?\C:\Users\…` after a `canonicalize()`, and with `/` after a JSON round trip
+/// (KH-030). A resume checkpoint has to recognise all three as one file, or it would either
+/// redo finished work or — worse — skip a *different* file that happens to sort next.
+pub fn normalise_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    text.replace('\\', "/").to_lowercase()
 }
 
 /// `true` when `path`'s file name ends with one of [`ENCRYPTED_SUFFIXES`].
@@ -1192,6 +1224,21 @@ pub fn scan_directory(
     keys: &[KeyCandidate],
     options: &ScanOptions,
 ) -> io::Result<RecoveryScan> {
+    scan_directory_resumable(directory, keys, options, None)
+}
+
+/// [`scan_directory`], but a file the checkpoint proves finished is not read or decrypted
+/// again.
+///
+/// This is the part of a resumed batch that saves the most: a large folder of encrypted
+/// documents costs one AES pass per candidate key per file, and a batch that was interrupted
+/// at file 900 of 1 000 must not pay for those 900 again.
+pub fn scan_directory_resumable(
+    directory: &Path,
+    keys: &[KeyCandidate],
+    options: &ScanOptions,
+    checkpoint: Option<&RecoveryCheckpoint>,
+) -> io::Result<RecoveryScan> {
     if !directory.is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -1205,6 +1252,11 @@ pub fn scan_directory(
 
     let mut files = Vec::with_capacity(paths.len());
     for path in paths {
+        // A proven-finished file skips the read, the decryption and every candidate key.
+        if let Some(entry) = checkpoint.and_then(|checkpoint| checkpoint.proof(&path)) {
+            files.push(resumed_row(&path, entry));
+            continue;
+        }
         let metadata = match fs::metadata(&path) {
             Ok(metadata) => metadata,
             Err(err) => {
@@ -1272,6 +1324,7 @@ fn unreadable(path: &Path, reason: String) -> FileRecovery {
         suggested_name: suggested_name(path),
         note: Some("the file could not be read".to_string()),
         error: Some(reason),
+        already_recovered: false,
     }
 }
 
@@ -1295,6 +1348,7 @@ fn analyse_file(path: &Path, bytes: &[u8], keys: &[KeyCandidate]) -> FileRecover
         suggested_name: name.clone(),
         note: None,
         error: None,
+        already_recovered: false,
     };
 
     if is_container(bytes) {
@@ -1399,6 +1453,294 @@ fn analyse_file(path: &Path, bytes: &[u8], keys: &[KeyCandidate]) -> FileRecover
 }
 
 // ---------------------------------------------------------------------------------------
+// Resume checkpoint
+// ---------------------------------------------------------------------------------------
+
+/// Name of the resume checkpoint written beside the recovered files.
+pub const CHECKPOINT_FILE: &str = "recover_checkpoint.json";
+/// Schema version of the checkpoint document.
+pub const CHECKPOINT_SCHEMA_VERSION: u32 = 1;
+
+/// One file a previous run finished.
+///
+/// The entry is not a promise: [`RecoveryCheckpoint::proof`] re-checks the encrypted file's
+/// size and modification time **and** re-hashes the recovered plaintext before the file is
+/// skipped. A checkpoint is therefore an optimisation, never an authority — a stale, edited
+/// or half-written one can only cost time, not data.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointEntry {
+    /// Encrypted file, as it was reported (Windows separators included).
+    pub encrypted_path: String,
+    /// Size of the encrypted file when it was recovered.
+    pub encrypted_bytes: u64,
+    /// Modification time of the encrypted file, in Unix epoch milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encrypted_modified_ms: Option<u64>,
+    /// Where the plaintext was written.
+    pub output_path: String,
+    /// SHA-256 of the plaintext (and therefore of the written file).
+    pub plaintext_sha256: String,
+    /// Size of the plaintext.
+    #[serde(default)]
+    pub plaintext_bytes: u64,
+    /// Confidence of the match (`verified` / `probable`).
+    #[serde(default)]
+    pub status: String,
+    /// Candidate key that opened it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_index: Option<usize>,
+    /// Where the encrypted original was moved, when a backup directory was used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_path: Option<String>,
+    /// When the row was written (Unix epoch milliseconds).
+    #[serde(default)]
+    pub completed_at_ms: u64,
+}
+
+/// The resume checkpoint of one `--recover` batch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryCheckpoint {
+    /// Schema version of this document.
+    pub schema_version: u32,
+    /// Directory that was scanned.
+    pub scan_dir: String,
+    /// Digest of the keys and options the batch ran with.
+    ///
+    /// A different candidate key can recover a file differently, and a changed output folder
+    /// moves every target — so a checkpoint from different inputs must not be trusted.
+    pub fingerprint: String,
+    /// `true` once a batch ran to the end (a `false` means it was interrupted).
+    #[serde(default)]
+    pub complete: bool,
+    /// Files the batch was asked to handle.
+    #[serde(default)]
+    pub files_total: usize,
+    /// When the checkpoint was last written (Unix epoch milliseconds).
+    #[serde(default)]
+    pub updated_at_ms: u64,
+    /// Finished files.
+    #[serde(default)]
+    pub entries: Vec<CheckpointEntry>,
+}
+
+impl RecoveryCheckpoint {
+    /// `<dir>/recover_checkpoint.json`.
+    pub fn path_in(dir: &Path) -> PathBuf {
+        dir.join(CHECKPOINT_FILE)
+    }
+
+    /// A fresh checkpoint for one batch.
+    pub fn new(scan_dir: &Path, fingerprint: String, files_total: usize, now_ms: u64) -> Self {
+        Self {
+            schema_version: CHECKPOINT_SCHEMA_VERSION,
+            scan_dir: scan_dir.display().to_string(),
+            fingerprint,
+            complete: false,
+            files_total,
+            updated_at_ms: now_ms,
+            entries: Vec::new(),
+        }
+    }
+
+    /// Digest of everything that decides *what* a batch writes.
+    pub fn fingerprint(keys: &[KeyCandidate], options: &ApplyOptions, scan_dir: &Path) -> String {
+        let mut schedules: Vec<String> = keys.iter().map(|key| key.hex.to_lowercase()).collect();
+        schedules.sort();
+        let mut hasher = Sha256::new();
+        hasher.update(scan_dir.as_os_str().to_string_lossy().as_bytes());
+        for schedule in schedules {
+            hasher.update(b"\0");
+            hasher.update(schedule.as_bytes());
+        }
+        hasher.update([
+            u8::from(options.accept_probable),
+            u8::from(options.overwrite),
+            u8::from(options.output_dir.is_some()),
+            u8::from(options.backup_dir.is_some()),
+        ]);
+        if let Some(output) = &options.output_dir {
+            hasher.update(normalise_path(output).as_bytes());
+        }
+        if let Some(backup) = &options.backup_dir {
+            hasher.update(normalise_path(backup).as_bytes());
+        }
+        hex_encode(&hasher.finalize())
+    }
+
+    /// Loads a checkpoint file, never failing: a damaged or future one is reported and
+    /// ignored (the batch then simply starts over).
+    pub fn load(path: &Path) -> (Option<Self>, Vec<String>) {
+        let mut warnings = Vec::new();
+        let text = match robust::read_artifact_text(path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return (None, warnings),
+            Err(err) => {
+                warnings.push(format!(
+                    "{}: {}",
+                    path.display(),
+                    robust::describe_io_error(&err)
+                ));
+                return (None, warnings);
+            }
+        };
+        warnings.extend(text.notes.iter().cloned());
+        let value = match robust::parse_json(&text.text) {
+            Ok(value) => value,
+            Err(problem) => {
+                warnings.push(format!(
+                    "the resume checkpoint {} could not be parsed ({}), so the batch starts over",
+                    path.display(),
+                    problem.message
+                ));
+                return (None, warnings);
+            }
+        };
+        match serde_json::from_value::<Self>(value) {
+            Ok(checkpoint) if checkpoint.schema_version <= CHECKPOINT_SCHEMA_VERSION => {
+                (Some(checkpoint), warnings)
+            }
+            Ok(checkpoint) => {
+                warnings.push(format!(
+                    "the resume checkpoint {} has schema {} (newer than {}), so the batch starts over",
+                    path.display(),
+                    checkpoint.schema_version,
+                    CHECKPOINT_SCHEMA_VERSION
+                ));
+                (None, warnings)
+            }
+            Err(err) => {
+                warnings.push(format!(
+                    "the resume checkpoint {} is not a checkpoint document ({err}), so the batch starts over",
+                    path.display()
+                ));
+                (None, warnings)
+            }
+        }
+    }
+
+    /// Writes the checkpoint atomically (`tmp` → rename), so a power cut leaves the previous
+    /// version in place rather than a truncated one.
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            fs::create_dir_all(robust::long_path(parent))?;
+        }
+        let text = serde_json::to_string_pretty(self)
+            .map_err(|err| io::Error::other(format!("checkpoint: {err}")))?;
+        let temporary = path.with_extension("json.tmp");
+        {
+            let mut file = fs::File::create(robust::long_path(&temporary))?;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()?;
+        }
+        match fs::rename(robust::long_path(&temporary), robust::long_path(path)) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let _ = fs::remove_file(robust::long_path(&temporary));
+                Err(err)
+            }
+        }
+    }
+
+    /// Adds or replaces the entry for one encrypted file.
+    pub fn record(&mut self, entry: CheckpointEntry) {
+        let key = normalise_path(Path::new(&entry.encrypted_path));
+        match self
+            .entries
+            .iter_mut()
+            .find(|existing| normalise_path(Path::new(&existing.encrypted_path)) == key)
+        {
+            Some(existing) => *existing = entry,
+            None => self.entries.push(entry),
+        }
+    }
+
+    /// Number of finished files recorded.
+    pub fn done_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Proof that `encrypted` was already recovered by the run that wrote this checkpoint.
+    ///
+    /// All three facts must hold, and they are re-read from the disk every time:
+    /// the encrypted file is the same size and modification time as when it was recovered,
+    /// and the plaintext the entry names exists and still hashes to the recorded digest.
+    /// Anything else means "do the work again".
+    pub fn proof(&self, encrypted: &Path) -> Option<&CheckpointEntry> {
+        let key = normalise_path(encrypted);
+        let entry = self
+            .entries
+            .iter()
+            .find(|entry| normalise_path(Path::new(&entry.encrypted_path)) == key)?;
+        let metadata = fs::metadata(robust::long_path(encrypted)).ok()?;
+        if metadata.len() != entry.encrypted_bytes {
+            return None;
+        }
+        if let (Some(recorded), Some(current)) =
+            (entry.encrypted_modified_ms, modified_ms(&metadata))
+        {
+            if recorded != current {
+                return None;
+            }
+        }
+        let output = fs::read(robust::long_path(Path::new(&entry.output_path))).ok()?;
+        if sha256_hex(&output) != entry.plaintext_sha256 {
+            return None;
+        }
+        Some(entry)
+    }
+}
+
+/// Modification time of a file in Unix epoch milliseconds.
+fn modified_ms(metadata: &fs::Metadata) -> Option<u64> {
+    metadata
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|duration| duration.as_millis() as u64)
+}
+
+/// Current wall-clock milliseconds.
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// The row a resumed file gets: verified by the checkpoint's proof, not re-decrypted.
+fn resumed_row(path: &Path, entry: &CheckpointEntry) -> FileRecovery {
+    FileRecovery {
+        path: path.to_path_buf(),
+        encrypted_bytes: entry.encrypted_bytes,
+        status: if entry.status.eq_ignore_ascii_case("probable") {
+            RecoveryStatus::Probable
+        } else {
+            RecoveryStatus::Verified
+        },
+        method: RecoveryMethod::Container,
+        key_index: entry.key_index,
+        key_variant: None,
+        mode: None,
+        plaintext_bytes: entry.plaintext_bytes,
+        plaintext_sha256: entry.plaintext_sha256.clone(),
+        plaintext_magic: None,
+        entropy_before: 0.0,
+        entropy_after: 0.0,
+        suggested_name: suggested_name(path),
+        note: Some(format!(
+            "already recovered by a previous run: {} still matches this file's digest",
+            entry.output_path
+        )),
+        error: None,
+        already_recovered: true,
+    }
+}
+
+// ---------------------------------------------------------------------------------------
 // Applying a scan
 // ---------------------------------------------------------------------------------------
 
@@ -1417,6 +1759,103 @@ pub struct ApplyOptions {
     pub backup_dir: Option<PathBuf>,
     /// Replace an existing target instead of picking a `.recovered` name.
     pub overwrite: bool,
+    /// Write (and refresh) `recover_checkpoint.json` in this directory.
+    ///
+    /// The checkpoint is what makes an interrupted batch resumable: it is rewritten after
+    /// every finished file, so a cancel, a crash or a killed process leaves a record of
+    /// exactly which files are on disk and verified.
+    pub checkpoint_dir: Option<PathBuf>,
+    /// Trust a checkpoint in `checkpoint_dir`: skip the files it proves finished.
+    pub resume: bool,
+}
+
+/// How a batch reports progress, and whether it should keep going.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgressControl {
+    /// Process the next file.
+    Continue,
+    /// Stop after the file that has just been reported (a checkpoint is saved first).
+    Stop,
+}
+
+/// Which part of the batch an event describes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgressPhase {
+    /// The batch started (all counters zero except `total`).
+    Started,
+    /// One file was handled.
+    File,
+    /// The batch stopped because the caller asked it to.
+    Stopped,
+    /// The batch ran to the end.
+    Finished,
+}
+
+impl ProgressPhase {
+    /// Lower-case name used in the JSONL progress lines.
+    pub const fn name(self) -> &'static str {
+        match self {
+            ProgressPhase::Started => "started",
+            ProgressPhase::File => "file",
+            ProgressPhase::Stopped => "stopped",
+            ProgressPhase::Finished => "finished",
+        }
+    }
+}
+
+/// One progress report of a running batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgressEvent {
+    /// Which part of the batch this is.
+    pub phase: ProgressPhase,
+    /// Files handled so far (written + already finished + failed + skipped).
+    pub done: usize,
+    /// Files written by this run.
+    pub written: usize,
+    /// Files a previous run had already finished.
+    pub already_done: usize,
+    /// Files that could not be read or written.
+    pub failed: usize,
+    /// Files deliberately left alone (unmatched, or probable without consent).
+    pub skipped: usize,
+    /// Files the batch was asked to handle.
+    pub total: usize,
+    /// The file just handled, when there is one.
+    pub current: Option<String>,
+}
+
+impl ProgressEvent {
+    /// The JSON object printed by `--progress-jsonl`.
+    pub fn to_json(&self, now_ms: u64) -> String {
+        serde_json::json!({
+            "event": "progress",
+            "phase": self.phase.name(),
+            "done": self.done,
+            "written": self.written,
+            "already_done": self.already_done,
+            "failed": self.failed,
+            "skipped": self.skipped,
+            "total": self.total,
+            "current": self.current,
+            "ts_ms": now_ms,
+        })
+        .to_string()
+    }
+
+    /// One human line (`3/12 … report.docx`).
+    pub fn describe(&self) -> String {
+        let mut line = format!("{} {}/{}", self.phase.name(), self.done, self.total);
+        if let Some(current) = &self.current {
+            line.push_str(&format!(" {current}"));
+        }
+        if self.failed > 0 {
+            line.push_str(&format!(" failed={}", self.failed));
+        }
+        if self.already_done > 0 {
+            line.push_str(&format!(" resumed={}", self.already_done));
+        }
+        line
+    }
 }
 
 /// One file that was written.
@@ -1459,12 +1898,36 @@ pub struct ApplyReport {
     /// Things that happened during the apply that the user should know (an attribute was
     /// cleared, a rename was retried), in the order they happened.
     pub notes: Vec<String>,
+    /// Encrypted files a previous run had already recovered (proof-checked, not re-read).
+    pub already_done: Vec<PathBuf>,
+    /// `true` when the batch stopped because the caller asked it to.
+    pub stopped: bool,
+    /// Checkpoint file this run wrote, when it wrote one.
+    pub checkpoint_path: Option<PathBuf>,
+    /// Problems with the checkpoint (it could not be read, written, or belonged to other
+    /// inputs). A checkpoint problem never fails a recovery.
+    pub checkpoint_warnings: Vec<String>,
 }
 
 impl ApplyReport {
     /// `true` when at least one file was written.
     pub fn wrote_anything(&self) -> bool {
         !self.recovered.is_empty()
+    }
+
+    /// Files whose plaintext needed no work: proved by the checkpoint, or found on disk
+    /// identical to what this run would write.
+    ///
+    /// The second kind is *not* in [`Self::already_done`] because no checkpoint entry proves
+    /// it — but for the user's question ("is my file there?") the two are the same, and the
+    /// exit code must say so.
+    pub fn already_present(&self) -> usize {
+        self.already_done.len()
+            + self
+                .skipped
+                .iter()
+                .filter(|skip| skip.reason.starts_with("already recovered:"))
+                .count()
     }
 }
 
@@ -1584,230 +2047,446 @@ pub fn apply_scan(
     keys: &[KeyCandidate],
     options: &ApplyOptions,
 ) -> ApplyReport {
+    apply_scan_with_progress(scan, keys, options, &mut |_| ProgressControl::Continue)
+}
+
+/// Running totals of one batch, and the event built from them.
+#[derive(Debug, Clone, Default)]
+struct Counters {
+    total: usize,
+    done: usize,
+    written: usize,
+    already_done: usize,
+    failed: usize,
+    skipped: usize,
+}
+
+impl Counters {
+    fn event(&self, phase: ProgressPhase, current: Option<String>) -> ProgressEvent {
+        ProgressEvent {
+            phase,
+            done: self.done,
+            written: self.written,
+            already_done: self.already_done,
+            failed: self.failed,
+            skipped: self.skipped,
+            total: self.total,
+            current,
+        }
+    }
+}
+
+/// Reports one event; `true` means the caller asked the batch to stop.
+fn report_progress(
+    notify: &mut dyn FnMut(&ProgressEvent) -> ProgressControl,
+    counters: &Counters,
+    phase: ProgressPhase,
+    current: Option<String>,
+) -> bool {
+    notify(&counters.event(phase, current)) == ProgressControl::Stop
+}
+
+/// Writes the checkpoint, downgrading a failure to a warning that is said only once.
+fn save_checkpoint(checkpoint: &RecoveryCheckpoint, path: &Path, warnings: &mut Vec<String>) {
+    if let Err(err) = checkpoint.save(path) {
+        let message = format!(
+            "the resume checkpoint {} could not be written ({}): the batch continues, but it cannot be resumed",
+            path.display(),
+            robust::describe_io_error(&err)
+        );
+        if !warnings.contains(&message) {
+            warnings.push(message);
+        }
+    }
+}
+
+/// [`apply_scan`], with progress reports and a way to stop between files.
+///
+/// `notify` is called once when the batch starts, once after every file, and once when it
+/// stops or finishes. Returning [`ProgressControl::Stop`] stops the batch **after** the file
+/// that has just been reported — and by then the checkpoint is already on disk, which is
+/// what makes a cancel, a closed window or a killed process resumable.
+///
+/// The checkpoint contract, in one place:
+/// * it is written after every finished file (`tmp` → rename), never after a failure;
+/// * it is trusted only when its fingerprint matches this run's keys and options;
+/// * every entry is re-proved before it is skipped — same encrypted size and modification
+///   time, and the plaintext on disk still hashes to the recorded digest — so a stale
+///   checkpoint can cost time but never a silent skip or a duplicate copy;
+/// * a checkpoint that cannot be read or written is a warning, never a failed recovery.
+pub fn apply_scan_with_progress(
+    scan: &RecoveryScan,
+    keys: &[KeyCandidate],
+    options: &ApplyOptions,
+    notify: &mut dyn FnMut(&ProgressEvent) -> ProgressControl,
+) -> ApplyReport {
     let mut report = ApplyReport::default();
+    let fingerprint = RecoveryCheckpoint::fingerprint(keys, options, &scan.directory);
+    let checkpoint_path = options
+        .checkpoint_dir
+        .as_ref()
+        .map(|dir| RecoveryCheckpoint::path_in(dir));
+    let mut checkpoint = match &checkpoint_path {
+        Some(path) => {
+            let previous = if options.resume {
+                let (loaded, warnings) = RecoveryCheckpoint::load(path);
+                report.checkpoint_warnings.extend(warnings);
+                loaded
+            } else {
+                None
+            };
+            match previous {
+                Some(mut loaded) if loaded.fingerprint == fingerprint => {
+                    loaded.files_total = scan.files.len();
+                    if loaded.complete && loaded.done_count() > 0 {
+                        report.checkpoint_warnings.push(format!(
+                            "the checkpoint at {} says an earlier batch finished ({} of {} files); every entry is checked again",
+                            path.display(),
+                            loaded.done_count(),
+                            scan.files.len()
+                        ));
+                    }
+                    Some(loaded)
+                }
+                Some(_) => {
+                    report.checkpoint_warnings.push(format!(
+                        "the checkpoint at {} was written for a different key set or output folder, so every file is checked again",
+                        path.display()
+                    ));
+                    Some(RecoveryCheckpoint::new(
+                        &scan.directory,
+                        fingerprint,
+                        scan.files.len(),
+                        now_ms(),
+                    ))
+                }
+                None => Some(RecoveryCheckpoint::new(
+                    &scan.directory,
+                    fingerprint,
+                    scan.files.len(),
+                    now_ms(),
+                )),
+            }
+        }
+        None => None,
+    };
+    if let Some(path) = &checkpoint_path {
+        report.checkpoint_path = Some(path.clone());
+    }
+
+    let mut counters = Counters {
+        total: scan.files.len(),
+        ..Counters::default()
+    };
+    report_progress(notify, &counters, ProgressPhase::Started, None);
 
     for file in &scan.files {
-        // A file the scan could not read is reported once, with its reason, and the rest of
-        // the batch continues. This is the single most important line in the loop: during a
-        // real incident one file is always locked by the program that encrypted it.
-        if let Some(reason) = &file.error {
-            report.failed.push((file.path.clone(), reason.clone()));
-            continue;
-        }
-        let accepted = match file.status {
-            RecoveryStatus::Verified => true,
-            RecoveryStatus::Probable => options.accept_probable,
-            RecoveryStatus::Unmatched => false,
-        };
-        if !accepted {
-            report.skipped.push(SkippedFile {
-                path: file.path.clone(),
-                reason: match file.status {
-                    RecoveryStatus::Probable => {
-                        "probable match only; re-run with --accept-probable to write it".to_string()
-                    }
-                    _ => "no candidate key matched".to_string(),
-                },
-            });
+        let name = file_name_text(&file.path);
+
+        // A file the scan itself proved finished (resumable scan) never touches the disk
+        // again; a file the caller scanned without a checkpoint is proved here instead.
+        let proved = file.already_recovered
+            || checkpoint
+                .as_ref()
+                .is_some_and(|checkpoint| checkpoint.proof(&file.path).is_some());
+        if proved {
+            report.already_done.push(file.path.clone());
+            counters.already_done += 1;
+            counters.done += 1;
+            if report_progress(notify, &counters, ProgressPhase::File, Some(name)) {
+                report.stopped = true;
+                report_progress(notify, &counters, ProgressPhase::Stopped, None);
+                break;
+            }
             continue;
         }
 
-        let Some(key_index) = file.key_index else {
-            report.skipped.push(SkippedFile {
-                path: file.path.clone(),
-                reason: "matched file has no key index".to_string(),
-            });
-            continue;
-        };
-        let Some(key) = keys.iter().find(|key| key.index == key_index) else {
-            report.skipped.push(SkippedFile {
-                path: file.path.clone(),
-                reason: format!("candidate key#{key_index} is no longer available"),
-            });
-            continue;
-        };
-
-        let bytes = match fs::read(robust::long_path(&file.path)) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                report
-                    .failed
-                    .push((file.path.clone(), robust::describe_io_error(&err)));
-                continue;
+        let recovered_before = report.recovered.len();
+        let failed_before = report.failed.len();
+        let skipped_before = report.skipped.len();
+        'one: {
+            // A file the scan could not read is reported once, with its reason, and the rest of
+            // the batch continues. This is the single most important line in the loop: during a
+            // real incident one file is always locked by the program that encrypted it.
+            if let Some(reason) = &file.error {
+                report.failed.push((file.path.clone(), reason.clone()));
+                break 'one;
             }
-        };
-        let plaintext = match file.method {
-            RecoveryMethod::Container => match decrypt_container(&bytes, &key.key) {
-                Ok(decrypted) => decrypted.plaintext,
-                Err(err) => {
-                    report.failed.push((file.path.clone(), err.to_string()));
-                    continue;
-                }
-            },
-            RecoveryMethod::RawCbc => {
-                let mut iv = [0u8; IV_LEN];
-                if bytes.len() <= IV_LEN {
-                    report
-                        .failed
-                        .push((file.path.clone(), "file too short".to_string()));
-                    continue;
-                }
-                iv.copy_from_slice(&bytes[..IV_LEN]);
-                match apply_mode(&key.key, AesMode::Cbc, &iv, &bytes[IV_LEN..], true)
-                    .and_then(|padded| pkcs7_unpad(&padded).map(<[u8]>::to_vec))
-                {
-                    Ok(plaintext) => plaintext,
-                    Err(err) => {
-                        report.failed.push((file.path.clone(), err.to_string()));
-                        continue;
-                    }
-                }
-            }
-            RecoveryMethod::RawCtr => {
-                let zero_iv = [0u8; IV_LEN];
-                match apply_mode(&key.key, AesMode::Ctr, &zero_iv, &bytes, true) {
-                    Ok(plaintext) => plaintext,
-                    Err(err) => {
-                        report.failed.push((file.path.clone(), err.to_string()));
-                        continue;
-                    }
-                }
-            }
-            RecoveryMethod::None => {
+            let accepted = match file.status {
+                RecoveryStatus::Verified => true,
+                RecoveryStatus::Probable => options.accept_probable,
+                RecoveryStatus::Unmatched => false,
+            };
+            if !accepted {
                 report.skipped.push(SkippedFile {
                     path: file.path.clone(),
-                    reason: "no recovery method".to_string(),
+                    reason: match file.status {
+                        RecoveryStatus::Probable => {
+                            "probable match only; re-run with --accept-probable to write it"
+                                .to_string()
+                        }
+                        _ => "no candidate key matched".to_string(),
+                    },
                 });
-                continue;
+                break 'one;
             }
-        };
 
-        let digest = sha256_hex(&plaintext);
-        if digest != file.plaintext_sha256 {
-            report.failed.push((
-                file.path.clone(),
-                format!("re-decryption produced a different digest ({digest})"),
-            ));
-            continue;
-        }
+            let Some(key_index) = file.key_index else {
+                report.skipped.push(SkippedFile {
+                    path: file.path.clone(),
+                    reason: "matched file has no key index".to_string(),
+                });
+                break 'one;
+            };
+            let Some(key) = keys.iter().find(|key| key.index == key_index) else {
+                report.skipped.push(SkippedFile {
+                    path: file.path.clone(),
+                    reason: format!("candidate key#{key_index} is no longer available"),
+                });
+                break 'one;
+            };
 
-        let output_path = target_path(&scan.directory, file, options);
-        if !options.overwrite && already_identical(&output_path, &digest) {
-            // The plaintext is already lying there from an earlier run. Writing a
-            // `.recovered` twin would only clutter the folder the user has to clean up.
-            report.skipped.push(SkippedFile {
-                path: file.path.clone(),
-                reason: format!(
-                    "already recovered: {} holds exactly this plaintext",
-                    output_path.display()
-                ),
-            });
-            continue;
-        }
-        // The same plaintext may already sit under its own name, in which case the
-        // collision-safe name is not needed either.
-        if !options.overwrite {
-            let primary = target_parent(&scan.directory, file, options).join(&file.suggested_name);
-            if primary != output_path && already_identical(&primary, &digest) {
+            let bytes = match fs::read(robust::long_path(&file.path)) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    report
+                        .failed
+                        .push((file.path.clone(), robust::describe_io_error(&err)));
+                    break 'one;
+                }
+            };
+            let plaintext = match file.method {
+                RecoveryMethod::Container => match decrypt_container(&bytes, &key.key) {
+                    Ok(decrypted) => decrypted.plaintext,
+                    Err(err) => {
+                        report.failed.push((file.path.clone(), err.to_string()));
+                        break 'one;
+                    }
+                },
+                RecoveryMethod::RawCbc => {
+                    let mut iv = [0u8; IV_LEN];
+                    if bytes.len() <= IV_LEN {
+                        report
+                            .failed
+                            .push((file.path.clone(), "file too short".to_string()));
+                        break 'one;
+                    }
+                    iv.copy_from_slice(&bytes[..IV_LEN]);
+                    match apply_mode(&key.key, AesMode::Cbc, &iv, &bytes[IV_LEN..], true)
+                        .and_then(|padded| pkcs7_unpad(&padded).map(<[u8]>::to_vec))
+                    {
+                        Ok(plaintext) => plaintext,
+                        Err(err) => {
+                            report.failed.push((file.path.clone(), err.to_string()));
+                            break 'one;
+                        }
+                    }
+                }
+                RecoveryMethod::RawCtr => {
+                    let zero_iv = [0u8; IV_LEN];
+                    match apply_mode(&key.key, AesMode::Ctr, &zero_iv, &bytes, true) {
+                        Ok(plaintext) => plaintext,
+                        Err(err) => {
+                            report.failed.push((file.path.clone(), err.to_string()));
+                            break 'one;
+                        }
+                    }
+                }
+                RecoveryMethod::None => {
+                    report.skipped.push(SkippedFile {
+                        path: file.path.clone(),
+                        reason: "no recovery method".to_string(),
+                    });
+                    break 'one;
+                }
+            };
+
+            let digest = sha256_hex(&plaintext);
+            if digest != file.plaintext_sha256 {
+                report.failed.push((
+                    file.path.clone(),
+                    format!("re-decryption produced a different digest ({digest})"),
+                ));
+                break 'one;
+            }
+
+            let output_path = target_path(&scan.directory, file, options);
+            if !options.overwrite && already_identical(&output_path, &digest) {
+                // The plaintext is already lying there from an earlier run. Writing a
+                // `.recovered` twin would only clutter the folder the user has to clean up.
                 report.skipped.push(SkippedFile {
                     path: file.path.clone(),
                     reason: format!(
                         "already recovered: {} holds exactly this plaintext",
-                        primary.display()
+                        output_path.display()
                     ),
                 });
-                continue;
+                break 'one;
             }
-        }
-        let cleared_readonly =
-            match write_with_readonly_retry(&output_path, &plaintext, options.overwrite) {
-                Ok(cleared) => cleared,
+            // The same plaintext may already sit under its own name, in which case the
+            // collision-safe name is not needed either.
+            if !options.overwrite {
+                let primary =
+                    target_parent(&scan.directory, file, options).join(&file.suggested_name);
+                if primary != output_path && already_identical(&primary, &digest) {
+                    report.skipped.push(SkippedFile {
+                        path: file.path.clone(),
+                        reason: format!(
+                            "already recovered: {} holds exactly this plaintext",
+                            primary.display()
+                        ),
+                    });
+                    break 'one;
+                }
+            }
+            let cleared_readonly =
+                match write_with_readonly_retry(&output_path, &plaintext, options.overwrite) {
+                    Ok(cleared) => cleared,
+                    Err(err) => {
+                        report.failed.push((
+                            file.path.clone(),
+                            format!(
+                                "writing {} failed: {}",
+                                output_path.display(),
+                                robust::describe_io_error(&err)
+                            ),
+                        ));
+                        break 'one;
+                    }
+                };
+            if cleared_readonly {
+                // Reported, not hidden: the user's own file attribute was changed.
+                report.notes.push(format!(
+                    "the read-only attribute of {} was cleared so --overwrite could replace it",
+                    output_path.display()
+                ));
+            }
+            // Verify what actually landed on disk, not what we intended to write.
+            let written = match fs::read(robust::long_path(&output_path)) {
+                Ok(written) => written,
                 Err(err) => {
                     report.failed.push((
                         file.path.clone(),
                         format!(
-                            "writing {} failed: {}",
+                            "reading back {} failed: {}",
                             output_path.display(),
                             robust::describe_io_error(&err)
                         ),
                     ));
-                    continue;
+                    break 'one;
                 }
             };
-        if cleared_readonly {
-            // Reported, not hidden: the user's own file attribute was changed.
-            report.notes.push(format!(
-                "the read-only attribute of {} was cleared so --overwrite could replace it",
-                output_path.display()
-            ));
-        }
-        // Verify what actually landed on disk, not what we intended to write.
-        let written = match fs::read(robust::long_path(&output_path)) {
-            Ok(written) => written,
-            Err(err) => {
+            let written_digest = sha256_hex(&written);
+            if written_digest != digest {
                 report.failed.push((
-                    file.path.clone(),
-                    format!(
-                        "reading back {} failed: {}",
-                        output_path.display(),
-                        robust::describe_io_error(&err)
-                    ),
+                    output_path.clone(),
+                    format!("written file hashes to {written_digest}, expected {digest}"),
                 ));
-                continue;
+                break 'one;
             }
-        };
-        let written_digest = sha256_hex(&written);
-        if written_digest != digest {
-            report.failed.push((
-                output_path.clone(),
-                format!("written file hashes to {written_digest}, expected {digest}"),
-            ));
-            continue;
+
+            let mut backup_path = None;
+            if let Some(backup_dir) = &options.backup_dir {
+                let relative = file
+                    .path
+                    .strip_prefix(&scan.directory)
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|_| {
+                        PathBuf::from(
+                            file.path
+                                .file_name()
+                                .map(|name| name.to_string_lossy().to_string())
+                                .unwrap_or_default(),
+                        )
+                    });
+                let destination = backup_dir.join(relative);
+                if let Some(parent) = destination.parent() {
+                    let _ = fs::create_dir_all(robust::long_path(parent));
+                }
+                match fs::rename(
+                    robust::long_path(&file.path),
+                    robust::long_path(&destination),
+                ) {
+                    Ok(()) => backup_path = Some(destination),
+                    Err(err) => report.failed.push((
+                        file.path.clone(),
+                        format!(
+                            "the plaintext was written, but moving the encrypted original to {} failed: {}",
+                            destination.display(),
+                            robust::describe_io_error(&err)
+                        ),
+                    )),
+                }
+            }
+
+            report.recovered.push(AppliedFile {
+                encrypted_path: file.path.clone(),
+                output_path,
+                bytes: written.len() as u64,
+                sha256: written_digest,
+                status: file.status,
+                key_index: Some(key_index),
+                backup_path,
+            });
         }
 
-        let mut backup_path = None;
-        if let Some(backup_dir) = &options.backup_dir {
-            let relative = file
-                .path
-                .strip_prefix(&scan.directory)
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|_| {
-                    PathBuf::from(
-                        file.path
-                            .file_name()
-                            .map(|name| name.to_string_lossy().to_string())
-                            .unwrap_or_default(),
-                    )
-                });
-            let destination = backup_dir.join(relative);
-            if let Some(parent) = destination.parent() {
-                let _ = fs::create_dir_all(robust::long_path(parent));
-            }
-            match fs::rename(
-                robust::long_path(&file.path),
-                robust::long_path(&destination),
+        let wrote = report.recovered.len() > recovered_before;
+        counters.failed += report.failed.len() - failed_before;
+        counters.skipped += report.skipped.len() - skipped_before;
+        if wrote {
+            counters.written += 1;
+            // Record the finished file *before* anyone is told about it: a stop (or a kill)
+            // between these two lines must never leave a file that is on disk but not in the
+            // checkpoint.
+            if let (Some(path), Some(checkpoint), Some(applied)) = (
+                &checkpoint_path,
+                checkpoint.as_mut(),
+                report.recovered.last(),
             ) {
-                Ok(()) => backup_path = Some(destination),
-                Err(err) => report.failed.push((
-                    file.path.clone(),
-                    format!(
-                        "the plaintext was written, but moving the encrypted original to {} failed: {}",
-                        destination.display(),
-                        robust::describe_io_error(&err)
-                    ),
-                )),
+                let modified = fs::metadata(robust::long_path(&applied.encrypted_path))
+                    .ok()
+                    .and_then(|metadata| modified_ms(&metadata));
+                checkpoint.record(CheckpointEntry {
+                    encrypted_path: applied.encrypted_path.display().to_string(),
+                    encrypted_bytes: file.encrypted_bytes,
+                    encrypted_modified_ms: modified,
+                    output_path: applied.output_path.display().to_string(),
+                    plaintext_sha256: applied.sha256.clone(),
+                    plaintext_bytes: applied.bytes,
+                    status: match applied.status {
+                        RecoveryStatus::Verified => "verified",
+                        RecoveryStatus::Probable => "probable",
+                        RecoveryStatus::Unmatched => "unmatched",
+                    }
+                    .to_string(),
+                    key_index: applied.key_index,
+                    backup_path: applied
+                        .backup_path
+                        .as_ref()
+                        .map(|path| path.display().to_string()),
+                    completed_at_ms: now_ms(),
+                });
+                checkpoint.updated_at_ms = now_ms();
+                save_checkpoint(checkpoint, path, &mut report.checkpoint_warnings);
             }
         }
+        counters.done += 1;
+        if report_progress(notify, &counters, ProgressPhase::File, Some(name)) {
+            report.stopped = true;
+            report_progress(notify, &counters, ProgressPhase::Stopped, None);
+            break;
+        }
+    }
 
-        report.recovered.push(AppliedFile {
-            encrypted_path: file.path.clone(),
-            output_path,
-            bytes: written.len() as u64,
-            sha256: written_digest,
-            status: file.status,
-            key_index: Some(key_index),
-            backup_path,
-        });
+    if let (Some(path), Some(checkpoint)) = (&checkpoint_path, checkpoint.as_mut()) {
+        if !report.stopped {
+            checkpoint.complete = true;
+            checkpoint.updated_at_ms = now_ms();
+            save_checkpoint(checkpoint, path, &mut report.checkpoint_warnings);
+        }
+    }
+    if !report.stopped {
+        report_progress(notify, &counters, ProgressPhase::Finished, None);
     }
 
     report
@@ -2380,6 +3059,7 @@ mod tests {
                 accept_probable: false,
                 backup_dir: Some(backup.clone()),
                 overwrite: false,
+                ..ApplyOptions::default()
             },
         );
 
@@ -2766,5 +3446,309 @@ mod tests {
         assert!(report.recovered.is_empty());
         assert_eq!(report.failed.len(), 1);
         fs::remove_dir_all(&dir).ok();
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Hardening wave 3: resumable batches, checkpoints and progress
+    // -----------------------------------------------------------------------------------
+
+    /// Three recoverable documents in `dir`, with the one candidate key that opens them.
+    fn three_file_batch(name: &str) -> (PathBuf, Vec<PathBuf>, Vec<KeyCandidate>) {
+        let dir = temp_dir(name);
+        let mut paths = Vec::new();
+        for (index, file) in ["one.docx.locked", "two.pdf.locked", "three.xlsx.locked"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut plaintext = decoy_docx();
+            plaintext.extend([index as u8; 8]);
+            paths.push(write_container(&dir, file, &plaintext));
+        }
+        (dir, paths, vec![candidate(0, &FIPS_KEY_256)])
+    }
+
+    /// `output_dir`, `checkpoint_dir` and a trust in the previous checkpoint.
+    fn resumable_options(out: &Path) -> ApplyOptions {
+        ApplyOptions {
+            output_dir: Some(out.to_path_buf()),
+            checkpoint_dir: Some(out.to_path_buf()),
+            resume: true,
+            ..ApplyOptions::default()
+        }
+    }
+
+    #[test]
+    fn a_finished_batch_writes_a_checkpoint_that_skips_the_work_next_time() {
+        let (dir, _paths, keys) = three_file_batch("checkpoint-ok");
+        let out = dir.join("out");
+        let options = resumable_options(&out);
+        let scan = scan_directory(&dir, &keys, &ScanOptions::default()).expect("scan");
+        let report = apply_scan(&scan, &keys, &options);
+        assert_eq!(report.recovered.len(), 3);
+        assert!(report.already_done.is_empty());
+        assert!(report.failed.is_empty());
+
+        let path = RecoveryCheckpoint::path_in(&out);
+        assert_eq!(report.checkpoint_path.as_deref(), Some(path.as_path()));
+        let (checkpoint, warnings) = RecoveryCheckpoint::load(&path);
+        let checkpoint = checkpoint.expect("the checkpoint was written");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(checkpoint.schema_version, CHECKPOINT_SCHEMA_VERSION);
+        assert_eq!(checkpoint.done_count(), 3);
+        assert!(
+            checkpoint.complete,
+            "a batch that ran to the end is complete"
+        );
+
+        // Second run: the scan proves all three without a key, the apply writes nothing.
+        let scan =
+            scan_directory_resumable(&dir, &keys, &ScanOptions::default(), Some(&checkpoint))
+                .expect("scan");
+        assert_eq!(scan.already_recovered(), 3);
+        let report = apply_scan(&scan, &keys, &options);
+        assert!(report.recovered.is_empty(), "nothing is written twice");
+        assert_eq!(report.already_done.len(), 3);
+        assert!(report.failed.is_empty());
+
+        // No `.recovered` twin, no `.2` twin: exactly three plaintexts beside the checkpoint.
+        let mut names: Vec<String> = fs::read_dir(&out)
+            .expect("out dir")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        assert!(
+            names.iter().all(|name| !name.contains(RECOVERED_SUFFIX)),
+            "duplicate copies were created: {names:?}"
+        );
+        assert_eq!(
+            names,
+            vec![
+                "one.docx".to_string(),
+                CHECKPOINT_FILE.to_string(),
+                "three.xlsx".to_string(),
+                "two.pdf".to_string(),
+            ]
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_resumed_scan_does_not_need_a_key_at_all() {
+        let (dir, _paths, keys) = three_file_batch("checkpoint-nokeys");
+        let out = dir.join("out");
+        let options = resumable_options(&out);
+        let scan = scan_directory(&dir, &keys, &ScanOptions::default()).expect("scan");
+        apply_scan(&scan, &keys, &options);
+        let (checkpoint, _) = RecoveryCheckpoint::load(&RecoveryCheckpoint::path_in(&out));
+        let checkpoint = checkpoint.expect("checkpoint");
+
+        // An empty candidate list can only report a file as verified through the digest
+        // proof — so this proves the resumed path never decrypts anything.
+        let scan = scan_directory_resumable(&dir, &[], &ScanOptions::default(), Some(&checkpoint))
+            .expect("scan");
+        assert_eq!(scan.files.len(), 3);
+        assert_eq!(scan.already_recovered(), 3);
+        assert_eq!(scan.verified(), 3);
+        assert_eq!(scan.files[0].entropy_before, 0.0, "the file was not read");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_interrupted_batch_resumes_without_redoing_finished_files() {
+        let (dir, paths, keys) = three_file_batch("checkpoint-stop");
+        let out = dir.join("out");
+        let options = resumable_options(&out);
+        let scan = scan_directory(&dir, &keys, &ScanOptions::default()).expect("scan");
+
+        let mut events = Vec::new();
+        let mut files_seen = 0usize;
+        let report = apply_scan_with_progress(&scan, &keys, &options, &mut |event| {
+            events.push(event.clone());
+            if event.phase == ProgressPhase::File {
+                files_seen += 1;
+                if files_seen == 2 {
+                    return ProgressControl::Stop;
+                }
+            }
+            ProgressControl::Continue
+        });
+        assert!(report.stopped, "the batch honoured the stop request");
+        assert_eq!(report.recovered.len(), 2, "one file was finished per event");
+        assert_eq!(
+            events.first().map(|event| event.phase),
+            Some(ProgressPhase::Started)
+        );
+        assert_eq!(
+            events.last().map(|event| event.phase),
+            Some(ProgressPhase::Stopped)
+        );
+
+        let path = RecoveryCheckpoint::path_in(&out);
+        let (checkpoint, warnings) = RecoveryCheckpoint::load(&path);
+        let checkpoint = checkpoint.expect("checkpoint");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(!checkpoint.complete, "an interrupted batch is not complete");
+        assert_eq!(checkpoint.done_count(), 2);
+        assert!(
+            checkpoint
+                .entries
+                .iter()
+                .all(|entry| entry.completed_at_ms > 0),
+            "every entry says when it was written"
+        );
+
+        // Resume: the two finished files are proved and skipped, the third is written.
+        let scan =
+            scan_directory_resumable(&dir, &keys, &ScanOptions::default(), Some(&checkpoint))
+                .expect("scan");
+        let report = apply_scan(&scan, &keys, &options);
+        assert_eq!(report.already_done.len(), 2);
+        assert_eq!(report.recovered.len(), 1);
+        assert!(report.failed.is_empty());
+        for path in &paths {
+            let suggested = suggested_name(path);
+            assert!(out.join(&suggested).is_file(), "{suggested} is on disk");
+            let twin = out.join(format!("{suggested}{RECOVERED_SUFFIX}"));
+            assert!(!twin.exists(), "no duplicate copy for {suggested}");
+        }
+        let (checkpoint, _) = RecoveryCheckpoint::load(&RecoveryCheckpoint::path_in(&out));
+        assert!(checkpoint.expect("checkpoint").complete);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_changed_plaintext_or_encrypted_file_is_redone_not_skipped() {
+        let (dir, paths, keys) = three_file_batch("checkpoint-proof");
+        let out = dir.join("out");
+        let options = resumable_options(&out);
+        let scan = scan_directory(&dir, &keys, &ScanOptions::default()).expect("scan");
+        assert_eq!(apply_scan(&scan, &keys, &options).recovered.len(), 3);
+
+        // A recovered file the user edited afterwards is no proof of anything.
+        let edited = out.join(suggested_name(&paths[0]));
+        fs::write(&edited, b"edited by hand").expect("write");
+        // An encrypted file that changed after the checkpoint was written is not the file
+        // the entry describes.
+        fs::write(&paths[1], b"changed ciphertext of a different length").expect("write");
+
+        let (checkpoint, _) = RecoveryCheckpoint::load(&RecoveryCheckpoint::path_in(&out));
+        let checkpoint = checkpoint.expect("checkpoint");
+        let scan =
+            scan_directory_resumable(&dir, &keys, &ScanOptions::default(), Some(&checkpoint))
+                .expect("scan");
+        assert_eq!(
+            scan.already_recovered(),
+            1,
+            "only the untouched file is proved"
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_checkpoint_from_another_key_set_is_reported_and_not_trusted() {
+        let (dir, _paths, keys) = three_file_batch("checkpoint-keys");
+        let out = dir.join("out");
+        let options = resumable_options(&out);
+        let scan = scan_directory(&dir, &keys, &ScanOptions::default()).expect("scan");
+        assert_eq!(apply_scan(&scan, &keys, &options).recovered.len(), 3);
+
+        // A second candidate key changes the fingerprint: proof from the first run may not
+        // describe what this run would write.
+        let mut wider = keys.clone();
+        wider.push(candidate(1, &FIPS_KEY_128));
+        let scan = scan_directory(&dir, &wider, &ScanOptions::default()).expect("scan");
+        let report = apply_scan(&scan, &wider, &options);
+        assert!(
+            report
+                .checkpoint_warnings
+                .iter()
+                .any(|warning| warning.contains("different key set")),
+            "{:?}",
+            report.checkpoint_warnings
+        );
+        assert!(report.already_done.is_empty());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_damaged_or_future_checkpoint_is_a_warning_not_a_failure() {
+        let (dir, _paths, keys) = three_file_batch("checkpoint-damaged");
+        let out = dir.join("out");
+        let options = resumable_options(&out);
+        let scan = scan_directory(&dir, &keys, &ScanOptions::default()).expect("scan");
+        assert_eq!(apply_scan(&scan, &keys, &options).recovered.len(), 3);
+
+        let path = RecoveryCheckpoint::path_in(&out);
+        for damaged in [
+            "this is not json".to_string(),
+            String::new(),
+            r#"{"schema_version":99,"scan_dir":"x","fingerprint":"y","entries":[]}"#.to_string(),
+        ] {
+            fs::write(&path, &damaged).expect("write");
+            let scan = scan_directory(&dir, &keys, &ScanOptions::default()).expect("scan");
+            let report = apply_scan(&scan, &keys, &options);
+            assert!(
+                !report.checkpoint_warnings.is_empty(),
+                "a damaged checkpoint is reported: {damaged:?}"
+            );
+            // The batch still did its job: every plaintext is there and verified.
+            assert!(report.failed.is_empty(), "{:?}", report.failed);
+            for file in &scan.files {
+                assert!(out.join(&file.suggested_name).is_file());
+            }
+        }
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn progress_events_count_every_file_and_end_with_finished() {
+        let (dir, _paths, keys) = three_file_batch("checkpoint-progress");
+        let out = dir.join("out");
+        let options = resumable_options(&out);
+        let scan = scan_directory(&dir, &keys, &ScanOptions::default()).expect("scan");
+        let mut events = Vec::new();
+        apply_scan_with_progress(&scan, &keys, &options, &mut |event| {
+            events.push(event.clone());
+            ProgressControl::Continue
+        });
+
+        assert_eq!(events[0].phase, ProgressPhase::Started);
+        assert_eq!(events[0].total, 3);
+        assert_eq!(events[0].done, 0);
+        let files: Vec<&ProgressEvent> = events
+            .iter()
+            .filter(|event| event.phase == ProgressPhase::File)
+            .collect();
+        assert_eq!(files.len(), 3);
+        assert_eq!(files[2].done, 3);
+        assert_eq!(files[2].written, 3);
+        assert!(files.iter().all(|event| event.current.is_some()));
+        let last = events.last().expect("event");
+        assert_eq!(last.phase, ProgressPhase::Finished);
+        assert_eq!(last.done, 3);
+
+        // The JSONL line keeps every counter, so a log reader needs no second source.
+        let line = last.to_json(1_700_000_000_000);
+        let parsed: serde_json::Value = serde_json::from_str(&line).expect("json");
+        assert_eq!(parsed["event"], "progress");
+        assert_eq!(parsed["phase"], "finished");
+        assert_eq!(parsed["written"], 3);
+        assert_eq!(parsed["total"], 3);
+        assert_eq!(parsed["ts_ms"], 1_700_000_000_000u64);
+        assert!(last.describe().starts_with("finished 3/3"));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_checkpoint_path_normalises_separators_and_the_verbatim_prefix() {
+        assert_eq!(
+            normalise_path(Path::new(r"C:\Users\me\a.docx.locked")),
+            "c:/users/me/a.docx.locked"
+        );
+        assert_eq!(
+            normalise_path(Path::new("/tmp/x/A.DOCX.LOCKED")),
+            "/tmp/x/a.docx.locked"
+        );
     }
 }

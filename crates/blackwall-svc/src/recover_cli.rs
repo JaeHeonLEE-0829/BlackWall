@@ -21,8 +21,9 @@
 use std::path::{Path, PathBuf};
 
 use blackwall_core::recover::{
-    apply_scan, load_candidates, scan_directory, AesMode, ApplyOptions, ApplyReport, KeyCandidate,
-    KeySource, RecoveryMethod, RecoveryScan, RecoveryStatus, ScanOptions,
+    apply_scan_with_progress, load_candidates, now_ms, scan_directory_resumable, AesMode,
+    ApplyOptions, ApplyReport, KeyCandidate, KeySource, ProgressControl, ProgressEvent,
+    ProgressPhase, RecoveryCheckpoint, RecoveryMethod, RecoveryScan, RecoveryStatus, ScanOptions,
 };
 use blackwall_core::robust;
 use serde::Serialize;
@@ -59,6 +60,15 @@ pub struct RecoverRequest {
     /// Empty means "every file the scan finds". The dashboard's wizard sends the files the
     /// user left ticked, so an unticked file is neither written nor listed.
     pub only: Vec<PathBuf>,
+    /// Folder that holds the resume checkpoint (`--recover-checkpoint`).
+    ///
+    /// Defaults to the output folder for an apply pass (and to the scanned folder when the
+    /// plaintext is written in place). A dry run never writes one.
+    pub checkpoint: Option<PathBuf>,
+    /// Trust a previous checkpoint so finished files are skipped (`--resume`).
+    pub resume: bool,
+    /// Print one JSON progress object per line on stderr (`--progress-jsonl`).
+    pub progress_jsonl: bool,
 }
 
 /// Exit codes, mirrored in `USAGE`.
@@ -96,6 +106,11 @@ pub struct RecoverDocument {
     pub unmatched: usize,
     /// Files written by this run (empty in a dry run).
     pub written: usize,
+    /// Files a previous run had already recovered (proved by digest, not re-decrypted).
+    pub already_done: usize,
+    /// Files that needed no work at all: the count above plus the plaintexts found already
+    /// on disk with the right digest.
+    pub already_present: usize,
     /// Files that could not be read or written, with the reason in `warnings` and on the
     /// file entry itself. A non-zero value here does **not** mean the run failed: the other
     /// files were still recovered.
@@ -106,6 +121,13 @@ pub struct RecoverDocument {
     /// Where encrypted originals were moved, when they were.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backup_dir: Option<String>,
+    /// `true` when a resume checkpoint was read and its entries were trusted.
+    pub resumed: bool,
+    /// The checkpoint file this run used, when it used one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkpoint_path: Option<String>,
+    /// `true` when the batch stopped early (a checkpoint is still valid).
+    pub stopped: bool,
     /// Per-file scan results.
     pub files: Vec<FileEntry>,
     /// Problems met while walking or writing.
@@ -157,6 +179,9 @@ pub struct FileEntry {
     /// Why this file could not be read or written; `status` is `ERROR` when it is set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// `true` when a previous run already wrote this plaintext and the checkpoint proved it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub already_recovered: bool,
 }
 
 /// Collects the candidate keys: `key_candidates.json` first, then `--recover-key` extras.
@@ -203,6 +228,19 @@ pub fn run(request: &RecoverRequest) -> u8 {
         .unwrap_or_else(|| request.incident_dir.clone());
     let scan_root_display = scan_root.display().to_string();
 
+    // Where the resume checkpoint lives. A dry run promises to write nothing, so it gets
+    // none; an apply pass keeps one next to its output, because the batch that must be
+    // resumable is exactly the one that was interrupted.
+    let checkpoint_dir = if request.dry_run {
+        None
+    } else {
+        request
+            .checkpoint
+            .clone()
+            .or_else(|| request.output_dir.clone())
+            .or_else(|| request.resume.then(|| scan_root.clone()))
+    };
+
     // The `--json` document is the whole output: a machine parsing stdout must not have to
     // strip a banner first.
     if !request.json {
@@ -231,9 +269,32 @@ pub fn run(request: &RecoverRequest) -> u8 {
                 .map(|path| path.display().to_string())
                 .unwrap_or_else(|| "keep".to_string()),
         );
+        if let Some(dir) = &checkpoint_dir {
+            println!(
+                "[recover] checkpoint={} resume={}",
+                RecoveryCheckpoint::path_in(dir).display(),
+                request.resume
+            );
+        }
     }
 
-    let scan = match scan_directory(&scan_root, &keys, &ScanOptions::default()) {
+    let previous = match (&checkpoint_dir, request.resume) {
+        (Some(dir), true) => {
+            let (loaded, notes) = RecoveryCheckpoint::load(&RecoveryCheckpoint::path_in(dir));
+            for note in notes {
+                push_unique(&mut warnings, note);
+            }
+            loaded
+        }
+        _ => None,
+    };
+
+    let scan = match scan_directory_resumable(
+        &scan_root,
+        &keys,
+        &ScanOptions::default(),
+        previous.as_ref(),
+    ) {
         Ok(scan) => scan,
         Err(err) => {
             eprintln!(
@@ -250,7 +311,16 @@ pub fn run(request: &RecoverRequest) -> u8 {
     let applied = if request.dry_run {
         None
     } else {
-        Some(apply_scan(
+        let mut notify = |event: &ProgressEvent| {
+            // stderr only: stdout carries the one JSON document a caller parses.
+            if request.progress_jsonl {
+                eprintln!("{}", event.to_json(now_ms()));
+            } else if !request.json && event.phase == ProgressPhase::File {
+                eprintln!("[recover] progress {}", event.describe());
+            }
+            ProgressControl::Continue
+        };
+        Some(apply_scan_with_progress(
             &scan,
             &keys,
             &ApplyOptions {
@@ -258,7 +328,10 @@ pub fn run(request: &RecoverRequest) -> u8 {
                 accept_probable: request.accept_probable,
                 backup_dir: request.backup_dir.clone(),
                 overwrite: request.overwrite,
+                checkpoint_dir: checkpoint_dir.clone(),
+                resume: request.resume,
             },
+            &mut notify,
         ))
     };
 
@@ -283,11 +356,17 @@ pub fn run(request: &RecoverRequest) -> u8 {
         print_human(&document);
     }
 
+    // A batch whose files are already on disk (proved by digest) did its job; only then is a
+    // missing candidate list not a failure worth exiting 3 for.
+    if document.written > 0
+        || document.already_done > 0
+        || document.already_present > 0
+        || (request.dry_run && document.verified + document.probable > 0)
+    {
+        return EXIT_OK;
+    }
     if keys.is_empty() {
         return EXIT_NO_KEYS;
-    }
-    if document.written > 0 || (request.dry_run && document.verified + document.probable > 0) {
-        return EXIT_OK;
     }
     EXIT_NOTHING
 }
@@ -349,18 +428,37 @@ fn build_document(
                 }),
                 note: file.note.clone(),
                 error,
+                already_recovered: file.already_recovered,
             }
         })
         .collect::<Vec<_>>();
 
-    let mut warnings = warnings.to_vec();
+    let mut unique_warnings: Vec<String> = Vec::new();
+    for warning in warnings {
+        push_unique(&mut unique_warnings, warning.clone());
+    }
+    if scan.already_recovered() > 0 {
+        push_unique(
+            &mut unique_warnings,
+            format!(
+                "{} file(s) were already recovered by a previous run and are not written again (digest re-verified)",
+                scan.already_recovered()
+            ),
+        );
+    }
+    let mut warnings = unique_warnings;
     let mut failed = 0usize;
     if let Some(report) = applied {
         failed += report.failed.len();
         for (path, reason) in &report.failed {
             warnings.push(format!("{}: {reason}", path.display()));
         }
-        warnings.extend(report.notes.iter().cloned());
+        for note in &report.notes {
+            push_unique(&mut warnings, note.clone());
+        }
+        for note in &report.checkpoint_warnings {
+            push_unique(&mut warnings, note.clone());
+        }
     }
     // A file the scan could not read is a failure too, but `apply_scan` already reported it,
     // so only count what the write pass did not see.
@@ -386,6 +484,21 @@ fn build_document(
         probable: scan.probable(),
         unmatched: scan.unmatched(),
         written: applied.as_ref().map_or(0, |report| report.recovered.len()),
+        already_done: applied
+            .as_ref()
+            .map_or(scan.already_recovered(), |report| report.already_done.len()),
+        already_present: applied
+            .as_ref()
+            .map_or(scan.already_recovered(), |report| report.already_present()),
+        resumed: scan.already_recovered() > 0
+            || applied
+                .as_ref()
+                .is_some_and(|report| !report.already_done.is_empty()),
+        checkpoint_path: applied
+            .as_ref()
+            .and_then(|report| report.checkpoint_path.as_ref())
+            .map(|path| path.display().to_string()),
+        stopped: applied.as_ref().is_some_and(|report| report.stopped),
         failed,
         output_dir: request
             .output_dir
@@ -397,6 +510,18 @@ fn build_document(
             .map(|path| path.display().to_string()),
         files,
         warnings,
+    }
+}
+
+/// `skip_serializing_if` helper: a `false` flag is left out of the document.
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Adds a message once: a 4 000-file batch must not print the same warning 4 000 times.
+fn push_unique(warnings: &mut Vec<String>, message: String) {
+    if !warnings.contains(&message) {
+        warnings.push(message);
     }
 }
 
@@ -444,15 +569,27 @@ fn print_human(document: &RecoverDocument) {
         println!("[recover] warning={warning}");
     }
     println!(
-        "[recover] summary: {} verified, {} probable, {} unmatched, {} written, {} failed, {} files scanned{}",
+        "[recover] summary: {} verified, {} probable, {} unmatched, {} written, {} already recovered, {} failed, {} files scanned{}",
         document.verified,
         document.probable,
         document.unmatched,
         document.written,
+        document.already_done,
         document.failed,
         document.files_scanned,
         if document.dry_run { " (dry run)" } else { "" }
     );
+    if document.already_done > 0 {
+        println!(
+            "[recover] {} file(s) were already recovered by a previous run and were left untouched (digest re-verified)",
+            document.already_done
+        );
+    }
+    if document.stopped {
+        println!(
+            "[recover] the batch stopped early; run again with --resume to finish the remaining files"
+        );
+    }
     if document.failed > 0 {
         println!(
             "[recover] {} file(s) could not be read or written; the rest of the batch was still processed",
@@ -529,7 +666,9 @@ pub fn mode_label(mode: AesMode) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blackwall_core::recover::{encrypt_container, sha256_hex, CONTAINER_HEADER_LEN};
+    use blackwall_core::recover::{
+        encrypt_container, scan_directory, sha256_hex, CONTAINER_HEADER_LEN,
+    };
 
     const KEY: [u8; 32] = [
         0x42, 0x6c, 0x61, 0x63, 0x6b, 0x57, 0x61, 0x6c, 0x6c, 0x53, 0x69, 0x6d, 0x4b, 0x65, 0x79,
@@ -1039,6 +1178,181 @@ mod tests {
         };
         assert_eq!(run(&request), EXIT_OK);
         assert!(out.join("[신고서] 2026년 예산(안) #1.xlsx").is_file());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Hardening wave 3: resumable batches through the CLI
+    // -----------------------------------------------------------------------------------
+
+    /// Runs the apply pass and returns the document it would have printed.
+    fn apply_document(request: &RecoverRequest) -> RecoverDocument {
+        let (keys, key_path, mut warnings) = gather_keys(request);
+        let scan_root = request
+            .scan_dir
+            .clone()
+            .unwrap_or_else(|| request.incident_dir.clone());
+        let checkpoint_dir = request
+            .checkpoint
+            .clone()
+            .or_else(|| request.output_dir.clone())
+            .or_else(|| request.resume.then(|| scan_root.clone()));
+        let (previous, notes) = match (&checkpoint_dir, request.resume) {
+            (Some(dir), true) => RecoveryCheckpoint::load(&RecoveryCheckpoint::path_in(dir)),
+            _ => (None, Vec::new()),
+        };
+        for note in notes {
+            push_unique(&mut warnings, note);
+        }
+        let scan = scan_directory_resumable(
+            &scan_root,
+            &keys,
+            &ScanOptions::default(),
+            previous.as_ref(),
+        )
+        .expect("scan");
+        let applied = apply_scan_with_progress(
+            &scan,
+            &keys,
+            &ApplyOptions {
+                output_dir: request.output_dir.clone(),
+                accept_probable: request.accept_probable,
+                backup_dir: request.backup_dir.clone(),
+                overwrite: request.overwrite,
+                checkpoint_dir,
+                resume: request.resume,
+            },
+            &mut |_| ProgressControl::Continue,
+        );
+        build_document(
+            request,
+            &scan,
+            key_path.as_ref(),
+            &Some(applied),
+            &warnings,
+            &scan_root.display().to_string(),
+        )
+    }
+
+    #[test]
+    fn a_second_run_with_resume_writes_nothing_and_reports_the_finished_files() {
+        let (dir, files) = two_file_incident("resume-twice");
+        let out = dir.join("out");
+        let request = RecoverRequest {
+            incident_dir: dir.clone(),
+            output_dir: Some(out.clone()),
+            resume: true,
+            ..RecoverRequest::default()
+        };
+        assert_eq!(run(&request), EXIT_OK);
+        let checkpoint_path = RecoveryCheckpoint::path_in(&out);
+        assert!(
+            checkpoint_path.is_file(),
+            "an apply pass leaves a resume record"
+        );
+
+        let document = apply_document(&request);
+        assert_eq!(document.written, 0, "nothing is written twice");
+        assert_eq!(document.already_done, 2);
+        assert!(document.resumed);
+        assert_eq!(
+            document.checkpoint_path.as_deref(),
+            Some(checkpoint_path.to_string_lossy().as_ref())
+        );
+        assert!(document.files.iter().all(|file| file.already_recovered));
+        assert!(document
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("already recovered")));
+
+        // The same request through `run` is a success, not "nothing recoverable".
+        assert_eq!(run(&request), EXIT_OK);
+        // And no duplicate copy appeared beside the plaintexts.
+        for file in &files {
+            let suggested = blackwall_core::recover::suggested_name(file);
+            assert!(out.join(&suggested).is_file());
+            assert!(!out
+                .join(format!(
+                    "{}{}",
+                    suggested,
+                    blackwall_core::recover::RECOVERED_SUFFIX
+                ))
+                .exists());
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_recovered_file_that_is_gone_is_written_again_on_resume() {
+        let (dir, files) = two_file_incident("resume-gone");
+        let out = dir.join("out");
+        let request = RecoverRequest {
+            incident_dir: dir.clone(),
+            output_dir: Some(out.clone()),
+            resume: true,
+            ..RecoverRequest::default()
+        };
+        assert_eq!(run(&request), EXIT_OK);
+
+        // The user deleted one recovered file: the checkpoint's proof fails and exactly that
+        // file is redone.
+        let gone = out.join(blackwall_core::recover::suggested_name(&files[0]));
+        assert!(gone.is_file());
+        std::fs::remove_file(&gone).expect("delete");
+
+        let document = apply_document(&request);
+        assert_eq!(document.written, 1);
+        assert_eq!(document.already_done, 1);
+        assert!(gone.is_file(), "the deleted file is back");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_dry_run_never_writes_a_checkpoint() {
+        let (dir, _files) = two_file_incident("resume-dry");
+        let out = dir.join("out");
+        let request = RecoverRequest {
+            incident_dir: dir.clone(),
+            output_dir: Some(out.clone()),
+            resume: true,
+            dry_run: true,
+            ..RecoverRequest::default()
+        };
+        let keys = gather_keys(&request).0;
+        let scan = scan_directory(&dir, &keys, &ScanOptions::default()).expect("scan");
+        assert_eq!(scan.already_recovered(), 0);
+        assert_eq!(run(&request), EXIT_OK);
+        assert!(
+            !out.exists() && !RecoveryCheckpoint::path_in(&out).exists(),
+            "a dry run writes nothing at all"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_corrupt_checkpoint_does_not_stop_the_batch() {
+        let (dir, _files) = two_file_incident("resume-broken");
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out).expect("out");
+        std::fs::write(RecoveryCheckpoint::path_in(&out), b"{ truncated").expect("write");
+        let request = RecoverRequest {
+            incident_dir: dir.clone(),
+            output_dir: Some(out.clone()),
+            resume: true,
+            ..RecoverRequest::default()
+        };
+        let document = apply_document(&request);
+        assert_eq!(document.written, 2, "every file is rewritten");
+        assert!(!document.failed > 0);
+        assert!(document
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("could not be parsed")));
+        assert_eq!(document.already_present, 0, "the first pass had work to do");
+
+        // A second run finds the plaintexts already in place: it writes nothing, and that is
+        // a success ("your files are there"), not "nothing was recoverable".
+        assert_eq!(run(&request), EXIT_OK);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

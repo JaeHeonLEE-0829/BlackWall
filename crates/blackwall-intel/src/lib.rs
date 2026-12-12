@@ -64,6 +64,16 @@ pub use yara_engine::{RuleHit, YaraEngine, YaraScan, YaraSource};
 pub enum IntelError {
     /// SQLite reported an error (message only: rusqlite errors are not `Clone`).
     Db(String),
+    /// The database was written by a newer BlackWall (`PRAGMA user_version` is higher).
+    ///
+    /// Opening it anyway would migrate *backwards*: the older build would create its own
+    /// tables, stamp its own version and leave the newer schema half-claimed.
+    SchemaTooNew {
+        /// Version found in the file.
+        found: i64,
+        /// Version this build understands.
+        supported: i64,
+    },
     /// Filesystem error.
     Io(String),
     /// Malformed JSON manifest/feed.
@@ -99,6 +109,10 @@ impl std::fmt::Display for IntelError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Db(detail) => write!(f, "sqlite: {detail}"),
+            Self::SchemaTooNew { found, supported } => write!(
+                f,
+                "the database schema is {found}, but this build supports {supported}: it was written by a newer BlackWall"
+            ),
             Self::Io(detail) => write!(f, "io: {detail}"),
             Self::Json(detail) => write!(f, "json: {detail}"),
             Self::HashMismatch { expected, actual } => {

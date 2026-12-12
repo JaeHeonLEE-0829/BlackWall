@@ -392,6 +392,7 @@ mod tests {
                 r"C:\Users\me\AppData\Local\BlackWall\Recovered\inc_1",
             )),
             only: vec![PathBuf::from(r"C:\Users\me\Documents\a.docx.locked")],
+            resume: false,
         };
         let view = run_recover(&fake, Path::new("blackwall-svc.exe"), &request);
         let args = fake.last_args();

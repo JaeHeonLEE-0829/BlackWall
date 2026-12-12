@@ -137,6 +137,9 @@ fn main() -> ExitCode {
             extra_keys: options.recover_keys.clone(),
             overwrite: options.overwrite,
             only: options.recover_only.clone(),
+            checkpoint: options.recover_checkpoint.clone(),
+            resume: options.resume,
+            progress_jsonl: options.progress_jsonl,
         };
         return ExitCode::from(recover_cli::run(&request));
     }
