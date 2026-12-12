@@ -10,10 +10,10 @@
 | :--- | :--- |
 | **현재 Phase** | Phase 1 완료(Milestone 1~3) → Phase 2 완료(Milestone 1~3) → **Phase 3 진행 중**: **Milestone 1**(커널 미니필터 + `ObRegisterCallbacks` 프로세스 보호 + 통신 포트) 완료, **Milestone 2**(스레드 핸들 보호 + 테스트 서명 + MSI 드라이버 스테이징) 완료, **Milestone 3**(추출 키 복구 어시스턴트 + `--doctor` 7항목 자가진단·자기치유 + WinHTTP 실제 TLS·재시도·오프라인 폴백) 완료, **Phase 3 후속 — 3탭 대시보드 UI 개편** 완료, **하드닝 Wave 1**(설치·기동·복구·장애 복원력: 손상 아티팩트 방어 + 파일 단위 실패 격리 + 파이프 오류 분류·비차단 UI + 복구 위저드 대상 폴더 자동 탐색) 완료 — 커널 실기 로드/차단 검증만 `[PENDING_WINDOWS_HOST_VERIFY]` |
 | **에이전트 상태** | `ACTIVE` (가능한 상태: `ACTIVE` / `WAITING_QUOTA_RESET` / `BLOCKED`) |
-| **마지막 완료 커밋** | `ecae522` (Run [48983612725](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48983612725) **두 잡 PASS** — Linux 50초 / Windows 8분 27초) — 하드닝 Wave 1. 앞선 확정 런: 기능 `d922c72` (Run [48981149709](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48981149709), Linux 52초 / Windows 7분 21초), 문서 `4c0db1b` (Run [48981924004](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48981924004)) — 하드닝 Wave 1 (스모크: BOM 키파일 verified=1, 0바이트 키파일 exit 3, 절단 키파일 salvage=True verified=1, 잠긴 파일 포함 배치 written=1 failed=1, 한글 이름 복구 일치, MSI 4,317,184B). 기능 `01e5883` (Run 48980352318, 스모크 1건 실패 — 제품이 아니라 스모크의 `-Path` 와일드카드 버그) · 수정 `d922c72` |
+| **마지막 완료 커밋** | `6749917` (Run [48985455479](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48985455479) **두 잡 PASS** — Linux 1분 04초 / Windows 6분 35초) — 하드닝 Wave 1 최종(허용 목록·디코이 레지스트리까지 `robust` 적용). 코드 `01e5883` → `d922c72`(스모크 `-LiteralPath`) → `ecae522`(빈 파일 경고 중복 제거) → `6749917`(allowlist/registry BOM), 문서 `4c0db1b`·`e428c8a`·`b38b23e` |
 | **현재 진행 중 작업** | 없음 (작업 트리 `CLEAN`) — 하드닝 Wave 1 완료, Wave 2 대기 |
 | **다음 예정 작업** | **하드닝 Wave 2 — 기동·설치·장기 운용**: ① 서비스 기동 실패 시나리오(포트 점유·데이터 폴더 권한·드라이버 미로드·레지스트리 손상) 자동 진단과 1줄 복구 ② MSI 설치/업그레이드/제거 실패 롤백 검증(설치 중 파일 잠김·재부팅 필요 상태) ③ 장기 운용: 로그 무한 증가·quarantine 폴더 폭증·allowlist 무결성에 대한 상한과 자동 정리 정책 ④ 덤프 크기/키 후보 상한 하에서의 복구 위저드 대용량 폴더 UX(진행률·부분 결과 저장) ⑤ Wave 1의 `robust`를 `allowlist.json`·`registry.json`·`intel.db` 읽기 경로로 확대 ⑥ VM 실기: `testsigning` 드라이버 로드·`taskkill` 차단·Driver Verifier 24시간(`[PENDING_WINDOWS_HOST_VERIFY]`) ⑦ 유휴 RAM 실측·클린 VM 1클릭 설치(`[PENDING_WINDOWS_HOST_VERIFY]`) |
-| **마지막 업데이트 (KST)** | `2026-12-12 23:20 KST` |
+| **마지막 업데이트 (KST)** | `2026-12-12 23:35 KST` |
 
 ### 환경 및 검증 경계 (2026-12-11, 사용자와 합의된 전제)
 
@@ -208,7 +208,7 @@
 | **도달 한도 유형** | `-` (`Daily` / `Weekly` / `Both`) |
 | **추정 사용률 (%)** | `-` |
 | **다음 초기화 예정 시각 (KST)** | `-` |
-| **안정 커밋 해시 (`main`)** | `ecae522` (하드닝 Wave 1 — Run 48983612725 두 잡 PASS) |
+| **안정 커밋 해시 (`main`)** | `6749917` (하드닝 Wave 1 최종 — Run 48985455479 두 잡 PASS, BOM/0바이트/절단 키파일·잠긴 파일 포함 배치·한글 이름·BOM 허용 목록 보존·MSI 4,317,184B) |
 | **작업 트리 청결 여부** | `CLEAN` |
 | **재개 시 첫 번째 실행 지시** | `1) AGENTS.md, docs/PROGRESS.md, docs/KNOWHOW.md(KH-037~059) 읽기 -> 2) Tier 1(fmt/clippy/test host+msvc, CC/AR/링커=.toolchain/bin, CC_x86_64_pc_windows_msvc=/bin/false) 재실행 -> 3) 하드닝 Wave 2 착수(서비스 기동 실패 진단·MSI 롤백·장기 운용 상한) 또는 VM 실기 검증(testsigning 드라이버 로드·taskkill 차단)` |
 
