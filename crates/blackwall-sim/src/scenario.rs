@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use blackwall_core::canary::{default_set, CanaryKind, CanaryPosition, CanarySpec};
 use blackwall_core::key_scanner::{expand_key_with, AesVariant};
+use blackwall_core::recover::{encrypt_container, sha256_hex, AesMode};
 
 /// Dummy AES-256 key that the simulator plants in RAM. The exact value is public: it is
 /// only ever used as a test fixture, and the smoke test asserts that this value comes
@@ -75,6 +76,31 @@ pub struct ScenarioReport {
     pub payload_seed: u64,
     /// Process ID of the simulator (filled in at runtime).
     pub pid: u32,
+    /// Encrypted twins the recovery assistant must be able to decrypt, with the SHA-256 of
+    /// the plaintext that went into each one (filled in by [`run_attack`]).
+    #[serde(default)]
+    pub recovery_targets: Vec<RecoveryTarget>,
+}
+
+/// One encrypted file the simulator produced with the planted key.
+///
+/// The smoke script feeds this list to `blackwall-svc --recover` and compares the hash of
+/// every recovered file with `plaintext_sha256`: that is what makes "the extracted key
+/// really decrypts the file" a measurement instead of a claim.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RecoveryTarget {
+    /// Encrypted file (`…docx.locked`) the simulator wrote.
+    pub encrypted_path: String,
+    /// Name the plaintext should be recovered to.
+    pub suggested_name: String,
+    /// SHA-256 of the plaintext that was encrypted, lower-case hex.
+    pub plaintext_sha256: String,
+    /// Plaintext length in bytes.
+    pub plaintext_bytes: u64,
+    /// Block mode of the container (`CBC`).
+    pub mode: String,
+    /// Size of the encrypted file.
+    pub container_bytes: u64,
 }
 
 /// A live planted key schedule.
@@ -133,7 +159,7 @@ pub fn to_hex(bytes: &[u8]) -> String {
 }
 
 /// Builds the scenario report for this process.
-pub fn report(canary_targets: Vec<String>, socket_test_port: u16) -> ScenarioReport {
+pub fn report(dir: &Path, canary_targets: Vec<String>, socket_test_port: u16) -> ScenarioReport {
     ScenarioReport {
         schema_version: 1,
         key_variant: AesVariant::Aes256.name().to_string(),
@@ -145,7 +171,46 @@ pub fn report(canary_targets: Vec<String>, socket_test_port: u16) -> ScenarioRep
         socket_test_port,
         payload_seed: 0x5DEE_CE66_D1CE_1234,
         pid: std::process::id(),
+        recovery_targets: recovery_targets(dir),
     }
+}
+
+/// Encrypted twins the simulator will produce, with the hash of the plaintext that goes
+/// into each one.
+///
+/// The plaintext is [`blackwall_core::canary::generate_content`] for the spec — the same
+/// bytes the service deploys — so the values are known **before** the attack starts and
+/// survive the process being frozen in the middle of it.
+pub fn recovery_targets(dir: &Path) -> Vec<RecoveryTarget> {
+    recovery_targets_for(dir, &canary_targets(dir))
+}
+
+/// Same as [`recovery_targets`], for an explicit decoy list.
+fn recovery_targets_for(dir: &Path, specs: &[CanarySpec]) -> Vec<RecoveryTarget> {
+    specs
+        .iter()
+        .map(|spec| {
+            let plaintext = blackwall_core::canary::generate_content(*spec);
+            let name = spec.file_name();
+            let encrypted = dir.join(format!("{name}{}", blackwall_core::recover::LOCKED_SUFFIX));
+            RecoveryTarget {
+                encrypted_path: encrypted.display().to_string(),
+                suggested_name: name,
+                plaintext_sha256: sha256_hex(&plaintext),
+                plaintext_bytes: plaintext.len() as u64,
+                mode: AesMode::Cbc.name().to_string(),
+                container_bytes: expected_container_bytes(&plaintext),
+            }
+        })
+        .collect()
+}
+
+/// Size of a CBC `BWLK` container for `plaintext`.
+///
+/// PKCS#7 always adds between one and sixteen bytes, so a plaintext that is already block
+/// aligned still grows by a whole block.
+fn expected_container_bytes(plaintext: &[u8]) -> u64 {
+    (blackwall_core::recover::CONTAINER_HEADER_LEN + (plaintext.len() / 16 + 1) * 16) as u64
 }
 
 /// Writes the scenario description into the sandbox next to the decoys.
@@ -212,6 +277,20 @@ pub struct AttackReport {
     pub writes: u32,
     /// Socket error text (empty when the connection unexpectedly succeeded).
     pub socket_result: String,
+    /// Encrypted twins the recovery assistant must be able to decrypt.
+    pub recovery: Vec<RecoveryTarget>,
+}
+
+/// Deterministic per-file IV.
+///
+/// A fixed IV is fine here (and deliberate): the simulator is a test fixture, and a
+/// reproducible container lets the smoke script compare hashes across runs.
+fn container_iv(index: usize) -> [u8; 16] {
+    let mut iv = [0u8; 16];
+    iv[0] = index as u8;
+    iv[1] = 0xB1;
+    iv[15] = 0xA5;
+    iv
 }
 
 /// Overwrites the decoy files a few times, then leaves their last write in place.
@@ -225,7 +304,10 @@ pub fn run_attack(
     pause: Duration,
     keep_open: &mut Vec<File>,
 ) -> std::io::Result<AttackReport> {
-    let mut report = AttackReport::default();
+    let mut report = AttackReport {
+        recovery: recovery_targets_for(dir, specs),
+        ..AttackReport::default()
+    };
 
     let socket = SocketAddr::from(([127, 0, 0, 1], 9));
     report.socket_result = match TcpStream::connect_timeout(&socket, Duration::from_millis(250)) {
@@ -233,9 +315,58 @@ pub fn run_attack(
         Err(err) => err.to_string(),
     };
 
+    // Make sure every decoy exists before anything else: the containers below are built
+    // from `generate_content`, which is only the file's real content if the file is the
+    // pristine decoy.
+    for spec in specs {
+        ensure_canary(dir, *spec)?;
+    }
+
+    // Extension change: a brand-new `.locked` file is a prompt create notification, and
+    // the overwritten decoy is still open, which is what the PID correlator needs.
+    //
+    // Unlike a real locker's payload, the twin is a genuine AES-256-CBC `BWLK` container
+    // of the decoy's original bytes, encrypted with the dummy key sitting in this
+    // process's RAM. That is what makes the recovery assistant testable end to end.
+    for (index, spec) in specs.iter().enumerate() {
+        let path = dir.join(spec.file_name());
+        let locked = PathBuf::from(format!("{}.locked", path.display()));
+        let plaintext = blackwall_core::canary::generate_content(*spec);
+        let container = encrypt_container(
+            &SIM_AES256_KEY,
+            AesMode::Cbc,
+            &container_iv(index),
+            &plaintext,
+        )
+        .map_err(|err| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("container encryption failed: {err}"),
+            )
+        })?;
+        std::fs::write(&locked, &container)?;
+        report.writes += 1;
+        report.locked_copy = Some(locked.display().to_string());
+        if let Some(target) = report.recovery.get(index) {
+            debug_assert_eq!(target.encrypted_path, locked.display().to_string());
+            debug_assert_eq!(target.container_bytes, container.len() as u64);
+        } else {
+            // The caller passed a decoy list this run did not describe; record the real
+            // twin so a reader still sees what was written.
+            report.recovery.push(RecoveryTarget {
+                encrypted_path: locked.display().to_string(),
+                suggested_name: blackwall_core::recover::suggested_name(&locked),
+                plaintext_sha256: sha256_hex(&plaintext),
+                plaintext_bytes: plaintext.len() as u64,
+                mode: AesMode::Cbc.name().to_string(),
+                container_bytes: container.len() as u64,
+            });
+        }
+    }
+
     let mut handles: Vec<(PathBuf, File)> = Vec::new();
     for (index, spec) in specs.iter().enumerate() {
-        let path = ensure_canary(dir, *spec)?;
+        let path = dir.join(spec.file_name());
         // Truncate first: 0 -> PAYLOAD_BYTES is a size change, which is reported at once.
         let mut file = OpenOptions::new().write(true).truncate(true).open(&path)?;
         let body = payload(0x5DEE_CE66_D1CE_1234 ^ index as u64, PAYLOAD_BYTES);
@@ -244,16 +375,6 @@ pub fn run_attack(
         report.writes += 1;
         report.modified.push(path.display().to_string());
         handles.push((path, file));
-    }
-
-    // Extension change: a brand-new `.locked` file is a prompt create notification, and
-    // the overwritten decoy is still open, which is what the PID correlator needs.
-    for (index, (path, _file)) in handles.iter().enumerate() {
-        let locked = PathBuf::from(format!("{}.locked", path.display()));
-        let body = payload(0x1CEB_00C0_FFEE_1234 ^ index as u64, PAYLOAD_BYTES);
-        std::fs::write(&locked, &body)?;
-        report.writes += 1;
-        report.locked_copy = Some(locked.display().to_string());
     }
 
     // Rename the last decoy in place: renames are always reported, and the simulator keeps
@@ -400,6 +521,17 @@ mod tests {
         assert_eq!(bytes.len(), PAYLOAD_BYTES);
         assert!(blackwall_core::entropy::shannon_entropy(&bytes) > 6.5);
 
+        // The `.locked` twin is a real container of the decoy's original bytes.
+        assert_eq!(report.recovery.len(), 1);
+        let target = &report.recovery[0];
+        let container = std::fs::read(&target.encrypted_path).expect("container");
+        assert!(blackwall_core::recover::is_container(&container));
+        assert_eq!(container.len() as u64, target.container_bytes);
+        let decrypted = blackwall_core::recover::decrypt_container(&container, &SIM_AES256_KEY)
+            .expect("decrypt");
+        assert_eq!(sha256_hex(&decrypted.plaintext), target.plaintext_sha256);
+        assert_eq!(decrypted.plaintext.len() as u64, target.plaintext_bytes);
+
         let mut files: Vec<String> = std::fs::read_dir(&dir)
             .expect("read_dir")
             .filter_map(|entry| entry.ok())
@@ -434,10 +566,62 @@ mod tests {
 
     #[test]
     fn report_round_trips_through_json() {
-        let report = report(vec!["!00_bw_canary_01.docx".to_string()], 9);
+        let dir = std::env::temp_dir().join(format!(
+            "bw_sim_report_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let report = report(&dir, vec!["!00_bw_canary_01.docx".to_string()], 9);
         let json = serde_json::to_string(&report).expect("json");
         let parsed: ScenarioReport = serde_json::from_str(&json).expect("parse");
         assert_eq!(parsed, report);
         assert_eq!(parsed.expected_aes256_key_hex, to_hex(&SIM_AES256_KEY));
+        assert_eq!(
+            parsed.recovery_targets.len(),
+            2,
+            "the documented decoy pair"
+        );
+        assert!(parsed.recovery_targets[0]
+            .encrypted_path
+            .ends_with("!00_bw_canary_01.docx.locked"));
+        assert_eq!(parsed.recovery_targets[0].plaintext_bytes, 8 * 1024);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_encrypted_twin_is_a_container_of_the_canary_content() {
+        let dir = std::env::temp_dir().join(format!(
+            "bw_sim_container_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let specs = default_set();
+        let mut keep_open = Vec::new();
+        let report = run_attack(
+            &dir,
+            &specs[..1],
+            1,
+            Duration::from_millis(0),
+            &mut keep_open,
+        )
+        .expect("attack");
+        let target = report.recovery.first().expect("recovery target");
+        let container = std::fs::read(&target.encrypted_path).expect("container");
+        let decrypted = blackwall_core::recover::decrypt_container(&container, &SIM_AES256_KEY)
+            .expect("decrypt");
+        assert_eq!(
+            decrypted.plaintext,
+            blackwall_core::canary::generate_content(specs[0])
+        );
+        assert_eq!(sha256_hex(&decrypted.plaintext), target.plaintext_sha256);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

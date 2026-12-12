@@ -175,7 +175,7 @@ fn run() -> Result<ExitCode, String> {
     // 2. Describe the run for the harness and for dump triage.
     let specs = scenario::canary_targets(&target);
     let canary_names: Vec<String> = specs.iter().map(|spec| spec.file_name()).collect();
-    let report = scenario::report(canary_names, 9);
+    let report = scenario::report(&target, canary_names, 9);
     let report_path = scenario::write_report(&target, &report).map_err(|err| {
         format!(
             "cannot write scenario description into {}: {err}",
@@ -204,6 +204,12 @@ fn run() -> Result<ExitCode, String> {
         open_handles.len()
     );
     println!("[sim] socket_probe port=9 result={}", attack.socket_result);
+    for target in &attack.recovery {
+        println!(
+            "[sim] encrypted_twin path={} mode={} bytes={} plaintext_sha256={}",
+            target.encrypted_path, target.mode, target.container_bytes, target.plaintext_sha256
+        );
+    }
 
     // 4. Spin. If the service suspends us, this loop simply stops executing.
     let deadline = Instant::now() + Duration::from_secs(options.run_seconds);
