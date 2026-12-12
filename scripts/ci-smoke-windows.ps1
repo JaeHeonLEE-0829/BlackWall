@@ -33,7 +33,14 @@
          `driver/sign-driver.ps1` (self-signed test certificate + `signtool sign /fd
          sha256`; no `signtool.exe` on the runner is a SKIP), asserting that the result
          carries an Authenticode signature,
-     11. last, builds the MSI with `wix` (v5 toolset installed on demand through `dotnet
+     11. runs the extracted-key recovery assistant against the incident folder and the
+         sandbox: `--recover --dry-run --json` must verify the simulator's encrypted twins
+         without writing anything, and `--recover` must produce files whose SHA-256 equals
+         the plaintext the simulator encrypted,
+     12. runs `--doctor --json` (seven checks, versioned document, no failure on a host
+         without the driver) and `--sync-feed-only` against a closed port (the real TLS
+         transport must report `status=offline` and exit 0),
+     13. last, builds the MSI with `wix` (v5 toolset installed on demand through `dotnet
          tool install`; a runner that cannot obtain it offline is a SKIP, never a
          failure) and passes `-d DriverDir`, so the installer stages the exact signed
          `blackwall_flt.sys` this run produced.
@@ -266,6 +273,51 @@ function Invoke-TrayExpect {
         Start-Sleep -Milliseconds 400
     }
     return $result
+}
+
+function Invoke-Svc {
+    # Runs blackwall-svc.exe in one of its one-shot modes (--recover, --doctor,
+    # --sync-feed-only) and returns @{ ExitCode; Output }.
+    #
+    # Same discipline as Invoke-Tray: Start-Process with a deadline, because a child called
+    # with `&` would block the whole step (KH-021). The output is read back from files so a
+    # long JSON document survives intact.
+    param([string[]]$SvcArgs, [string]$Label = "oneshot", [int]$TimeoutMs = 60000)
+    $script:traySeq = $script:traySeq + 1
+    $outPath = Join-Path $artifactsDir ($Label + "-" + $stamp + "-" + $script:traySeq + ".log")
+    $errPath = $outPath + ".err"
+    $quotedArgs = @()
+    foreach ($svcArg in $SvcArgs) {
+        if ($svcArg -match '\s') { $quotedArgs += ('"' + $svcArg + '"') } else { $quotedArgs += $svcArg }
+    }
+    $argLine = $quotedArgs -join " "
+    $child = Start-Process -FilePath $svcExe -ArgumentList $argLine -PassThru -NoNewWindow -RedirectStandardOutput $outPath -RedirectStandardError $errPath
+    if ($null -eq $child) {
+        return @{ ExitCode = 99; Output = "failed to start blackwall-svc.exe" }
+    }
+    if (-not $child.WaitForExit($TimeoutMs)) {
+        Stop-Process -Id $child.Id -Force -ErrorAction SilentlyContinue
+        Write-Summary ("[smoke] WARNING: blackwall-svc " + $argLine + " did not exit within " + $TimeoutMs + "ms")
+        return @{ ExitCode = 99; Output = "timeout" }
+    }
+    $text = ""
+    if (Test-Path $outPath) { $text = (Get-Content -Path $outPath -Raw -Encoding UTF8) }
+    if (Test-Path $errPath) { $text = $text + (Get-Content -Path $errPath -Raw -Encoding UTF8) }
+    return @{ ExitCode = $child.ExitCode; Output = $text }
+}
+
+function ConvertFrom-JsonDocument {
+    # Parses the JSON object out of a command's output, ignoring any text around it.
+    param([string]$Text)
+    if ($null -eq $Text) { return $null }
+    $start = $Text.IndexOf("{")
+    $end = $Text.LastIndexOf("}")
+    if ($start -lt 0 -or $end -le $start) { return $null }
+    try {
+        return ($Text.Substring($start, $end - $start + 1) | ConvertFrom-Json)
+    } catch {
+        return $null
+    }
 }
 
 function Test-LoopbackConnect {
@@ -900,6 +952,146 @@ try {
         Write-Summary ("[smoke] copied key candidates to " + $keysCopy)
     }
 
+    # 10b. Extracted-key recovery assistant (Phase 3 M3).
+    #
+    #      The simulator wrote its `.locked` twins as real AES-256-CBC `BWLK` containers of
+    #      the decoy plaintext, using the dummy key that is now sitting in
+    #      `key_candidates.json`. So the whole chain is testable here: RAM key -> dump ->
+    #      candidate list -> `--recover` -> a file whose SHA-256 matches the plaintext.
+    $scenarioPath = Join-Path $SandboxDir "blackwall_sim_scenario.json"
+    Assert-True -Condition (Test-Path $scenarioPath) -Message "simulator wrote its scenario description" | Out-Null
+    $recoveryTargets = @()
+    if (Test-Path $scenarioPath) {
+        $scenarioDocument = Get-Content -Path $scenarioPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $recoveryTargets = @(Get-JsonField -Document $scenarioDocument -Name "recovery_targets")
+    }
+    Assert-True -Condition ($recoveryTargets.Count -ge 1) -Message ("simulator reported " + $recoveryTargets.Count + " encrypted twin(s)") | Out-Null
+
+    # The service may freeze the simulator between the first and the last twin, so only the
+    # twins that actually reached the disk are asserted on. At least one must exist: the
+    # simulator writes them before it touches any decoy, and nothing detects it before that.
+    $presentTargets = @()
+    foreach ($target in $recoveryTargets) {
+        $encryptedPath = [string](Get-JsonField -Document $target -Name "encrypted_path")
+        $exists = Test-Path $encryptedPath
+        Write-Summary ("[smoke] encrypted twin: " + $encryptedPath + " present=" + $exists + " sha256=" + (Get-JsonField -Document $target -Name "plaintext_sha256"))
+        if ($exists) { $presentTargets += $target }
+    }
+    Assert-True -Condition ($presentTargets.Count -ge 1) -Message ("at least one encrypted twin is on disk (" + $presentTargets.Count + "/" + $recoveryTargets.Count + ")") | Out-Null
+
+    $recoveredDir = Join-Path $env:TEMP ("BlackWallRecovered_CI_" + $stamp)
+    if ($null -ne $latest) {
+        $dryRun = Invoke-Svc -SvcArgs @("--recover", $latest.FullName, "--recover-scan", $SandboxDir, "--dry-run", "--json") -Label "recover-dryrun"
+        Assert-True -Condition ($dryRun.ExitCode -eq 0) -Message ("--recover --dry-run exited 0 (got " + $dryRun.ExitCode + ")") | Out-Null
+        $dryDocument = ConvertFrom-JsonDocument -Text $dryRun.Output
+        Assert-True -Condition ($null -ne $dryDocument) -Message "--recover --dry-run printed a JSON document" | Out-Null
+        if ($null -ne $dryDocument) {
+            $dryVerified = Get-JsonField -Document $dryDocument -Name "verified"
+            $dryWritten = Get-JsonField -Document $dryDocument -Name "written"
+            $dryKeys = Get-JsonField -Document $dryDocument -Name "key_candidates"
+            Write-Summary ("[smoke] recover dry-run: verified=" + $dryVerified + " written=" + $dryWritten + " keys=" + $dryKeys)
+            Assert-True -Condition ($dryVerified -ge 1) -Message ("dry run verified " + $dryVerified + " file(s) with an extracted key") | Out-Null
+            Assert-True -Condition ($dryWritten -eq 0) -Message "dry run wrote nothing" | Out-Null
+            Assert-True -Condition ($dryKeys -ge 1) -Message "dry run loaded the candidate keys" | Out-Null
+        }
+        foreach ($target in $presentTargets) {
+            $suggested = [string](Get-JsonField -Document $target -Name "suggested_name")
+            $dryPath = Join-Path $recoveredDir $suggested
+            Assert-True -Condition (-not (Test-Path $dryPath)) -Message ("dry run did not create " + $dryPath) | Out-Null
+        }
+
+        $applyRun = Invoke-Svc -SvcArgs @("--recover", $latest.FullName, "--recover-scan", $SandboxDir, "--recover-output", $recoveredDir, "--json") -Label "recover-apply"
+        Assert-True -Condition ($applyRun.ExitCode -eq 0) -Message ("--recover exited 0 (got " + $applyRun.ExitCode + ")") | Out-Null
+        $applyDocument = ConvertFrom-JsonDocument -Text $applyRun.Output
+        Assert-True -Condition ($null -ne $applyDocument) -Message "--recover printed a JSON document" | Out-Null
+        if ($null -ne $applyDocument) {
+            $applyWritten = Get-JsonField -Document $applyDocument -Name "written"
+            Write-Summary ("[smoke] recover: written=" + $applyWritten)
+            Assert-True -Condition ($applyWritten -ge 1) -Message ("recovered " + $applyWritten + " file(s)") | Out-Null
+        }
+
+        # The point of the whole assistant: the bytes on disk are the original plaintext.
+        $matchedHashes = 0
+        foreach ($target in $presentTargets) {
+            $suggested = [string](Get-JsonField -Document $target -Name "suggested_name")
+            $expectedHash = [string](Get-JsonField -Document $target -Name "plaintext_sha256")
+            $writtenPath = Join-Path $recoveredDir $suggested
+            Assert-True -Condition (Test-Path $writtenPath) -Message ("recovered file exists: " + $writtenPath) | Out-Null
+            if (Test-Path $writtenPath) {
+                $actualHash = (Get-FileHash -Path $writtenPath -Algorithm SHA256).Hash.ToLower()
+                $sameHash = ($actualHash -eq $expectedHash.ToLower())
+                Assert-True -Condition $sameHash -Message ("recovered " + $suggested + " matches the original plaintext (sha256 " + $actualHash + ")") | Out-Null
+                if ($sameHash) { $matchedHashes = $matchedHashes + 1 }
+                $recoveredCopy = Join-Path $artifactsDir ("recovered-" + $stamp + "-" + $suggested)
+                Copy-Item -Path $writtenPath -Destination $recoveredCopy -Force
+            }
+        }
+        Assert-True -Condition ($matchedHashes -ge 1) -Message ("byte-identical recovery proven for " + $matchedHashes + " file(s)") | Out-Null
+    }
+
+    # 10c. Self-diagnostics: seven checks, a versioned JSON document, and a non-failing run
+    #      on a host that has no driver loaded (warnings are not failures).
+    $doctorDir = Join-Path $env:TEMP ("BlackWallDoctor_CI_" + $stamp)
+    $doctorRun = Invoke-Svc -SvcArgs @(
+        "--doctor", "--json",
+        "--intel-dir", (Join-Path $doctorDir "intel"),
+        "--quarantine-dir", (Join-Path $doctorDir "Quarantine"),
+        "--allowlist-file", (Join-Path $doctorDir "allowlist.json"),
+        "--watch-dir", $SandboxDir
+    ) -Label "doctor"
+    $doctorDocument = ConvertFrom-JsonDocument -Text $doctorRun.Output
+    Assert-True -Condition ($null -ne $doctorDocument) -Message "--doctor --json printed a JSON document" | Out-Null
+    Assert-True -Condition ($doctorRun.ExitCode -eq 0) -Message ("--doctor exited 0 on a host without the driver (got " + $doctorRun.ExitCode + ")") | Out-Null
+    if ($null -ne $doctorDocument) {
+        $doctorSchema = Get-JsonField -Document $doctorDocument -Name "schema_version"
+        $doctorChecks = @(Get-JsonField -Document $doctorDocument -Name "checks")
+        $doctorOverall = Get-JsonField -Document $doctorDocument -Name "overall"
+        Write-Summary ("[smoke] doctor: schema=" + $doctorSchema + " overall=" + $doctorOverall + " checks=" + $doctorChecks.Count)
+        Assert-True -Condition ($doctorSchema -eq 1) -Message ("doctor JSON schema_version is 1 (got " + $doctorSchema + ")") | Out-Null
+        Assert-True -Condition ($doctorChecks.Count -eq 7) -Message ("doctor reported 7 checks (got " + $doctorChecks.Count + ")") | Out-Null
+        $doctorIds = @()
+        foreach ($check in $doctorChecks) {
+            $checkId = Get-JsonField -Document $check -Name "id"
+            $checkStatus = Get-JsonField -Document $check -Name "status"
+            $doctorIds += [string]$checkId
+            Write-Summary ("[smoke] doctor check: " + $checkId + " = " + $checkStatus)
+            Assert-True -Condition (@("PASS", "WARN", "FAIL") -contains [string]$checkStatus) -Message ("doctor check " + $checkId + " has a valid status") | Out-Null
+        }
+        foreach ($requiredId in @("kernel-port", "etw", "intel-db", "config-json", "font", "data-dir", "driver-staging")) {
+            Assert-True -Condition ($doctorIds -contains $requiredId) -Message ("doctor reports the " + $requiredId + " check") | Out-Null
+        }
+        # No driver is loaded on a runner, so that check must never claim PASS.
+        foreach ($check in $doctorChecks) {
+            if ([string](Get-JsonField -Document $check -Name "id") -eq "kernel-port") {
+                $kernelStatus = [string](Get-JsonField -Document $check -Name "status")
+                Assert-True -Condition ($kernelStatus -ne "FAIL") -Message ("kernel-port is a warning, not a failure, when the driver is absent (got " + $kernelStatus + ")") | Out-Null
+            }
+        }
+        $doctorCopy = Join-Path $artifactsDir ("doctor-" + $stamp + ".json")
+        if ($null -ne $doctorDocument) {
+            $doctorDocument | ConvertTo-Json -Depth 8 | Out-File -FilePath $doctorCopy -Encoding utf8
+            Write-Summary ("[smoke] saved the doctor report to " + $doctorCopy)
+        }
+    }
+
+    # 10d. Real TLS transport + graceful offline fallback, on a machine with no feed server:
+    #      every attempt fails, the outcome says `offline`, and the exit code stays 0.
+    $syncRun = Invoke-Svc -SvcArgs @(
+        "--sync-feed-only",
+        "--sync-feed-url", "http://127.0.0.1:1/blackwall-intel-feed.json",
+        "--sync-feed-timeout-ms", "500",
+        "--sync-feed-attempts", "2",
+        "--intel-dir", (Join-Path $doctorDir "intel")
+    ) -Label "sync-offline"
+    Write-Summary ("[smoke] sync offline probe: exit=" + $syncRun.ExitCode + " output=" + ($syncRun.Output -replace "`r?`n", " "))
+    Assert-True -Condition ($syncRun.ExitCode -eq 0) -Message ("--sync-feed-only exits 0 when the network is unreachable (got " + $syncRun.ExitCode + ")") | Out-Null
+    Assert-True -Condition ($syncRun.Output.Contains("status=offline") -or $syncRun.Output.Contains("status=not_modified") -or $syncRun.Output.Contains("status=ok")) -Message "feed sync reported a status" | Out-Null
+    Assert-True -Condition ($syncRun.Output.Contains("attempts=")) -Message "feed sync reported its attempt count" | Out-Null
+    if ($syncRun.Output.Contains("status=offline")) {
+        Assert-True -Condition ($syncRun.Output.Contains("attempts=2")) -Message "offline path retried exactly twice" | Out-Null
+        Assert-True -Condition ($syncRun.Output.Contains("tls_supported=True")) -Message "the real TLS transport is compiled in on Windows" | Out-Null
+    }
+
     # 11. Attribution method used by the watcher, for the record.
     if (Test-Path $svcLog) {
         $svcText = Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue
@@ -1215,10 +1407,12 @@ finally {
     Start-Sleep -Milliseconds 600
     Remove-DirectoryWithRetry -Path $SandboxDir
     Remove-DirectoryWithRetry -Path $quarantineDir
+    if (Test-Path $recoveredDir) { Remove-DirectoryWithRetry -Path $recoveredDir }
+    if (Test-Path $doctorDir) { Remove-DirectoryWithRetry -Path $doctorDir }
 
     if ($script:failures -eq 0) {
         Write-Summary ("[smoke] packaging: driver staged in the MSI=" + $script:msiDriverStaged + " msi_bytes=" + $script:msiBytes + " driver_dir=" + $script:driverStagingDir)
-        Write-Summary "[smoke] RESULT: PASS - canary detection, suspension, dump, key recovery, kernel ETW attribution, the decoy watchdog freeze, the dashboard view model and the tray IPC actions (resume/terminate/host isolation) verified"
+        Write-Summary "[smoke] RESULT: PASS - canary detection, suspension, dump, key recovery, the AES recovery assistant (dry run + byte-identical files), the seven doctor checks, the offline feed-sync fallback, kernel ETW attribution, the decoy watchdog freeze, the dashboard view model and the tray IPC actions (resume/terminate/host isolation) verified"
     } else {
         Write-Summary ("[smoke] RESULT: FAIL - " + $script:failures + " assertion(s) failed")
     }

@@ -64,6 +64,10 @@
 | [KH-043](#kh-043-obregistercallbacks에-스레드-콜백을-더하면--열린-것을-거절하는-게-아니라-권한을-깎는다) | `ObRegisterCallbacks`에 스레드 콜백을 더하면 — 열린 것을 거절하는 게 아니라 권한을 깎는다 | `driver/blackwall_flt/blackwall_selfprotect.c` | `#kernel`, `#security`, `#windows-api` | 2026-12-12 |
 | [KH-044](#kh-044-드라이버-테스트-서명-파이프라인-signtool-위치-체인-불신-판정-catalog는-있으면-좋다) | 드라이버 테스트 서명 파이프라인 — signtool 위치, 체인 불신 판정, catalog는 '있으면 좋다' | `driver/sign-driver.ps1`, `scripts/ci-smoke-windows.ps1` | `#kernel`, `#tooling`, `#security` | 2026-12-12 |
 | [KH-045](#kh-045-wix에-파일-존재-조건부-포함을-넣는-방법-전처리기는-파일-존재를-모른다-빌드-스크립트가-정한다) | WiX에 '파일 존재 조건부 포함'을 넣는 방법 — 전처리기는 파일 존재를 모른다, 빌드 스크립트가 정한다 | `installer/BlackWall.wxs`, `installer/build-msi.ps1`, `scripts/ci-smoke-windows.ps1` | `#tooling`, `#vm-test` | 2026-12-12 |
+| [KH-046](#kh-046-복구-e2e는-실제-암호문으로만-증명된다-시뮬레이터의-payload는-암호화가-아니다) | 복구 E2E는 실제 암호문으로만 증명된다 — 시뮬레이터의 payload는 암호화가 아니다 | `crates/blackwall-core/src/recover.rs`, `crates/blackwall-sim/src/scenario.rs` | `#security`, `#vm-test`, `#rust` | 2026-12-12 |
+| [KH-047](#kh-047-진짜-tls는-ring-대신-winhttp로-얻는다-크로스체크는-c-컴파일러를-금지해-검증한다) | 진짜 TLS는 `ring` 대신 WinHTTP로 얻는다 — 크로스체크는 C 컴파일러를 금지해 검증한다 | `crates/blackwall-intel/src/transport.rs`, `crates/blackwall-svc/src/intel.rs` | `#tooling`, `#rust`, `#updater` | 2026-12-12 |
+| [KH-048](#kh-048-doctor는-없는-선택-기능을-fail로-만들지-않는다-환경을-주입해-linux에서-전부-테스트한다) | doctor는 없는 선택 기능을 FAIL로 만들지 않는다 — 환경을 주입해 Linux에서 전부 테스트한다 | `crates/blackwall-svc/src/doctor.rs`, `crates/blackwall-intel/src/db.rs` | `#tooling`, `#security`, `#rust` | 2026-12-12 |
+| [KH-049](#kh-049-aes-복호를-직접-구현할-때의-최소-검증-세트-표준-벡터--패딩--변조) | AES 복호를 직접 구현할 때의 최소 검증 세트 — 표준 벡터 + 패딩 + 변조 | `crates/blackwall-core/src/recover.rs` | `#security`, `#rust` | 2026-12-12 |
 
 ---
 
@@ -695,3 +699,65 @@
   - 폴더 컴포넌트는 `CreateFolder` + `RemoveFolder On="uninstall"` + 키패스 `HKLM\SOFTWARE\BlackWall\DriverDir`로 두어, E2E가 "MSI가 폴더를 만들었다"를 레지스트리로 확인할 수 있게 한다.
   - authoring은 여전히 **스키마 검증**을 먼저 통과시킨다(KH-032, `/workspace/.wixschema/validate.py`). `<?ifdef?>`는 XML 처리 명령(PI)이라 well-formedness와 XSD 검증을 모두 통과한다.
 - **재발 방지 주의사항**: "환경에 따라 달라지는 산출물"은 `.wxs`가 스스로 판단하게 만들지 말고, **빌드 스크립트가 `-d` 변수로 사실을 알려주게** 하라. 그리고 MSI에 무엇이 들어갔는지 로그 한 줄(`driver staged in the MSI: True/False`)로 남겨, 설치 결과와 대조할 수 있게 하라.
+
+### [KH-046] 복구 E2E는 실제 암호문으로만 증명된다 — 시뮬레이터의 payload는 암호화가 아니다
+
+- **작성일**: 2026-12-12
+- **관련 크레이트/파일**: `crates/blackwall-core/src/recover.rs`, `crates/blackwall-sim/src/scenario.rs`, `scripts/ci-smoke-windows.ps1`
+- **태그**: `#security` `#vm-test` `#rust`
+- **상황 / 증상**: "추출 키 기반 파일 복구 어시스턴트"의 E2E를 만들려고 `blackwall-sim`을 확인했더니, 시뮬레이터가 쓰는 `.locked` 트윈은 **암호문이 아니라 xorshift 의사난수 12 KiB**였다. 즉 어떤 키로도 복호되지 않는다. 그 상태에서 "복구 성공"을 주장하면 그건 측정이 아니라 연출이다.
+- **원인**: Phase 1의 시뮬레이터 목적은 "고엔트로피 쓰기 → 탐지 → 동결 → 덤프에서 키 회수"였고, 파일 내용은 탐지 신호(엔트로피·크기 변화)만 만들면 충분했다. 복구 단계가 생기면서 "덤프의 키"와 "파일의 암호"가 이어져야 할 필요가 처음 생겼다.
+- **검증된 해결책**:
+  - 암호 형식을 `blackwall-core::recover`의 `BWLK` 컨테이너로 고정했다: `magic(4) + version + variant + mode + flags + IV(16) + plaintext_len(8) + plaintext_sha256(32)` = 헤더 64 B. 헤더에 **평문 SHA-256**이 있어 "이 키가 맞는다"가 확률이 아니라 증명이 된다(틀린 키는 `HashMismatch`/`InvalidPadding`).
+  - 시뮬레이터는 `.locked`를 이 컨테이너로 쓰고, **암호화하는 평문은 `canary::generate_content(spec)`**(서비스가 배포하는 것과 같은 결정적 바이트)로 한다. 그래서 기대 해시를 **공격 전에** `blackwall_sim_scenario.json`의 `recovery_targets[]`에 적을 수 있고, 프로세스가 공격 도중 동결되어도 기대값이 남는다.
+  - 스모크는 `--recover --dry-run --json`(쓰기 0) → `--recover --recover-output … --json` → `Get-FileHash` 비교로 "평문과 바이트 동일"을 확인한다.
+  - **함정**: 시뮬레이터가 동결되면 공격 도중에 멈출 수 있다. 그래서 `.locked` 트윈을 **데코이 덮어쓰기보다 먼저** 쓴다(동결 시점과 무관하게 최소 1개는 디스크에 존재). 스모크도 기대 목록 전체가 아니라 **실제로 존재하는 트윈**만 검사한다(`present=…`).
+- **재발 방지 주의사항**: "복구했다"를 테스트로 주장하려면 ① 암호 형식이 명세되어 있고 ② 기대 평문의 해시를 사전에 알 수 있어야 한다. 랜덤 payload에 "복원 성공" 로그를 붙이는 것은 KH-037이 금지하는 종류의 거짓 보고다. 새 암호 형식을 추가하면 `ENCRYPTED_SUFFIXES`와 `recovery_targets`를 **같은 커밋에서** 늘려라.
+
+### [KH-047] 진짜 TLS는 `ring` 대신 WinHTTP로 얻는다 — 크로스체크는 C 컴파일러를 금지해 검증한다
+
+- **작성일**: 2026-12-12
+- **관련 크레이트/파일**: `crates/blackwall-intel/src/transport.rs`, `crates/blackwall-svc/src/intel.rs`, `crates/blackwall-svc/src/main.rs`
+- **태그**: `#tooling` `#rust` `#updater`
+- **상황 / 증상**: TDD는 `reqwest(rustls)`를 요구하지만, 이 저장소의 `linux-cross-check`는 우분투에서 **MSVC C 컴파일러 없이** `cargo check --target x86_64-pc-windows-msvc`를 돌린다. `rustls`는 `ring`(C/asm)을 끌고 오므로 그 잡이 원천적으로 깨진다(KH-024). 그렇다고 TLS를 계속 미루면 "실제 전송"이 영원히 없다.
+- **원인**: TLS 스택 선택은 보안 취향이 아니라 **빌드 그래프 제약**이다. `cargo check --target`은 링크를 하지 않지만 의존성 build script는 타깃용으로 실행한다.
+- **검증된 해결책**:
+  - **Windows: `winhttp.dll` FFI**(`windows` crate의 `Win32_Networking_WinHttp`, Schannel·시스템 인증서 저장소 사용). C 의존성 0, `Cargo.lock` 변화 0. 흐름은 `WinHttpOpen(ACCESS_TYPE_DEFAULT_PROXY) → SetTimeouts → Connect → OpenRequest(WINHTTP_FLAG_SECURE) → AddRequestHeaders → SendRequest → ReceiveResponse → QueryHeaders(status) → ReadData 루프`.
+  - **상태 코드**: `WinHttpQueryHeaders(WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, PCWSTR::null(), …)`로 u32를 받는다. `WINHTTP_QUERY_CUSTOM` + 헤더 이름으로 `ETag`를 읽는다(버퍼는 256 u16이면 충분; `ERROR_INSUFFICIENT_BUFFER`는 `None` 처리).
+  - **헤더 주입 방지**: `If-None-Match`/`Auth-Key`/`Content-Type` 값에서 CR·LF·제어문자를 제거하고 1024자로 자른다(서버가 준 ETag도 신뢰하지 않는다).
+  - **재시도는 전송 계층에만**: `RetryingTransport<T>`가 `IntelError::Transport`만 재시도한다(HTTP 404/500은 서버의 **답**이므로 재시도하지 않는다). 백오프는 250ms×2^n, 상한 2초, 시도 상한 기본 3회. 카운터(`attempts`/`retries`/`failures`/`last_error`)를 `TransportStats`로 노출해 "오프라인"이 로그에 남게 했다.
+  - **검증 방법**: `CC_x86_64_pc_windows_msvc=/bin/false`로 두고 `cargo check --workspace --target x86_64-pc-windows-msvc`를 돌린다. 이 환경에서 통과하면 **msvc 타깃용 C 컴파일이 0건**임이 증명된다(CI의 조건과 동등). 로컬 호스트 링커는 `zigcc-target`으로 남겨 두어야 build script가 링크된다.
+  - Linux에서는 `TlsHttpTransport`가 `IntelError::Transport("Windows-only …")`를 돌려준다. 테스트/CI는 `MockTransport`·`FsTransport`를 쓰고, "네트워크 없음" 경로 자체를 단위 테스트(`--sync-feed-only` → `status=offline`, exit 0)로 고정했다.
+- **재발 방지 주의사항**: 새 HTTP 클라이언트를 논할 때 ① 어떤 C/asm이 딸려오는지 ② `cargo check --target …msvc`가 C 컴파일러 없이 통과하는지 ③ 본문 상한(32 MB)과 타임아웃이 있는지를 먼저 확인하라. `TlsHttpTransport`를 Linux에서 "되는 척"하게 만들지 말 것 — 불가능을 불가능이라고 말하는 것이 제품 신뢰의 일부다.
+
+### [KH-048] doctor는 없는 선택 기능을 FAIL로 만들지 않는다 — 환경을 주입해 Linux에서 전부 테스트한다
+
+- **작성일**: 2026-12-12
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/doctor.rs`, `crates/blackwall-intel/src/db.rs`, `crates/blackwall-svc/src/flt_port.rs`, `crates/blackwall-svc/src/authz.rs`
+- **태그**: `#tooling` `#security` `#rust`
+- **상황 / 증상**: "7개 항목 자가진단"은 대부분 Windows 전용 자원(커널 포트, ETW 권한, ProgramData ACL, Program Files 드라이버)을 본다. 그런데 이 환경에는 Windows가 없어서, `#[cfg(windows)]`로만 작성하면 **CI가 한 줄도 실행하지 않는 코드**가 되고, 반대로 전부 FAIL로 두면 드라이버 없는 정상 설치가 "고장"으로 보인다.
+- **원인**: 자가진단의 판정 기준은 "고장"이 아니라 **"보호가 원래대로 동작하는가"**다. 커널 미니필터·폰트·드라이버 스테이징은 없어도 유저모드 보호가 계속 도는 선택 요소이므로 `WARN`이 맞고, 손상된 DB/설정 파일과 쓸 수 없는 데이터 폴더만 `FAIL`이다.
+- **검증된 해결책**:
+  - 모든 체크가 `&DoctorEnv`(플랫폼, 승격 여부, data/intel/allowlist/registry/fonts/driver/watch 경로, repair 여부)만 받게 하고, `DoctorEnv::from_cli`가 서비스와 같은 기본값으로 채운다. 결과: **14개 단위 테스트가 Linux에서 7개 체크 전부**를 합성 파일로 검증한다(손상 DB 수리, 손상 JSON 재초기화, 변조된 데코이, 쓰기 불가 폴더, 승격 여부에 따른 ETW 판정).
+  - 수리는 **손상된 경우에만**, 그리고 **항상 rename**(`<name>.corrupt-<stamp>`) 후 재생성이다. 삭제는 없다. `--no-repair`로 전부 끌 수 있다.
+  - `intel.db`는 `PRAGMA quick_check`로 판정하고(`Connection::open`은 손상 파일에서도 성공하므로 프래그마가 실질 검사다), `-wal`/`-shm` 동반 파일도 함께 옮겨야 새 DB가 오염을 되살리지 않는다.
+  - ETW는 "세션을 실제로 열어 보기" 대신 **승격 토큰 여부**를 본다(진단이 서비스의 ETW 세션을 건드리면 안 된다). 커널 포트는 `FilterConnectCommunicationPort`로 연결했다가 즉시 닫고(**정책은 보내지 않는다** — 진단이 커널 동작을 바꾸면 안 된다).
+  - `--json`은 `schema_version`/`platform`/`elevated`/`overall`/`passed`/`warned`/`failed`/`checks[{id,title,status,detail,remediation,action}]`로 고정했다(대시보드가 소비).
+  - **함정**: 데이터 폴더 체크가 `create_dir_all`을 하므로 ProgramData를 건드린다. 스모크는 `--intel-dir`/`--quarantine-dir`/`--allowlist-file`/`--watch-dir`를 임시 폴더로 넘겨 러너의 실제 ProgramData를 오염시키지 않는다.
+- **재발 방지 주의사항**: 진단 도구는 ① 부작용이 없어야 하고(정책 전송·세션 시작 금지) ② 고칠 때는 되돌릴 수 있어야 하며 ③ "고칠 수 없음"과 "고칠 필요 없음"을 구분해야 한다. 새 체크를 추가할 때도 `DoctorEnv`에 필드를 더하고 Linux 테스트를 함께 넣어라.
+
+### [KH-049] AES 복호를 직접 구현할 때의 최소 검증 세트 — 표준 벡터 + 패딩 + 변조
+
+- **작성일**: 2026-12-12
+- **관련 크레이트/파일**: `crates/blackwall-core/src/recover.rs`
+- **태그**: `#security` `#rust`
+- **상황 / 증상**: 복구 어시스턴트에는 AES-128/192/256 복호가 필요한데, `aes`/`cbc` 크레이트를 넣지 않고 순수 Rust로 구현했다(`blackwall-core`는 `#![forbid(unsafe_code)]`, 키 확장은 이미 `key_scanner`에 있음). 직접 구현하면 "왕복은 되는데 틀린" 구현이 가장 위험하다 — 자기 암호문을 자기가 풀면 항상 통과한다.
+- **원인**: AES의 흔한 실수 축은 ① 상태 행/열 레이아웃(`state[r][c] = in[r+4c]`) ② `ShiftRows` 방향 ③ 역 `MixColumns` 계수(14/11/13/9) ④ 키 확장의 마지막 라운드 ⑤ CBC 패딩 검증.
+- **검증된 해결책**:
+  - **FIPS-197 부록 B/C ECB KAT** 3종(128/192/256)을 암호화·복호 양방향으로 고정: `00112233…ff` → `69c4e0d8…c55a` / `dda97ca4…7191` / `8ea2b7ca…6089`.
+  - **NIST SP 800-38A** CBC(F.2.1)와 CTR(F.5.1) 벡터로 모드 구현을 고정(키 `2b7e1516…`, IV `000102…`, `7649abac…`/`874d6191…`).
+  - CBC는 PKCS#7 패딩 검증을 **복호 결과에** 적용하고(마지막 바이트 1..16, 전 바이트 동일), 평문 길이와 컨테이너 헤더의 길이·SHA-256을 모두 비교한다. 틀린 키는 `InvalidPadding` 또는 `HashMismatch`로 떨어진다.
+  - CTR은 블록 정렬이 필요 없다(마지막 부분 블록 허용). CBC에만 정렬 검사를 건다 — 이걸 구분하지 않으면 CTR 컨테이너를 "truncated"로 오판한다.
+  - 잘린 헤더/매직 없음/키 길이 불일치를 각각 별도 에러로 두고 테스트한다.
+  - Rust 1.100 clippy는 `chunks_exact(16)`에 `chunks_exact_to_as_chunks`를 요구한다(`-D warnings`에서 실패). `as_chunks`는 툴체인 세대에 민감하므로 해당 함수에 `#[allow(clippy::chunks_exact_to_as_chunks)]`를 붙여 CI 툴체인과 로컬 툴체인이 달라도 깨지지 않게 했다.
+- **재발 방지 주의사항**: 암호 구현은 **표준 벡터 없이는 커밋하지 말 것**. 또한 "복구 성공"의 판정은 복호 함수의 `Ok`가 아니라 **평문 해시 일치**여야 한다(그래야 잘못된 레이아웃 추측이 파일을 덮어쓰지 않는다).
