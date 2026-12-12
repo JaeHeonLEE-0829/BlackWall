@@ -125,12 +125,18 @@ fn print_menu(report: &mut String) -> ExitCode {
 /// can be read), so the banner and the timeline are real. The other two tabs need a child
 /// process, so they have their own dumps ([`print_recover`], [`print_doctor`]) and are
 /// reported here as not yet loaded.
+///
+/// When the service cannot be reached the view is still printed — with the shield amber, the
+/// reason and the Korean remediation line, exactly as the window shows it while the user is
+/// waiting for the service to come back — and the exit code stays `3` so a caller can tell a
+/// live snapshot from an offline one.
 fn print_dashboard(report: &mut String) -> ExitCode {
-    let state = match live_state_checked() {
-        Ok(state) => state,
+    let (state, code) = match live_state_checked() {
+        Ok(state) => (state, ExitCode::SUCCESS),
         Err(message) => {
-            eprintln!("[tray] {message}");
-            return ExitCode::from(EXIT_UNAVAILABLE);
+            let mut state = TrayState::disconnected(message.clone());
+            state.apply_error(message.clone());
+            (state, ExitCode::from(EXIT_UNAVAILABLE))
         }
     };
     let incident = dashboard::incident::for_state(&state);
@@ -145,9 +151,13 @@ fn print_dashboard(report: &mut String) -> ExitCode {
         },
     );
     report.push_str(&view.render_text());
+    report.push_str(&format!("connected={}\n", state.connected));
+    if let Some(error) = &state.last_error {
+        report.push_str(&format!("service_error={}\n", dashboard::one_line(error)));
+    }
     report.push_str("recover loaded=false\n");
     report.push_str("doctor loaded=false\n");
-    ExitCode::SUCCESS
+    code
 }
 
 /// Runs the recovery wizard's dry run and prints its view model (no window).
@@ -286,10 +296,14 @@ fn fetch_status() -> Result<blackwall_core::ipc::StatusSnapshot, String> {
     const ATTEMPTS: usize = 3;
     let mut last = "service unreachable".to_string();
     for attempt in 0..ATTEMPTS {
-        match with_client(|client| client.status().map_err(|err| err.to_string())) {
+        match with_client(|client| client.status_with_retry(1).map_err(describe)) {
             Ok(status) => return Ok(status),
             Err(message) => {
                 last = message;
+                // An access-denied answer will not change by asking again.
+                if last.contains("access denied") {
+                    break;
+                }
                 if attempt + 1 < ATTEMPTS {
                     std::thread::sleep(std::time::Duration::from_millis(150));
                 }
@@ -297,6 +311,11 @@ fn fetch_status() -> Result<blackwall_core::ipc::StatusSnapshot, String> {
         }
     }
     Err(last)
+}
+
+/// One transport error as the status line shows it: the reason **and** what to do about it.
+fn describe(error: pipe_client::TransportError) -> String {
+    format!("{error} — {}", error.remediation())
 }
 
 /// State for a read-only command; `Err` when the service did not answer.
@@ -308,7 +327,7 @@ fn live_state_checked() -> Result<TrayState, String> {
 }
 
 fn send(action: &UserAction) -> Result<ActionReply, String> {
-    with_client(|client| client.action(action).map_err(|err| err.to_string()))
+    with_client(|client| client.action(action).map_err(describe))
 }
 
 #[cfg(windows)]

@@ -77,17 +77,25 @@ pub fn svc_program_from(exe_dir: Option<&Path>, program_files: Option<&Path>) ->
 /// What one child process produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandOutput {
-    /// Exit code (`-1` when the child was killed by a signal).
+    /// Exit code (`-1` when the child was killed by a signal or by the deadline).
     pub code: i32,
     /// Everything on stdout.
     pub stdout: String,
     /// Everything on stderr.
     pub stderr: String,
+    /// `true` when the child was still running at the deadline and had to be killed.
+    pub timed_out: bool,
 }
 
 impl CommandOutput {
     /// Prints `stderr`, or the head of `stdout`, as one short line for the UI.
     pub fn describe_failure(&self) -> String {
+        if self.timed_out {
+            return format!(
+                "blackwall-svc did not finish within {} s and was stopped",
+                deadline_secs()
+            );
+        }
         let stderr = self.stderr.trim();
         let message = if !stderr.is_empty() {
             stderr
@@ -103,6 +111,22 @@ impl CommandOutput {
     }
 }
 
+/// Default deadline for one `--recover` / `--doctor` child, in seconds.
+///
+/// A folder of 4 096 encrypted files at 256 MiB each is already bounded by the scan budget;
+/// this deadline exists so a *wedged* child (a locked driver, an antivirus holding the
+/// binary) cannot leave the wizard spinning forever. It is generous because killing a
+/// recovery half-way is worse than waiting.
+pub const DEFAULT_DEADLINE_SECS: u64 = 600;
+
+fn deadline_secs() -> u64 {
+    std::env::var("BLACKWALL_SVC_TIMEOUT_SECS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .unwrap_or(DEFAULT_DEADLINE_SECS)
+}
+
 /// Runs a program; the dashboard uses [`ProcessRunner`], the tests use a fake.
 pub trait Runner {
     /// Runs `program` with `args` and waits for it.
@@ -110,21 +134,66 @@ pub trait Runner {
 }
 
 /// The real runner: `std::process::Command`, no shell, no window.
+///
+/// Runs on a worker thread so [`Runner::run`] can enforce the deadline: stdout and stderr
+/// are drained by the child's own pipes, and a child that outlives [`deadline_secs`] is
+/// killed and reported as `timed_out`. That is what keeps the dashboard responsive when the
+/// service binary is half-installed or blocked by another product's filter driver.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ProcessRunner;
 
 impl Runner for ProcessRunner {
     fn run(&self, program: &Path, args: &[String]) -> Result<CommandOutput, String> {
-        let output = std::process::Command::new(program)
+        let mut child = std::process::Command::new(program)
             .args(args)
-            .output()
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
             .map_err(|err| format!("{}: {err}", program.display()))?;
+
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        // Two readers so a child that fills one pipe cannot dead-lock on the other.
+        let out_reader = std::thread::spawn(move || read_all(stdout));
+        let err_reader = std::thread::spawn(move || read_all(stderr));
+
+        let deadline = std::time::Duration::from_secs(deadline_secs());
+        let started = std::time::Instant::now();
+        let mut timed_out = false;
+        let code = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status.code().unwrap_or(-1),
+                Ok(None) => {}
+                Err(err) => {
+                    return Err(format!("{}: {err}", program.display()));
+                }
+            }
+            if started.elapsed() >= deadline {
+                timed_out = true;
+                let _ = child.kill();
+                let _ = child.wait();
+                break -1;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        };
+
         Ok(CommandOutput {
-            code: output.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            code,
+            stdout: out_reader.join().unwrap_or_default(),
+            stderr: err_reader.join().unwrap_or_default(),
+            timed_out,
         })
     }
+}
+
+fn read_all(source: Option<impl std::io::Read>) -> String {
+    let Some(mut source) = source else {
+        return String::new();
+    };
+    let mut buffer = Vec::new();
+    let _ = source.read_to_end(&mut buffer);
+    String::from_utf8_lossy(&buffer).into_owned()
 }
 
 /// Arguments for one `--doctor` run.
@@ -220,6 +289,7 @@ mod tests {
                     code: 0,
                     stdout: stdout.to_string(),
                     stderr: String::new(),
+                    timed_out: false,
                 }),
                 calls: RefCell::new(Vec::new()),
             }
@@ -231,6 +301,7 @@ mod tests {
                     code,
                     stdout: String::new(),
                     stderr: stderr.to_string(),
+                    timed_out: false,
                 }),
                 calls: RefCell::new(Vec::new()),
             }
@@ -387,5 +458,34 @@ mod tests {
             .run(&missing, &["--doctor".to_string()])
             .expect_err("missing binary");
         assert!(error.contains("bw_svc_that_does_not_exist_0919"), "{error}");
+    }
+
+    #[test]
+    fn a_run_that_hits_the_deadline_says_so() {
+        let output = CommandOutput {
+            code: -1,
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: true,
+        };
+        let message = output.describe_failure();
+        assert!(message.contains("did not finish"), "{message}");
+        assert!(message.contains(&deadline_secs().to_string()), "{message}");
+
+        let normal = CommandOutput {
+            code: 4,
+            stdout: String::new(),
+            stderr: "nothing recoverable".to_string(),
+            timed_out: false,
+        };
+        assert!(normal.describe_failure().contains("nothing recoverable"));
+        let silent = CommandOutput {
+            code: 9,
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: false,
+        };
+        assert!(silent.describe_failure().contains("exited 9"));
+        assert_eq!(deadline_secs(), DEFAULT_DEADLINE_SECS, "no override is set");
     }
 }

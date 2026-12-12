@@ -164,6 +164,11 @@ pub struct RecoverView {
     pub scan_dir: String,
     /// Where the plaintext will be written.
     pub output_dir: String,
+    /// Where `scan_dir` came from (`사건 기록`, `문서 폴더`, `직접 입력`) — shown under the field.
+    pub scan_note: String,
+    /// `true` when `scan_dir` was filled by the wizard and may be replaced when the incident
+    /// folder changes; `false` once the user typed one.
+    pub scan_auto: bool,
     /// `true` once a run has produced a document.
     pub loaded: bool,
     /// The last run wrote nothing.
@@ -182,6 +187,8 @@ pub struct RecoverView {
     pub unmatched: usize,
     /// Files written by the last apply.
     pub written: usize,
+    /// Files that could not be read or written (each row says why).
+    pub failed: usize,
     /// Candidate keys the service tried.
     pub key_candidates: usize,
     /// Candidate keys with a masked preview.
@@ -212,6 +219,8 @@ impl RecoverView {
             incident_dir: String::new(),
             scan_dir: String::new(),
             output_dir: String::new(),
+            scan_note: String::new(),
+            scan_auto: true,
             loaded: false,
             dry_run: true,
             applying: false,
@@ -221,6 +230,7 @@ impl RecoverView {
             probable: 0,
             unmatched: 0,
             written: 0,
+            failed: 0,
             key_candidates: 0,
             keys: Vec::new(),
             files: Vec::new(),
@@ -234,12 +244,48 @@ impl RecoverView {
     }
 
     /// Points the wizard at an incident folder (used by `[추출 키로 파일 복구 →]`).
+    ///
+    /// The target folder is filled here too: the quarantine folder holds the keys, not the
+    /// encrypted documents, and asking a panicking user to type the path of their own
+    /// documents is how the wizard ends up unused (see [`super::hint`]). A folder the user
+    /// typed themselves is never replaced.
     pub fn set_incident(&mut self, dir: &str) {
         if self.incident_dir == dir {
             return;
         }
         self.incident_dir = dir.to_string();
         self.retarget();
+    }
+
+    /// Fills the target folder from `incident.json` or the user's known document folders.
+    ///
+    /// Called when the incident folder changes, and only when the field is empty or still
+    /// holds the wizard's own suggestion.
+    pub fn autofill_scan_dir(&mut self) {
+        if !self.scan_dir.trim().is_empty() && !self.scan_auto {
+            return;
+        }
+        let incident = self.incident_dir.trim();
+        if incident.is_empty() {
+            return;
+        }
+        let environment = super::hint::Environment::current();
+        self.autofill_scan_dir_with(&environment);
+    }
+
+    /// [`Self::autofill_scan_dir`] with an injected environment (Linux unit tests).
+    pub fn autofill_scan_dir_with(&mut self, environment: &super::hint::Environment) {
+        let incident = self.incident_dir.trim();
+        if incident.is_empty() || (!self.scan_dir.trim().is_empty() && !self.scan_auto) {
+            return;
+        }
+        let roots = super::hint::scan_roots_from_incident(Path::new(incident));
+        let hint = super::hint::scan_hint(&roots, environment);
+        self.scan_note = hint.reason;
+        self.scan_auto = true;
+        if let Some(path) = hint.path {
+            self.scan_dir = path.display().to_string();
+        }
     }
 
     /// Forgets a previous run and recomputes the output folder from the current input.
@@ -260,12 +306,14 @@ impl RecoverView {
         self.files.clear();
         self.keys.clear();
         self.written = 0;
+        self.failed = 0;
         self.verified = 0;
         self.probable = 0;
         self.unmatched = 0;
         self.files_scanned = 0;
         self.summary = "사건 폴더를 지정하면 추출 키로 열 수 있는 파일을 확인합니다.".to_string();
         self.error = None;
+        self.autofill_scan_dir();
         self.rebuild_buttons();
     }
 
@@ -278,6 +326,8 @@ impl RecoverView {
     /// Builder form of the scan-folder override.
     pub fn with_scan_dir(mut self, dir: &str) -> Self {
         self.scan_dir = dir.to_string();
+        self.scan_auto = false;
+        self.scan_note = "사용자가 지정한 대상 폴더".to_string();
         self
     }
 
@@ -367,6 +417,7 @@ impl RecoverView {
         self.probable = number(document, "probable");
         self.unmatched = number(document, "unmatched");
         self.written = number(document, "written");
+        self.failed = number(document, "failed");
         self.key_candidates = number(document, "key_candidates");
 
         let previous: Vec<(String, bool)> = self
@@ -382,8 +433,12 @@ impl RecoverView {
                     .iter()
                     .map(|file| {
                         let path = text(file, "path").unwrap_or_default();
-                        let status =
-                            text(file, "status").unwrap_or_else(|| "UNMATCHED".to_string());
+                        let error = text(file, "error").filter(|error| !error.is_empty());
+                        let status = if error.is_some() {
+                            "ERROR".to_string()
+                        } else {
+                            text(file, "status").unwrap_or_else(|| "UNMATCHED".to_string())
+                        };
                         let verified = status == "VERIFIED";
                         let selected = previous
                             .iter()
@@ -401,7 +456,10 @@ impl RecoverView {
                             bytes: number_raw(file, "plaintext_bytes")
                                 .max(number_raw(file, "encrypted_bytes")),
                             badge: badge_for(&status),
-                            detail: file_detail(file),
+                            detail: match &error {
+                                Some(error) => format!("{error} — {}", file_detail(file)),
+                                None => file_detail(file),
+                            },
                             selected,
                             key_index: file
                                 .get("key_index")
@@ -432,7 +490,6 @@ impl RecoverView {
         self.summary = self.summary_line_for_run();
         self.rebuild_buttons();
     }
-
     /// Records a failed run.
     pub fn mark_failed(&mut self, error: String) {
         self.loaded = false;
@@ -470,6 +527,9 @@ impl RecoverView {
         if !self.elapsed.is_empty() {
             line.push_str(&format!(" ({})", self.elapsed));
         }
+        if self.failed > 0 {
+            line.push_str(&format!(" · 실패 {}건", self.failed));
+        }
         line
     }
 
@@ -492,14 +552,18 @@ impl RecoverView {
         if !self.scan_dir.is_empty() {
             out.push_str(&format!("scan_dir={}\n", self.scan_dir));
         }
+        if !self.scan_note.is_empty() {
+            out.push_str(&format!("scan_note={}\n", super::one_line(&self.scan_note)));
+        }
+        out.push_str(&format!("scan_auto={}\n", self.scan_auto));
         if !self.output_dir.is_empty() {
             out.push_str(&format!("output_dir={}\n", self.output_dir));
         }
         out.push_str(&format!("loaded={}\n", self.loaded));
         out.push_str(&format!(
-            "recover verified={} probable={} unmatched={} written={} files_scanned={} dry_run={} key_candidates={}\n",
-            self.verified, self.probable, self.unmatched, self.written, self.files_scanned,
-            self.dry_run, self.key_candidates
+            "recover verified={} probable={} unmatched={} written={} failed={} files_scanned={} dry_run={} key_candidates={}\n",
+            self.verified, self.probable, self.unmatched, self.written, self.failed,
+            self.files_scanned, self.dry_run, self.key_candidates
         ));
         out.push_str(&format!(
             "summary={}\n",
@@ -613,15 +677,20 @@ impl RecoverView {
     }
 
     fn summary_line_for_run(&self) -> String {
+        let tail = if self.failed > 0 {
+            format!(" · 읽기/쓰기 실패 {}건 (해당 파일만 건너뜀)", self.failed)
+        } else {
+            String::new()
+        };
         if self.dry_run {
             format!(
-                "복구 대상 암호화 파일 (Dry-Run 미리보기 완료 — 복구 가능 {}건 · 손상 {}건)",
+                "복구 대상 암호화 파일 (Dry-Run 미리보기 완료 — 복구 가능 {}건 · 손상 {}건){tail}",
                 self.verified + self.probable,
                 self.unmatched
             )
         } else {
             format!(
-                "복구 결과 — {}건 기록 · 원본 .locked 유지 · 검증 {}건",
+                "복구 결과 — {}건 기록 · 원본 .locked 유지 · 검증 {}건{tail}",
                 self.written, self.verified
             )
         }
@@ -661,6 +730,7 @@ pub fn badge_for(status: &str) -> Badge {
     match status {
         "VERIFIED" => Badge::new("복구 가능", Tone::Good),
         "PROBABLE" => Badge::new("추정", Tone::Warn),
+        "ERROR" => Badge::new("복구 실패", Tone::Bad),
         _ => Badge::new("복구 불가", Tone::Bad),
     }
 }
@@ -766,12 +836,26 @@ pub fn draw(ui: &mut eframe::egui::Ui, view: &mut RecoverView) {
                     .size(12.0)
                     .color(rgb(theme::MUTED)),
             );
+            let typed_before = view.scan_dir.clone();
             ui.add(
                 egui::TextEdit::singleline(&mut view.scan_dir)
                     .hint_text("암호화 파일이 있는 폴더 (비우면 사건 폴더)")
                     .desired_width(f32::INFINITY),
             );
+            if view.scan_dir != typed_before {
+                // Typed by hand from here on: the wizard must not overwrite it next time
+                // the incident folder changes.
+                view.scan_auto = false;
+                view.scan_note = "사용자가 지정한 대상 폴더".to_string();
+            }
         });
+        if !view.scan_note.is_empty() {
+            ui.label(
+                RichText::new(format!("↳ {}", view.scan_note))
+                    .size(11.5)
+                    .color(rgb(theme::MUTED)),
+            );
+        }
 
         ui.add_space(6.0);
         ui.label(
@@ -1183,5 +1267,129 @@ mod tests {
             ]
         );
         assert!(!args.iter().any(|arg| arg == "--recover-only"));
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Hardening wave 1: failed rows, the target-folder hint
+    // -----------------------------------------------------------------------------------
+
+    /// A document with one good row and one row the service could not even read.
+    fn document_with_a_failure() -> Value {
+        serde_json::json!({
+            "schema_version": 1,
+            "incident_dir": "C:\\q\\inc_1",
+            "scan_dir": "C:\\Users\\me\\Documents",
+            "dry_run": false,
+            "key_candidates": 1,
+            "files_scanned": 2,
+            "verified": 1,
+            "probable": 0,
+            "unmatched": 0,
+            "written": 1,
+            "failed": 1,
+            "output_dir": "C:\\Users\\me\\AppData\\Local\\BlackWall\\Recovered\\inc_1",
+            "files": [
+                {
+                    "path": "C:\\Users\\me\\Documents\\a.docx.locked",
+                    "status": "VERIFIED",
+                    "method": "container",
+                    "encrypted_bytes": 1400,
+                    "plaintext_bytes": 1200,
+                    "plaintext_sha256": "aa",
+                    "entropy_before": 7.9,
+                    "entropy_after": 4.1,
+                    "suggested_name": "a.docx",
+                    "output_path": "C:\\Recovered\\a.docx"
+                },
+                {
+                    "path": "C:\\Users\\me\\Documents\\open.xlsx.locked",
+                    "status": "ERROR",
+                    "method": "none",
+                    "encrypted_bytes": 0,
+                    "plaintext_bytes": 0,
+                    "plaintext_sha256": "",
+                    "entropy_before": 0.0,
+                    "entropy_after": 0.0,
+                    "suggested_name": "open.xlsx",
+                    "error": "the file is open in another program (sharing violation)"
+                }
+            ],
+            "warnings": ["C:\\Users\\me\\Documents\\open.xlsx.locked: sharing violation"]
+        })
+    }
+
+    #[test]
+    fn a_file_that_could_not_be_read_is_an_error_row_with_its_reason() {
+        let mut view = RecoverView::new().with_incident("C:\\q\\inc_1");
+        view.apply_document(&document_with_a_failure(), "1.2s".to_string(), true);
+
+        assert_eq!(view.failed, 1);
+        assert_eq!(view.written, 1);
+        let row = &view.files[1];
+        assert_eq!(row.status, "ERROR");
+        assert_eq!(row.badge.text, "복구 실패");
+        assert_eq!(row.badge.tone, Tone::Bad);
+        assert!(
+            row.detail.contains("open in another program"),
+            "{}",
+            row.detail
+        );
+        assert!(!row.selected, "a failed file is never re-ticked for apply");
+
+        let summary = view.summary_line();
+        assert!(summary.contains("실패 1건"), "{summary}");
+        assert!(summary.contains("1건 기록"), "{summary}");
+        assert!(
+            view.render_text().contains("failed=1"),
+            "{}",
+            view.render_text()
+        );
+    }
+
+    #[test]
+    fn the_target_folder_is_filled_from_the_environment_and_can_be_overridden() {
+        let environment = super::super::hint::Environment::scripted(
+            &[("USERPROFILE", r"C:\Users\me")],
+            vec![PathBuf::from(r"C:\Users\me").join("Documents")],
+            vec![(PathBuf::from(r"C:\Users\me").join("Documents"), 5)],
+        );
+
+        let mut view = RecoverView::new();
+        view.set_incident(r"C:\ProgramData\BlackWall\Quarantine\inc_1");
+        // The real environment has no user folders in a Linux test; ask explicitly.
+        view.autofill_scan_dir_with(&environment);
+        assert_eq!(
+            view.scan_dir,
+            PathBuf::from(r"C:\Users\me")
+                .join("Documents")
+                .display()
+                .to_string()
+        );
+        assert!(view.scan_auto);
+        assert!(view.scan_note.contains("자동 선택"), "{}", view.scan_note);
+        assert!(
+            view.request(false).expect("request").scan_dir.is_some(),
+            "the run actually uses the suggested folder"
+        );
+
+        // The user types their own path: the wizard must not replace it afterwards.
+        view.scan_dir = r"D:\Taxes".to_string();
+        view.scan_auto = false;
+        view.set_incident(r"C:\ProgramData\BlackWall\Quarantine\inc_2");
+        assert_eq!(view.scan_dir, r"D:\Taxes");
+        assert!(!view.scan_auto);
+    }
+
+    #[test]
+    fn an_explicit_scan_dir_is_marked_as_the_users_choice() {
+        let view = RecoverView::new()
+            .with_incident(r"C:\q\inc_1")
+            .with_scan_dir(r"C:\Users\me\Documents");
+        assert!(!view.scan_auto);
+        assert!(view.scan_note.contains("사용자"), "{}", view.scan_note);
+        assert_eq!(
+            view.request(false).expect("request").scan_dir,
+            Some(PathBuf::from(r"C:\Users\me\Documents"))
+        );
     }
 }

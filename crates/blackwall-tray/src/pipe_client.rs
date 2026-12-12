@@ -24,11 +24,24 @@ use blackwall_core::ipc::{ActionResult, IpcMessage, StatusSnapshot, UserAction};
 /// Largest reply the client will buffer (matches the service cap).
 pub const MAX_REPLY_BYTES: usize = blackwall_core::ipc::MAX_FRAME_BYTES;
 
+/// First pause between two status reads, in milliseconds.
+const INITIAL_BACKOFF_MS: u64 = 80;
+/// Longest pause between two status reads, in milliseconds.
+const MAX_BACKOFF_MS: u64 = 640;
+
 /// Transport failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransportError {
     /// The service pipe does not exist (service stopped or never started).
     Unavailable(String),
+    /// The service is running but this process may not talk to it.
+    ///
+    /// `CreateFileW` answers `ERROR_ACCESS_DENIED` (5) when the pipe's security descriptor
+    /// refuses the caller — a background service hardened against a standard user token, or
+    /// a tray started as a different account. It is *not* the same failure as "the service
+    /// is stopped", and telling the two apart is what lets the UI say "관리자 권한으로
+    /// 실행하십시오" instead of "서비스가 꺼져 있습니다".
+    AccessDenied(String),
     /// The OS call failed.
     Io(String),
     /// The reply was not a frame this client understands.
@@ -39,9 +52,49 @@ impl fmt::Display for TransportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             TransportError::Unavailable(detail) => write!(f, "pipe unavailable: {detail}"),
+            TransportError::AccessDenied(detail) => write!(f, "pipe access denied: {detail}"),
             TransportError::Io(detail) => write!(f, "pipe I/O failed: {detail}"),
             TransportError::Protocol(detail) => write!(f, "unexpected reply: {detail}"),
         }
+    }
+}
+
+impl TransportError {
+    /// The user-facing Korean sentence the tray shows for this failure.
+    ///
+    /// Written as instructions, not as an error code: during an incident the user needs to
+    /// know what to do next without reading the log.
+    pub fn remediation(&self) -> &'static str {
+        match self {
+            TransportError::Unavailable(_) => {
+                "BlackWall 서비스가 실행 중이 아닙니다. 관리자 명령 창에서 `sc start BlackWall`을 실행하거나, 설치 폴더의 서비스를 시작한 뒤 다시 시도하십시오."
+            }
+            TransportError::AccessDenied(_) => {
+                "서비스는 실행 중이나 이 계정에는 연결 권한이 없습니다. 관리자 권한으로 실행하거나 서비스 DACL을 확인하십시오."
+            }
+            TransportError::Io(detail) if detail.contains("did not answer") => {
+                "서비스가 응답하지 않습니다. 잠시 후 다시 시도하고, 계속되면 `sc query BlackWall`로 상태를 확인하십시오."
+            }
+            TransportError::Io(_) => {
+                "통신 중 오류가 발생했습니다. 서비스 로그(%ProgramData%\\BlackWall\\logs)를 확인하십시오."
+            }
+            TransportError::Protocol(_) => {
+                "서비스와 트레이의 버전이 맞지 않습니다. 설치 프로그램으로 같은 버전을 다시 설치하십시오."
+            }
+        }
+    }
+
+    /// `true` when trying again later can succeed.
+    pub fn retryable(&self) -> bool {
+        matches!(
+            self,
+            TransportError::Unavailable(_) | TransportError::Io(_) | TransportError::Protocol(_)
+        )
+    }
+
+    /// `true` when the failure is about permissions, not availability.
+    pub fn is_access_denied(&self) -> bool {
+        matches!(self, TransportError::AccessDenied(_))
     }
 }
 
@@ -72,6 +125,34 @@ impl<T: PipeTransport> PipeClient<T> {
     /// Wraps an already-connected transport.
     pub fn new(transport: T) -> Self {
         Self { transport }
+    }
+
+    /// Reads the current status snapshot, retrying a **read** up to `attempts` times.
+    ///
+    /// A read is safe to repeat (unlike a user action, which is never retried
+    /// automatically): the service arms one pipe instance at a time (KH-018), so a read can
+    /// land in the swap window and see the pipe close before the reply. Backoff doubles per
+    /// attempt and stops at [`MAX_BACKOFF_MS`], and an access-denied answer is returned at
+    /// once — waiting cannot grant a permission.
+    pub fn status_with_retry(&mut self, attempts: usize) -> Result<StatusSnapshot, TransportError> {
+        let attempts = attempts.max(1);
+        let mut backoff = INITIAL_BACKOFF_MS;
+        let mut last = None;
+        for attempt in 0..attempts {
+            match self.status() {
+                Ok(status) => return Ok(status),
+                Err(err) => {
+                    let retry = err.retryable() && attempt + 1 < attempts;
+                    last = Some(err);
+                    if !retry {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(backoff));
+                    backoff = (backoff * 2).min(MAX_BACKOFF_MS);
+                }
+            }
+        }
+        Err(last.unwrap_or_else(|| TransportError::Unavailable("no attempt was made".to_string())))
     }
 
     /// Reads the current status snapshot.
@@ -165,7 +246,7 @@ mod windows_impl {
     use blackwall_core::ipc::{IpcMessage, PIPE_NAME};
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{
-        CloseHandle, ERROR_IO_PENDING, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_IO_PENDING, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED,
@@ -193,6 +274,8 @@ mod windows_impl {
     /// Upper bound for one write or read, so a wedged service can never block the tray or
     /// the headless CLI forever (KH-022).
     const IO_TIMEOUT_MS: u32 = 5_000;
+    /// `HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED)` without pulling another Win32 macro in.
+    const ACCESS_DENIED_HRESULT: i32 = 0x8007_0005_u32 as i32;
 
     struct OwnedHandle(HANDLE);
 
@@ -248,6 +331,17 @@ mod windows_impl {
                         });
                     }
                     Err(err) => {
+                        // ERROR_ACCESS_DENIED is a verdict, not a hiccup: the pipe exists and
+                        // its DACL refused this token. Retrying would only delay the real
+                        // message ("start the tray as an administrator").
+                        let code = err.code().0;
+                        if code == ACCESS_DENIED_HRESULT
+                            || code == ERROR_ACCESS_DENIED.to_hresult().0
+                        {
+                            return Err(TransportError::AccessDenied(format!(
+                                "{PIPE_NAME}: {err}"
+                            )));
+                        }
                         last_error = format!("{err}");
                         if attempt + 1 == CONNECT_ATTEMPTS {
                             break;
@@ -500,5 +594,103 @@ mod tests {
         let mut buffer = Vec::new();
         let error = read_reply(&mut buffer, |_chunk| Ok(0)).expect_err("must fail");
         assert!(error.to_string().contains("closed the pipe"));
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Hardening wave 1: retry policy and permission failures
+    // -----------------------------------------------------------------------------------
+
+    /// A transport that fails `failures` times before answering.
+    struct FlakyTransport {
+        remaining_failures: std::cell::Cell<usize>,
+        error: TransportError,
+        calls: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl FlakyTransport {
+        fn new(
+            failures: usize,
+            error: TransportError,
+        ) -> (Self, std::rc::Rc<std::cell::Cell<usize>>) {
+            let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+            (
+                Self {
+                    remaining_failures: std::cell::Cell::new(failures),
+                    error,
+                    calls: std::rc::Rc::clone(&calls),
+                },
+                calls,
+            )
+        }
+    }
+
+    impl PipeTransport for FlakyTransport {
+        fn round_trip(&mut self, _request: &IpcMessage) -> Result<IpcMessage, TransportError> {
+            self.calls.set(self.calls.get() + 1);
+            let remaining = self.remaining_failures.get();
+            if remaining > 0 {
+                self.remaining_failures.set(remaining - 1);
+                return Err(self.error.clone());
+            }
+            Ok(IpcMessage::Status(status()))
+        }
+    }
+
+    #[test]
+    fn a_status_read_retries_a_transient_failure_and_then_succeeds() {
+        let (transport, calls) = FlakyTransport::new(
+            2,
+            TransportError::Unavailable("pipe is being re-armed".to_string()),
+        );
+        let mut client = PipeClient::new(transport);
+        let snapshot = client.status_with_retry(3).expect("third attempt works");
+        assert_eq!(snapshot.frozen_processes.len(), 1);
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
+    fn a_status_read_stops_after_the_attempt_budget() {
+        let (transport, calls) =
+            FlakyTransport::new(9, TransportError::Unavailable("gone".to_string()));
+        let mut client = PipeClient::new(transport);
+        let error = client.status_with_retry(3).expect_err("still down");
+        assert!(error.retryable());
+        assert_eq!(calls.get(), 3, "no unbounded retry loop");
+        assert!(
+            error.remediation().contains("sc start BlackWall"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn an_access_denied_answer_is_not_retried() {
+        let (transport, calls) = FlakyTransport::new(
+            9,
+            TransportError::AccessDenied("CreateFileW: access denied".to_string()),
+        );
+        let mut client = PipeClient::new(transport);
+        let error = client.status_with_retry(5).expect_err("refused");
+        assert!(error.is_access_denied());
+        assert_eq!(calls.get(), 1, "permission cannot arrive by waiting");
+        assert!(error.remediation().contains("권한"));
+    }
+
+    #[test]
+    fn every_failure_carries_a_korean_instruction() {
+        for error in [
+            TransportError::Unavailable("x".to_string()),
+            TransportError::AccessDenied("x".to_string()),
+            TransportError::Io("the service did not answer within 5000 ms".to_string()),
+            TransportError::Io("WriteFile: broken pipe".to_string()),
+            TransportError::Protocol("unexpected reply".to_string()),
+        ] {
+            let hint = error.remediation();
+            assert!(!hint.is_empty(), "{error}");
+            assert!(
+                hint.chars()
+                    .any(|character| ('\u{AC00}'..='\u{D7A3}').contains(&character)),
+                "the hint must be Korean: {hint}"
+            );
+        }
     }
 }

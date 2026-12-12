@@ -24,6 +24,7 @@ use blackwall_core::recover::{
     apply_scan, load_candidates, scan_directory, AesMode, ApplyOptions, ApplyReport, KeyCandidate,
     KeySource, RecoveryMethod, RecoveryScan, RecoveryStatus, ScanOptions,
 };
+use blackwall_core::robust;
 use serde::Serialize;
 
 /// Version of the `--json` document below.
@@ -95,6 +96,10 @@ pub struct RecoverDocument {
     pub unmatched: usize,
     /// Files written by this run (empty in a dry run).
     pub written: usize,
+    /// Files that could not be read or written, with the reason in `warnings` and on the
+    /// file entry itself. A non-zero value here does **not** mean the run failed: the other
+    /// files were still recovered.
+    pub failed: usize,
     /// Where the plaintext went, when it went somewhere.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_dir: Option<String>,
@@ -149,6 +154,9 @@ pub struct FileEntry {
     /// Caveat about this file.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Why this file could not be read or written; `status` is `ERROR` when it is set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Collects the candidate keys: `key_candidates.json` first, then `--recover-key` extras.
@@ -228,7 +236,11 @@ pub fn run(request: &RecoverRequest) -> u8 {
     let scan = match scan_directory(&scan_root, &keys, &ScanOptions::default()) {
         Ok(scan) => scan,
         Err(err) => {
-            eprintln!("[recover] cannot scan {scan_root_display}: {err}");
+            eprintln!(
+                "[recover] cannot scan {scan_root_display}: {}\n\
+                 [recover] hint: pass --recover-scan <DIR> pointing at the folder the encrypted files are in",
+                robust::describe_io_error(&err)
+            );
             return EXIT_USAGE;
         }
     };
@@ -299,9 +311,24 @@ fn build_document(
                     .iter()
                     .find(|applied| applied.encrypted_path == file.path)
             });
+            // A read or write failure belongs to the file, not only to the summary: the
+            // wizard marks exactly the row the user has to do something about.
+            let error = file.error.clone().or_else(|| {
+                applied.as_ref().and_then(|report| {
+                    report
+                        .failed
+                        .iter()
+                        .find(|(path, _)| path == &file.path)
+                        .map(|(_, reason)| reason.clone())
+                })
+            });
             FileEntry {
                 path: file.path.display().to_string(),
-                status: file.status.name(),
+                status: if error.is_some() {
+                    "ERROR"
+                } else {
+                    file.status.name()
+                },
                 method: file.method.name(),
                 key_index: file.key_index,
                 key_variant: file.key_variant.clone(),
@@ -321,14 +348,29 @@ fn build_document(
                         .map(|path| path.display().to_string())
                 }),
                 note: file.note.clone(),
+                error,
             }
         })
         .collect::<Vec<_>>();
 
     let mut warnings = warnings.to_vec();
+    let mut failed = 0usize;
     if let Some(report) = applied {
+        failed += report.failed.len();
         for (path, reason) in &report.failed {
             warnings.push(format!("{}: {reason}", path.display()));
+        }
+        warnings.extend(report.notes.iter().cloned());
+    }
+    // A file the scan could not read is a failure too, but `apply_scan` already reported it,
+    // so only count what the write pass did not see.
+    for file in &scan.files {
+        if file.error.is_some()
+            && applied
+                .as_ref()
+                .is_none_or(|report| !report.failed.iter().any(|(path, _)| path == &file.path))
+        {
+            failed += 1;
         }
     }
 
@@ -344,6 +386,7 @@ fn build_document(
         probable: scan.probable(),
         unmatched: scan.unmatched(),
         written: applied.as_ref().map_or(0, |report| report.recovered.len()),
+        failed,
         output_dir: request
             .output_dir
             .as_ref()
@@ -393,19 +436,29 @@ fn print_human(document: &RecoverDocument) {
         if let Some(note) = &file.note {
             println!("[recover]   note={note}");
         }
+        if let Some(error) = &file.error {
+            println!("[recover]   ERROR {error}");
+        }
     }
     for warning in &document.warnings {
         println!("[recover] warning={warning}");
     }
     println!(
-        "[recover] summary: {} verified, {} probable, {} unmatched, {} written, {} files scanned{}",
+        "[recover] summary: {} verified, {} probable, {} unmatched, {} written, {} failed, {} files scanned{}",
         document.verified,
         document.probable,
         document.unmatched,
         document.written,
+        document.failed,
         document.files_scanned,
         if document.dry_run { " (dry run)" } else { "" }
     );
+    if document.failed > 0 {
+        println!(
+            "[recover] {} file(s) could not be read or written; the rest of the batch was still processed",
+            document.failed
+        );
+    }
     if document.written == 0 && !document.dry_run && document.verified + document.probable > 0 {
         println!("[recover] nothing was written; re-run without --dry-run to write it");
     }
@@ -824,5 +877,168 @@ mod tests {
         );
         assert_eq!(mode_label(AesMode::Ctr), "CTR");
         assert_eq!(CONTAINER_HEADER_LEN, 64);
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Hardening wave 1: damaged artifacts and partial batches
+    // -----------------------------------------------------------------------------------
+
+    #[test]
+    fn an_empty_key_candidates_file_exits_three_with_a_reason() {
+        let (dir, _plaintext) = incident("empty-keys");
+        std::fs::write(dir.join("key_candidates.json"), b"").expect("write");
+        let request = RecoverRequest {
+            incident_dir: dir.clone(),
+            dry_run: true,
+            ..RecoverRequest::default()
+        };
+        assert_eq!(run(&request), EXIT_NO_KEYS);
+
+        let (keys, path, warnings) = gather_keys(&request);
+        assert!(keys.is_empty());
+        assert!(path.is_some(), "the empty file still existed");
+        assert!(
+            warnings.iter().any(|warning| warning.contains("empty")),
+            "{warnings:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_bom_in_key_candidates_does_not_stop_the_recovery() {
+        let (dir, plaintext) = incident("bom-keys");
+        let original = std::fs::read_to_string(dir.join("key_candidates.json")).expect("read");
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(original.as_bytes());
+        std::fs::write(dir.join("key_candidates.json"), bytes).expect("write");
+
+        let out = dir.join("out");
+        let request = RecoverRequest {
+            incident_dir: dir.clone(),
+            output_dir: Some(out.clone()),
+            ..RecoverRequest::default()
+        };
+        assert_eq!(run(&request), EXIT_OK);
+        assert_eq!(
+            std::fs::read(out.join("!00_bw_canary_01.docx")).expect("read"),
+            plaintext
+        );
+        let (keys, _, warnings) = gather_keys(&request);
+        assert_eq!(keys.len(), 1);
+        assert!(warnings.iter().any(|warning| warning.contains("BOM")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_truncated_key_candidates_file_is_salvaged_and_verified() {
+        let (dir, _plaintext) = incident("truncated-keys");
+        let original = std::fs::read_to_string(dir.join("key_candidates.json")).expect("read");
+        // Cut the closing brackets: the key is intact, the document is not.
+        let cut = original.trim_end().len() - 2;
+        std::fs::write(dir.join("key_candidates.json"), &original.as_bytes()[..cut])
+            .expect("write");
+
+        let (keys, _, warnings) = gather_keys(&RecoverRequest {
+            incident_dir: dir.clone(),
+            ..RecoverRequest::default()
+        });
+        assert_eq!(keys.len(), 1, "the key was salvaged: {warnings:?}");
+        assert!(warnings.iter().any(|warning| warning.contains("salvaged")));
+
+        let out = dir.join("out");
+        let request = RecoverRequest {
+            incident_dir: dir.clone(),
+            output_dir: Some(out.clone()),
+            ..RecoverRequest::default()
+        };
+        assert_eq!(run(&request), EXIT_OK);
+        assert!(out.join("!00_bw_canary_01.docx").is_file());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_failed_file_is_an_error_row_and_does_not_hide_the_others() {
+        let (dir, files) = two_file_incident("partial");
+        let request = RecoverRequest {
+            incident_dir: dir.clone(),
+            output_dir: Some(dir.join("out")),
+            ..RecoverRequest::default()
+        };
+        let keys = gather_keys(&request).0;
+        let mut scan = scan_directory(&dir, &keys, &ScanOptions::default()).expect("scan");
+        assert_eq!(scan.verified(), 2);
+
+        // The first file stands in for one another program holds open.
+        let blocked = scan
+            .files
+            .iter()
+            .position(|file| file.path.ends_with("report.docx.locked"))
+            .expect("report row");
+        scan.files[blocked].error = Some("the file is open in another program".to_string());
+        let other = 1 - blocked;
+        let applied = blackwall_core::recover::apply_scan(
+            &scan,
+            &keys,
+            &blackwall_core::recover::ApplyOptions {
+                output_dir: Some(dir.join("out")),
+                ..Default::default()
+            },
+        );
+        let document = build_document(
+            &request,
+            &scan,
+            None,
+            &Some(applied),
+            &[],
+            &dir.display().to_string(),
+        );
+        let json = serde_json::to_value(&document).expect("json");
+        assert_eq!(json["written"], 1, "the readable file was still recovered");
+        assert_eq!(json["failed"], 1);
+        assert_eq!(json["files"][blocked]["status"], "ERROR");
+        assert!(json["files"][blocked]["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("open in another program"));
+        assert_eq!(json["files"][other]["status"], "VERIFIED");
+        assert!(
+            document.failed == 1,
+            "a scan-time failure is counted without double counting"
+        );
+
+        // Both files exist on disk; only the readable one was written.
+        assert!(files[0].is_file() && files[1].is_file());
+        assert!(dir.join("out").join("budget.xlsx").is_file());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn korean_and_spaced_names_round_trip_through_the_cli() {
+        let dir = temp_dir("korean-cli");
+        let name = "[신고서] 2026년 예산(안) #1.xlsx.locked";
+        std::fs::write(
+            dir.join(name),
+            encrypt_container(&KEY, AesMode::Cbc, &[4u8; 16], b"PK\x03\x04payload")
+                .expect("encrypt"),
+        )
+        .expect("write");
+        std::fs::write(
+            dir.join("key_candidates.json"),
+            format!(
+                r#"{{"candidates":[{{"key_hex":"{}"}}]}}"#,
+                blackwall_core::recover::hex_encode(&KEY)
+            ),
+        )
+        .expect("write");
+
+        let out = dir.join("복구 결과");
+        let request = RecoverRequest {
+            incident_dir: dir.clone(),
+            output_dir: Some(out.clone()),
+            ..RecoverRequest::default()
+        };
+        assert_eq!(run(&request), EXIT_OK);
+        assert!(out.join("[신고서] 2026년 예산(안) #1.xlsx").is_file());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

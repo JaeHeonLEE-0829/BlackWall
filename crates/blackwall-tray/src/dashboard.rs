@@ -41,6 +41,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 pub mod doctor;
+pub mod hint;
 pub mod incident;
 pub mod overview;
 pub mod recover;
@@ -356,7 +357,9 @@ pub fn format_duration(seconds: u64) -> String {
 
 /// Reads a fresh snapshot and stores it in `state`.
 ///
-/// Kept as a free function so the egui layer only worries about drawing.
+/// Kept as a free function so the tests can drive a snapshot (or a failure) without a pipe;
+/// the window itself now reads the pipe on a worker thread ([`StatusJob`]).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn refresh(state: &mut TrayState, fetch: impl FnOnce() -> Result<StatusSnapshot, String>) {
     match fetch() {
         Ok(status) => state.apply_status(status),
@@ -521,6 +524,36 @@ pub fn mix(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> eframe::egui::Color32 {
 // The window
 // ---------------------------------------------------------------------------------------
 
+/// A background status read (the pipe can take over a second to answer when the service is
+/// down, so it never runs on the frame thread).
+#[cfg(windows)]
+struct StatusJob {
+    rx: std::sync::mpsc::Receiver<Result<blackwall_core::ipc::StatusSnapshot, String>>,
+}
+
+#[cfg(windows)]
+impl StatusJob {
+    fn spawn(
+        work: impl FnOnce() -> Result<blackwall_core::ipc::StatusSnapshot, String> + Send + 'static,
+    ) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(work());
+        });
+        Self { rx }
+    }
+
+    fn poll(&self) -> Option<Result<blackwall_core::ipc::StatusSnapshot, String>> {
+        match self.rx.try_recv() {
+            Ok(result) => Some(result),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err(
+                "상태 조회 스레드가 예기치 않게 종료되었습니다".to_string(),
+            )),
+        }
+    }
+}
+
 /// A background job the window is waiting for (`--recover`, `--doctor`).
 ///
 /// Both tools are child processes that can take seconds on a real quarantine folder, so they
@@ -571,6 +604,7 @@ struct DashboardApp {
     incident_key: Option<(u32, u64)>,
     doctor_job: Option<Job>,
     recover_job: Option<Job>,
+    status_job: Option<StatusJob>,
     last_refresh: std::time::Instant,
     last_action: Option<String>,
     footer: Option<String>,
@@ -603,6 +637,7 @@ impl DashboardApp {
             incident_key,
             doctor_job: None,
             recover_job: None,
+            status_job: None,
             last_refresh: std::time::Instant::now(),
             last_action: None,
             footer: None,
@@ -625,8 +660,33 @@ impl DashboardApp {
         );
     }
 
+    /// Asks for a fresh status snapshot **without blocking the frame**.
+    ///
+    /// Reading the pipe on the UI thread used to freeze the window for over a second every
+    /// time the service was stopped or restarting (12 connect attempts × 3 reads × 125 ms),
+    /// which is exactly when the user is looking at the window to find out what is wrong.
+    /// The read now happens on a worker thread; the frame keeps drawing and picks the answer
+    /// up in [`Self::poll_status`].
     fn refresh(&mut self) {
-        refresh(&mut self.state, crate::fetch_status);
+        if self.status_job.is_none() {
+            self.status_job = Some(StatusJob::spawn(crate::fetch_status));
+        }
+        self.last_refresh = std::time::Instant::now();
+    }
+
+    /// Folds a finished status read into the window state.
+    fn poll_status(&mut self) {
+        let Some(job) = &self.status_job else {
+            return;
+        };
+        let Some(result) = job.poll() else {
+            return;
+        };
+        self.status_job = None;
+        match result {
+            Ok(status) => self.state.apply_status(status),
+            Err(error) => self.state.apply_error(error),
+        }
         let key = self
             .state
             .recent_freeze()
@@ -636,7 +696,6 @@ impl DashboardApp {
             self.incident_key = key;
         }
         self.rebuild();
-        self.last_refresh = std::time::Instant::now();
     }
 
     /// Runs `--doctor` (optionally with the repairs) on a worker thread.
@@ -780,6 +839,7 @@ impl eframe::App for DashboardApp {
         use eframe::egui::{self, Margin, RichText, Stroke};
 
         self.poll_jobs();
+        self.poll_status();
         if self.last_refresh.elapsed().as_millis() as u64 >= REFRESH_MS {
             self.refresh();
         }

@@ -73,6 +73,11 @@
 | [KH-052](#kh-052-체크박스를-만드는-순간-명령줄이-따라와야-한다---recover-only가-없으면-ui는-거짓말이-된다) | 체크박스를 만드는 순간 명령줄이 따라와야 한다 — `--recover-only`가 없으면 UI는 거짓말이 된다 | `crates/blackwall-svc/src/recover_cli.rs`, `cli.rs`, `crates/blackwall-tray/src/dashboard/recover.rs` | `#ui`, `#security`, `#rust` | 2026-12-12 |
 | [KH-053](#kh-053-대시보드의-배너타임라인은-incidentjson에서-읽는다--추측-대신-측정값) | 대시보드의 배너·타임라인은 `incident.json`에서 읽는다 — 추측 대신 측정값 | `crates/blackwall-tray/src/dashboard/incident.rs`, `overview.rs` | `#ui`, `#security`, `#rust` | 2026-12-12 |
 | [KH-054](#kh-054-start-process--redirectstandardoutput은-프로세스가-아니라-상속된-핸들을-기다린다--헤드리스-보고는-자식이-파일로-쓰게-하라) | `Start-Process -RedirectStandardOutput`은 프로세스가 아니라 상속된 핸들을 기다린다 — 헤드리스 보고는 자식이 파일로 쓰게 하라 | `scripts/ci-smoke-windows.ps1`, `crates/blackwall-tray/src/{main.rs,options.rs}` | `#tooling`, `#vm-test`, `#rust` | 2026-12-12 |
+| [KH-055](#kh-055-손상된-아티팩트는-오류가-아니라-수리-보고다--bom-utf-16-0바이트-절단-json) | 손상된 아티팩트는 "오류"가 아니라 "수리 + 보고"다 — BOM·UTF-16·0바이트·절단 JSON | `crates/blackwall-core/src/robust.rs`, `recover.rs` | `#rust`, `#security`, `#vm-test` | 2026-12-12 |
+| [KH-056](#kh-056-복구-배치는-파일-단위로-실패해야-한다--잠긴-파일-하나가-나머지를-막지-않게) | 복구 배치는 파일 단위로 실패해야 한다 — 잠긴 파일 하나가 나머지를 막지 않게 | `crates/blackwall-core/src/recover.rs`, `crates/blackwall-svc/src/recover_cli.rs` | `#security`, `#rust`, `#vm-test` | 2026-12-12 |
+| [KH-057](#kh-057-파이프-access-denied는-재시도-대상이-아니다--읽기만-backoff-액션은-절대-재시도-금지) | 파이프 `ACCESS_DENIED`는 재시도 대상이 아니다 — 읽기만 backoff, 액션은 절대 재시도 금지 | `crates/blackwall-tray/src/pipe_client.rs`, `main.rs` | `#windows-api`, `#ui`, `#security` | 2026-12-12 |
+| [KH-058](#kh-058-복구-위저드의-대상-폴더는-증거로-채운다--사건-기록--실제-locked-파일--추정) | 복구 위저드의 대상 폴더는 증거로 채운다 — 사건 기록 → 실제 .locked 파일 → 추정 | `crates/blackwall-tray/src/dashboard/hint.rs`, `recover.rs` | `#ui`, `#rust`, `#vm-test` | 2026-12-12 |
+| [KH-059](#kh-059-이-컨테이너에서는-pwsh가-시작되지-않는다--etcpasswd-부재-ast-검증은-ci에-맡긴다) | 이 컨테이너에서는 `pwsh`가 시작되지 않는다 — `/etc/passwd` 부재, AST 검증은 CI에 맡긴다 | `scripts/ci-smoke-windows.ps1` | `#tooling`, `#vm-test` | 2026-12-12 |
 
 ---
 
@@ -837,3 +842,71 @@
   - 스모크의 `Invoke-Tray`는 `Start-Process`를 **리다이렉션 없이** 호출하고, `HasExited` 폴링(15초) + 보고 파일 읽기(5회 재시도)로 바뀌었다. 이제 대기와 읽기 어디에도 무한 블록이 없다.
   - 디버깅 순서로도 유효했다: ① 요약 로그가 멈춘 줄 = 블록 지점 ② 그 호출의 출력 파일 내용 = 자식은 정상 ③ 둘을 합치면 "부모의 대기"가 범인.
 - **재발 방지 주의사항**: CI 스크립트에서 자식의 stdout을 파일로 받아야 할 때 `-RedirectStandardOutput`을 무조건 신뢰하지 말 것. 자식이 손자 프로세스를 띄우는 순간 복사 루프의 종료 조건이 프로세스 수명과 분리된다. ① 자식에게 `--out` 같은 파일 출력을 주고 ② 부모는 종료 코드와 파일만 보며 ③ 대기는 항상 명시적 데드라인을 둔다(KH-022와 같은 규칙).
+
+### [KH-055] 손상된 아티팩트는 "오류"가 아니라 "수리 + 보고"다 — BOM·UTF-16·0바이트·절단 JSON
+
+- **작성일**: 2026-12-12
+- **관련 크레이트/파일**: `crates/blackwall-core/src/robust.rs`, `crates/blackwall-core/src/recover.rs`, `crates/blackwall-svc/src/recover_cli.rs`, `crates/blackwall-tray/src/dashboard/incident.rs`
+- **태그**: `#rust` `#security` `#vm-test`
+- **상황 / 증상**: `key_candidates.json`·`incident.json`은 **사건 직후에 쓰인 파일**이다. 서비스가 동결되거나 디스크가 차거나 복사 도구를 거치면 0바이트, BOM, UTF-16, 절단 상태로 남는다. 이전 구현은 `fs::read_to_string` + `serde_json::from_str`이라 ① BOM 하나에 문서 전체가 "invalid JSON"이 되고 ② UTF-16(PowerShell 5.1 `Out-File` 기본값)은 아예 읽히지 않았고 ③ 절단되면 **키가 파일 안에 멀쩡히 있는데도** 후보 0건으로 끝났다 — 복구 위저드가 가장 필요한 순간에 "복구할 수 없음"을 보여준다.
+- **검증된 해결책** (`robust` 모듈로 분리, 11개 단위 테스트):
+  - `read_artifact_text`: 0바이트도 텍스트(사유 기록), UTF-8/UTF-16LE/BE BOM은 **디코드 또는 제거**, 잘못된 UTF-8은 U+FFFD로 대체, 끝의 NUL 패딩 제거 — 모든 수리는 `notes`에 남긴다.
+  - `parse_json`: BOM/공백을 무시하고, 실패하면 serde의 line/column을 **바이트 오프셋 + 앞뒤 24자 스니펫**으로 바꿔 "어디서 끊겼는지"를 말한다.
+  - `salvage_hex_values`: 파싱이 불가능한 문서에서도 `"key_hex":"…"` 값을 32/48/64 hex만 골라 살vage한다. 살vage된 값은 어디까지나 **후보**이며, `BWLK` 다이제스트가 일치해야만 복구로 인정된다(안전 경계 유지).
+  - 로더는 "손상 = Err"를 버리고 "손상 = 경고 + 가능한 만큼 로드"로 바꿨다. `key_candidates.json`이 0바이트면 종료 코드 3(키 없음)과 함께 **이유가 warnings에 남는다**.
+- **재발 방지 주의사항**: 사건 아티팩트를 읽는 코드에 `read_to_string`/`from_str`을 직접 쓰지 말 것. 새 아티팩트(hwp·csv·sqlite 덤프 목록 등)도 `robust`를 통해 읽고, "손상"과 "없음"과 "새 버전"을 서로 다른 메시지로 구분한다.
+
+### [KH-056] 복구 배치는 파일 단위로 실패해야 한다 — 잠긴 파일 하나가 나머지를 막지 않게
+
+- **작성일**: 2026-12-12
+- **관련 크레이트/파일**: `crates/blackwall-core/src/recover.rs` (`scan_directory`/`apply_scan`/`write_atomic`), `crates/blackwall-svc/src/recover_cli.rs`
+- **태그**: `#security` `#rust` `#vm-test`
+- **상황 / 증상**: 실제 사용자 폴더에는 **반드시** 하나 이상의 파일이 다른 프로그램에 열려 있다(워드·엑셀·탐색기 미리보기·백업 에이전트). 이전 구현은 그 파일을 `warnings`에만 넣고 `files[]`에서 사라지게 했고, 쓰기 실패는 `output_path`를 키로 기록해 **어느 원본이 실패했는지** UI가 알 수 없었다. 사용자 입장에서는 "50개 중 3개가 왜 안 됐는지" 알 방법이 없었다.
+- **검증된 해결책**:
+  - 스캔 단계의 읽기 실패는 `FileRecovery { error: Some("…open in another program (sharing violation)…") }`로 **행을 유지**한다. `status`는 JSON/UI에서 `ERROR`로 표시되고 배지는 `복구 실패`.
+  - `apply_scan`은 `error`가 있는 파일을 `failed`에 넣고 **다음 파일로 계속**한다(테스트: 2개 중 1개 잠김 → 1개 기록 + 1개 실패).
+  - 쓰기/되읽기/백업 이동 실패도 **원본 경로를 키로** 기록해 문서의 `files[].error`에 그대로 붙는다. 문서 최상위에 `failed` 카운트 추가(부분 성공은 여전히 종료 코드 0).
+  - `write_atomic`의 임시 파일명을 **이름 해시**로 바꿨다: `.{원본이름}.tmp`는 200자 파일명에서 컴포넌트 255자 한도를 넘겨 실패한다. 경로는 Windows에서 240자 이상이면 `\\?\` 접두어를 붙인다(`robust::long_path`).
+  - 같은 평문이 이미 있으면 `.recovered` 사본을 만들지 않고 `already recovered`로 건너뛴다. `--overwrite`일 때만 읽기 전용 속성을 한 번 해제하고 그 사실을 note로 남긴다.
+  - `--recover`가 스캔 폴더를 찾지 못하면 `--recover-scan` 안내를 함께 출력한다.
+- **재발 방지 주의사항**: 파일을 다루는 배치 루프에서 `?`/`return`으로 일괄 중단하지 말 것. 실패는 **항목 단위 결과**로 만들고(경로 + 사유), 집계는 별도 카운트로 한다. 이름을 재료로 임시 파일을 만들지 말 것(길이·금지문자·유니코드).
+
+### [KH-057] 파이프 `ACCESS_DENIED`는 재시도 대상이 아니다 — 읽기만 backoff, 액션은 절대 재시도 금지
+
+- **작성일**: 2026-12-12
+- **관련 크레이트/파일**: `crates/blackwall-tray/src/pipe_client.rs`, `crates/blackwall-tray/src/main.rs`, `crates/blackwall-tray/src/dashboard.rs`
+- **태그**: `#windows-api` `#ui` `#security`
+- **상황 / 증상**: ① 서비스가 **꺼진 경우**와 **권한이 없는 경우**가 모두 "pipe unavailable"로 뭉개져 사용자가 할 일을 알 수 없었다. ② 대시보드 창은 매 프레임 UI 스레드에서 파이프를 읽었고, 서비스가 내려가 있으면 `12회 연결 × 3회 읽기 × 125ms`로 **1초 넘게 창이 얼어붙었다** — 바로 그때가 사용자가 창을 보는 순간이다. ③ `--print-dashboard`는 서비스가 없으면 아무것도 출력하지 않고 exit 3이었다.
+- **검증된 해결책**:
+  - `TransportError::AccessDenied` 분리: `CreateFileW`가 `ERROR_ACCESS_DENIED`(HRESULT_FROM_WIN32 5)를 돌려주면 **즉시** 반환하고 재시도하지 않는다(기다린다고 권한이生기지 않는다). 실측 테스트로 호출 1회를 확인.
+  - 모든 오류에 한국어 `remediation()`을 붙였다(`sc start BlackWall`, 관리자 권한, 로그 위치, 버전 불일치). 상태 줄은 "이유 — 할 일" 형식.
+  - 읽기 전용 `status_with_retry(attempts)`: 읽기는 안전하므로 backoff 80→160→320→640ms로 재시도, 액션은 **재시도하지 않는다**(이중 실행 방지).
+  - 창은 `StatusJob`(워커 스레드)으로 상태를 읽고 프레임은 절대 블록되지 않는다. 결과는 `poll_status()`에서 합쳐지고, 그 사이에도 이전 스냅샷과 오류 문구가 계속 그려진다.
+  - `--print-dashboard`는 서비스가 없어도 **오프라인 뷰**(shield amber, `connected=false`, `service_error=`)를 출력하고 exit 3으로 "실시간이 아님"을 알린다 — 사람은 읽을 수 있고 스크립트는 구분할 수 있다.
+  - 복구/자가진단 탭은 원래 파이프를 쓰지 않으므로, 서비스가 죽어 있어도 그대로 동작한다(스모크에서 확인).
+- **재발 방지 주의사항**: UI 스레드에서 소켓/파이프/자식 프로세스를 기다리지 말 것. 재시도 정책은 "읽기 vs 쓰기"로 나누고, 권한 오류는 재시도 목록에서 뺀다.
+
+### [KH-058] 복구 위저드의 대상 폴더는 증거로 채운다 — 사건 기록 → 실제 .locked 파일 → 추정
+
+- **작성일**: 2026-12-12
+- **관련 크레이트/파일**: `crates/blackwall-tray/src/dashboard/hint.rs`, `dashboard/recover.rs`
+- **태그**: `#ui` `#rust` `#vm-test`
+- **상황 / 증상**: 사건 폴더(격리 폴더)에는 `key_candidates.json`과 덤프만 있고 **암호화된 문서는 없다**. 이전 위저드는 "대상 폴더"를 비워 두었고, 사용자는 당황한 상태에서 `C:\Users\<이름>\Documents`를 손으로 입력해야 했다. 반대로 무조건 문서 폴더를 채우면, 실제로는 다른 드라이브에 있는 파일을 놓칠 수 있다.
+- **검증된 해결책** (순서가 곧 신뢰도):
+  1. `incident.json`의 `scan_roots`(또는 `watch_dir`) — **기록된 사실**.
+  2. `BLACKWALL_RECOVER_SCAN` — 스크립트/특이 배치용 명시적 지정.
+  3. `%USERPROFILE%\Documents`, OneDrive 문서, 바탕 화면, `%HOMEDRIVE%%HOMEPATH%` 중 **실제로 `*.locked`/`*.enc` 파일이 있는** 폴더 — 증거.
+  4. 증거가 없으면 첫 번째로 존재하는 폴더를 **"추정"으로 표시**해 채운다(`guess=true`).
+  - 사용자가 필드를 직접 고치면 `scan_auto=false`가 되어 **다시는 덮어쓰지 않는다**.
+  - 안내 문구는 어디서 왔는지·몇 개를 찾았는지 말한다: `문서 폴더에서 자동 선택 · 암호화 파일 3개 발견: C:\…`.
+  - 환경은 주입식(`Environment`)이라 Linux 단위 테스트에서 `USERPROFILE`·OneDrive·`HOMEDRIVE` 사다리를 전부 검증한다(경로 비교는 `Path::join`으로 만들어 구분자 함정(KH-030)을 피함).
+- **재발 방지 주의사항**: "자동 채우기"는 ① 어디서 왔는지 ② 확신인지 추정인지 ③ 사용자가 고치면 멈추는지 — 세 가지를 갖춰야 한다. 그중 하나라도 없으면 자동 채우기는 사용자를 돕는 대신 속인다.
+
+### [KH-059] 이 컨테이너에서는 `pwsh`가 시작되지 않는다 — `/etc/passwd` 부재, AST 검증은 CI에 맡긴다
+
+- **작성일**: 2026-12-12
+- **관련 크레이트/파일**: `scripts/ci-smoke-windows.ps1`, `scripts/vm-test/*.ps1`
+- **태그**: `#tooling` `#vm-test`
+- **상황 / 증상**: `.toolchain/pwsh`(7.4.6)가 들어 있는데도 `pwsh -NoProfile -Command "…"`가 `No such file or directory`를 여러 번 찍고 `The shell cannot be started. A failure occurred during initialization:`로 종료 코드 70을 낸다. `pwsh --version`만 정상이다. 원인은 이 샌드박스에 **`/etc/passwd`가 없고**(`getpwuid` 실패) `/etc`가 쓰기 불가라 만들 수도 없다는 것 — .NET 호스트가 사용자 정보를 못 읽어 초기화에 실패한다.
+- **검증된 해결책**: 로컬에서는 ① 문자열/주석을 제외한 **괄호 균형 검사**(Python)로 구조를 확인하고 ② PowerShell 문법의 최종 판정은 CI의 `Test-PowerShellSyntax`(AST 파서)에 맡긴다. 즉 KH-033의 "CI 첫 스텝 AST 검증"이 이 환경에서 유일한 문법 게이트다. 새 스크립트는 CI에서 먼저 문법을 통과시키고 나서 스모크 로직을 신뢰한다.
+- **재발 방지 주의사항**: 이 컨테이너에서 PowerShell 스크립트를 "실행해 봤다"고 말하지 말 것. 검증 계층을 정확히 말한다(Tier 1은 Rust만, PowerShell은 Tier 2).

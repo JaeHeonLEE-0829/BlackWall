@@ -172,11 +172,27 @@ impl IncidentSummary {
 }
 
 /// Reads and parses `incident.json` in `dir`.
+///
+/// Read through [`blackwall_core::robust`], so a byte-order mark, UTF-16 output from
+/// PowerShell 5.1 or an empty file is described instead of surfacing as a bare serde error.
+/// A damaged incident only costs the banner and the timeline: the recovery and doctor tabs
+/// keep working.
 pub fn read(dir: &Path) -> Result<IncidentSummary, String> {
     let path = dir.join(INCIDENT_FILE);
-    let text =
-        std::fs::read_to_string(&path).map_err(|err| format!("{}: {err}", path.display()))?;
-    parse(&text)
+    let artifact = blackwall_core::robust::read_artifact_text(&path).map_err(|err| {
+        format!(
+            "{}: {}",
+            path.display(),
+            blackwall_core::robust::describe_io_error(&err)
+        )
+    })?;
+    parse(&artifact.text).map_err(|reason| {
+        if artifact.notes.is_empty() {
+            reason
+        } else {
+            format!("{reason} ({})", artifact.notes.join("; "))
+        }
+    })
 }
 
 /// The quarantine folder of the newest frozen process, when the snapshot tells us one.
@@ -211,9 +227,16 @@ pub fn for_state(state: &TrayState) -> Option<IncidentSummary> {
 }
 
 /// Parses an `incident.json` document.
+///
+/// Unknown fields are ignored and missing ones default, so a document written by a newer or
+/// older service still renders the parts it does have (KH-008's rule for IPC, applied to the
+/// artifacts too). A schema version above [`SUPPORTED_SCHEMA`] is named explicitly rather
+/// than misread.
 pub fn parse(text: &str) -> Result<IncidentSummary, String> {
+    let value = blackwall_core::robust::parse_json(text)
+        .map_err(|problem| format!("incident.json: {}", problem.describe()))?;
     let document: Document =
-        serde_json::from_str(text).map_err(|err| format!("incident.json: {err}"))?;
+        serde_json::from_value(value).map_err(|err| format!("incident.json: {err}"))?;
     if document.schema_version > SUPPORTED_SCHEMA {
         return Err(format!(
             "incident.json: schema {} is newer than {SUPPORTED_SCHEMA}",
@@ -548,6 +571,43 @@ mod tests {
     fn reading_a_missing_file_is_an_error_not_a_panic() {
         let dir = std::env::temp_dir().join("bw_tray_incident_missing");
         assert!(read(&dir).is_err());
+    }
+
+    #[test]
+    fn a_damaged_incident_file_is_described_not_panicked_on() {
+        let dir = std::env::temp_dir().join(format!(
+            "bw_tray_incident_damaged_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+
+        // 0 bytes: the banner simply has nothing to show, with a reason.
+        std::fs::write(dir.join(INCIDENT_FILE), b"").expect("write");
+        let error = read(&dir).expect_err("empty");
+        assert!(error.contains("empty"), "{error}");
+
+        // Cut off halfway: the message says where, not just "invalid".
+        std::fs::write(
+            dir.join(INCIDENT_FILE),
+            br#"{"schema_version":1,"pid":1482"#,
+        )
+        .expect("write");
+        let error = read(&dir).expect_err("truncated");
+        assert!(error.contains("invalid JSON"), "{error}");
+
+        // A byte-order mark is a formatting detail, not damage: the incident reads.
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(SAMPLE.as_bytes());
+        std::fs::write(dir.join(INCIDENT_FILE), bytes).expect("write");
+        let incident = read(&dir).expect("BOM is tolerated");
+        assert_eq!(incident.pid, 14820);
+        assert!(read(&dir).expect("read").frozen);
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

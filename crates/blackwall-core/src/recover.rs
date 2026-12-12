@@ -39,6 +39,7 @@ use sha2::{Digest, Sha256};
 
 use crate::entropy::shannon_entropy;
 use crate::key_scanner::{expand_key_with, AesVariant, SBOX};
+use crate::robust;
 
 // ---------------------------------------------------------------------------------------
 // AES block cipher (FIPS-197)
@@ -719,22 +720,6 @@ impl KeyCandidate {
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct KeyCandidatesDocument {
-    #[serde(default)]
-    candidates: Vec<KeyCandidateEntry>,
-}
-
-#[derive(Debug, Deserialize)]
-struct KeyCandidateEntry {
-    #[serde(default)]
-    key_hex: String,
-    #[serde(default)]
-    variant: String,
-    #[serde(default)]
-    offset: Option<u64>,
-}
-
 /// Result of loading candidates from an incident directory.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LoadedKeys {
@@ -751,34 +736,109 @@ pub struct LoadedKeys {
 /// A missing file is not an error at this level (the caller reports it); a malformed
 /// entry is skipped and recorded. Duplicate keys are collapsed, because testing the same
 /// key twice only costs time.
+///
+/// A **damaged** file is not an error either: the document is read through
+/// [`crate::robust`], so a 0-byte file, a BOM, UTF-16 written by PowerShell 5.1 and a
+/// document cut off halfway all produce candidates where they can and a warning that says
+/// what is wrong. That is the difference between "the recovery wizard refuses to open" and
+/// "the recovery wizard found 1 of the 3 keys and told me the file was truncated" — during
+/// an incident the second one is the only useful answer.
 pub fn load_candidates(incident_dir: &Path) -> io::Result<LoadedKeys> {
     let path = incident_dir.join(crate::key_scanner::KEY_CANDIDATES_FILE);
     if !path.is_file() {
         return Ok(LoadedKeys::default());
     }
-    let text = fs::read_to_string(&path)?;
-    let document: KeyCandidatesDocument = serde_json::from_str(&text).map_err(|err| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("{}: {err}", path.display()),
-        )
-    })?;
-
+    let text = robust::read_artifact_text(&path)?;
     let mut loaded = LoadedKeys {
-        path: Some(path),
+        path: Some(path.clone()),
         ..LoadedKeys::default()
     };
+    loaded.warnings.extend(
+        text.notes
+            .iter()
+            .map(|note| format!("{}: {note}", file_name(&path))),
+    );
+
+    let document = match robust::parse_json(&text.text) {
+        Ok(value) => value,
+        Err(problem) => {
+            // The document is unreadable, but the keys inside it may not be. A truncated
+            // `key_candidates.json` is the realistic case: the service was frozen or the
+            // disk filled up while it was being written.
+            let salvaged = robust::salvage_hex_values(&text.text, "key_hex");
+            loaded.warnings.push(format!(
+                "{}: {}; salvaged {} key candidate(s) from the raw text",
+                file_name(&path),
+                problem.describe(),
+                salvaged.len()
+            ));
+            let mut candidates = Vec::new();
+            for hex in salvaged {
+                if let Some(candidate) = KeyCandidate::from_hex(
+                    candidates.len(),
+                    &hex,
+                    KeySource::KeyCandidatesFile,
+                    None,
+                ) {
+                    candidates.push(candidate);
+                }
+            }
+            loaded.candidates = candidates;
+            return Ok(loaded);
+        }
+    };
+
+    // A newer writer may have renamed or reshaped the fields; the version is reported so a
+    // support answer can be specific, but the document is still read on a best-effort basis.
+    if let Some(version) = document
+        .get("schema_version")
+        .and_then(|value| value.as_u64())
+    {
+        if version > KEY_CANDIDATES_SCHEMA {
+            loaded.warnings.push(format!(
+                "{}: schema_version {version} is newer than {KEY_CANDIDATES_SCHEMA}; reading what is understood",
+                file_name(&path)
+            ));
+        }
+    }
+
+    let entries = match document.get("candidates") {
+        Some(serde_json::Value::Array(entries)) => entries.clone(),
+        Some(_) => {
+            loaded.warnings.push(format!(
+                "{}: 'candidates' is not an array; no keys were loaded",
+                file_name(&path)
+            ));
+            return Ok(loaded);
+        }
+        None => {
+            loaded.warnings.push(format!(
+                "{}: no 'candidates' array; no keys were loaded",
+                file_name(&path)
+            ));
+            return Ok(loaded);
+        }
+    };
+
     let mut seen: BTreeMap<String, ()> = BTreeMap::new();
-    for (position, entry) in document.candidates.into_iter().enumerate() {
+    for (position, entry) in entries.iter().enumerate() {
+        let key_hex = entry
+            .get("key_hex")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default();
+        let variant = entry
+            .get("variant")
+            .and_then(|value| value.as_str())
+            .unwrap_or("?");
+        let offset = entry.get("offset").and_then(|value| value.as_u64());
         let Some(candidate) = KeyCandidate::from_hex(
             loaded.candidates.len(),
-            &entry.key_hex,
+            key_hex,
             KeySource::KeyCandidatesFile,
-            entry.offset,
+            offset,
         ) else {
             loaded.warnings.push(format!(
-                "candidate {position} skipped: key_hex is not 16/24/32 bytes of hex (variant {:?})",
-                entry.variant
+                "candidate {position} skipped: key_hex is not 16/24/32 bytes of hex (variant {variant:?})"
             ));
             continue;
         };
@@ -791,6 +851,16 @@ pub fn load_candidates(incident_dir: &Path) -> io::Result<LoadedKeys> {
         loaded.candidates.push(candidate);
     }
     Ok(loaded)
+}
+
+/// Version of `key_candidates.json` this reader understands.
+pub const KEY_CANDIDATES_SCHEMA: u64 = 1;
+
+/// File name of a path for a one-line warning (separator agnostic, KH-030).
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.display().to_string())
 }
 
 // ---------------------------------------------------------------------------------------
@@ -904,6 +974,13 @@ pub struct FileRecovery {
     /// Why the file is unmatched, or any caveat about the match.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Why this file could not even be examined or written (`None` when it was).
+    ///
+    /// A locked, read-only or vanished file is *evidence*, not a reason to abort: the scan
+    /// records the failure here and keeps going, so one unusable file never costs the user
+    /// the other fifty in the same folder.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Result of one dry-run scan.
@@ -1127,7 +1204,9 @@ pub fn scan_directory(
         let metadata = match fs::metadata(&path) {
             Ok(metadata) => metadata,
             Err(err) => {
-                warnings.push(format!("{}: {err}", path.display()));
+                // The entry vanished or is not readable at all: keep it in the list with the
+                // reason, because the user needs to see *which* file failed.
+                files.push(unreadable(&path, robust::describe_io_error(&err)));
                 continue;
             }
         };
@@ -1138,12 +1217,22 @@ pub fn scan_directory(
                 metadata.len(),
                 options.max_file_bytes
             ));
+            files.push(unreadable(
+                &path,
+                format!(
+                    "{} bytes is larger than the {} byte scan limit",
+                    metadata.len(),
+                    options.max_file_bytes
+                ),
+            ));
             continue;
         }
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
             Err(err) => {
-                warnings.push(format!("{}: {err}", path.display()));
+                let reason = robust::describe_io_error(&err);
+                warnings.push(format!("{}: {reason}", path.display()));
+                files.push(unreadable(&path, reason));
                 continue;
             }
         };
@@ -1159,6 +1248,27 @@ pub fn scan_directory(
         truncated,
         warnings,
     })
+}
+
+/// A file the scan could not read, kept in the report with the reason.
+fn unreadable(path: &Path, reason: String) -> FileRecovery {
+    FileRecovery {
+        path: path.to_path_buf(),
+        encrypted_bytes: 0,
+        status: RecoveryStatus::Unmatched,
+        method: RecoveryMethod::None,
+        key_index: None,
+        key_variant: None,
+        mode: None,
+        plaintext_bytes: 0,
+        plaintext_sha256: String::new(),
+        plaintext_magic: None,
+        entropy_before: 0.0,
+        entropy_after: 0.0,
+        suggested_name: suggested_name(path),
+        note: Some("the file could not be read".to_string()),
+        error: Some(reason),
+    }
 }
 
 /// Analyses one encrypted file against every candidate key.
@@ -1180,6 +1290,7 @@ fn analyse_file(path: &Path, bytes: &[u8], keys: &[KeyCandidate]) -> FileRecover
         entropy_after: 0.0,
         suggested_name: name.clone(),
         note: None,
+        error: None,
     };
 
     if is_container(bytes) {
@@ -1341,6 +1452,9 @@ pub struct ApplyReport {
     pub skipped: Vec<SkippedFile>,
     /// Files that failed while writing.
     pub failed: Vec<(PathBuf, String)>,
+    /// Things that happened during the apply that the user should know (an attribute was
+    /// cleared, a rename was retried), in the order they happened.
+    pub notes: Vec<String>,
 }
 
 impl ApplyReport {
@@ -1351,44 +1465,72 @@ impl ApplyReport {
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    let temporary = parent.join(format!(
-        ".bwrecover-{}-{}.tmp",
-        std::process::id(),
-        path.file_name()
-            .map(|name| name.to_string_lossy().to_string())
-            .unwrap_or_else(|| "out".to_string())
-    ));
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(robust::long_path(parent))?;
+    // The temporary name is derived from a hash, never from the file name: a recovered
+    // Korean document can carry a 200-character name and appending `.bwrecover-<pid>-` and
+    // `.tmp` to it would push one path component past the 255-character limit.
+    let tag = {
+        let mut hasher = Sha256::new();
+        hasher.update(path.as_os_str().to_string_lossy().as_bytes());
+        hasher.update(std::process::id().to_le_bytes());
+        hasher.update(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+                .to_le_bytes(),
+        );
+        hex_encode(&hasher.finalize())[..16].to_string()
+    };
+    let temporary = parent.join(format!(".bwrecover-{tag}.tmp"));
     {
-        let mut file = fs::File::create(&temporary)?;
+        let mut file = fs::File::create(robust::long_path(&temporary))?;
         file.write_all(bytes)?;
         file.sync_all()?;
     }
-    match fs::rename(&temporary, path) {
+    match fs::rename(robust::long_path(&temporary), robust::long_path(path)) {
         Ok(()) => Ok(()),
         Err(err) => {
-            let _ = fs::remove_file(&temporary);
+            let _ = fs::remove_file(robust::long_path(&temporary));
             Err(err)
         }
     }
 }
 
+/// Writes the plaintext, clearing a read-only attribute once when the user asked to
+/// overwrite.
+///
+/// `--overwrite` is an explicit instruction to replace the file, and a read-only attribute
+/// (often left behind by a backup tool or by the user's own protection of a document) would
+/// otherwise make it fail for a reason nobody can guess from "access denied". Only with
+/// `--overwrite` is the attribute touched; without it the safe new-name path is used.
+fn write_with_readonly_retry(path: &Path, bytes: &[u8], overwrite: bool) -> io::Result<bool> {
+    match write_atomic(path, bytes) {
+        Ok(()) => Ok(false),
+        Err(err) => {
+            if overwrite && robust::is_read_only(path) && robust::clear_read_only(path).is_ok() {
+                write_atomic(path, bytes).map(|()| true)
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+/// `true` when `path` already holds exactly `digest`.
+fn already_identical(path: &Path, digest: &str) -> bool {
+    match fs::read(robust::long_path(path)) {
+        Ok(existing) => sha256_hex(&existing) == digest,
+        Err(_) => false,
+    }
+}
+
 fn target_path(scan_root: &Path, file: &FileRecovery, options: &ApplyOptions) -> PathBuf {
-    let parent = if let Some(output_dir) = &options.output_dir {
-        let relative = file
-            .path
-            .parent()
-            .and_then(|parent| parent.strip_prefix(scan_root).ok())
-            .map(Path::to_path_buf)
-            .unwrap_or_default();
-        output_dir.join(relative)
-    } else {
-        file.path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| scan_root.to_path_buf())
-    };
+    let parent = target_parent(scan_root, file, options);
     let candidate = parent.join(&file.suggested_name);
     if options.overwrite || !candidate.exists() {
         return candidate;
@@ -1409,6 +1551,24 @@ fn target_path(scan_root: &Path, file: &FileRecovery, options: &ApplyOptions) ->
     with_suffix
 }
 
+/// Directory the plaintext belongs in, before any collision handling.
+fn target_parent(scan_root: &Path, file: &FileRecovery, options: &ApplyOptions) -> PathBuf {
+    if let Some(output_dir) = &options.output_dir {
+        let relative = file
+            .path
+            .parent()
+            .and_then(|parent| parent.strip_prefix(scan_root).ok())
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        output_dir.join(relative)
+    } else {
+        file.path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| scan_root.to_path_buf())
+    }
+}
+
 /// Writes every verified (and, with consent, probable) file from `scan`.
 ///
 /// Each write is atomic (`.tmp` + rename), re-read and re-hashed before it is reported, so
@@ -1423,6 +1583,13 @@ pub fn apply_scan(
     let mut report = ApplyReport::default();
 
     for file in &scan.files {
+        // A file the scan could not read is reported once, with its reason, and the rest of
+        // the batch continues. This is the single most important line in the loop: during a
+        // real incident one file is always locked by the program that encrypted it.
+        if let Some(reason) = &file.error {
+            report.failed.push((file.path.clone(), reason.clone()));
+            continue;
+        }
         let accepted = match file.status {
             RecoveryStatus::Verified => true,
             RecoveryStatus::Probable => options.accept_probable,
@@ -1456,10 +1623,12 @@ pub fn apply_scan(
             continue;
         };
 
-        let bytes = match fs::read(&file.path) {
+        let bytes = match fs::read(robust::long_path(&file.path)) {
             Ok(bytes) => bytes,
             Err(err) => {
-                report.failed.push((file.path.clone(), err.to_string()));
+                report
+                    .failed
+                    .push((file.path.clone(), robust::describe_io_error(&err)));
                 continue;
             }
         };
@@ -1519,15 +1688,67 @@ pub fn apply_scan(
         }
 
         let output_path = target_path(&scan.directory, file, options);
-        if let Err(err) = write_atomic(&output_path, &plaintext) {
-            report.failed.push((output_path.clone(), err.to_string()));
+        if !options.overwrite && already_identical(&output_path, &digest) {
+            // The plaintext is already lying there from an earlier run. Writing a
+            // `.recovered` twin would only clutter the folder the user has to clean up.
+            report.skipped.push(SkippedFile {
+                path: file.path.clone(),
+                reason: format!(
+                    "already recovered: {} holds exactly this plaintext",
+                    output_path.display()
+                ),
+            });
             continue;
         }
+        // The same plaintext may already sit under its own name, in which case the
+        // collision-safe name is not needed either.
+        if !options.overwrite {
+            let primary = target_parent(&scan.directory, file, options).join(&file.suggested_name);
+            if primary != output_path && already_identical(&primary, &digest) {
+                report.skipped.push(SkippedFile {
+                    path: file.path.clone(),
+                    reason: format!(
+                        "already recovered: {} holds exactly this plaintext",
+                        primary.display()
+                    ),
+                });
+                continue;
+            }
+        }
+        let cleared_readonly =
+            match write_with_readonly_retry(&output_path, &plaintext, options.overwrite) {
+                Ok(cleared) => cleared,
+                Err(err) => {
+                    report.failed.push((
+                        file.path.clone(),
+                        format!(
+                            "writing {} failed: {}",
+                            output_path.display(),
+                            robust::describe_io_error(&err)
+                        ),
+                    ));
+                    continue;
+                }
+            };
+        if cleared_readonly {
+            // Reported, not hidden: the user's own file attribute was changed.
+            report.notes.push(format!(
+                "the read-only attribute of {} was cleared so --overwrite could replace it",
+                output_path.display()
+            ));
+        }
         // Verify what actually landed on disk, not what we intended to write.
-        let written = match fs::read(&output_path) {
+        let written = match fs::read(robust::long_path(&output_path)) {
             Ok(written) => written,
             Err(err) => {
-                report.failed.push((output_path.clone(), err.to_string()));
+                report.failed.push((
+                    file.path.clone(),
+                    format!(
+                        "reading back {} failed: {}",
+                        output_path.display(),
+                        robust::describe_io_error(&err)
+                    ),
+                ));
                 continue;
             }
         };
@@ -1556,13 +1777,21 @@ pub fn apply_scan(
                 });
             let destination = backup_dir.join(relative);
             if let Some(parent) = destination.parent() {
-                let _ = fs::create_dir_all(parent);
+                let _ = fs::create_dir_all(robust::long_path(parent));
             }
-            match fs::rename(&file.path, &destination) {
+            match fs::rename(
+                robust::long_path(&file.path),
+                robust::long_path(&destination),
+            ) {
                 Ok(()) => backup_path = Some(destination),
-                Err(err) => report
-                    .failed
-                    .push((file.path.clone(), format!("backup move failed: {err}"))),
+                Err(err) => report.failed.push((
+                    file.path.clone(),
+                    format!(
+                        "the plaintext was written, but moving the encrypted original to {} failed: {}",
+                        destination.display(),
+                        robust::describe_io_error(&err)
+                    ),
+                )),
             }
         }
 
@@ -2221,7 +2450,15 @@ mod tests {
             },
         )
         .expect("scan");
-        assert_eq!(scan.files_scanned, 0);
+        assert_eq!(
+            scan.files_scanned, 1,
+            "the oversized file is listed with the reason instead of vanishing"
+        );
+        assert_eq!(scan.files.len(), 1);
+        assert!(scan.files[0]
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("scan limit")));
         assert!(scan
             .warnings
             .iter()
@@ -2239,5 +2476,291 @@ mod tests {
         )
         .expect_err("must fail");
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Hardening wave 1: damaged artifacts and real-world file trouble
+    // -----------------------------------------------------------------------------------
+
+    fn candidates_document(hex: &str) -> String {
+        format!(
+            r#"{{"schema_version":1,"candidate_count":1,"candidates":[{{"offset":1024,"variant":"AES-256","key_hex":"{hex}"}}]}}"#
+        )
+    }
+
+    #[test]
+    fn an_empty_key_candidates_file_is_a_warning_not_a_crash() {
+        let dir = temp_dir("keys-empty");
+        fs::write(dir.join("key_candidates.json"), b"").expect("write");
+
+        let loaded = load_candidates(&dir).expect("empty file is not an I/O error");
+        assert!(loaded.path.is_some(), "the file was there");
+        assert!(loaded.candidates.is_empty());
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("empty")),
+            "{:?}",
+            loaded.warnings
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_byte_order_mark_does_not_hide_the_keys() {
+        let dir = temp_dir("keys-bom");
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(candidates_document(&hex_encode(&FIPS_KEY_256)).as_bytes());
+        fs::write(dir.join("key_candidates.json"), bytes).expect("write");
+
+        let loaded = load_candidates(&dir).expect("read");
+        assert_eq!(loaded.candidates.len(), 1);
+        assert_eq!(loaded.candidates[0].variant, AesVariant::Aes256);
+        assert!(loaded
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("BOM")));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn utf16_key_candidates_from_powershell_are_read() {
+        let dir = temp_dir("keys-utf16");
+        let document = candidates_document(&hex_encode(&FIPS_KEY_256));
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in document.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(dir.join("key_candidates.json"), bytes).expect("write");
+
+        let loaded = load_candidates(&dir).expect("read");
+        assert_eq!(loaded.candidates.len(), 1, "{:?}", loaded.warnings);
+        assert!(loaded.warnings.iter().any(|w| w.contains("UTF-16LE")));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_truncated_key_candidates_file_still_yields_its_key() {
+        let dir = temp_dir("keys-truncated");
+        let document = candidates_document(&hex_encode(&FIPS_KEY_256));
+        // Cut the document off in the middle of the second candidate.
+        let cut = document.len() - 3;
+        fs::write(dir.join("key_candidates.json"), &document.as_bytes()[..cut]).expect("write");
+
+        let loaded = load_candidates(&dir).expect("read");
+        assert_eq!(loaded.candidates.len(), 1, "{:?}", loaded.warnings);
+        assert_eq!(loaded.candidates[0].hex, hex_encode(&FIPS_KEY_256));
+        assert!(loaded
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("salvaged")));
+        assert!(loaded
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("invalid JSON")));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_newer_schema_or_a_missing_array_is_reported_and_survived() {
+        let dir = temp_dir("keys-shapes");
+        fs::write(
+            dir.join("key_candidates.json"),
+            format!(
+                r#"{{"schema_version":7,"candidates":[{{"key_hex":"{}"}}]}}"#,
+                hex_encode(&FIPS_KEY_256)
+            ),
+        )
+        .expect("write");
+        let loaded = load_candidates(&dir).expect("read");
+        assert_eq!(loaded.candidates.len(), 1, "a newer file is read anyway");
+        assert!(loaded
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("newer than")));
+
+        fs::write(
+            dir.join("key_candidates.json"),
+            r#"{"schema_version":1,"candidates":"oops"}"#,
+        )
+        .expect("write");
+        let loaded = load_candidates(&dir).expect("read");
+        assert!(loaded.candidates.is_empty());
+        assert!(loaded
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("not an array")));
+
+        fs::write(dir.join("key_candidates.json"), r#"{"schema_version":1}"#).expect("write");
+        let loaded = load_candidates(&dir).expect("read");
+        assert!(loaded.candidates.is_empty());
+        assert!(loaded
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("no 'candidates'")));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// One verified container in `dir`.
+    fn write_container(dir: &Path, name: &str, plaintext: &[u8]) -> PathBuf {
+        let path = dir.join(name);
+        fs::write(
+            &path,
+            encrypt_container(&FIPS_KEY_256, AesMode::Cbc, &[9u8; IV_LEN], plaintext)
+                .expect("encrypt"),
+        )
+        .expect("write");
+        path
+    }
+
+    #[test]
+    fn one_unreadable_file_does_not_stop_the_rest_of_the_batch() {
+        let dir = temp_dir("partial");
+        let blocked = write_container(&dir, "blocked.docx.locked", &decoy_docx());
+        let _ok = write_container(&dir, "fine.docx.locked", &decoy_docx());
+        let keys = [candidate(0, &FIPS_KEY_256)];
+        let mut scan = scan_directory(&dir, &keys, &ScanOptions::default()).expect("scan");
+        assert_eq!(scan.verified(), 2);
+
+        // Stand in for the file another program holds open: the scan saw it, the apply pass
+        // cannot read it.
+        for file in &mut scan.files {
+            if file.path == blocked {
+                file.error = Some("the file is open in another program".to_string());
+            }
+        }
+
+        let out = dir.join("out");
+        let report = apply_scan(
+            &scan,
+            &keys,
+            &ApplyOptions {
+                output_dir: Some(out.clone()),
+                ..ApplyOptions::default()
+            },
+        );
+        assert_eq!(report.recovered.len(), 1, "the readable file was written");
+        assert_eq!(report.failed.len(), 1, "the locked file is reported");
+        assert!(report.failed[0].1.contains("open in another program"));
+        assert!(out.join("fine.docx").is_file());
+        assert!(!out.join("blocked.docx").exists());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn korean_names_spaces_and_brackets_survive_the_apply_pass() {
+        let dir = temp_dir("korean");
+        let name = "[신고서] 2026년 예산(안) #1.xlsx.locked";
+        write_container(&dir, name, &decoy_docx());
+        let keys = [candidate(0, &FIPS_KEY_256)];
+        let scan = scan_directory(&dir, &keys, &ScanOptions::default()).expect("scan");
+        assert_eq!(scan.verified(), 1);
+        assert_eq!(
+            scan.files[0].suggested_name,
+            "[신고서] 2026년 예산(안) #1.xlsx"
+        );
+
+        let out = dir.join("복구 된 파일");
+        let report = apply_scan(
+            &scan,
+            &keys,
+            &ApplyOptions {
+                output_dir: Some(out.clone()),
+                ..ApplyOptions::default()
+            },
+        );
+        assert_eq!(report.recovered.len(), 1, "{:?}", report.failed);
+        let written = out.join("[신고서] 2026년 예산(안) #1.xlsx");
+        assert!(written.is_file(), "{}", written.display());
+        assert_eq!(fs::read(&written).expect("read"), decoy_docx());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_existing_identical_file_is_reported_instead_of_duplicated() {
+        let dir = temp_dir("identical");
+        write_container(&dir, "a.docx.locked", &decoy_docx());
+        let keys = [candidate(0, &FIPS_KEY_256)];
+        let scan = scan_directory(&dir, &keys, &ScanOptions::default()).expect("scan");
+        let out = dir.join("out");
+        let options = ApplyOptions {
+            output_dir: Some(out.clone()),
+            ..ApplyOptions::default()
+        };
+
+        let first = apply_scan(&scan, &keys, &options);
+        assert_eq!(first.recovered.len(), 1);
+        let second = apply_scan(&scan, &keys, &options);
+        assert!(second.recovered.is_empty(), "nothing was overwritten");
+        assert!(second
+            .skipped
+            .iter()
+            .any(|skip| skip.reason.contains("already recovered")));
+        assert!(!out.join("a.docx.recovered").exists(), "no clutter");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_different_file_with_the_same_name_is_never_overwritten() {
+        let dir = temp_dir("collision");
+        write_container(&dir, "a.docx.locked", &decoy_docx());
+        let keys = [candidate(0, &FIPS_KEY_256)];
+        let scan = scan_directory(&dir, &keys, &ScanOptions::default()).expect("scan");
+        let out = dir.join("out");
+        fs::create_dir_all(&out).expect("out");
+        fs::write(out.join("a.docx"), b"the user's own newer draft").expect("write");
+
+        let report = apply_scan(
+            &scan,
+            &keys,
+            &ApplyOptions {
+                output_dir: Some(out.clone()),
+                ..ApplyOptions::default()
+            },
+        );
+        assert_eq!(report.recovered.len(), 1);
+        assert_eq!(
+            fs::read(out.join("a.docx")).expect("read"),
+            b"the user's own newer draft",
+            "the existing file is untouched"
+        );
+        assert!(out.join("a.docx.recovered").is_file(), "a new name is used");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_missing_output_parent_is_created_and_a_bad_one_is_reported() {
+        let dir = temp_dir("parents");
+        write_container(&dir, "a.docx.locked", &decoy_docx());
+        let keys = [candidate(0, &FIPS_KEY_256)];
+        let scan = scan_directory(&dir, &keys, &ScanOptions::default()).expect("scan");
+
+        let deep = dir.join("nested").join("deeper").join("out");
+        let report = apply_scan(
+            &scan,
+            &keys,
+            &ApplyOptions {
+                output_dir: Some(deep.clone()),
+                ..ApplyOptions::default()
+            },
+        );
+        assert_eq!(report.recovered.len(), 1, "{:?}", report.failed);
+        assert!(deep.join("a.docx").is_file());
+
+        // A file where a directory must be: per-file failure, no panic.
+        let blocked = dir.join("not-a-dir");
+        fs::write(&blocked, b"x").expect("write");
+        let report = apply_scan(
+            &scan,
+            &keys,
+            &ApplyOptions {
+                output_dir: Some(blocked.join("out")),
+                ..ApplyOptions::default()
+            },
+        );
+        assert!(report.recovered.is_empty());
+        assert_eq!(report.failed.len(), 1);
+        fs::remove_dir_all(&dir).ok();
     }
 }

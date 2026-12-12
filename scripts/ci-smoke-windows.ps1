@@ -1079,6 +1079,130 @@ try {
         }
     }
 
+    # 10b-ter. Extreme-condition resilience (hardening wave 1): a damaged key file and a file
+    #          another program holds open must never cost the user the rest of their files.
+    #
+    #          Both cases are built from the twins the simulator just wrote, so the keys, the
+    #          container format and the digests are the real ones.
+    if ($null -ne $latest -and $null -ne $keyCandidatesPath -and $presentTargets.Count -ge 1) {
+        $resilienceDir = Join-Path $env:TEMP ("BlackWallResilience_CI_" + $stamp)
+        $resilienceScan = Join-Path $resilienceDir "scan"
+        New-Item -ItemType Directory -Path $resilienceScan -Force | Out-Null
+        $resilienceSource = $presentTargets[0]
+        $resilienceEncrypted = [string](Get-JsonField -Document $resilienceSource -Name "encrypted_path")
+        if ($resilienceEncrypted.StartsWith("\\?\")) { $resilienceEncrypted = $resilienceEncrypted.Substring(4) }
+        $resilienceName = [string](Get-JsonField -Document $resilienceSource -Name "suggested_name")
+        Copy-Item -Path $resilienceEncrypted -Destination (Join-Path $resilienceScan ($resilienceName + ".locked")) -Force
+        $goodKeysText = Get-Content -Path $keyCandidatesPath -Raw -Encoding UTF8
+
+        # (a) UTF-8 BOM in front of a perfectly good document.
+        $bomDir = Join-Path $resilienceDir "bom"
+        New-Item -ItemType Directory -Path $bomDir -Force | Out-Null
+        $bomBytes = [System.Text.Encoding]::UTF8.GetBytes($goodKeysText)
+        $bomContent = New-Object byte[] ($bomBytes.Length + 3)
+        $bomContent[0] = 0xEF; $bomContent[1] = 0xBB; $bomContent[2] = 0xBF
+        [System.Array]::Copy($bomBytes, 0, $bomContent, 3, $bomBytes.Length)
+        [System.IO.File]::WriteAllBytes((Join-Path $bomDir "key_candidates.json"), $bomContent)
+        $bomRun = Invoke-Svc -SvcArgs @("--recover", $bomDir, "--recover-scan", $resilienceScan, "--dry-run", "--json") -Label "recover-bom"
+        $bomDocument = ConvertFrom-JsonDocument -Text $bomRun.Output
+        Assert-True -Condition ($null -ne $bomDocument) -Message "a BOM-prefixed key_candidates.json still produces a JSON document" | Out-Null
+        if ($null -ne $bomDocument) {
+            $bomVerified = Get-JsonField -Document $bomDocument -Name "verified"
+            Write-Summary ("[smoke] BOM key file: exit=" + $bomRun.ExitCode + " verified=" + $bomVerified)
+            Assert-True -Condition ($bomVerified -ge 1) -Message ("the BOM did not hide the extracted key (verified " + $bomVerified + ")") | Out-Null
+            $bomWarnings = @(Get-JsonField -Document $bomDocument -Name "warnings")
+            $bomNoted = $false
+            foreach ($warning in $bomWarnings) { if ([string]$warning -match "BOM") { $bomNoted = $true } }
+            Assert-True -Condition $bomNoted -Message "the BOM repair is reported as a warning" | Out-Null
+        }
+
+        # (b) A 0-byte key file: no keys, a clear reason, and no crash.
+        $emptyDir = Join-Path $resilienceDir "empty"
+        New-Item -ItemType Directory -Path $emptyDir -Force | Out-Null
+        [System.IO.File]::WriteAllBytes((Join-Path $emptyDir "key_candidates.json"), (New-Object byte[] 0))
+        $emptyRun = Invoke-Svc -SvcArgs @("--recover", $emptyDir, "--recover-scan", $resilienceScan, "--dry-run", "--json") -Label "recover-emptykeys"
+        $emptyDocument = ConvertFrom-JsonDocument -Text $emptyRun.Output
+        Write-Summary ("[smoke] empty key file: exit=" + $emptyRun.ExitCode)
+        Assert-True -Condition ($emptyRun.ExitCode -eq 3) -Message ("an empty key_candidates.json exits 3 (no keys) instead of crashing (got " + $emptyRun.ExitCode + ")") | Out-Null
+        Assert-True -Condition ($null -ne $emptyDocument) -Message "the empty-key run still printed its JSON document" | Out-Null
+        if ($null -ne $emptyDocument) {
+            $emptyWarnings = @(Get-JsonField -Document $emptyDocument -Name "warnings")
+            $emptyNoted = $false
+            foreach ($warning in $emptyWarnings) { if ([string]$warning -match "empty") { $emptyNoted = $true } }
+            Assert-True -Condition $emptyNoted -Message "the empty file is described in warnings" | Out-Null
+        }
+
+        # (c) A document cut off halfway: the first (complete) key is salvaged and verifies,
+        #     the second candidate stops mid-field. That is what a file being written when the
+        #     service was frozen or the disk filled up looks like.
+        $truncatedDir = Join-Path $resilienceDir "truncated"
+        New-Item -ItemType Directory -Path $truncatedDir -Force | Out-Null
+        $truncatedText = '{"schema_version":1,"candidate_count":2,"candidates":[{"offset":1024,"variant":"AES-256","key_hex":"' + $expectedKey + '"},{"offset":2048,"variant":"AE'
+        [System.IO.File]::WriteAllText((Join-Path $truncatedDir "key_candidates.json"), $truncatedText, (New-Object System.Text.UTF8Encoding($false)))
+        $truncatedRun = Invoke-Svc -SvcArgs @("--recover", $truncatedDir, "--recover-scan", $resilienceScan, "--dry-run", "--json") -Label "recover-truncatedkeys"
+        $truncatedDocument = ConvertFrom-JsonDocument -Text $truncatedRun.Output
+        Assert-True -Condition ($null -ne $truncatedDocument) -Message "a truncated key_candidates.json still produces a JSON document" | Out-Null
+        if ($null -ne $truncatedDocument) {
+            $truncatedVerified = Get-JsonField -Document $truncatedDocument -Name "verified"
+            $truncatedWarnings = @(Get-JsonField -Document $truncatedDocument -Name "warnings")
+            $salvageNoted = $false
+            foreach ($warning in $truncatedWarnings) { if ([string]$warning -match "salvaged") { $salvageNoted = $true } }
+            Write-Summary ("[smoke] truncated key file: exit=" + $truncatedRun.ExitCode + " verified=" + $truncatedVerified + " salvaged=" + $salvageNoted)
+            Assert-True -Condition ($truncatedVerified -ge 1) -Message "the key was salvaged out of the truncated document" | Out-Null
+            Assert-True -Condition $salvageNoted -Message "the salvage is reported as a warning" | Out-Null
+        }
+
+        # (d) One file held open by another process, and Korean/spaced names in the same batch:
+        #     the readable file must be recovered, the locked one must be reported per file.
+        $partialRoot = Join-Path $resilienceDir "partial"
+        $partialScan = Join-Path $partialRoot "scan"
+        $partialOut = Join-Path $resilienceDir "recovered"
+        New-Item -ItemType Directory -Path $partialScan -Force | Out-Null
+        $koreanLocked = Join-Path $partialScan ("[" + [char]0xC2E0 + [char]0xACE0 + [char]0xC11C + "] 2026 budget (draft) #1.xlsx.locked")
+        $openLocked = Join-Path $partialScan "report (final).docx.locked"
+        Copy-Item -Path $resilienceEncrypted -Destination $koreanLocked -Force
+        Copy-Item -Path $resilienceEncrypted -Destination $openLocked -Force
+        $partialIncident = Join-Path $partialRoot "incident"
+        New-Item -ItemType Directory -Path $partialIncident -Force | Out-Null
+        Copy-Item -Path $keyCandidatesPath -Destination (Join-Path $partialIncident "key_candidates.json") -Force
+
+        # FileShare.None is exactly what a word processor does: the read fails with a sharing
+        # violation, which is the failure this step exists to survive.
+        $exclusive = [System.IO.File]::Open($openLocked, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::None)
+        try {
+            $partialRun = Invoke-Svc -SvcArgs @("--recover", $partialIncident, "--recover-scan", $partialScan, "--recover-output", $partialOut, "--json") -Label "recover-partial"
+        } finally {
+            $exclusive.Dispose()
+        }
+        $partialDocument = ConvertFrom-JsonDocument -Text $partialRun.Output
+        Assert-True -Condition ($null -ne $partialDocument) -Message "a batch with one locked file still prints its JSON document" | Out-Null
+        if ($null -ne $partialDocument) {
+            $partialWritten = Get-JsonField -Document $partialDocument -Name "written"
+            $partialFailed = Get-JsonField -Document $partialDocument -Name "failed"
+            $partialFiles = @(Get-JsonField -Document $partialDocument -Name "files")
+            Write-Summary ("[smoke] partial batch: exit=" + $partialRun.ExitCode + " written=" + $partialWritten + " failed=" + $partialFailed + " files=" + $partialFiles.Count)
+            Assert-True -Condition ($partialWritten -ge 1) -Message ("the readable file was recovered despite the locked one (" + $partialWritten + ")") | Out-Null
+            Assert-True -Condition ($partialFailed -ge 1) -Message ("the locked file was counted as failed (" + $partialFailed + ")") | Out-Null
+            $errorRows = 0
+            $errorDetail = ""
+            foreach ($fileEntry in $partialFiles) {
+                if ([string](Get-JsonField -Document $fileEntry -Name "status") -eq "ERROR") {
+                    $errorRows = $errorRows + 1
+                    $errorDetail = [string](Get-JsonField -Document $fileEntry -Name "error")
+                }
+            }
+            Assert-True -Condition ($errorRows -ge 1) -Message ("the locked file is an ERROR row in files[] (" + $errorRows + ")") | Out-Null
+            Assert-True -Condition ($errorDetail.Length -gt 0) -Message ("the ERROR row carries its reason: " + $errorDetail) | Out-Null
+        }
+        $koreanOut = Join-Path $partialOut ("[" + [char]0xC2E0 + [char]0xACE0 + [char]0xC11C + "] 2026 budget (draft) #1.xlsx")
+        Assert-True -Condition (Test-Path $koreanOut) -Message ("a Korean name with spaces, brackets and a hash was written intact: " + $koreanOut) | Out-Null
+        if (Test-Path $koreanOut) {
+            $koreanHash = (Get-FileHash -Path $koreanOut -Algorithm SHA256).Hash.ToLower()
+            $expectedNameHash = [string](Get-JsonField -Document $resilienceSource -Name "plaintext_sha256")
+            Assert-True -Condition ($koreanHash -eq $expectedNameHash.ToLower()) -Message "the Korean-named plaintext is byte-identical to the original" | Out-Null
+        }
+    }
+
     # 10c. Self-diagnostics: seven checks, a versioned JSON document, and a non-failing run
     #      on a host that has no driver loaded (warnings are not failures).
     $doctorDir = Join-Path $env:TEMP ("BlackWallDoctor_CI_" + $stamp)
@@ -1521,10 +1645,11 @@ finally {
     if (Test-Path $onlyDir) { Remove-DirectoryWithRetry -Path $onlyDir }
     if (Test-Path $doctorDir) { Remove-DirectoryWithRetry -Path $doctorDir }
     if (Test-Path $trayDoctorDir) { Remove-DirectoryWithRetry -Path $trayDoctorDir }
+    if (Test-Path $resilienceDir) { Remove-DirectoryWithRetry -Path $resilienceDir }
 
     if ($script:failures -eq 0) {
         Write-Summary ("[smoke] packaging: driver staged in the MSI=" + $script:msiDriverStaged + " msi_bytes=" + $script:msiBytes + " driver_dir=" + $script:driverStagingDir)
-        Write-Summary "[smoke] RESULT: PASS - canary detection, suspension, dump, key recovery, the AES recovery assistant (dry run + byte-identical files), the seven doctor checks, the offline feed-sync fallback, kernel ETW attribution, the decoy watchdog freeze, the three-tab dashboard view model (protection cards, threat banner, timeline, recovery wizard, doctor tab), the recovery selection (--recover-only) and the tray IPC actions (resume/terminate/host isolation) verified"
+        Write-Summary "[smoke] RESULT: PASS - canary detection, suspension, dump, key recovery, the AES recovery assistant (dry run + byte-identical files), the extreme-condition recovery resilience (BOM, 0-byte and truncated key files, a file held open by another program, Korean/spaced names), the seven doctor checks, the offline feed-sync fallback, kernel ETW attribution, the decoy watchdog freeze, the three-tab dashboard view model (protection cards, threat banner, timeline, recovery wizard, doctor tab), the recovery selection (--recover-only) and the tray IPC actions (resume/terminate/host isolation) verified"
     } else {
         Write-Summary ("[smoke] RESULT: FAIL - " + $script:failures + " assertion(s) failed")
     }
