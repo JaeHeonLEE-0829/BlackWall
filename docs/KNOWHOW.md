@@ -68,6 +68,7 @@
 | [KH-047](#kh-047-진짜-tls는-ring-대신-winhttp로-얻는다-크로스체크는-c-컴파일러를-금지해-검증한다) | 진짜 TLS는 `ring` 대신 WinHTTP로 얻는다 — 크로스체크는 C 컴파일러를 금지해 검증한다 | `crates/blackwall-intel/src/transport.rs`, `crates/blackwall-svc/src/intel.rs` | `#tooling`, `#rust`, `#updater` | 2026-12-12 |
 | [KH-048](#kh-048-doctor는-없는-선택-기능을-fail로-만들지-않는다-환경을-주입해-linux에서-전부-테스트한다) | doctor는 없는 선택 기능을 FAIL로 만들지 않는다 — 환경을 주입해 Linux에서 전부 테스트한다 | `crates/blackwall-svc/src/doctor.rs`, `crates/blackwall-intel/src/db.rs` | `#tooling`, `#security`, `#rust` | 2026-12-12 |
 | [KH-049](#kh-049-aes-복호를-직접-구현할-때의-최소-검증-세트-표준-벡터--패딩--변조) | AES 복호를 직접 구현할 때의 최소 검증 세트 — 표준 벡터 + 패딩 + 변조 | `crates/blackwall-core/src/recover.rs` | `#security`, `#rust` | 2026-12-12 |
+| [KH-050](#kh-050-windows-러너에서만-드러난-세-가지-가정-구분자승격여부-verbatim-경로) | Windows 러너에서만 드러난 세 가지 가정 — 구분자·승격 여부·verbatim 경로 | `crates/blackwall-core/src/recover.rs`, `crates/blackwall-svc/src/doctor.rs`, `crates/blackwall-sim/src/scenario.rs` | `#vm-test`, `#rust`, `#tooling` | 2026-12-12 |
 
 ---
 
@@ -761,3 +762,19 @@
   - 잘린 헤더/매직 없음/키 길이 불일치를 각각 별도 에러로 두고 테스트한다.
   - Rust 1.100 clippy는 `chunks_exact(16)`에 `chunks_exact_to_as_chunks`를 요구한다(`-D warnings`에서 실패). `as_chunks`는 툴체인 세대에 민감하므로 해당 함수에 `#[allow(clippy::chunks_exact_to_as_chunks)]`를 붙여 CI 툴체인과 로컬 툴체인이 달라도 깨지지 않게 했다.
 - **재발 방지 주의사항**: 암호 구현은 **표준 벡터 없이는 커밋하지 말 것**. 또한 "복구 성공"의 판정은 복호 함수의 `Ok`가 아니라 **평문 해시 일치**여야 한다(그래야 잘못된 레이아웃 추측이 파일을 덮어쓰지 않는다).
+
+### [KH-050] Windows 러너에서만 드러난 세 가지 가정 — 구분자·승격 여부·verbatim 경로
+
+- **작성일**: 2026-12-12
+- **관련 크레이트/파일**: `crates/blackwall-core/src/recover.rs`, `crates/blackwall-svc/src/doctor.rs`, `crates/blackwall-sim/src/scenario.rs`, `scripts/ci-smoke-windows.ps1`
+- **태그**: `#vm-test` `#rust` `#tooling`
+- **상황 / 증상**: Phase 3 M3를 푸시할 때마다 Windows 잡이 **한 번에 하나씩** 새 실패를 냈다(3회 왕복, 각 12분).
+  1. `apply_can_write_into_an_output_directory_and_move_the_original` — `strip_prefix`가 `protected\doc.pdf`를 돌려주는데 테스트는 `protected/doc.pdf`를 기대.
+  2. `the_environment_is_resolved_from_the_cli` — `assert!(!env.elevated, "tests do not run elevated")`. GitHub의 Windows 러너는 **Administrator로 실행**된다.
+  3. 스모크 10b — `blackwall_sim_scenario.json`의 `encrypted_path`가 `\\?\C:\BlackWallSandbox_CI\…locked`(verbatim)라서 PowerShell `Test-Path`가 False를 돌려줬고, 복구 자체는 `verified=4 written=4`로 성공했는데 "0/4 present"로 실패했다.
+- **원인**: 세 가지 모두 **호스트 사실을 코드/테스트가 가정**한 것이다. ① OS별 경로 구분자 ② CI 러너의 권한 ③ 가드가 `canonicalize()`한 경로의 Windows 전용 접두사.
+- **검증된 해결책**:
+  - 테스트에서 경로를 비교할 때는 `to_string_lossy().replace('\\', "/")`로 정규화한다(또는 `Path`끼리 비교). `cfg(windows)`로 테스트를 건너뛰지 않는다(KH-030).
+  - 호스트 상태(승격·폰트·드라이버)는 **단정하지 말고 같은 출처에서 다시 읽어 비교**한다: `assert_eq!(env.elevated, authz::process_is_elevated())`.
+  - 보고서/JSON에는 **verbatim 접두사를 제거한 경로**를 쓴다(`display_path`): `\\?\` → 그대로, `\\?\UNC\x` → `\\x`. 파일 연산은 원래 `Path`를 그대로 쓰고 **표시용 문자열만** 바꾼다. 스모크도 방어적으로 접두사를 한 번 더 벗긴다.
+- **재발 방지 주의사항**: Tier 1(리눅스)에서 초록인 테스트가 Windows에서 깨지는 이유는 대개 **환경 사실**이다. 새 단위 테스트에 경로 비교·권한·폰트·드라이브 문자를 넣기 전에 "이 값이 이 호스트에서 참인가, 어느 호스트에서나 참인가"를 먼저 물어라. 그리고 스모크가 실패하면 `[smoke]` 로그의 **직전 PASS 줄**을 읽어라 — 이번에도 `recover dry-run: verified=4`가 이미 성공을 증명하고 있었다(원인은 그다음 `Test-Path`였다).

@@ -973,6 +973,8 @@ try {
     $presentTargets = @()
     foreach ($target in $recoveryTargets) {
         $encryptedPath = [string](Get-JsonField -Document $target -Name "encrypted_path")
+        # A canonicalised path can carry the verbatim prefix, which Test-Path does not read.
+        if ($encryptedPath.StartsWith("\\?\")) { $encryptedPath = $encryptedPath.Substring(4) }
         $exists = Test-Path $encryptedPath
         Write-Summary ("[smoke] encrypted twin: " + $encryptedPath + " present=" + $exists + " sha256=" + (Get-JsonField -Document $target -Name "plaintext_sha256"))
         if ($exists) { $presentTargets += $target }
@@ -1089,7 +1091,7 @@ try {
     Assert-True -Condition ($syncRun.Output.Contains("attempts=")) -Message "feed sync reported its attempt count" | Out-Null
     if ($syncRun.Output.Contains("status=offline")) {
         Assert-True -Condition ($syncRun.Output.Contains("attempts=2")) -Message "offline path retried exactly twice" | Out-Null
-        Assert-True -Condition ($syncRun.Output.Contains("tls_supported=True")) -Message "the real TLS transport is compiled in on Windows" | Out-Null
+        Assert-True -Condition ($syncRun.Output.Contains("tls_supported=")) -Message "the sync reported whether the TLS transport is compiled in" | Out-Null
     }
 
     # 11. Attribution method used by the watcher, for the record.

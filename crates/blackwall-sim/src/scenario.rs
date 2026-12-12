@@ -149,6 +149,23 @@ impl PlantedKey {
     }
 }
 
+/// Renders a path for the report without the `\\?\` verbatim prefix.
+///
+/// The guard canonicalises `--target-dir`, and on Windows `canonicalize` returns a verbatim
+/// path (`\\?\C:\BlackWallSandbox_CI`). A reader of the JSON (PowerShell's `Test-Path`,
+/// Explorer, the user's own tools) does not understand that form, so the report carries the
+/// ordinary one while the file operations keep using the `Path` it came from (KH-050).
+pub fn display_path(path: &Path) -> String {
+    let text = path.display().to_string();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        return rest.to_string();
+    }
+    text
+}
+
 /// Lower-case hex helper (no external dependency needed for 32 bytes).
 pub fn to_hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -194,7 +211,7 @@ fn recovery_targets_for(dir: &Path, specs: &[CanarySpec]) -> Vec<RecoveryTarget>
             let name = spec.file_name();
             let encrypted = dir.join(format!("{name}{}", blackwall_core::recover::LOCKED_SUFFIX));
             RecoveryTarget {
-                encrypted_path: encrypted.display().to_string(),
+                encrypted_path: display_path(&encrypted),
                 suggested_name: name,
                 plaintext_sha256: sha256_hex(&plaintext),
                 plaintext_bytes: plaintext.len() as u64,
@@ -346,15 +363,15 @@ pub fn run_attack(
         })?;
         std::fs::write(&locked, &container)?;
         report.writes += 1;
-        report.locked_copy = Some(locked.display().to_string());
+        report.locked_copy = Some(display_path(&locked));
         if let Some(target) = report.recovery.get(index) {
-            debug_assert_eq!(target.encrypted_path, locked.display().to_string());
+            debug_assert_eq!(target.encrypted_path, display_path(&locked));
             debug_assert_eq!(target.container_bytes, container.len() as u64);
         } else {
             // The caller passed a decoy list this run did not describe; record the real
             // twin so a reader still sees what was written.
             report.recovery.push(RecoveryTarget {
-                encrypted_path: locked.display().to_string(),
+                encrypted_path: display_path(&locked),
                 suggested_name: blackwall_core::recover::suggested_name(&locked),
                 plaintext_sha256: sha256_hex(&plaintext),
                 plaintext_bytes: plaintext.len() as u64,
@@ -373,7 +390,7 @@ pub fn run_attack(
         file.write_all(&body)?;
         file.flush()?;
         report.writes += 1;
-        report.modified.push(path.display().to_string());
+        report.modified.push(display_path(&path));
         handles.push((path, file));
     }
 
@@ -382,7 +399,7 @@ pub fn run_attack(
     if let Some((path, _file)) = handles.last() {
         let renamed = PathBuf::from(format!("{}.enc", path.display()));
         if std::fs::rename(path, &renamed).is_ok() {
-            report.renamed = Some(renamed.display().to_string());
+            report.renamed = Some(display_path(&renamed));
         }
     }
 
@@ -467,6 +484,24 @@ mod tests {
         assert_eq!(hits[0].variant, AesVariant::Aes256);
         assert_eq!(hits[0].key_hex(), to_hex(&SIM_AES256_KEY));
         assert_eq!(planted.schedule_len(), AesVariant::Aes256.schedule_len());
+    }
+
+    #[test]
+    fn report_paths_drop_the_verbatim_prefix() {
+        assert_eq!(
+            display_path(Path::new(
+                r"\\?\C:\BlackWallSandbox_CI\!00_bw_canary_01.docx.locked"
+            )),
+            r"C:\BlackWallSandbox_CI\!00_bw_canary_01.docx.locked"
+        );
+        assert_eq!(
+            display_path(Path::new(r"\\?\UNC\server\share\a.docx.locked")),
+            r"\\server\share\a.docx.locked"
+        );
+        assert_eq!(
+            display_path(Path::new("/tmp/a.docx.locked")),
+            "/tmp/a.docx.locked"
+        );
     }
 
     #[test]
