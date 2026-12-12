@@ -37,7 +37,10 @@ blackwall-svc --recover "C:\ProgramData\BlackWall\Quarantine\<incident>" --dry-r
 blackwall-svc --recover "…\<incident>" --recover-scan "C:\Users\me\Documents" `
                --recover-output "C:\Recovered" --recover-backup "C:\Recovered\encrypted"
 
-# 자가진단 7항목 (PASS/WARN/FAIL + 조치 힌트, 기계 판독 JSON)
+# 중단된 복구를 이어서 (끝난 파일은 다시 읽지 않습니다) + 진행률을 기계가 읽는 JSON 줄로
+blackwall-svc --recover "…\<incident>" --recover-output "C:\Recovered" --resume --progress-jsonl --json
+
+# 자가진단 10항목 (PASS/WARN/FAIL + 조치 힌트, 기계 판독 JSON)
 blackwall-svc --doctor
 blackwall-svc --doctor --json
 
@@ -46,7 +49,8 @@ blackwall-svc --sync-feed-only
 ```
 
 - 복구는 **검증된 파일만** 씁니다: `BWLK` 컨테이너의 평문 SHA-256이 일치해야 하고, 컨테이너 헤더가 없는 파일은 파일 시그니처·엔트로피로 추정만 하므로 `--accept-probable` 없이는 쓰지 않습니다. 원본(`.locked`/`.enc`)은 삭제되지 않습니다.
-- `--doctor`는 없는 선택 요소(커널 드라이버·폰트·드라이버 스테이징)를 `FAIL`이 아니라 `WARN`으로 보고합니다. 손상된 DB·설정 파일만 `<이름>.corrupt-<시각>`으로 옮기고 새로 만듭니다(`--no-repair`로 끔).
+- `--doctor`는 없는 선택 요소(커널 드라이버·폰트·드라이버 스테이징)를 `FAIL`이 아니라 `WARN`으로 보고합니다. 손상된 DB·설정 파일만 `<이름>.corrupt-<시각>`으로 옮기고 새로 만듭니다(`--no-repair`로 끔). 다른 프로세스가 잡고 있는 `intel.db`는 **손상이 아니라 `busy`** 로 보고하고 아무것도 옮기지 않으며, 새 버전이 만든 스키마(`user_version`이 더 높음)는 옛 빌드가 되돌려 쓰지 않고 열기를 거부합니다. 이전 실행이 남긴 **격리 마커·잔여 필터**는 살아있는 서비스가 소유하지 않았을 때만 정리하고 `FIXED`로 보고합니다.
+- 복구는 중단·재개가 안전합니다: 출력 폴더의 `recover_checkpoint.json`이 파일마다 갱신되고, `--resume`은 그 기록을 그대로 믿지 않고 **암호화 파일 크기·mtime과 기록된 평문의 SHA-256을 다시 확인**한 뒤 끝난 파일만 건너뜁니다. 체크포인트가 깨져 있으면 경고만 하고 처음부터 하며, 사본을 만들지 않습니다.
 - 피드 동기화는 `--sync-feed-url`로 미러·오프라인 번들을 가리킬 수 있고, 서비스 기동 시에는 `--sync-feed`가 같은 일을 합니다.
 
 ---
