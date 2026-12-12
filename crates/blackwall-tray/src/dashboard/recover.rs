@@ -54,7 +54,8 @@ pub struct RecoverRequestModel {
     pub output_dir: Option<PathBuf>,
     /// Act only on these encrypted files (empty = everything the scan finds).
     pub only: Vec<PathBuf>,
-    /// Ask the service to skip files a previous run already finished.
+    /// Ask the service to skip files a previous run already finished (a dry run reads the
+    /// checkpoint, but never writes one).
     pub resume: bool,
 }
 
@@ -81,8 +82,7 @@ impl RecoverRequestModel {
             args.push("--recover-only".to_string());
             args.push(path.display().to_string());
         }
-        // A dry run writes nothing, and `--resume` is about a batch that writes.
-        if self.resume && !self.dry_run {
+        if self.resume {
             args.push("--resume".to_string());
         }
         args
@@ -439,9 +439,9 @@ impl RecoverView {
             dry_run: !apply,
             output_dir,
             only,
-            // An apply pass always offers to resume: the batch most likely to be run twice
-            // is the one that was interrupted.
-            resume: apply,
+            // Both passes offer to resume: after an interrupted batch the *preview* must
+            // show what is left instead of listing work that is already on disk.
+            resume: true,
         })
     }
 
@@ -1573,12 +1573,19 @@ mod tests {
     // -----------------------------------------------------------------------------------
 
     #[test]
-    fn an_apply_pass_asks_to_resume_and_a_dry_run_does_not() {
+    fn both_passes_ask_to_resume_but_only_the_apply_pass_writes_a_checkpoint() {
         let mut view = RecoverView::new().with_incident(r"C:\q\inc_1");
         let dry = view.request(false).expect("dry request");
-        assert!(!dry.resume);
-        assert!(!dry.args().contains(&"--resume".to_string()));
-        assert!(dry.checkpoint_path().is_none(), "a dry run writes nothing");
+        assert!(dry.dry_run);
+        assert!(
+            dry.resume,
+            "the preview must show what an interrupted batch already finished"
+        );
+        assert!(dry.args().contains(&"--resume".to_string()));
+        assert!(
+            dry.checkpoint_path().is_none(),
+            "a dry run writes nothing to poll"
+        );
 
         let apply = view.request(true).expect("apply request");
         assert!(apply.resume);
@@ -1590,7 +1597,7 @@ mod tests {
             checkpoint.display()
         );
 
-        // The user's own folder choosing a preview keeps that a preview.
+        // Turning the preview into an apply pass keeps the resume behaviour.
         view.set_applying(true);
         assert!(view.request(true).expect("apply").resume);
     }

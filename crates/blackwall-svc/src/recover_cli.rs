@@ -228,18 +228,16 @@ pub fn run(request: &RecoverRequest) -> u8 {
         .unwrap_or_else(|| request.incident_dir.clone());
     let scan_root_display = scan_root.display().to_string();
 
-    // Where the resume checkpoint lives. A dry run promises to write nothing, so it gets
-    // none; an apply pass keeps one next to its output, because the batch that must be
-    // resumable is exactly the one that was interrupted.
-    let checkpoint_dir = if request.dry_run {
-        None
-    } else {
-        request
-            .checkpoint
-            .clone()
-            .or_else(|| request.output_dir.clone())
-            .or_else(|| request.resume.then(|| scan_root.clone()))
-    };
+    // Where the resume checkpoint lives: an explicit folder, else the output folder, else
+    // (with `--resume`) the scanned folder. An apply pass always keeps one, because the
+    // batch that must be resumable is exactly the one that was interrupted. A dry run never
+    // *writes* one — but it does read it, so `--resume --dry-run` previews what is left
+    // instead of listing work that is already done.
+    let checkpoint_dir = request
+        .checkpoint
+        .clone()
+        .or_else(|| request.output_dir.clone())
+        .or_else(|| request.resume.then(|| scan_root.clone()));
 
     // The `--json` document is the whole output: a machine parsing stdout must not have to
     // strip a banner first.
@@ -269,12 +267,14 @@ pub fn run(request: &RecoverRequest) -> u8 {
                 .map(|path| path.display().to_string())
                 .unwrap_or_else(|| "keep".to_string()),
         );
-        if let Some(dir) = &checkpoint_dir {
-            println!(
-                "[recover] checkpoint={} resume={}",
-                RecoveryCheckpoint::path_in(dir).display(),
-                request.resume
-            );
+        if !request.dry_run {
+            if let Some(dir) = &checkpoint_dir {
+                println!(
+                    "[recover] checkpoint={} resume={}",
+                    RecoveryCheckpoint::path_in(dir).display(),
+                    request.resume
+                );
+            }
         }
     }
 
@@ -328,7 +328,11 @@ pub fn run(request: &RecoverRequest) -> u8 {
                 accept_probable: request.accept_probable,
                 backup_dir: request.backup_dir.clone(),
                 overwrite: request.overwrite,
-                checkpoint_dir: checkpoint_dir.clone(),
+                checkpoint_dir: if request.dry_run {
+                    None
+                } else {
+                    checkpoint_dir.clone()
+                },
                 resume: request.resume,
             },
             &mut notify,
@@ -1308,24 +1312,78 @@ mod tests {
     }
 
     #[test]
-    fn a_dry_run_never_writes_a_checkpoint() {
+    fn a_dry_run_never_writes_a_checkpoint_but_reads_one_when_resuming() {
         let (dir, _files) = two_file_incident("resume-dry");
         let out = dir.join("out");
-        let request = RecoverRequest {
+        let mut request = RecoverRequest {
             incident_dir: dir.clone(),
             output_dir: Some(out.clone()),
             resume: true,
             dry_run: true,
             ..RecoverRequest::default()
         };
-        let keys = gather_keys(&request).0;
-        let scan = scan_directory(&dir, &keys, &ScanOptions::default()).expect("scan");
-        assert_eq!(scan.already_recovered(), 0);
+
+        // Nothing to preview and nothing written, on a folder with no checkpoint at all.
         assert_eq!(run(&request), EXIT_OK);
         assert!(
             !out.exists() && !RecoveryCheckpoint::path_in(&out).exists(),
             "a dry run writes nothing at all"
         );
+
+        // Once a real apply pass has recorded two files, the resumed *preview* reports them
+        // as done (it reads the checkpoint) and still writes nothing.
+        request.dry_run = false;
+        let (keys, _path, mut warnings) = gather_keys(&request);
+        let scan = scan_directory(&dir, &keys, &ScanOptions::default()).expect("scan");
+        let applied = apply_scan_with_progress(
+            &scan,
+            &keys,
+            &ApplyOptions {
+                output_dir: Some(out.clone()),
+                checkpoint_dir: Some(out.clone()),
+                resume: true,
+                ..ApplyOptions::default()
+            },
+            &mut |_| ProgressControl::Continue,
+        );
+        assert_eq!(applied.recovered.len(), 2);
+        let document = build_document(
+            &request,
+            &scan,
+            None,
+            &Some(applied),
+            &warnings,
+            &dir.display().to_string(),
+        );
+        assert_eq!(document.written, 2);
+        warnings.clear();
+
+        request.dry_run = true;
+        let (keys, _, notes) = gather_keys(&request);
+        warnings.extend(notes);
+        let (previous, checkpoint_notes) =
+            RecoveryCheckpoint::load(&RecoveryCheckpoint::path_in(&out));
+        warnings.extend(checkpoint_notes);
+        let scan =
+            scan_directory_resumable(&dir, &keys, &ScanOptions::default(), previous.as_ref())
+                .expect("scan");
+        assert_eq!(
+            scan.already_recovered(),
+            2,
+            "the preview knows what is done"
+        );
+        let document = build_document(
+            &request,
+            &scan,
+            None,
+            &None,
+            &warnings,
+            &dir.display().to_string(),
+        );
+        assert_eq!(document.already_done, 2);
+        assert!(document.resumed);
+        assert_eq!(document.written, 0);
+        assert!(document.files.iter().all(|file| file.already_recovered));
         std::fs::remove_dir_all(&dir).ok();
     }
 
