@@ -475,16 +475,23 @@ function Invoke-StaticChecks {
     if ($wxsFiles.Count -gt 0) {
         $wxsPath = $wxsFiles[0]
         $wxsText = Get-Content -Path $wxsPath -Raw -Encoding UTF8
-        Assert-True -Condition ($wxsText -match "util:CloseApplication[^>]*Target=\"blackwall-tray\.exe\"") -Message "the MSI closes a running blackwall-tray.exe before replacing it" | Out-Null
-        Assert-True -Condition ($wxsText -match "TerminateProcess=\"1\"") -Message "the tray close escalates to termination instead of demanding a reboot" | Out-Null
-        Assert-True -Condition ($wxsText -match "IgnoreRemoveFailure=\"yes\"") -Message "a failed removal of the old version cannot abort the upgrade" | Out-Null
-        Assert-True -Condition ($wxsText -match "Stop=\"both\"") -Message "the service is stopped for both install and uninstall" | Out-Null
-        Assert-True -Condition ($wxsText -match "RemoveFolder[^>]*On=\"uninstall\"") -Message "uninstall removes the installed folders (only when empty)" | Out-Null
+        # Comments are stripped first: this file documents the rules it follows, so a
+        # comment that mentions `blackwall-svc.exe` or `allowlist.json` would otherwise be
+        # mistaken for an authored element.
+        $wxsCode = [regex]::Replace($wxsText, '(?s)<!--.*?-->', '')
+        # Single-quoted patterns on purpose: PowerShell has no backslash escapes, so a regex
+        # inside double quotes needs quote gymnastics, and a slip there is a *parse* error
+        # that kills the whole smoke before it runs (KH-063).
+        Assert-True -Condition ($wxsCode -match 'util:CloseApplication[^>]*Target="blackwall-tray\.exe"') -Message "the MSI closes a running blackwall-tray.exe before replacing it" | Out-Null
+        Assert-True -Condition ($wxsCode -match 'TerminateProcess="1"') -Message "the tray close escalates to termination instead of demanding a reboot" | Out-Null
+        Assert-True -Condition ($wxsCode -match 'IgnoreRemoveFailure="yes"') -Message "a failed removal of the old version cannot abort the upgrade" | Out-Null
+        Assert-True -Condition ($wxsCode -match 'Stop="both"') -Message "the service is stopped for both install and uninstall" | Out-Null
+        Assert-True -Condition ($wxsCode -match 'RemoveFolder[^>]*On="uninstall"') -Message "uninstall removes the installed folders (only when empty)" | Out-Null
         # The service must never be force-closed: a killed service leaves every suspended
         # process suspended, so the tray-only close is a deliberate design decision.
-        $serviceClosed = $wxsText -match "util:CloseApplication[^>]*blackwall-svc\.exe"
+        $serviceClosed = $wxsCode -match 'util:CloseApplication[^>]*Target="blackwall-svc\.exe"'
         Assert-True -Condition (-not $serviceClosed) -Message "the MSI never force-closes blackwall-svc.exe (it would strand suspended processes)" | Out-Null
-        $allowlistComponent = $wxsText -match "allowlist\.json"
+        $allowlistComponent = $wxsCode -match 'allowlist\.json'
         Assert-True -Condition (-not $allowlistComponent) -Message "no MSI component claims allowlist.json, so uninstall keeps the user's decisions" | Out-Null
     }
 
