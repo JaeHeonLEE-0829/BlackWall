@@ -382,53 +382,15 @@ mod imp {
     /// thousands of firewall rules is still far below this).
     const MAX_ENUM_ROUNDS: usize = 512;
 
-    /// `FWPM_FILTER_ENUM_TEMPLATE0` with the `providerData` field Windows expects.
+    /// How the enumeration template is filled in.
     ///
-    /// The `windows` 0.58 binding of this struct (and of `FWPM_FILTER_ENUM_TEMPLATE0`) omits
-    /// `providerData`, the second pointer in the C definition, so every field after it is
-    /// read by `FwpmFilterCreateEnumHandle0` at the wrong offset. The call then fails with
-    /// `FWP_E_NEVER_MATCH` (0x80320033) no matter what the template contains — which is how
-    /// run 48993061486 found this (KH-065). Declaring the C layout here, with a size
-    /// assertion, keeps the enumeration honest without depending on the binding.
-    #[repr(C)]
-    struct FilterEnumTemplate {
-        provider_key: *mut GUID,
-        provider_data: *mut std::ffi::c_void,
-        layer_key: GUID,
-        enum_type: FWP_FILTER_ENUM_TYPE,
-        flags: u32,
-        provider_context_template: *mut std::ffi::c_void,
-        num_filter_conditions: u32,
-        filter_condition: *mut FWPM_FILTER_CONDITION0,
-        action_mask: u32,
-        callout_key: *mut GUID,
-    }
-
-    // 8 + 8 + 16 + 4 + 4 + 8 + 4 (+4 pad) + 8 + 4 (+4 pad) + 8 = 80 bytes on x64.
-    const _: () = assert!(std::mem::size_of::<FilterEnumTemplate>() == 80);
-    const _: () = assert!(std::mem::align_of::<FilterEnumTemplate>() == 8);
-
-    impl FilterEnumTemplate {
-        fn for_layer(layer: FilterLayer) -> Self {
-            Self {
-                provider_key: std::ptr::null_mut(),
-                provider_data: std::ptr::null_mut(),
-                layer_key: layer_key(layer),
-                enum_type: FWP_FILTER_ENUM_FULL,
-                flags: FWP_FILTER_ENUM_FLAG_INCLUDE_DISABLED,
-                provider_context_template: std::ptr::null_mut(),
-                num_filter_conditions: 0,
-                filter_condition: std::ptr::null_mut(),
-                action_mask: 0,
-                callout_key: std::ptr::null_mut(),
-            }
-        }
-
-        /// The pointer type the API takes, reinterpreted from our C layout.
-        fn as_binding(&self) -> *const FWPM_FILTER_ENUM_TEMPLATE0 {
-            (self as *const Self).cast()
-        }
-    }
+    /// `actionMask = 0xFFFFFFFF` means "ignore the filter's action type". A zero mask means
+    /// *no filter matches*, and `FwpmFilterCreateEnumHandle0` then answers
+    /// `FWP_E_NEVER_MATCH` (0x80320033) — which is exactly what run 48993061486 reported.
+    /// The published structure has no `providerData` member (fwpmtypes.h); an earlier attempt
+    /// to "fix" the binding by adding one made the call crash with 0xC0000005, because every
+    /// field after it landed at the wrong offset (KH-067).
+    const ACTION_MASK_IGNORE: u32 = 0xFFFF_FFFF;
 
     struct Engine {
         handle: HANDLE,
@@ -761,21 +723,28 @@ mod imp {
     fn collect_filter_ids(handle: HANDLE, layer: FilterLayer) -> Result<Vec<u64>, OsError> {
         use std::ffi::c_void;
 
-        let template = FilterEnumTemplate::for_layer(layer);
-        let mut enum_handle = HANDLE::default();
-        eprintln!("[unisolate]   createEnumHandle {} ...", layer.name());
-        // SAFETY: a live engine handle and a fully initialised template in Windows' own
-        // layout; the enumerator is destroyed on every path out of the loop below.
-        let status = unsafe {
-            FwpmFilterCreateEnumHandle0(handle, Some(template.as_binding()), &mut enum_handle)
+        let template = FWPM_FILTER_ENUM_TEMPLATE0 {
+            providerKey: std::ptr::null_mut(),
+            layerKey: layer_key(layer),
+            enumType: FWP_FILTER_ENUM_FULL,
+            flags: FWP_FILTER_ENUM_FLAG_INCLUDE_DISABLED,
+            providerContextTemplate: std::ptr::null_mut(),
+            numFilterConditions: 0,
+            filterCondition: std::ptr::null_mut(),
+            actionMask: ACTION_MASK_IGNORE,
+            calloutKey: std::ptr::null_mut(),
         };
+        let mut enum_handle = HANDLE::default();
+        // SAFETY: a live engine handle and a fully initialised template; the enumerator is
+        // destroyed on every path out of the loop below.
+        let status =
+            unsafe { FwpmFilterCreateEnumHandle0(handle, Some(&template), &mut enum_handle) };
         if status != 0 {
             return Err(OsError::new(
                 "FwpmFilterCreateEnumHandle0",
                 format!("{status:#x} at {} (administrator required)", layer.name()),
             ));
         }
-        eprintln!("[unisolate]   createEnumHandle ok");
 
         let mut ids = Vec::new();
         // A bounded loop: the enumerator is documented to advance, but "documented" is not a
@@ -787,10 +756,6 @@ mod imp {
             let status = unsafe {
                 FwpmFilterEnum0(handle, enum_handle, ENUM_BATCH, &mut entries, &mut returned)
             };
-            eprintln!(
-                "[unisolate]   enum round: status={status:#x} returned={returned} null={}",
-                entries.is_null()
-            );
             if status != 0 {
                 // SAFETY: the enumerator came from FwpmFilterCreateEnumHandle0; it is
                 // destroyed here, exactly once.
