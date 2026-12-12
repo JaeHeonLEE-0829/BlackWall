@@ -69,6 +69,9 @@
 | [KH-048](#kh-048-doctor는-없는-선택-기능을-fail로-만들지-않는다-환경을-주입해-linux에서-전부-테스트한다) | doctor는 없는 선택 기능을 FAIL로 만들지 않는다 — 환경을 주입해 Linux에서 전부 테스트한다 | `crates/blackwall-svc/src/doctor.rs`, `crates/blackwall-intel/src/db.rs` | `#tooling`, `#security`, `#rust` | 2026-12-12 |
 | [KH-049](#kh-049-aes-복호를-직접-구현할-때의-최소-검증-세트-표준-벡터--패딩--변조) | AES 복호를 직접 구현할 때의 최소 검증 세트 — 표준 벡터 + 패딩 + 변조 | `crates/blackwall-core/src/recover.rs` | `#security`, `#rust` | 2026-12-12 |
 | [KH-050](#kh-050-windows-러너에서만-드러난-세-가지-가정-구분자승격여부-verbatim-경로) | Windows 러너에서만 드러난 세 가지 가정 — 구분자·승격 여부·verbatim 경로 | `crates/blackwall-core/src/recover.rs`, `crates/blackwall-svc/src/doctor.rs`, `crates/blackwall-sim/src/scenario.rs` | `#vm-test`, `#rust`, `#tooling` | 2026-12-12 |
+| [KH-051](#kh-051-창은-windows에만-있는데-3탭-ui를-ci가-검증하게-만드는-법--뷰-모델--주입식-runner---print--덤프) | 창은 Windows에만 있는데 3탭 UI를 CI가 검증하게 만드는 법 — 뷰 모델 + 주입식 Runner + `--print-*` 덤프 | `crates/blackwall-tray/src/dashboard*`, `scripts/ci-smoke-windows.ps1` | `#ui`, `#rust`, `#tooling` | 2026-12-12 |
+| [KH-052](#kh-052-체크박스를-만드는-순간-명령줄이-따라와야-한다---recover-only가-없으면-ui는-거짓말이-된다) | 체크박스를 만드는 순간 명령줄이 따라와야 한다 — `--recover-only`가 없으면 UI는 거짓말이 된다 | `crates/blackwall-svc/src/recover_cli.rs`, `cli.rs`, `crates/blackwall-tray/src/dashboard/recover.rs` | `#ui`, `#security`, `#rust` | 2026-12-12 |
+| [KH-053](#kh-053-대시보드의-배너타임라인은-incidentjson에서-읽는다--추측-대신-측정값) | 대시보드의 배너·타임라인은 `incident.json`에서 읽는다 — 추측 대신 측정값 | `crates/blackwall-tray/src/dashboard/incident.rs`, `overview.rs` | `#ui`, `#security`, `#rust` | 2026-12-12 |
 
 ---
 
@@ -778,3 +781,45 @@
   - 호스트 상태(승격·폰트·드라이버)는 **단정하지 말고 같은 출처에서 다시 읽어 비교**한다: `assert_eq!(env.elevated, authz::process_is_elevated())`.
   - 보고서/JSON에는 **verbatim 접두사를 제거한 경로**를 쓴다(`display_path`): `\\?\` → 그대로, `\\?\UNC\x` → `\\x`. 파일 연산은 원래 `Path`를 그대로 쓰고 **표시용 문자열만** 바꾼다. 스모크도 방어적으로 접두사를 한 번 더 벗긴다.
 - **재발 방지 주의사항**: Tier 1(리눅스)에서 초록인 테스트가 Windows에서 깨지는 이유는 대개 **환경 사실**이다. 새 단위 테스트에 경로 비교·권한·폰트·드라이브 문자를 넣기 전에 "이 값이 이 호스트에서 참인가, 어느 호스트에서나 참인가"를 먼저 물어라. 그리고 스모크가 실패하면 `[smoke]` 로그의 **직전 PASS 줄**을 읽어라 — 이번에도 `recover dry-run: verified=4`가 이미 성공을 증명하고 있었다(원인은 그다음 `Test-Path`였다).
+
+### [KH-051] 창은 Windows에만 있는데 3탭 UI를 CI가 검증하게 만드는 법 — 뷰 모델 + 주입식 Runner + `--print-*` 덤프
+
+- **작성일**: 2026-12-12
+- **관련 크레이트/파일**: `crates/blackwall-tray/src/dashboard.rs`, `dashboard/overview.rs`, `dashboard/recover.rs`, `dashboard/doctor.rs`, `dashboard/run.rs`, `scripts/ci-smoke-windows.ps1`
+- **태그**: `#ui` `#rust` `#tooling`
+- **상황 / 증상**: 3탭 대시보드는 `eframe`(Windows 전용 의존성) 위에 그려지므로, Linux Tier 1은 **한 줄도 실행하지 못하고** Windows CI도 세션 없는 러너라 창을 띄울 수 없다. 그런데 이 화면의 값어치는 "버튼이 무엇을 하는가"(오탐 재개, 선택 파일 복구, 손상 자동 복구)에 있어서, 검증 없이 두면 UI와 실제 동작이 조용히 어긋난다.
+- **원인**: 화면 코드 안에 규칙(활성 조건·라벨·색·명령 인자)을 넣으면 GUI 경로에만 존재하는 로직이 되어 CI가 볼 수 없다(KH-017/KH-028의 재확인).
+- **검증된 해결책**:
+  - 탭마다 **순수 데이터 뷰 모델**을 두고 규칙을 전부 거기로 옮겼다: `DashboardView`(배너·카드·타임라인·버튼), `RecoverView`(키 후보·파일 선택·적용 요청), `DoctorView`(7검사·내보내기). `draw()`는 배지 색과 글자만 그린다.
+  - 자식 프로세스는 **`Runner` 트레이트 주입**으로 분리했다: `run::recover_json`/`run::doctor_json`이 인자 벡터를 만들고 stdout을 파싱하며, 테스트는 `Fake` 러너로 고정 JSON을 넣는다. 덕분에 "버튼이 만드는 명령"과 "그 JSON 해석"을 Linux에서 동시에 검증한다.
+  - 창 없이 같은 경로를 돌리는 덤프를 추가했다: `--print-recover <DIR> [--scan-dir <DIR>]`, `--print-doctor`, 그리고 `--print-dashboard`(탭1 + `recover loaded=false`/`doctor loaded=false`). 스모크는 이 덤프로 탭 스트립·배너·4카드·타임라인·버튼 활성·7검사 id를 확인한다.
+  - 긴 작업(`--recover`, `--doctor`)은 **워커 스레드 + `mpsc` 폴링**으로 돌려 창이 멈추지 않게 했다(`Job`). 채널이 끊기면 "작업이 예기치 않게 중단되었습니다"로 오류를 표시한다.
+- **재발 방지 주의사항**: 새 버튼/카드를 넣을 때 ① 라벨·활성 조건은 뷰 모델에 ② 인자는 `run::*_args`에 ③ 덤프에 한 줄 추가 ④ 스모크에 한 줄 추가. GUI 코드에 `if`를 새로 쓰고 싶어지면 그 조건은 대개 뷰 모델의 몫이다.
+
+### [KH-052] 체크박스를 만드는 순간 명령줄이 따라와야 한다 — `--recover-only`가 없으면 UI는 거짓말이 된다
+
+- **작성일**: 2026-12-12
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/cli.rs`, `crates/blackwall-svc/src/recover_cli.rs`, `crates/blackwall-tray/src/dashboard/recover.rs`, `scripts/ci-smoke-windows.ps1`
+- **태그**: `#ui` `#security` `#rust`
+- **상황 / 증상**: 복구 위저드는 파일별 체크박스를 보여주고 `[선택 파일 복구 실행]`을 누르게 되어 있었다. 그런데 `blackwall-svc --recover`에는 부분 선택 플래그가 없어서, 사용자가 한 파일을 해제해도 **검증된 파일 전부가 기록**된다. 화면이 사용자에게 약속한 것과 실행이 다르다.
+- **원인**: UI 요구사항이 CLI 인터페이스에 반영되지 않았다. 반대로("명령이 하는 대로 화면을 줄이자") 가면 체크박스를 없애야 하는데, 그러면 사용자가 원치 않는 파일까지 생산 폴더에 쓰게 된다.
+- **검증된 해결책**:
+  - `--recover-only <PATH>`(반복 가능)를 추가하고, 스캔 결과를 **보고와 적용 양쪽 전에** 걸러낸다(`restrict_to_selection`). 선택이 비면 전체, 선택이 하나도 안 맞으면 "matched none" 경고 + 아무것도 쓰지 않는다(전체 복구로 되돌아가지 않는다).
+  - 경로 비교는 **구분자·대소문자 무시 + `\\?\` 접두사 제거**로 한다(UI가 `canonicalize()`된 경로나 JSON 왕복 경로를 들고 있을 수 있다, KH-030).
+  - 스모크는 `--recover-only`로 **1건만 기록**되고 나머지 트윈은 생기지 않았음을 확인한다(파일 시스템에서 직접).
+- **재발 방지 주의사항**: 화면에 "선택"·"일부만"·"미리보기"가 등장하면 그 선택이 **실행 인자까지** 도달하는지 먼저 확인하라. 도달하지 않으면 라벨을 바꾸거나 플래그를 만든다 — 둘 중 하나만 한다.
+
+### [KH-053] 대시보드의 배너·타임라인은 `incident.json`에서 읽는다 — 추측 대신 측정값
+
+- **작성일**: 2026-12-12
+- **관련 크레이트/파일**: `crates/blackwall-tray/src/dashboard/incident.rs`, `dashboard/overview.rs`, `crates/blackwall-svc/src/artifacts.rs`
+- **태그**: `#ui` `#security` `#rust`
+- **상황 / 증상**: 승인된 목업의 위협 배너에는 "동결됨 / 덤프 완료 / 추출 키 1건"이, 타임라인에는 "카나리 변조 → 동결 → 덤프 → 키 복구 준비"가 시간과 함께 있다. IPC `StatusSnapshot`에는 `FrozenProcess{pid, image_path, score, frozen_at_ms, dump_path}`만 있어 신호·단계·소요 시간이 없으므로, 그 화면을 스냅샷만으로 그리면 **숫자를 지어내야 한다**.
+- **원인**: 스냅샷은 "지금 무엇이 동결되어 있는가"를 답하고, 사건의 서사는 `incident.json`(schema 1, Phase 3 M3)이 답한다. 둘은 다른 질문이다.
+- **검증된 해결책**:
+  - `dump_path`의 부모 폴더가 곧 사건 폴더라는 점을 이용해 `incident.json`을 읽고(`incident::read`), 실패하면 **스냅샷만으로 만든 2줄 타임라인**으로 조용히 폴백한다(창은 절대 열리지 않는 상태가 되지 않는다). 배너 상세에는 "상세 사건 기록(incident.json)을 읽지 못했습니다"를 명시한다.
+  - 신호 코드는 한국어 라벨로 매핑하되 **모르는 코드는 원문 유지**(`unknown_future_signal`) — 새 신호가 테이블에서 조용히 사라지지 않게.
+  - 단계별 시각은 서비스가 기록하지 않으므로 지어내지 않고, 전체 소요(`latency_ms`)만 `+33ms`로 표시한다.
+  - 카드 4종은 `--doctor --json`의 `kernel-port`/`etw`/`data-dir`/`intel-db`에서 채우고, 아직 실행 전이면 배지를 `확인 필요`(중립)로 둔다 — "없음"과 "아직 모름"을 구분한다.
+  - 경로 분해는 `Path::parent` 대신 **양쪽 구분자를 직접 처리**했다(`incident::parent_dir`) — Linux 단위 테스트에서 `C:\…\fast_rw_dump.bin`의 부모를 찾기 위해서다(KH-030).
+- **재발 방지 주의사항**: 화면에 시간·개수·상태를 넣기 전에 "이 값을 누가 측정했는가"를 물어라. 측정값이 없으면 표시하지 않거나 "모름"으로 표시한다. 스냅샷 스키마를 늘리는 것보다 이미 있는 사건 기록을 읽는 편이 계약 변경이 적다.
