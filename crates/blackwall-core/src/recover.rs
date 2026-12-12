@@ -766,12 +766,16 @@ pub fn load_candidates(incident_dir: &Path) -> io::Result<LoadedKeys> {
             // `key_candidates.json` is the realistic case: the service was frozen or the
             // disk filled up while it was being written.
             let salvaged = robust::salvage_hex_values(&text.text, "key_hex");
-            loaded.warnings.push(format!(
-                "{}: {}; salvaged {} key candidate(s) from the raw text",
-                file_name(&path),
-                problem.describe(),
-                salvaged.len()
-            ));
+            // An empty file already said so in the notes above; repeating it with
+            // "salvaged 0 candidate(s)" would only make the log look broken.
+            if !problem.empty || !salvaged.is_empty() {
+                loaded.warnings.push(format!(
+                    "{}: {}; salvaged {} key candidate(s) from the raw text",
+                    file_name(&path),
+                    problem.describe(),
+                    salvaged.len()
+                ));
+            }
             let mut candidates = Vec::new();
             for hex in salvaged {
                 if let Some(candidate) = KeyCandidate::from_hex(
