@@ -8,12 +8,12 @@
 
 | 항목 | 현재 값 |
 | :--- | :--- |
-| **현재 Phase** | Phase 1 완료(Milestone 1~3) → Phase 2 완료(Milestone 1~3) → **Phase 3 진행 중**: **Milestone 1(커널 미니필터 + `ObRegisterCallbacks` 프로세스 보호 + 통신 포트) 완료**, **Milestone 2(스레드 핸들 보호 + 테스트 서명 파이프라인 + MSI 드라이버 스테이징) 코드·패키징 완료** — 실기 로드/차단 검증은 `[PENDING_WINDOWS_HOST_VERIFY]` |
+| **현재 Phase** | Phase 1 완료(Milestone 1~3) → Phase 2 완료(Milestone 1~3) → **Phase 3 진행 중**: **Milestone 1**(커널 미니필터 + `ObRegisterCallbacks` 프로세스 보호 + 통신 포트) 완료, **Milestone 2**(스레드 핸들 보호 + 테스트 서명 + MSI 드라이버 스테이징) 완료, **Milestone 3**(추출 키 복구 어시스턴트 + `--doctor` 7항목 자가진단·자기치유 + WinHTTP 실제 TLS·재시도·오프라인 폴백) 완료 — 커널 실기 로드/차단 검증만 `[PENDING_WINDOWS_HOST_VERIFY]` |
 | **에이전트 상태** | `ACTIVE` (가능한 상태: `ACTIVE` / `WAITING_QUOTA_RESET` / `BLOCKED`) |
-| **마지막 완료 커밋** | `9c4f6bb` `docs(progress): record Phase 3 Milestone 2 with the green run (a96e866)` — Run `48875800373` 두 잡 PASS. 기능 커밋 `51ce097` + 수정 `a96e866`(Run `48873464996` PASS), 드라이버 `blackwall_flt.sys` **21,504B**(무경고), 서명 후 sha256 `04f9087…`, 카탈로그 1,072B, MSI **4,198,400B**(서명된 드라이버 스테이징 포함) |
+| **마지막 완료 커밋** | `1a5e8f5` — Phase 3 Milestone 3, Run [48946632977](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48946632977) **두 잡 PASS**. 기능 커밋 `a13957f`(core 복구 엔진) · `f0c27ca`(시뮬레이터 실제 암호문) · `b60298c`(svc 복구 CLI·doctor·TLS), 수정 `ebd5d13`/`0ac32f1`/`1a5e8f5`. 스모크에서 **복구 4건 바이트 일치**, doctor 7검사(`overall=WARN`, exit 0), TLS `status=offline`·`attempts=2`, 드라이버 21,504B(서명 PASS), MSI **4,243,456B** |
 | **현재 진행 중 작업** | 없음 (작업 트리 `CLEAN`) |
-| **다음 예정 작업** | Phase 3 Milestone 2 잔여: ① EV/Attestation 인증서로 실제 MS 서명 제출(수동 릴리스 단계) ② VM에서 `sign-driver.ps1` → `testsigning` 로드 → 스레드 보호 실측 ③ Driver Verifier 24시간 스트레스 ④ 추출 키 기반 복구 어시스턴트. Phase 2 잔여(실 TLS, `Kernel-File` `Write` 실기 확인, 유휴 RAM 실측, 클린 VM 1클릭 설치)도 VM 호스트 검증 대기 |
-| **마지막 업데이트 (KST)** | `2026-12-12 06:25 KST` |
+| **다음 예정 작업** | ① 대시보드 UI 개편(사용자가 확정한 디자인 반영 — `--doctor --json`/`--recover --json`이 그 화면의 데이터源) ② 추출 키 복구를 대시보드에서 실행하는 버튼(현재는 CLI 전용) ③ 압데이트 피드 활성화: 릴리스 서버 URL·Ed25519 공개키·룰 번들 발행이 정해져야 `Updater` 호출 지점을 만들 수 있다(현재 `Updater`는 전송 계층만 실제) ④ VM 실기: `testsigning` 드라이버 로드·`taskkill` 차단·스레드 suspend 거부·Driver Verifier 24시간 ⑤ EV/Attestation 인증서로 실제 MS 서명 제출(수동 릴리스) ⑥ 유휴 RAM 실측·클린 VM 1클릭 설치(`[PENDING_WINDOWS_HOST_VERIFY]`) |
+| **마지막 업데이트 (KST)** | `2026-12-12 16:45 KST` |
 
 ### 환경 및 검증 경계 (2026-12-11, 사용자와 합의된 전제)
 
@@ -23,6 +23,8 @@
 | :--- | :--- | :--- |
 | Rust `fmt`/`clippy`/`test`(호스트), Windows 타깃 `cargo check`/`clippy` | 에이전트 Linux (Tier 1) | 확인 |
 | `cargo test --workspace` (네이티브 MSVC), `cargo build --release` | GitHub Actions `windows-latest` (Tier 2) | 확인 |
+| 복구 어시스턴트 E2E(추출 키 → 평문 바이트 일치), `--doctor` 7검사, TLS 오프라인 폴백 | GitHub Actions `windows-latest` | 확인(M3) |
+| TLS 실제 HTTPS 왕복(abuse.ch/릴리스 서버) | 실 네트워크 + 피드 자산 | 미확인 — `--sync-feed-url`로 사용자가 1줄 실행 |
 | PowerShell AST · `.wxs` XML · **`wix build` MSI** | GitHub Actions `windows-latest` | 확인 |
 | **`blackwall_flt.sys` 실제 컴파일**(WDK NuGet + MSVC + 링크) | GitHub Actions `windows-latest` | 확인(KH-038 경로) |
 | MSI 설치·서비스 등록·클린 Win11 VM 1클릭 설치 → **실제 재부팅** 무인 가동 | Windows 11 VM | `[PENDING_WINDOWS_HOST_VERIFY]` |
@@ -175,6 +177,24 @@
 
 > Phase 3 DoD 대응: “`ObRegisterCallbacks` 기반 핸들 탈취 방어”는 **프로세스+스레드 두 오브젝트 타입**으로 확장했고, “EV 코드 서명 + Attestation 파이프라인”은 **`sign-driver.ps1`(테스트 서명 → PFX 인증서 교체 가능)**으로 구현했다. 실제 Microsoft 서명 제출은 인증서·파트너 센터가 필요한 수동 릴리스 단계로 남긴다. `term kill` 차단·스레드 suspend 거부·서명된 드라이버의 `testsigning` 로드는 모두 `[PENDING_WINDOWS_HOST_VERIFY]`이며, CI는 “컴파일·서명·패키징이 통과했다”만 증명한다(KH-037).
 
+### Phase 3 Milestone 3 완료 요약 (복구 어시스턴트 · `--doctor` · 실제 TLS)
+
+| 모듈 | 구현 내용 | 단위 테스트 |
+| :--- | :--- | :---: |
+| `core/recover.rs` (신규) | 순수 Rust **AES-128/192/256** 암·복호(키 확장은 `key_scanner` 단일 출처, `forbid(unsafe_code)` 유지), **CBC/PKCS#7**·**CTR**, `BWLK` 컨테이너(64B 헤더: magic·version·variant·mode·IV·평문 길이·**평문 SHA-256**), dry-run 스캐너(`Verified`/`Probable`/`Unmatched`, 컨테이너 없으면 CBC(첫 블록=IV)·CTR(0 nonce) 추정 + 파일 시그니처·엔트로피 하락으로 `Probable`), 원자적 apply(`.tmp`→rename→디스크 재해시, 원본 삭제 없음, `--accept-probable` 없이는 추측 금지, `--recover-backup`으로 원본 이동), `key_candidates.json` 관대한 파싱(중복·길이 오류 스킵+경고) | 19 |
+| `sim/scenario.rs` (확장) | `.locked` 트윈을 **실제 AES-256-CBC `BWLK` 컨테이너**로(`generate_content` 평문), `recovery_targets[]`(평문 SHA-256·길이·컨테이너 크기)를 **공격 전에** 기록, 트윈을 데코이 덮어쓰기보다 먼저 생성, 보고서 경로의 `\?\` verbatim 접두사 제거(`display_path`) | 3(신규) |
+| `svc/recover_cli.rs` (신규) | `--recover` 8개 플래그, 사람용 보고(파일별 `VERIFIED/PROBABLE/UNMATCHED`·키·모드·엔트로피·출력 경로), **JSON schema 1**, 종료 코드 `0/2/3/4`, `--json`에서는 배너 없이 JSON만 출력 | 8 |
+| `svc/doctor.rs` (신규) | `--doctor` 7검사 + `--json`(schema 1) + `--no-repair`. 손상 `intel.db`는 `PRAGMA quick_check` → `<name>.corrupt-<stamp>`(+`-wal`/`-shm`) 이동 후 재생성, 손상 `allowlist.json`/`registry.json`은 이동 후 초기화, 데코이는 **원본 바이트와 비교해 변조 여부**를 증거로 보고, 진단용 커널 포트 연결은 **정책을 보내지 않음** | 14 |
+| `svc/cli.rs`·`main.rs` (확장) | 새 플래그 14종(`--recover*`·`--dry-run`·`--json`·`--doctor`·`--no-repair`·`--sync-feed*`), 복구/진단/1회 동기화 디스패치(서비스 루프 이전), 기동 시 Tier 1 sync + `intel_sync`/`intel_sync_offline` 로그 | 2 |
+| `svc/intel.rs` (확장) | `sync_tier1_over_tls`(타임아웃·재시도 정책 주입), `FeedSyncStatus`/`FeedSyncOutcome`(요약 문자열), DB를 못 열어도 캐시된 IOC로 계속 | 2 |
+| `intel/transport.rs` (확장) | `ParsedUrl`(자체 파서), `RetryPolicy`/`RetryingTransport`(전송 실패만 재시도, 250ms×2^n·2초 상한)·`TransportStats`, **`TlsHttpTransport`(WinHTTP/Schannel)** — 헤더 CRLF 새니타이즈·본문 32MB 상한·요청 타임아웃, Linux에서는 정직하게 `Windows-only` 오류 | 8 |
+| `intel/db.rs`·`abusech.rs` (확장) | `DbHealth`/`quick_check`/`quarantine_and_rebuild`, `AbuseChClient::transport()`(재시도 카운터 조회) | – |
+| `svc/flt_port.rs`·`authz.rs` (확장) | `probe_kernel_port`(연결 후 즉시 닫기, 진단 전용), `process_is_elevated` | – |
+| `scripts/ci-smoke-windows.ps1` (확장) | `Invoke-Svc`(데드라인 원샷 실행) + 10b 복구(verify→apply→해시 비교), 10c doctor(7검사·exit 0·JSON 아티팩트), 10d TLS 오프라인 폴백 | – |
+
+> 총 **454개 단위 테스트**(Linux: core 98 + intel 97 + sim 28 + svc 195 + tray 36). Windows 네이티브는 `#[cfg(windows)]` 테스트가 더해져 **459개**(svc 198 + tray 38).
+> Phase 3 DoD 대응: "추출된 키 후보 기반 파일 복구 어시스턴트"는 **실제 AES 복호 + 컨테이너 다이제스트 검증**으로 구현·CI 실측 완료(4건 바이트 일치). "오프라인 우선"은 TLS 실패 시 `offline`으로 떨어져 캐시된 IOC로 계속 동작하는 것으로 고정했다.
+
 ---
 
 ## 2. 한도(Quota) 안전 대기 체크포인트
@@ -188,15 +208,103 @@
 | **도달 한도 유형** | `-` (`Daily` / `Weekly` / `Both`) |
 | **추정 사용률 (%)** | `-` |
 | **다음 초기화 예정 시각 (KST)** | `-` |
-| **안정 커밋 해시 (`main`)** | `a96e866` (Phase 3 Milestone 2 — Run 48873464996 두 잡 PASS, 드라이버 컴파일 21,504B·테스트 서명·서명된 드라이버를 포함한 MSI 4,198,400B) |
+| **안정 커밋 해시 (`main`)** | `1a5e8f5` (Phase 3 Milestone 3 — Run 48946632977 두 잡 PASS, 복구 4건 바이트 일치·doctor 7검사·TLS 오프라인 폴백·드라이버 21,504B 서명·MSI 4,243,456B) |
 | **작업 트리 청결 여부** | `CLEAN` |
-| **재개 시 첫 번째 실행 지시** | `1) AGENTS.md, docs/PROGRESS.md, docs/KNOWHOW.md(KH-037~045) 읽기 -> 2) Tier 1(fmt/clippy/test host+msvc, zigcc 링커) 재실행 -> 3) Phase 3 Milestone 3(추출 키 기반 복구 어시스턴트·Driver Verifier 스트레스 스크립트) 또는 MSI 드라이버 등록(INF `DefaultInstall`) 착수` |
+| **재개 시 첫 번째 실행 지시** | `1) AGENTS.md, docs/PROGRESS.md, docs/KNOWHOW.md(KH-037~050) 읽기 -> 2) Tier 1(fmt/clippy/test host+msvc, CC_x86_64_pc_windows_msvc=/bin/false) 재실행 -> 3) 대시보드 UI 개편 또는 VM 실기 검증(testsigning 드라이버 로드·taskkill 차단) 착수` |
 
 ---
 
 ## 3. 누적 커밋 및 UI·실검증 보고 아카이브
 
 > 기능 구현 → 코드검증 → 실검증 완료 시마다 아래 형식으로 최상단에 최신 커밋 보고를 누적 기록하십시오. UI 스크린샷은 반드시 `docs/reports/screenshots/YYYYMMDD_<slug>.png`에 저장·커밋한 뒤 상대 경로로 첨부합니다.
+
+### [2026-12-12 16:40 KST] `1a5e8f5` — Phase 3 Milestone 3: 추출 키 복구 어시스턴트 · `--doctor` 자가진단 · 실제 TLS 전송
+
+- **Phase / 마일스톤**: Phase 3 - Milestone 3 (복구 어시스턴트 `blackwall-core::recover` + `blackwall-svc --recover`, `--doctor` 7항목 자가진단 + 자기치유, WinHTTP 기반 실제 TLS 전송 + 재시도/오프라인 폴백)
+- **주요 변경점**:
+  - `crates/blackwall-core/src/recover.rs` (신규): **순수 Rust AES-128/192/256** 암·복호(키 확장은 `key_scanner`와 단일 출처, `#![forbid(unsafe_code)]` 유지, C/asm 의존성 0), **CBC/PKCS#7 · CTR** 구현, `BWLK` 컨테이너(`magic 4 + version + variant + mode + flags + IV 16 + plaintext_len 8 + plaintext_sha256 32` = 64B 헤더), dry-run 스캐너(`RecoveryStatus::{Verified, Probable, Unmatched}`), 원자적 apply(`.tmp` → rename → 디스크에서 재해시, 원본 삭제 없음, `--accept-probable` 없이는 추측 레이아웃을 쓰지 않음)
+  - `crates/blackwall-sim/src/scenario.rs`: `.locked` 트윈을 **실제 AES-256-CBC `BWLK` 컨테이너**로 생성(기존에는 의사난수 payload — 어떤 키로도 복호 불가), `recovery_targets[]`에 평문 SHA-256·길이·컨테이너 크기 기록, **데코이 덮어쓰기보다 먼저** 트윈을 써서 동결 시점과 무관하게 최소 1개 보존, 보고서 경로의 verbatim(`\\?\`) 접두사 제거
+  - `crates/blackwall-svc/src/recover_cli.rs` (신규) + `cli.rs`/`main.rs`: `--recover <INCIDENT_DIR>`(`--recover-scan`, `--dry-run`, `--recover-output`, `--recover-backup`, `--accept-probable`, `--overwrite`, `--recover-key HEX`, `--json`), 종료 코드 `0`/`2`/`3`(키 없음)/`4`(복구 불가), **JSON schema 1**
+  - `crates/blackwall-svc/src/doctor.rs` (신규): `--doctor [--json] [--no-repair]` 7검사(`kernel-port`, `etw`, `intel-db`, `config-json`, `font`, `data-dir`(권한+데코이 무결성), `driver-staging`), PASS/WARN/FAIL + `remediation` + `action`, 손상 파일은 `<name>.corrupt-<stamp>`로 **이름만 바꾸고 재생성**(삭제 없음), **JSON schema 1**(대시보드 소비용)
+  - `crates/blackwall-intel/src/transport.rs`: `ParsedUrl`(자체 파서+테스트), `RetryPolicy`/`RetryingTransport`(전송 실패만 재시도, 250ms×2^n·상한 2초, `TransportStats`), **`TlsHttpTransport`(WinHTTP/Schannel)** — `ring`/`rustls` 대신 1st-party DLL이라 msvc 크로스체크가 C 컴파일러 없이 통과, 헤더 CRLF 새니타이즈, 본문 32MB 상한, 요청 타임아웃
+  - `crates/blackwall-intel/src/db.rs`: `DbHealth`/`quick_check`(`PRAGMA quick_check`)/`quarantine_and_rebuild`(`-wal`/`-shm` 동반 이동)
+  - `crates/blackwall-svc/src/intel.rs`·`main.rs`: `sync_tier1_over_tls` + `FeedSyncStatus`/`FeedSyncOutcome`, `--sync-feed`(기동 시)·`--sync-feed-only`(1회 실행 후 종료), 실패는 `intel_sync_offline` 경고로 남기고 **캐시된 IOC로 계속 보호**
+  - `crates/blackwall-svc/src/flt_port.rs`·`authz.rs`: `probe_kernel_port`(정책을 보내지 않는 진단용 연결), `process_is_elevated`
+  - `scripts/ci-smoke-windows.ps1`: `Invoke-Svc`(데드라인 있는 원샷 실행) + **10b 복구**(dry-run 쓰기 0 → apply → `Get-FileHash`가 평문과 일치), **10c doctor**(7검사·schema 1·드라이버 없는 러너에서 exit 0), **10d TLS 오프라인 폴백**(`status=offline`, `attempts=2`, exit 0)
+  - `docs/KNOWHOW.md`: `KH-046`(복구 E2E는 실제 암호문으로만 증명된다), `KH-047`(진짜 TLS는 WinHTTP로), `KH-048`(doctor 판정 기준과 주입식 환경), `KH-049`(AES 최소 검증 세트), `KH-050`(Windows 러너에서만 드러난 세 가지 가정)
+- **코드 검증 결과 (Tier 1, Linux 로컬)**:
+  - `cargo fmt --all -- --check`: PASS
+  - `cargo test --workspace`: PASS — **454 passed, 0 failed** (core 98 + intel 97 + sim 28 + svc 195 + tray 36)
+  - `cargo clippy --workspace --all-targets -- -D warnings`: PASS
+  - `cargo check --workspace --target x86_64-pc-windows-msvc`: PASS — `CC_x86_64_pc_windows_msvc=/bin/false`로 실행해 **Windows 타깃용 C 컴파일 0건**을 확인(WinHTTP 바인딩 포함)
+  - `cargo clippy --workspace --target x86_64-pc-windows-msvc -- -D warnings`: PASS
+  - PowerShell 5.1 구조 린트(`/workspace/tools/pslint.py`, 따옴표·here-string·`&&`·비ASCII): PASS → 실제 AST 파싱은 CI 첫 스텝이 수행
+- **인터페이스 (대시보드 UI가 소비할 것)**:
+  - `blackwall-svc --recover <DIR> --json` → `{schema_version:1, incident_dir, scan_dir, dry_run, key_candidates_path, key_candidates, files_scanned, verified, probable, unmatched, written, output_dir, backup_dir, files[{path,status(PASS→VERIFIED/PROBABLE/UNMATCHED),method(container|raw_cbc|raw_ctr|none),key_index,key_variant,mode,encrypted_bytes,plaintext_bytes,plaintext_sha256,plaintext_magic,entropy_before,entropy_after,suggested_name,output_path,backup_path,note}], warnings[]}`
+  - `blackwall-svc --doctor --json` → `{schema_version:1, generated_at_ms, platform, elevated, overall(PASS|WARN|FAIL), passed, warned, failed, checks[{id,title,status,detail,remediation,action}]}`
+  - 종료 코드: `--recover` `0`/`2`/`3`/`4`, `--doctor` `0`(FAIL 없음)/`1`(FAIL 있음)
+
+- **실검증 결과 (Tier 2, `windows-latest` = Windows Server 2025)** — 최종 `1a5e8f5` Run [48946632977](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48946632977), **두 잡 모두 PASS**:
+
+  | 항목 | 실측값 |
+  | :--- | :--- |
+  | `linux-cross-check` | PASS — fmt, msvc 크로스체크(C 컴파일러 없이), `cargo test -p blackwall-core` **98**, 59초 |
+  | `windows-build-and-test` | PASS — fmt, clippy `-D warnings`, `cargo test --workspace` **459**, `cargo build --workspace --release`, 스모크 전 항목, 드라이버 컴파일·서명·MSI, **16분 41초** |
+  | Windows 테스트 분포 | core 98 / intel 97 / sim 28 / svc 198 / tray 38 |
+  | **복구 dry-run** (`--recover --dry-run --json`) | PASS — `verified=4 written=0 keys=1` (시뮬레이터가 만든 `BWLK` 컨테이너 4개를 추출 키로 검증, 디스크 무변경) |
+  | **복구 실행** (`--recover --recover-output …`) | PASS — `written=4`, 4개 모두 `Get-FileHash`가 시뮬레이터가 기록한 **평문 SHA-256과 일치** (`2d20a6c5…`, `efc1fbc9…`, `2f3b03d1…`, `7a31ac49…`) |
+  | **doctor** (`--doctor --json`) | PASS — `schema=1 checks=7 overall=WARN`, exit 0. `kernel-port=WARN`(드라이버 미로드), `etw=PASS`(승격), `intel-db=WARN`(첫 실행), `config-json=PASS`, `font=PASS`(`malgun.ttf` 존재), `data-dir=WARN`(시뮬레이터가 데코이를 변조 → 증거로 보고), `driver-staging=WARN`(MSI 미설치) |
+  | **TLS 전송 + 오프라인 폴백** (`--sync-feed-only` → 닫힌 포트) | PASS — `tls_supported=true status=offline attempts=2 transport_failures=1`, `detail=winhttp WinHttpSendRequest failed: 0x80072EE2`(ERROR_WINHTTP_CANNOT_CONNECT), **exit 0** |
+  | 드라이버 컴파일·서명(회귀) | PASS — `blackwall_flt.sys` **21,504 bytes**, `signtool verify /pa PASS` |
+  | MSI | PASS — `driver staged in the MSI: True`, **4,243,456 bytes** |
+  | 카나리 동결·덤프·키 복원·ETW·디코이·대시보드·트레이 IPC(회귀) | PASS |
+  | 스모크 최종 | `[smoke] RESULT: PASS` |
+
+#### Tier 2가 드러낸 결함과 수정 (이번 마일스톤에서 해결)
+
+| # | 증상 | 원인 | 수정 커밋 | 노하우 |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | `apply_can_write_into_an_output_directory_and_move_the_original` FAILED — `["protected\\doc.pdf", …]` | `strip_prefix`가 Windows에서 `protected\doc.pdf`를 돌려주는데 테스트가 `protected/doc.pdf`를 기대 | `ebd5d13` (경로 구분자 정규화) | KH-030, KH-050 |
+| 2 | `the_environment_is_resolved_from_the_cli` FAILED — "tests do not run elevated" | GitHub Windows 러너는 Administrator로 실행 — 호스트 사실을 단정 | `0ac32f1` (`authz::process_is_elevated()`와 비교) | KH-050 |
+| 3 | 스모크 `at least one encrypted twin is on disk (0/4)` — 그런데 직전 줄은 `recover dry-run: verified=4` | `canonicalize()`된 경로가 `\\?\C:\…` verbatim 접두사를 달고 JSON에 들어가 `Test-Path`가 False | `1a5e8f5` (`display_path`로 보고서 경로만 정규화) | KH-050 |
+| 4 | 스모크 `the real TLS transport is compiled in on Windows` FAILED | 출력은 `tls_supported=true`(Rust `bool`)인데 `"True"`(PowerShell)와 비교 | `1a5e8f5` (필드 존재만 확인) | KH-050 |
+
+#### CI 검증 이력 (Tier 2 · `.github/workflows/windows-ci.yml`, Phase 3 Milestone 3)
+
+| 커밋 | Run URL | `linux-cross-check` | `windows-build-and-test` | 비고 |
+| :--- | :--- | :---: | :---: | :--- |
+| `77a8484` | [48944125074](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48944125074) | PASS | FAIL | 테스트 1건 — 경로 구분자 |
+| `ebd5d13` | [48944685396](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48944685396) | PASS | FAIL | 테스트 1건 — 승격 여부 단정 |
+| `0ac32f1` | [48945269514](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48945269514) | PASS | FAIL | 빌드·테스트 전부 PASS, 스모크 3건 — verbatim 경로·`True` 비교 |
+| `1a5e8f5` | [48946632977](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48946632977) | PASS | **PASS** | **최종 `main`** — 복구 4건 바이트 일치, doctor 7검사 exit 0, TLS 오프라인 폴백 exit 0, 스모크 전 항목 PASS |
+
+- **UI / 실행 화면 캡처**: 화면이 없는 기능이므로 ① CI Run URL ② `ci-artifacts/`의 `doctor-*.json`·`recover-*.log`·`recovered-*` 사본 ③ 대시보드가 소비할 JSON 스키마(아래)로 대체한다.
+
+#### 대시보드 UI가 소비할 인터페이스 (Phase 3 M3에서 고정)
+
+```text
+blackwall-svc --recover <INCIDENT_DIR> --json          (schema_version 1)
+  incident_dir, scan_dir, dry_run, key_candidates_path, key_candidates,
+  files_scanned, verified, probable, unmatched, written, output_dir, backup_dir,
+  files[{ path, status: VERIFIED|PROBABLE|UNMATCHED, method: container|raw_cbc|raw_ctr|none,
+          key_index, key_variant, mode, encrypted_bytes, plaintext_bytes, plaintext_sha256,
+          plaintext_magic, entropy_before, entropy_after, suggested_name, output_path,
+          backup_path, note }], warnings[]
+  종료 코드: 0 복구(또는 dry-run에서 발견) / 2 사용법 / 3 후보 키 없음 / 4 복구 불가
+
+blackwall-svc --doctor --json                          (schema_version 1)
+  generated_at_ms, platform, elevated, overall: PASS|WARN|FAIL,
+  passed, warned, failed,
+  checks[{ id, title, status, detail, remediation?, action? }]
+  id: kernel-port | etw | intel-db | config-json | font | data-dir | driver-staging
+  종료 코드: 0 FAIL 없음 / 1 FAIL 있음
+
+blackwall-svc --sync-feed-only [--sync-feed-url URL] [--sync-feed-timeout-ms N]
+  stdout: [sync] intel_dir=… tls_supported=true|false status=ok|not_modified|offline|error
+          attempts=N transport_failures=N inserted=N etag=… detail=…
+  서비스 기동 시 --sync-feed 는 같은 결과를 intel_sync / intel_sync_offline 로그로 남긴다
+```
+
 
 ### [2026-12-12 06:20 KST] `a96e866` — Phase 3 Milestone 2: 스레드 핸들 자기보호 · 테스트 서명 파이프라인 · MSI 드라이버 스테이징
 

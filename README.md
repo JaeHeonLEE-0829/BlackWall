@@ -27,6 +27,30 @@ BlackWall은 상용 보안 솔루션의 무거운 상시 점유율 없이 개인
 
 ---
 
+## 명령줄 도구 (Phase 3)
+
+서비스 바이너리 하나가 방어·복구·진단을 모두 담당합니다.
+
+```powershell
+# 추출 키로 파일 복구 (사전 확인 → 실행)
+blackwall-svc --recover "C:\ProgramData\BlackWall\Quarantine\<incident>" --dry-run
+blackwall-svc --recover "…\<incident>" --recover-scan "C:\Users\me\Documents" `
+               --recover-output "C:\Recovered" --recover-backup "C:\Recovered\encrypted"
+
+# 자가진단 7항목 (PASS/WARN/FAIL + 조치 힌트, 기계 판독 JSON)
+blackwall-svc --doctor
+blackwall-svc --doctor --json
+
+# 위협 인텔리전스 1회 동기화 (실제 TLS = WinHTTP/Schannel, 실패하면 조용히 오프라인)
+blackwall-svc --sync-feed-only
+```
+
+- 복구는 **검증된 파일만** 씁니다: `BWLK` 컨테이너의 평문 SHA-256이 일치해야 하고, 컨테이너 헤더가 없는 파일은 파일 시그니처·엔트로피로 추정만 하므로 `--accept-probable` 없이는 쓰지 않습니다. 원본(`.locked`/`.enc`)은 삭제되지 않습니다.
+- `--doctor`는 없는 선택 요소(커널 드라이버·폰트·드라이버 스테이징)를 `FAIL`이 아니라 `WARN`으로 보고합니다. 손상된 DB·설정 파일만 `<이름>.corrupt-<시각>`으로 옮기고 새로 만듭니다(`--no-repair`로 끔).
+- 피드 동기화는 `--sync-feed-url`로 미러·오프라인 번들을 가리킬 수 있고, 서비스 기동 시에는 `--sync-feed`가 같은 일을 합니다.
+
+---
+
 ## 자율 에이전트 개발 운영 원칙
 
 1. **지속 개발 & 한도 95% 안전 대기/재시작**: 일일 또는 주간 한도 95% 도달·초과 예상 시 검증 통과분을 커밋하고 `docs/PROGRESS.md`에 체크포인트를 기록한 뒤, 다음 초기화 시각까지 안전하게 대기했다가 초기화 직후 중단 지점부터 자동 재시작합니다.
