@@ -1,0 +1,1139 @@
+//! Tab 2 — the extracted-key recovery wizard.
+//!
+//! The service extracts AES key candidates from a frozen process's memory and writes them to
+//! `key_candidates.json` inside the incident folder (Phase 3 M3). This tab is the human end of
+//! that pipeline:
+//!
+//! ```text
+//! 사건 폴더  ──▶  blackwall-svc --recover <DIR> [--recover-scan <DIR>] --dry-run --json
+//!                        │  files[{status: VERIFIED|PROBABLE|UNMATCHED, key_index, …}]
+//!                        ▼
+//!                  RecoverView  ── 미리보기 (체크박스) ──▶  선택 파일 복구 실행
+//!                        │                                      │
+//!                        └── key_candidates.json (키 미리보기)   └─ --recover-only <각 파일> --json
+//! ```
+//!
+//! Two rules shape the view model:
+//!
+//! * **A dry run is the default.** The tab shows what *would* be written; the apply button is
+//!   disabled until a preview exists, and it sends only the files the user left ticked.
+//! * **The original `.locked` file is never moved or deleted by this tab.** The recovered
+//!   plaintext goes to `%LOCALAPPDATA%\BlackWall\Recovered\<incident>` and the encrypted
+//!   original stays where the ransomware left it, so a bad guess cannot destroy evidence.
+//!
+//! Everything is plain data: `render_text()` is what `--print-recover` prints and what the
+//! unit tests assert, `draw()` only paints it.
+
+#![cfg_attr(not(windows), allow(dead_code))]
+
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+
+use super::incident::{bytes_label, INCIDENT_FILE};
+use super::{ActionButton, Badge, DashboardAction, Tone};
+use crate::model::image_name;
+
+/// File the service writes the candidate keys into (`artifacts::KEY_CANDIDATES_FILE`).
+pub const KEY_CANDIDATES_FILE: &str = "key_candidates.json";
+/// Tab title.
+pub const TITLE: &str = "추출 키 복구 위저드";
+
+/// One `blackwall-svc --recover` invocation the wizard can make.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoverRequestModel {
+    /// Incident/quarantine folder holding `key_candidates.json`.
+    pub incident_dir: PathBuf,
+    /// Folder holding the encrypted files (defaults to the incident folder).
+    pub scan_dir: Option<PathBuf>,
+    /// Report only; write nothing.
+    pub dry_run: bool,
+    /// Where the plaintext goes.
+    pub output_dir: Option<PathBuf>,
+    /// Act only on these encrypted files (empty = everything the scan finds).
+    pub only: Vec<PathBuf>,
+}
+
+impl RecoverRequestModel {
+    /// The argument vector for `blackwall-svc`.
+    pub fn args(&self) -> Vec<String> {
+        let mut args = vec![
+            "--recover".to_string(),
+            self.incident_dir.display().to_string(),
+            "--json".to_string(),
+        ];
+        if self.dry_run {
+            args.push("--dry-run".to_string());
+        }
+        if let Some(scan) = &self.scan_dir {
+            args.push("--recover-scan".to_string());
+            args.push(scan.display().to_string());
+        }
+        if let Some(output) = &self.output_dir {
+            args.push("--recover-output".to_string());
+            args.push(output.display().to_string());
+        }
+        for path in &self.only {
+            args.push("--recover-only".to_string());
+            args.push(path.display().to_string());
+        }
+        args
+    }
+}
+
+/// One candidate AES key, as far as the wizard shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyRow {
+    /// Position in `key_candidates.json`.
+    pub index: usize,
+    /// Variant name (`AES-256`).
+    pub variant: String,
+    /// Key length in bits (128/192/256).
+    pub bits: usize,
+    /// Expanded key-schedule length in bytes.
+    pub schedule_bytes: usize,
+    /// `4a9f…c812` — the ends of the key, never the whole secret in a screenshot.
+    pub preview: String,
+    /// How many of the listed files this key verifies.
+    pub verified_files: usize,
+}
+
+impl KeyRow {
+    /// `AES-256 라운드 키 (240B)` — the label above the key preview.
+    pub fn title(&self) -> String {
+        if self.schedule_bytes > 0 {
+            format!("{} 라운드 키 ({}B)", self.variant, self.schedule_bytes)
+        } else {
+            format!("{} 키", self.variant)
+        }
+    }
+
+    /// Confidence line: only a digest match counts as verified.
+    pub fn confidence(&self) -> String {
+        if self.verified_files > 0 {
+            format!(
+                "검증 {}건 (BWLK 컨테이너 다이제스트 일치)",
+                self.verified_files
+            )
+        } else {
+            "이 키로 검증된 파일 없음".to_string()
+        }
+    }
+}
+
+/// One encrypted file in the preview list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoverFileRow {
+    /// Full path as the service reported it.
+    pub path: String,
+    /// File name (or the suggested plaintext name after an apply).
+    pub name: String,
+    /// Plaintext (or encrypted) size.
+    pub bytes: u64,
+    /// `1.4 MB`.
+    pub size_label: String,
+    /// `VERIFIED` / `PROBABLE` / `UNMATCHED`.
+    pub status: String,
+    /// Outcome pill (`복구 가능` / `추정` / `복구 불가`).
+    pub badge: Badge,
+    /// How the plaintext was produced, plus the recognised magic.
+    pub detail: String,
+    /// `true` when the user wants this file recovered.
+    pub selected: bool,
+    /// Candidate key that opened it, when one did.
+    pub key_index: Option<usize>,
+    /// Where the plaintext was written, after an apply.
+    pub output_path: Option<String>,
+}
+
+impl RecoverFileRow {
+    /// `true` when a digest proved the plaintext.
+    pub fn verified(&self) -> bool {
+        self.status == "VERIFIED"
+    }
+}
+
+/// Tab 2's view model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoverView {
+    /// Tab title.
+    pub title: String,
+    /// Incident folder input (the user can edit it in the window).
+    pub incident_dir: String,
+    /// Optional scan folder input.
+    pub scan_dir: String,
+    /// Where the plaintext will be written.
+    pub output_dir: String,
+    /// `true` once a run has produced a document.
+    pub loaded: bool,
+    /// The last run wrote nothing.
+    pub dry_run: bool,
+    /// The next run is an apply pass.
+    pub applying: bool,
+    /// One-line result header (`복구 가능 3건 · 손상 0건`).
+    pub summary: String,
+    /// Files the service examined.
+    pub files_scanned: usize,
+    /// Verified files.
+    pub verified: usize,
+    /// Probable files.
+    pub probable: usize,
+    /// Files no key could open.
+    pub unmatched: usize,
+    /// Files written by the last apply.
+    pub written: usize,
+    /// Candidate keys the service tried.
+    pub key_candidates: usize,
+    /// Candidate keys with a masked preview.
+    pub keys: Vec<KeyRow>,
+    /// Encrypted files.
+    pub files: Vec<RecoverFileRow>,
+    /// Caveats the service reported.
+    pub warnings: Vec<String>,
+    /// Failure of the last run, when it failed.
+    pub error: Option<String>,
+    /// How long the last run took (`0.4s`).
+    pub elapsed: String,
+    /// Buttons, in draw order.
+    pub buttons: Vec<ActionButton>,
+}
+
+impl Default for RecoverView {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RecoverView {
+    /// An empty wizard, waiting for an incident folder.
+    pub fn new() -> Self {
+        let mut view = Self {
+            title: TITLE.to_string(),
+            incident_dir: String::new(),
+            scan_dir: String::new(),
+            output_dir: String::new(),
+            loaded: false,
+            dry_run: true,
+            applying: false,
+            summary: "사건 폴더를 지정하면 추출 키로 열 수 있는 파일을 확인합니다.".to_string(),
+            files_scanned: 0,
+            verified: 0,
+            probable: 0,
+            unmatched: 0,
+            written: 0,
+            key_candidates: 0,
+            keys: Vec::new(),
+            files: Vec::new(),
+            warnings: Vec::new(),
+            error: None,
+            elapsed: String::new(),
+            buttons: Vec::new(),
+        };
+        view.rebuild_buttons();
+        view
+    }
+
+    /// Points the wizard at an incident folder (used by `[추출 키로 파일 복구 →]`).
+    pub fn set_incident(&mut self, dir: &str) {
+        if self.incident_dir == dir {
+            return;
+        }
+        self.incident_dir = dir.to_string();
+        self.output_dir = default_output_dir(Path::new(dir)).display().to_string();
+        self.loaded = false;
+        self.applying = false;
+        self.files.clear();
+        self.keys.clear();
+        self.written = 0;
+        self.summary = "사건 폴더를 지정하면 추출 키로 열 수 있는 파일을 확인합니다.".to_string();
+        self.error = None;
+        self.rebuild_buttons();
+    }
+
+    /// Builder form of [`Self::set_incident`] (used by the headless runner).
+    pub fn with_incident(mut self, dir: &str) -> Self {
+        self.set_incident(dir);
+        self
+    }
+
+    /// Builder form of the scan-folder override.
+    pub fn with_scan_dir(mut self, dir: &str) -> Self {
+        self.scan_dir = dir.to_string();
+        self
+    }
+
+    /// Marks the next run as an apply pass (or back to a preview).
+    pub fn set_applying(&mut self, applying: bool) {
+        self.applying = applying;
+        self.rebuild_buttons();
+    }
+
+    /// The request for the next run, or `None` when no incident folder is set.
+    pub fn request(&self, apply: bool) -> Option<RecoverRequestModel> {
+        let incident = self.incident_dir.trim();
+        if incident.is_empty() {
+            return None;
+        }
+        let incident_dir = PathBuf::from(incident);
+        let scan_dir = {
+            let scan = self.scan_dir.trim();
+            if scan.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(scan))
+            }
+        };
+        let output_dir = {
+            let output = self.output_dir.trim();
+            if output.is_empty() {
+                Some(default_output_dir(&incident_dir))
+            } else {
+                Some(PathBuf::from(output))
+            }
+        };
+        let only = if apply {
+            self.files
+                .iter()
+                .filter(|file| file.selected && file.verified())
+                .map(|file| PathBuf::from(&file.path))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Some(RecoverRequestModel {
+            incident_dir,
+            scan_dir,
+            dry_run: !apply,
+            output_dir,
+            only,
+        })
+    }
+
+    /// How many ticked files can actually be written.
+    pub fn selected_verified(&self) -> usize {
+        self.files
+            .iter()
+            .filter(|file| file.selected && file.verified())
+            .count()
+    }
+
+    /// Folds one `--recover --json` document into the view.
+    pub fn apply_document(&mut self, document: &Value, elapsed: String, applied: bool) {
+        self.loaded = true;
+        self.dry_run = !applied;
+        self.elapsed = elapsed;
+        self.error = None;
+
+        // Keep the folder the user pointed at: the document echoes it, but on a copied
+        // incident folder the typed path is the one that still exists.
+        let local_dir = self.incident_dir.clone();
+        if let Some(echoed) = text(document, "incident_dir") {
+            self.incident_dir = echoed;
+        }
+        if let Some(scan) = text(document, "scan_dir") {
+            // The service echoes the incident folder when no scan folder was given; only
+            // show the field when it differs (the mockup has one path field, not two).
+            self.scan_dir = if scan == self.incident_dir {
+                String::new()
+            } else {
+                scan
+            };
+        }
+        if let Some(output) = text(document, "output_dir") {
+            self.output_dir = output;
+        }
+
+        self.files_scanned = number(document, "files_scanned");
+        self.verified = number(document, "verified");
+        self.probable = number(document, "probable");
+        self.unmatched = number(document, "unmatched");
+        self.written = number(document, "written");
+        self.key_candidates = number(document, "key_candidates");
+
+        let previous: Vec<(String, bool)> = self
+            .files
+            .iter()
+            .map(|file| (file.path.clone(), file.selected))
+            .collect();
+        self.files = document
+            .get("files")
+            .and_then(Value::as_array)
+            .map(|files| {
+                files
+                    .iter()
+                    .map(|file| {
+                        let path = text(file, "path").unwrap_or_default();
+                        let status =
+                            text(file, "status").unwrap_or_else(|| "UNMATCHED".to_string());
+                        let verified = status == "VERIFIED";
+                        let selected = previous
+                            .iter()
+                            .find(|(known, _)| *known == path)
+                            .map(|(_, selected)| *selected)
+                            .unwrap_or(verified);
+                        RecoverFileRow {
+                            name: text(file, "suggested_name")
+                                .filter(|name| !name.is_empty())
+                                .unwrap_or_else(|| image_name(&path)),
+                            size_label: bytes_label(
+                                number_raw(file, "plaintext_bytes")
+                                    .max(number_raw(file, "encrypted_bytes")),
+                            ),
+                            bytes: number_raw(file, "plaintext_bytes")
+                                .max(number_raw(file, "encrypted_bytes")),
+                            badge: badge_for(&status),
+                            detail: file_detail(file),
+                            selected,
+                            key_index: file
+                                .get("key_index")
+                                .and_then(Value::as_u64)
+                                .map(|index| index as usize),
+                            output_path: text(file, "output_path"),
+                            status,
+                            path,
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        self.warnings = document
+            .get("warnings")
+            .and_then(Value::as_array)
+            .map(|warnings| {
+                warnings
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        self.keys = self.read_keys(document, &local_dir);
+        self.summary = self.summary_line_for_run();
+        self.rebuild_buttons();
+    }
+
+    /// Records a failed run.
+    pub fn mark_failed(&mut self, error: String) {
+        self.loaded = false;
+        self.error = Some(error);
+        self.summary = "실행하지 못했습니다.".to_string();
+        self.rebuild_buttons();
+    }
+
+    /// Builder form of [`Self::mark_failed`].
+    pub fn failed(mut self, error: String) -> Self {
+        self.mark_failed(error);
+        self
+    }
+
+    /// One-line result header for the footer and the panel title.
+    pub fn summary_line(&self) -> String {
+        if let Some(error) = &self.error {
+            return format!("복구 실행 실패: {error}");
+        }
+        if !self.loaded {
+            return self.summary.clone();
+        }
+        let mut line = if self.dry_run {
+            format!(
+                "Dry-Run 미리보기 — 복구 가능 {}건 · 손상 {}건",
+                self.verified + self.probable,
+                self.unmatched
+            )
+        } else {
+            format!(
+                "복구 실행 — {}건 기록 · 검증 {}건",
+                self.written, self.verified
+            )
+        };
+        if !self.elapsed.is_empty() {
+            line.push_str(&format!(" ({})", self.elapsed));
+        }
+        line
+    }
+
+    /// Hint under the action bar (also what the mockup shows next to the buttons).
+    pub fn hint_line(&self) -> Option<String> {
+        if self.output_dir.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "복구 위치: {} · 원본 .locked 유지 · SHA-256 무결성 자동 검증",
+            self.output_dir
+        ))
+    }
+
+    /// Tab 2 as `--print-recover` prints it.
+    pub fn render_text(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!("title={}\n", self.title));
+        out.push_str(&format!("incident_dir={}\n", self.incident_dir));
+        if !self.scan_dir.is_empty() {
+            out.push_str(&format!("scan_dir={}\n", self.scan_dir));
+        }
+        if !self.output_dir.is_empty() {
+            out.push_str(&format!("output_dir={}\n", self.output_dir));
+        }
+        out.push_str(&format!("loaded={}\n", self.loaded));
+        out.push_str(&format!(
+            "recover verified={} probable={} unmatched={} written={} files_scanned={} dry_run={} key_candidates={}\n",
+            self.verified, self.probable, self.unmatched, self.written, self.files_scanned,
+            self.dry_run, self.key_candidates
+        ));
+        out.push_str(&format!(
+            "summary={}\n",
+            super::one_line(&self.summary_line())
+        ));
+        for key in &self.keys {
+            out.push_str(&format!(
+                "key index={} variant={} bits={} schedule_bytes={} preview={} verified_files={}\n",
+                key.index,
+                key.variant,
+                key.bits,
+                key.schedule_bytes,
+                key.preview,
+                key.verified_files
+            ));
+        }
+        for (index, file) in self.files.iter().enumerate() {
+            out.push_str(&format!(
+                "file index={index} status={} badge={} tone={} name={} bytes={} selected={}",
+                file.status,
+                file.badge.text,
+                file.badge.tone.name(),
+                super::one_line(&file.name),
+                file.bytes,
+                file.selected
+            ));
+            super::push_field(&mut out, "detail", Some(&file.detail));
+            super::push_field(&mut out, "path", Some(&file.path));
+            super::push_field(&mut out, "output_path", file.output_path.as_deref());
+            out.push('\n');
+        }
+        if self.files.is_empty() {
+            out.push_str("file none\n");
+        }
+        for warning in &self.warnings {
+            out.push_str(&format!("warning={}\n", super::one_line(warning)));
+        }
+        for button in &self.buttons {
+            out.push_str(&format!(
+                "button id={} enabled={} label={}\n",
+                button.id,
+                button.enabled,
+                super::one_line(&button.label)
+            ));
+        }
+        super::push_field(&mut out, "error", self.error.as_deref());
+        if out.ends_with(' ') {
+            out.pop();
+        }
+        out
+    }
+
+    /// Reads the candidate keys next to the incident (`key_candidates.json`).
+    fn read_keys(&self, document: &Value, local_dir: &str) -> Vec<KeyRow> {
+        // The service reports the file it read; that path is the truth on Windows, but a test
+        // (or a copied incident folder) may only have the local copy, so both are tried.
+        let mut candidates: Vec<PathBuf> = text(document, "key_candidates_path")
+            .map(PathBuf::from)
+            .into_iter()
+            .collect();
+        for dir in [local_dir, self.incident_dir.as_str()] {
+            if dir.trim().is_empty() {
+                continue;
+            }
+            candidates.push(
+                Path::new(dir)
+                    .join(INCIDENT_FILE)
+                    .with_file_name(KEY_CANDIDATES_FILE),
+            );
+        }
+        let Some(raw) = candidates
+            .iter()
+            .filter_map(|path| std::fs::read_to_string(path).ok())
+            .next()
+        else {
+            return Vec::new();
+        };
+        let Ok(document) = serde_json::from_str::<Value>(&raw) else {
+            return Vec::new();
+        };
+        let candidates = document
+            .get("candidates")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        candidates
+            .iter()
+            .enumerate()
+            .map(|(index, candidate)| {
+                let variant = text(candidate, "variant").unwrap_or_else(|| "AES".to_string());
+                let bits = variant
+                    .rsplit('-')
+                    .next()
+                    .and_then(|bits| bits.parse::<usize>().ok())
+                    .or_else(|| Some(number(candidate, "key_len") * 8))
+                    .unwrap_or(0usize);
+                KeyRow {
+                    index,
+                    variant,
+                    bits,
+                    schedule_bytes: number(candidate, "schedule_len"),
+                    preview: key_preview(text(candidate, "key_hex").as_deref().unwrap_or_default()),
+                    verified_files: self
+                        .files
+                        .iter()
+                        .filter(|file| file.verified() && file.key_index == Some(index))
+                        .count(),
+                }
+            })
+            .collect()
+    }
+
+    fn summary_line_for_run(&self) -> String {
+        if self.dry_run {
+            format!(
+                "복구 대상 암호화 파일 (Dry-Run 미리보기 완료 — 복구 가능 {}건 · 손상 {}건)",
+                self.verified + self.probable,
+                self.unmatched
+            )
+        } else {
+            format!(
+                "복구 결과 — {}건 기록 · 원본 .locked 유지 · 검증 {}건",
+                self.written, self.verified
+            )
+        }
+    }
+
+    fn rebuild_buttons(&mut self) {
+        let has_incident = !self.incident_dir.trim().is_empty();
+        let can_apply = self.loaded && self.selected_verified() > 0;
+        self.buttons = vec![
+            ActionButton::new(
+                "dashboard:recover_preview",
+                "[미리보기 (Dry-Run)]",
+                has_incident,
+                DashboardAction::RecoverDryRun,
+                Tone::Accent,
+            ),
+            ActionButton::new(
+                "dashboard:recover_apply",
+                format!("[선택 파일 복구 실행] {}건", self.selected_verified()),
+                can_apply,
+                DashboardAction::RecoverApply,
+                Tone::Good,
+            ),
+            ActionButton::new(
+                "dashboard:close",
+                "[닫기]",
+                true,
+                DashboardAction::Close,
+                Tone::Neutral,
+            ),
+        ];
+    }
+}
+
+/// Outcome pill for one `--recover` status.
+pub fn badge_for(status: &str) -> Badge {
+    match status {
+        "VERIFIED" => Badge::new("복구 가능", Tone::Good),
+        "PROBABLE" => Badge::new("추정", Tone::Warn),
+        _ => Badge::new("복구 불가", Tone::Bad),
+    }
+}
+
+/// `4a9f…c812` from a hex key: enough to tell two keys apart, not enough to leak one.
+pub fn key_preview(hex: &str) -> String {
+    let hex = hex.trim();
+    if hex.len() <= 8 {
+        return hex.to_string();
+    }
+    format!("{}…{}", &hex[..4], &hex[hex.len() - 4..])
+}
+
+/// Where recovered files go by default: the user's own profile, never ProgramData.
+pub fn default_output_dir(incident: &Path) -> PathBuf {
+    let root = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    // Separator-agnostic on purpose: the folder name of a Windows path must still be found
+    // when the unit tests run on Linux (KH-030).
+    let name = super::file_safe(&image_name(&incident.to_string_lossy()));
+    root.join("BlackWall").join("Recovered").join(name)
+}
+
+fn file_detail(file: &Value) -> String {
+    let method = match text(file, "method").as_deref() {
+        Some("container") => "컨테이너 다이제스트 일치".to_string(),
+        Some("raw_cbc") => "추정 CBC 레이아웃".to_string(),
+        Some("raw_ctr") => "추정 CTR 레이아웃".to_string(),
+        Some("none") | None => "키를 찾지 못함".to_string(),
+        Some(other) => other.to_string(),
+    };
+    let mut detail = method;
+    if let Some(magic) = text(file, "plaintext_magic") {
+        if !magic.is_empty() {
+            detail.push_str(&format!(" · 평문 {magic}"));
+        }
+    }
+    if let Some(mode) = text(file, "mode") {
+        detail.push_str(&format!(" · {mode}"));
+    }
+    if let Some(note) = text(file, "note") {
+        detail.push_str(&format!(" · {note}"));
+    }
+    detail
+}
+
+fn text(document: &Value, key: &str) -> Option<String> {
+    document
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+fn number(document: &Value, key: &str) -> usize {
+    number_raw(document, key) as usize
+}
+
+fn number_raw(document: &Value, key: &str) -> u64 {
+    document.get(key).and_then(Value::as_u64).unwrap_or(0)
+}
+
+/// Draws tab 2 (Windows only; the model above holds every rule).
+#[cfg(windows)]
+pub fn draw(ui: &mut eframe::egui::Ui, view: &mut RecoverView) {
+    use eframe::egui::{self, Margin, RichText, Stroke};
+
+    use crate::dashboard::{mix, rgb, theme, Tone};
+
+    let panel =
+        |ui: &mut eframe::egui::Ui, title: String, body: &mut dyn FnMut(&mut eframe::egui::Ui)| {
+            egui::Frame::none()
+                .fill(rgb(theme::PANEL))
+                .stroke(Stroke::new(1.0_f32, rgb(theme::LINE)))
+                .rounding(8.0)
+                .inner_margin(Margin::same(12.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new(title).size(13.0).color(rgb(theme::TEXT)));
+                    ui.add_space(6.0);
+                    body(ui);
+                });
+            ui.add_space(10.0);
+        };
+
+    // 1. Source: incident folder + the extracted key.
+    panel(ui, "사건 폴더".to_string(), &mut |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("사건 폴더")
+                    .size(12.0)
+                    .color(rgb(theme::MUTED)),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut view.incident_dir)
+                    .hint_text(r"C:\ProgramData\BlackWall\Quarantine\inc_…")
+                    .desired_width(f32::INFINITY),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("대상 폴더")
+                    .size(12.0)
+                    .color(rgb(theme::MUTED)),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut view.scan_dir)
+                    .hint_text("암호화 파일이 있는 폴더 (비우면 사건 폴더)")
+                    .desired_width(f32::INFINITY),
+            );
+        });
+
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("추출된 AES 키 후보 (key_candidates.json)")
+                .size(12.0)
+                .color(rgb(theme::MUTED)),
+        );
+        if view.keys.is_empty() {
+            ui.label(
+                RichText::new("아직 읽지 않았습니다 — 미리보기를 실행하면 키 후보를 표시합니다.")
+                    .size(12.0)
+                    .color(rgb(theme::MUTED)),
+            );
+        }
+        for key in &view.keys {
+            egui::Frame::none()
+                .fill(mix(theme::CARD, theme::GOOD, 0.10))
+                .stroke(Stroke::new(1.0_f32, rgb(theme::GOOD)))
+                .rounding(6.0)
+                .inner_margin(Margin::same(8.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new(format!(
+                            "[선택됨] {} · {} · {}",
+                            key.title(),
+                            key.preview,
+                            key.confidence()
+                        ))
+                        .size(12.5)
+                        .color(rgb(theme::GOOD)),
+                    );
+                });
+            ui.add_space(4.0);
+        }
+    });
+
+    // 2. The files.
+    let title = if view.loaded {
+        view.summary_line()
+    } else {
+        view.summary.clone()
+    };
+    panel(ui, title, &mut |ui| {
+        if view.files.is_empty() {
+            let text = if view.loaded {
+                "복구 가능한 암호화 파일이 없습니다."
+            } else {
+                "사건 폴더를 지정하고 [미리보기 (Dry-Run)]을 누르십시오."
+            };
+            ui.label(RichText::new(text).size(12.0).color(rgb(theme::MUTED)));
+        }
+        for file in &mut view.files {
+            egui::Frame::none()
+                .fill(rgb(theme::CARD))
+                .stroke(Stroke::new(1.0_f32, rgb(theme::LINE)))
+                .rounding(6.0)
+                .inner_margin(Margin::same(8.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut file.selected, "");
+                        ui.label(RichText::new(&file.name).size(13.0).color(rgb(theme::TEXT)));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            super::badge(ui, &file.badge);
+                        });
+                    });
+                    let mut detail = format!("{} · {}", file.size_label, file.detail);
+                    if let Some(output) = &file.output_path {
+                        detail.push_str(&format!(" · 기록됨: {output}"));
+                    }
+                    ui.label(RichText::new(detail).size(11.5).color(rgb(theme::MUTED)));
+                });
+            ui.add_space(6.0);
+        }
+        for warning in &view.warnings {
+            ui.label(
+                RichText::new(format!("주의: {warning}"))
+                    .size(11.5)
+                    .color(rgb(Tone::Warn.rgb())),
+            );
+        }
+        if let Some(error) = &view.error {
+            ui.label(RichText::new(error).size(11.5).color(rgb(Tone::Bad.rgb())));
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn document() -> Value {
+        serde_json::json!({
+            "schema_version": 1,
+            "incident_dir": "C:\\ProgramData\\BlackWall\\Quarantine\\inc_1_14820",
+            "scan_dir": "C:\\Users\\me\\Documents",
+            "dry_run": true,
+            "key_candidates_path": "C:\\ProgramData\\BlackWall\\Quarantine\\inc_1_14820\\key_candidates.json",
+            "key_candidates": 1,
+            "files_scanned": 3,
+            "verified": 2,
+            "probable": 1,
+            "unmatched": 0,
+            "written": 0,
+            "files": [
+                {"path": "C:\\Users\\me\\Documents\\report_q4.docx.locked", "status": "VERIFIED",
+                 "method": "container", "key_index": 0, "key_variant": "AES-256", "mode": "CBC",
+                 "encrypted_bytes": 1468050, "plaintext_bytes": 1468006, "plaintext_sha256": "aa",
+                 "plaintext_magic": "PK/DOCX", "suggested_name": "report_q4.docx"},
+                {"path": "C:\\Users\\me\\Documents\\budget.xlsx.locked", "status": "VERIFIED",
+                 "method": "container", "key_index": 0, "plaintext_bytes": 430080,
+                 "suggested_name": "budget.xlsx"},
+                {"path": "C:\\Users\\me\\Documents\\notes.pdf.enc", "status": "PROBABLE",
+                 "method": "raw_cbc", "key_index": 0, "plaintext_bytes": 911360,
+                 "suggested_name": "notes.pdf", "note": "형식 서명만 일치"}
+            ],
+            "warnings": []
+        })
+    }
+
+    #[test]
+    fn a_document_becomes_the_preview_list() {
+        let mut view = RecoverView::new().with_incident("C:\\q\\inc_1_14820");
+        view.apply_document(&document(), "0.4s".to_string(), false);
+
+        assert!(view.loaded);
+        assert!(view.dry_run);
+        assert_eq!(view.files.len(), 3);
+        assert_eq!(view.verified, 2);
+        assert_eq!(view.probable, 1);
+        assert_eq!(view.selected_verified(), 2, "verified files start ticked");
+
+        let first = &view.files[0];
+        assert_eq!(first.name, "report_q4.docx");
+        assert_eq!(first.size_label, "1.4 MB");
+        assert_eq!(first.badge.text, "복구 가능");
+        assert_eq!(first.badge.tone, Tone::Good);
+        assert!(first.detail.contains("컨테이너 다이제스트 일치"));
+        assert!(first.detail.contains("PK/DOCX"));
+
+        let probable = &view.files[2];
+        assert_eq!(probable.badge.text, "추정");
+        assert_eq!(probable.badge.tone, Tone::Warn);
+        assert!(!probable.selected, "a guess is not ticked by default");
+        assert!(probable.detail.contains("형식 서명만 일치"));
+    }
+
+    #[test]
+    fn the_summary_and_the_text_dump_describe_the_run() {
+        let mut view = RecoverView::new().with_incident("C:\\q\\inc_1_14820");
+        view.apply_document(&document(), "0.4s".to_string(), false);
+        assert_eq!(
+            view.summary_line(),
+            "Dry-Run 미리보기 — 복구 가능 3건 · 손상 0건 (0.4s)"
+        );
+
+        let text = view.render_text();
+        assert!(text.contains("title=추출 키 복구 위저드"), "{text}");
+        assert!(
+            text.contains("recover verified=2 probable=1 unmatched=0 written=0"),
+            "{text}"
+        );
+        assert!(
+            text.contains("file index=0 status=VERIFIED badge=복구 가능 tone=good"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "button id=dashboard:recover_apply enabled=true label=[선택 파일 복구 실행] 2건"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("button id=dashboard:close enabled=true"),
+            "{text}"
+        );
+        for line in text.lines() {
+            assert!(line.contains('='), "unexpected line: {line}");
+        }
+    }
+
+    #[test]
+    fn unticking_a_file_takes_it_out_of_the_apply_request() {
+        let mut view = RecoverView::new().with_incident("C:\\q\\inc_1_14820");
+        view.apply_document(&document(), String::new(), false);
+        view.files[1].selected = false;
+
+        let preview = view.request(false).expect("preview request");
+        assert!(preview.dry_run);
+        assert!(preview.only.is_empty(), "a preview looks at everything");
+
+        let apply = view.request(true).expect("apply request");
+        assert!(!apply.dry_run);
+        assert_eq!(apply.only.len(), 1);
+        assert!(apply.only[0]
+            .display()
+            .to_string()
+            .ends_with("report_q4.docx.locked"));
+        assert!(apply
+            .output_dir
+            .as_ref()
+            .is_some_and(|dir| !dir.display().to_string().is_empty()));
+    }
+
+    #[test]
+    fn nothing_can_be_applied_before_a_preview() {
+        let mut view = RecoverView::new().with_incident("C:\\q\\inc_1");
+        assert!(
+            view.request(true).is_some(),
+            "the folder alone is enough to ask"
+        );
+        assert_eq!(view.selected_verified(), 0);
+        let apply = view
+            .buttons
+            .iter()
+            .find(|button| button.id == "dashboard:recover_apply")
+            .expect("apply button");
+        assert!(
+            !apply.enabled,
+            "the apply button waits for a preview: {apply:?}"
+        );
+
+        view.apply_document(&document(), String::new(), false);
+        let apply = view
+            .buttons
+            .iter()
+            .find(|button| button.id == "dashboard:recover_apply")
+            .expect("apply button");
+        assert!(apply.enabled);
+    }
+
+    #[test]
+    fn an_empty_folder_cannot_be_run_at_all() {
+        let view = RecoverView::new();
+        assert!(view.request(false).is_none());
+        let preview = view
+            .buttons
+            .iter()
+            .find(|button| button.id == "dashboard:recover_preview")
+            .expect("preview button");
+        assert!(!preview.enabled);
+        assert_eq!(
+            view.hint_line(),
+            None,
+            "no output folder is advertised before an incident is known"
+        );
+    }
+
+    #[test]
+    fn choosing_an_incident_sets_the_local_output_folder() {
+        let mut view = RecoverView::new();
+        view.set_incident(r"C:\ProgramData\BlackWall\Quarantine\inc_1765500000000_14820");
+        assert_eq!(
+            view.output_dir
+                .split(['\\', '/'])
+                .next_back()
+                .unwrap_or_default(),
+            "inc_1765500000000_14820"
+        );
+        assert!(view.output_dir.contains("BlackWall"));
+        assert!(view
+            .hint_line()
+            .unwrap_or_default()
+            .contains("원본 .locked 유지"));
+
+        // The same incident twice keeps whatever the user already typed elsewhere.
+        view.scan_dir = r"C:\Users\me\Documents".to_string();
+        view.set_incident(r"C:\ProgramData\BlackWall\Quarantine\inc_1765500000000_14820");
+        assert_eq!(view.scan_dir, r"C:\Users\me\Documents");
+    }
+
+    #[test]
+    fn an_apply_result_switches_the_header_to_written_files() {
+        let mut view = RecoverView::new().with_incident("C:\\q\\inc_1_14820");
+        let mut applied = document();
+        applied["dry_run"] = serde_json::json!(false);
+        applied["written"] = serde_json::json!(2);
+        applied["output_dir"] =
+            serde_json::json!("C:\\Users\\me\\AppData\\Local\\BlackWall\\Recovered\\inc_1_14820");
+        applied["files"][0]["output_path"] = serde_json::json!("C:\\r\\report_q4.docx");
+
+        view.apply_document(&applied, "1.1s".to_string(), true);
+        assert!(!view.dry_run);
+        assert_eq!(view.written, 2);
+        assert!(
+            view.summary_line().contains("2건 기록"),
+            "{}",
+            view.summary_line()
+        );
+        assert_eq!(
+            view.files[0].output_path.as_deref(),
+            Some("C:\\r\\report_q4.docx")
+        );
+        assert!(view.output_dir.contains("Recovered"));
+    }
+
+    #[test]
+    fn a_failed_run_says_so_and_keeps_the_folder() {
+        let mut view = RecoverView::new().with_incident("C:\\q\\inc_1");
+        view.mark_failed("blackwall-svc exited 3: no key candidates".to_string());
+        assert!(!view.loaded);
+        assert!(view.summary_line().contains("no key candidates"));
+        assert_eq!(view.incident_dir, "C:\\q\\inc_1");
+        assert!(view.render_text().contains("error=blackwall-svc exited 3"));
+    }
+
+    #[test]
+    fn keys_are_read_from_the_incident_folder_and_masked() {
+        let dir = std::env::temp_dir().join(format!(
+            "bw_tray_recover_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(
+            dir.join(KEY_CANDIDATES_FILE),
+            r#"{"schema_version":1,"pid":1,"candidate_count":1,"candidates":[
+                {"offset":1024,"variant":"AES-256","key_len":32,"schedule_len":240,
+                 "key_hex":"4a9f00112233445566778899aabbc812"}]}"#,
+        )
+        .expect("write");
+
+        let mut view = RecoverView::new().with_incident(&dir.display().to_string());
+        view.apply_document(&document(), String::new(), false);
+        assert_eq!(view.keys.len(), 1);
+        let key = &view.keys[0];
+        assert_eq!(key.variant, "AES-256");
+        assert_eq!(key.bits, 256);
+        assert_eq!(key.schedule_bytes, 240);
+        assert_eq!(key.preview, "4a9f…c812");
+        assert_eq!(key.title(), "AES-256 라운드 키 (240B)");
+        assert!(key.confidence().contains("검증 2건"));
+        assert!(view.render_text().contains("key index=0 variant=AES-256"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_missing_key_file_is_not_an_error() {
+        let mut view = RecoverView::new().with_incident("C:\\definitely\\missing");
+        view.apply_document(&document(), String::new(), false);
+        assert!(view.keys.is_empty());
+        assert!(view.loaded, "the file list still stands on its own");
+    }
+
+    #[test]
+    fn key_previews_never_show_the_whole_key() {
+        assert_eq!(key_preview("4a9f00112233445566778899aabbc812"), "4a9f…c812");
+        assert_eq!(key_preview("abcd"), "abcd");
+        assert_eq!(key_preview(""), "");
+        assert!(!key_preview("4a9f00112233445566778899aabbc812").contains("0011"));
+    }
+
+    #[test]
+    fn the_argument_vector_matches_the_documented_command() {
+        let request = RecoverRequestModel {
+            incident_dir: PathBuf::from(r"C:\q\inc_1"),
+            scan_dir: Some(PathBuf::from(r"C:\Users\me\Documents")),
+            dry_run: true,
+            output_dir: Some(PathBuf::from(
+                r"C:\Users\me\AppData\Local\BlackWall\Recovered\inc_1",
+            )),
+            only: Vec::new(),
+        };
+        let args = request.args();
+        assert_eq!(
+            args,
+            vec![
+                "--recover",
+                r"C:\q\inc_1",
+                "--json",
+                "--dry-run",
+                "--recover-scan",
+                r"C:\Users\me\Documents",
+                "--recover-output",
+                r"C:\Users\me\AppData\Local\BlackWall\Recovered\inc_1",
+            ]
+        );
+        assert!(!args.iter().any(|arg| arg == "--recover-only"));
+    }
+}

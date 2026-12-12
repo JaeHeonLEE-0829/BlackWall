@@ -283,6 +283,7 @@ version = "0.1.0"
 dependencies = [
  "blackwall-core",
  "eframe",
+ "serde",
  "serde_json",
  "tray-icon",
  "windows 0.58.0",

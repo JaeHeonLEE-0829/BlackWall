@@ -74,6 +74,12 @@ pub struct CliOptions {
     pub overwrite: bool,
     /// Recovery: extra candidate keys, as hex (repeatable).
     pub recover_keys: Vec<String>,
+    /// Recovery: only act on these encrypted files (repeatable; empty means all).
+    ///
+    /// The dashboard's recovery wizard lets the user untick files in the preview, and the
+    /// run must then write exactly the ticked ones — a selection that the command ignores
+    /// would be a lie in the UI.
+    pub recover_only: Vec<PathBuf>,
     /// Machine-readable output (`--recover --json`, `--doctor --json`).
     pub json: bool,
     /// Run the self-diagnostics (`--doctor`).
@@ -126,6 +132,7 @@ impl Default for CliOptions {
             accept_probable: false,
             overwrite: false,
             recover_keys: Vec::new(),
+            recover_only: Vec::new(),
             json: false,
             doctor: false,
             no_repair: false,
@@ -181,6 +188,7 @@ OPTIONS:
     --accept-probable        With --recover: also write guessed-layout matches.
     --overwrite              With --recover: replace an existing target file.
     --recover-key <HEX>      Extra candidate key (repeatable).
+    --recover-only <PATH>    With --recover: only act on this encrypted file (repeatable).
     --json                   Machine-readable output for --recover / --doctor.
     --doctor                 Self-diagnostics: 7 checks with PASS/WARN/FAIL and a hint.
     --no-repair              With --doctor: report corrupt files but repair nothing.
@@ -277,6 +285,11 @@ where
                 options
                     .recover_keys
                     .push(take_value(&flag, inline, &mut iter)?);
+            }
+            "--recover-only" => {
+                options
+                    .recover_only
+                    .push(PathBuf::from(take_value(&flag, inline, &mut iter)?));
             }
             "--sync-feed-url" => {
                 options.feed_sync_url = Some(take_value(&flag, inline, &mut iter)?);
@@ -470,6 +483,10 @@ mod tests {
             "00112233445566778899aabbccddeeff",
             "--recover-key",
             "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+            "--recover-only",
+            "C:\\Sandbox\\a.docx.locked",
+            "--recover-only",
+            "C:\\Sandbox\\b.pdf.enc",
             "--json",
         ])
         .expect("parse");
@@ -489,6 +506,14 @@ mod tests {
             Some(PathBuf::from("C:\\Recovered\\enc"))
         );
         assert_eq!(options.recover_keys.len(), 2);
+        assert_eq!(
+            options.recover_only,
+            vec![
+                PathBuf::from("C:\\Sandbox\\a.docx.locked"),
+                PathBuf::from("C:\\Sandbox\\b.pdf.enc"),
+            ],
+            "the wizard's ticked files arrive in order"
+        );
         assert!(!options.has_mode(), "recovery is not a service mode");
     }
 

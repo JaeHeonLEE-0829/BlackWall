@@ -9,10 +9,15 @@
 //! ```text
 //! blackwall-tray.exe --status                          # print the status snapshot as JSON
 //! blackwall-tray.exe --print-menu                      # dump the context menu model
+//! blackwall-tray.exe --print-dashboard                 # dump the dashboard view model (3 tabs)
+//! blackwall-tray.exe --print-recover <DIR> [--scan-dir <DIR>]
+//! blackwall-tray.exe --print-doctor
 //! blackwall-tray.exe --action false-positive-resume --pid 4242
 //! blackwall-tray.exe --action terminate --pid 4242
 //! blackwall-tray.exe --action host-isolate | host-unisolate
 //! ```
+
+use std::path::PathBuf;
 
 use blackwall_core::ipc::UserAction;
 
@@ -29,6 +34,15 @@ pub enum Command {
     PrintMenu,
     /// Print the on-demand dashboard view model as text (no window).
     PrintDashboard,
+    /// Run the recovery wizard's dry run and print its view model (`--print-recover <DIR>`).
+    PrintRecover {
+        /// Incident folder holding `key_candidates.json`.
+        incident: PathBuf,
+        /// Folder holding the encrypted files (`--scan-dir`, optional).
+        scan: Option<PathBuf>,
+    },
+    /// Run `--doctor --no-repair` and print its view model (`--print-doctor`).
+    PrintDoctor,
     /// Print usage.
     Help,
 }
@@ -49,6 +63,9 @@ USAGE:
     blackwall-tray --status              Print the service status as JSON
     blackwall-tray --print-menu          Print the context menu the user would see
     blackwall-tray --print-dashboard     Print the dashboard view model (no window)
+    blackwall-tray --print-recover <DIR> [--scan-dir <DIR>]
+                                         Run the recovery dry run and print its view model
+    blackwall-tray --print-doctor        Run --doctor and print its view model
     blackwall-tray --action <NAME> [--pid <N>] [--no-whitelist] [--note <TEXT>]
     blackwall-tray --help
 
@@ -73,6 +90,9 @@ where
     let mut note: Option<String> = None;
     let mut add_to_whitelist = true;
     let mut help = false;
+    let mut recover_dir: Option<PathBuf> = None;
+    let mut scan_dir: Option<PathBuf> = None;
+    let mut print_doctor = false;
     let mut iter = args.into_iter();
 
     while let Some(arg) = iter.next() {
@@ -86,6 +106,16 @@ where
             "--status" => set_once(&mut command, Command::Status, &flag)?,
             "--print-menu" => set_once(&mut command, Command::PrintMenu, &flag)?,
             "--print-dashboard" => set_once(&mut command, Command::PrintDashboard, &flag)?,
+            "--print-doctor" => print_doctor = true,
+            "--print-recover" => {
+                if recover_dir.is_some() {
+                    return Err("--print-recover takes one directory".to_string());
+                }
+                recover_dir = Some(PathBuf::from(take_value(&flag, inline, &mut iter)?));
+            }
+            "--scan-dir" => {
+                scan_dir = Some(PathBuf::from(take_value(&flag, inline, &mut iter)?));
+            }
             "--action" => {
                 let value = take_value(&flag, inline, &mut iter)?;
                 action_name = Some(value);
@@ -112,6 +142,31 @@ where
         return Ok(Options {
             command: Command::Help,
         });
+    }
+
+    // The two tab payloads are their own commands: they start a child process, so they are
+    // not folded into `--print-dashboard` (a read-only dump must stay read-only).
+    if recover_dir.is_some() || scan_dir.is_some() || print_doctor {
+        if command.is_some() || action_name.is_some() {
+            return Err(
+                "--print-recover/--print-doctor cannot be combined with another command"
+                    .to_string(),
+            );
+        }
+        return match (recover_dir, print_doctor) {
+            (Some(incident), false) => Ok(Options {
+                command: Command::PrintRecover {
+                    incident,
+                    scan: scan_dir,
+                },
+            }),
+            (None, true) if scan_dir.is_none() => Ok(Options {
+                command: Command::PrintDoctor,
+            }),
+            (None, true) => Err("--scan-dir only applies to --print-recover".to_string()),
+            (None, false) => Err("--scan-dir needs --print-recover".to_string()),
+            (Some(_), true) => Err("--print-recover and --print-doctor are exclusive".to_string()),
+        };
     }
 
     let command = match (command, action_name) {
@@ -305,6 +360,50 @@ mod tests {
         assert!(parse_args(&["--pid", "4"]).is_err());
         assert!(parse_args(&["--watch-everything"]).is_err());
         assert!(parse_args(&["--action"]).is_err());
+    }
+
+    #[test]
+    fn the_dashboard_tab_dumps_are_parsed() {
+        assert_eq!(
+            parse_args(&["--print-doctor"]).expect("parse").command,
+            Command::PrintDoctor
+        );
+        assert_eq!(
+            parse_args(&[
+                "--print-recover",
+                "C:\\ProgramData\\BlackWall\\Quarantine\\inc_1",
+                "--scan-dir",
+                "C:\\Users\\me\\Documents",
+            ])
+            .expect("parse")
+            .command,
+            Command::PrintRecover {
+                incident: PathBuf::from("C:\\ProgramData\\BlackWall\\Quarantine\\inc_1"),
+                scan: Some(PathBuf::from("C:\\Users\\me\\Documents")),
+            }
+        );
+        assert_eq!(
+            parse_args(&["--print-recover=C:\\q\\inc_1"])
+                .expect("parse")
+                .command,
+            Command::PrintRecover {
+                incident: PathBuf::from("C:\\q\\inc_1"),
+                scan: None,
+            }
+        );
+    }
+
+    #[test]
+    fn the_tab_dumps_refuse_ambiguous_command_lines() {
+        assert!(parse_args(&["--print-doctor", "--print-menu"]).is_err());
+        assert!(parse_args(&["--print-recover", "C:\\q", "--print-dashboard"]).is_err());
+        assert!(parse_args(&["--print-recover", "C:\\q", "--print-doctor"]).is_err());
+        assert!(parse_args(&["--scan-dir", "C:\\q"]).is_err());
+        assert!(parse_args(&["--print-doctor", "--scan-dir", "C:\\q"]).is_err());
+        assert!(
+            parse_args(&["--print-recover"]).is_err(),
+            "needs a directory"
+        );
     }
 
     #[test]

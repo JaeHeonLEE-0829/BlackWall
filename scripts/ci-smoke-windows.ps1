@@ -102,6 +102,8 @@ $svcErr = Join-Path $artifactsDir ("svc-stderr-" + $stamp + ".log")
 $simOut = Join-Path $artifactsDir ("sim-stdout-" + $stamp + ".log")
 $simErr = Join-Path $artifactsDir ("sim-stderr-" + $stamp + ".log")
 $quarantineDir = Join-Path $env:TEMP ("BlackWallQuarantine_CI_" + $stamp)
+# Throwaway %ProgramData% for the doctor-tab call, so the runner's real one stays clean.
+$trayDoctorDir = Join-Path $env:TEMP ("BlackWallTrayDoctor_CI_" + $stamp)
 $allowlistPath = Join-Path $quarantineDir "allowlist.json"
 $watchdogDir = Join-Path $quarantineDir "watchdogs"
 $watchdogRegistry = Join-Path $watchdogDir "registry.json"
@@ -982,6 +984,8 @@ try {
     Assert-True -Condition ($presentTargets.Count -ge 1) -Message ("at least one encrypted twin is on disk (" + $presentTargets.Count + "/" + $recoveryTargets.Count + ")") | Out-Null
 
     $recoveredDir = Join-Path $env:TEMP ("BlackWallRecovered_CI_" + $stamp)
+    # The wizard's tick boxes: only the selected file may be written here.
+    $onlyDir = Join-Path $env:TEMP ("BlackWallRecoveredOnly_CI_" + $stamp)
     if ($null -ne $latest) {
         $dryRun = Invoke-Svc -SvcArgs @("--recover", $latest.FullName, "--recover-scan", $SandboxDir, "--dry-run", "--json") -Label "recover-dryrun"
         Assert-True -Condition ($dryRun.ExitCode -eq 0) -Message ("--recover --dry-run exited 0 (got " + $dryRun.ExitCode + ")") | Out-Null
@@ -1029,6 +1033,33 @@ try {
             }
         }
         Assert-True -Condition ($matchedHashes -ge 1) -Message ("byte-identical recovery proven for " + $matchedHashes + " file(s)") | Out-Null
+
+        # 10b-bis. The recovery wizard lets the user untick files, and `--recover-only` is what
+        #         makes that honest: exactly the listed file is written, the others are left
+        #         alone even though the scan still sees them.
+        $selectedTarget = $presentTargets[0]
+        $selectedPath = [string](Get-JsonField -Document $selectedTarget -Name "encrypted_path")
+        if ($selectedPath.StartsWith("\\?\")) { $selectedPath = $selectedPath.Substring(4) }
+        $selectedName = [string](Get-JsonField -Document $selectedTarget -Name "suggested_name")
+        $onlyRun = Invoke-Svc -SvcArgs @("--recover", $latest.FullName, "--recover-scan", $SandboxDir, "--recover-only", $selectedPath, "--recover-output", $onlyDir, "--json") -Label "recover-only"
+        $onlyDocument = ConvertFrom-JsonDocument -Text $onlyRun.Output
+        Assert-True -Condition ($null -ne $onlyDocument) -Message "--recover --recover-only printed a JSON document" | Out-Null
+        if ($null -ne $onlyDocument) {
+            $onlyFiles = @(Get-JsonField -Document $onlyDocument -Name "files")
+            $onlyWritten = Get-JsonField -Document $onlyDocument -Name "written"
+            $onlyVerified = Get-JsonField -Document $onlyDocument -Name "verified"
+            Write-Summary ("[smoke] recover-only: written=" + $onlyWritten + " verified=" + $onlyVerified + " files=" + $onlyFiles.Count)
+            Assert-True -Condition ($onlyWritten -eq 1) -Message ("--recover-only wrote exactly one file (got " + $onlyWritten + ")") | Out-Null
+            Assert-True -Condition ($onlyFiles.Count -eq 1) -Message ("--recover-only listed exactly one file (got " + $onlyFiles.Count + ")") | Out-Null
+            Assert-True -Condition ($onlyRun.ExitCode -eq 0) -Message ("--recover-only exited 0 (got " + $onlyRun.ExitCode + ")") | Out-Null
+        }
+        Assert-True -Condition (Test-Path (Join-Path $onlyDir $selectedName)) -Message ("the selected file was recovered: " + $selectedName) | Out-Null
+        foreach ($target in $presentTargets) {
+            $otherName = [string](Get-JsonField -Document $target -Name "suggested_name")
+            if ($otherName -ne $selectedName) {
+                Assert-True -Condition (-not (Test-Path (Join-Path $onlyDir $otherName))) -Message ("the unticked file was not written: " + $otherName) | Out-Null
+            }
+        }
     }
 
     # 10c. Self-diagnostics: seven checks, a versioned JSON document, and a non-failing run
@@ -1156,6 +1187,66 @@ try {
     Assert-True -Condition ($dashboardRun.Output.Contains("button id=dashboard:resume:" + $simPid + " enabled=true")) -Message "dashboard offers the false-positive resume button" | Out-Null
     Assert-True -Condition ($dashboardRun.Output.Contains("button id=dashboard:terminate:" + $simPid + " enabled=true")) -Message "dashboard offers the terminate button" | Out-Null
     Assert-True -Condition ($dashboardRun.Output.Contains("button id=dashboard:host_toggle enabled=true")) -Message "dashboard offers the host isolation toggle" | Out-Null
+    # 12b-bis. The approved three-tab layout: the tab strip, the threat banner, the 2x2 cards
+    #          and the response timeline, all built from the live snapshot plus incident.json.
+    Assert-True -Condition ($dashboardRun.Output.Contains("tab id=overview active=true")) -Message "dashboard shows the protection tab as active" | Out-Null
+    Assert-True -Condition ($dashboardRun.Output.Contains("tab id=recover active=false")) -Message "dashboard offers the recovery tab" | Out-Null
+    Assert-True -Condition ($dashboardRun.Output.Contains("tab id=doctor active=false")) -Message "dashboard offers the doctor tab" | Out-Null
+    Assert-True -Condition ($dashboardRun.Output.Contains("banner pid=" + $simPid)) -Message ("dashboard raises the threat banner for pid " + $simPid) | Out-Null
+    foreach ($cardId in @("kernel-filter", "etw-decoy", "intel-tls", "host-network")) {
+        Assert-True -Condition ($dashboardRun.Output.Contains("card id=" + $cardId + " badge=")) -Message ("dashboard shows the " + $cardId + " card") | Out-Null
+    }
+    Assert-True -Condition ($dashboardRun.Output.Contains("timeline step=1")) -Message "dashboard shows the response timeline" | Out-Null
+    Assert-True -Condition ($dashboardRun.Output.Contains("button id=dashboard:recover:" + $simPid + " enabled=true")) -Message "dashboard offers the recovery wizard button" | Out-Null
+    Assert-True -Condition ($dashboardRun.Output.Contains("recover loaded=false")) -Message "dashboard reports that the recovery tab has not run yet" | Out-Null
+    Assert-True -Condition ($dashboardRun.Output.Contains("doctor loaded=false")) -Message "dashboard reports that the doctor tab has not run yet" | Out-Null
+
+    # 12c. The recovery tab through the tray: the same command, parser and view model the
+    #      window's dry-run button uses, printed instead of drawn.
+    if ($null -ne $latest) {
+        $wizardRun = Invoke-TrayExpect -TrayArgs @("--print-recover", $latest.FullName, "--scan-dir", $SandboxDir) -Expected "loaded=true"
+        Assert-True -Condition ($wizardRun.ExitCode -eq 0) -Message ("blackwall-tray --print-recover exited 0 (got " + $wizardRun.ExitCode + ")") | Out-Null
+        Write-Summary "[smoke] tray --print-recover:"
+        foreach ($wizardLine in ($wizardRun.Output -split "`r?`n")) {
+            if ($wizardLine.Trim().Length -gt 0) {
+                Write-Summary ("[smoke] | " + $wizardLine)
+            }
+        }
+        Assert-True -Condition ($wizardRun.Output.Contains("title=" + [char]0xCD94 + [char]0xCD9C)) -Message "the recovery tab has its title" | Out-Null
+        Assert-True -Condition ($wizardRun.Output.Contains("recover verified=")) -Message "the recovery tab reports the verified count" | Out-Null
+        Assert-True -Condition ($wizardRun.Output.Contains("status=VERIFIED badge=")) -Message "the recovery tab lists a verified file with its badge" | Out-Null
+        Assert-True -Condition ($wizardRun.Output.Contains("selected=true")) -Message "verified files start ticked in the wizard" | Out-Null
+        Assert-True -Condition ($wizardRun.Output.Contains("button id=dashboard:recover_preview enabled=true")) -Message "the wizard offers the dry run" | Out-Null
+        Assert-True -Condition ($wizardRun.Output.Contains("button id=dashboard:recover_apply enabled=true")) -Message "the wizard offers the apply pass for the ticked files" | Out-Null
+        Assert-True -Condition ($wizardRun.Output.Contains("key index=0")) -Message "the wizard shows the extracted key candidate" | Out-Null
+    }
+
+    # 12d. The doctor tab through the tray. The tray starts blackwall-svc itself, so move the
+    #      child's default data directory with %ProgramData% for this single call and leave the
+    #      runner's real ProgramData untouched (KH-048).
+    $realProgramData = $env:ProgramData
+    $env:ProgramData = $trayDoctorDir
+    try {
+        $doctorTabRun = Invoke-Tray -TrayArgs @("--print-doctor")
+    } finally {
+        $env:ProgramData = $realProgramData
+    }
+    Assert-True -Condition ($doctorTabRun.ExitCode -eq 0) -Message ("blackwall-tray --print-doctor exited 0 (got " + $doctorTabRun.ExitCode + ")") | Out-Null
+    Write-Summary "[smoke] tray --print-doctor:"
+    foreach ($doctorTabLine in ($doctorTabRun.Output -split "`r?`n")) {
+        if ($doctorTabLine.Trim().Length -gt 0) {
+            Write-Summary ("[smoke] | " + $doctorTabLine)
+        }
+    }
+    Assert-True -Condition ($doctorTabRun.Output.Contains("loaded=true")) -Message "the doctor tab loaded a report" | Out-Null
+    Assert-True -Condition ($doctorTabRun.Output.Contains("checks=7")) -Message "the doctor tab shows all seven checks" | Out-Null
+    foreach ($doctorCheckId in @("kernel-port", "etw", "intel-db", "config-json", "font", "data-dir", "driver-staging")) {
+        Assert-True -Condition ($doctorTabRun.Output.Contains("check id=" + $doctorCheckId + " status=")) -Message ("the doctor tab lists " + $doctorCheckId) | Out-Null
+    }
+    Assert-True -Condition ($doctorTabRun.Output.Contains("button id=dashboard:doctor_rescan enabled=true")) -Message "the doctor tab offers a rescan" | Out-Null
+    Assert-True -Condition ($doctorTabRun.Output.Contains("button id=dashboard:doctor_repair enabled=true")) -Message "the doctor tab offers the repair run" | Out-Null
+    Assert-True -Condition ($doctorTabRun.Output.Contains("button id=dashboard:doctor_export enabled=true")) -Message "the doctor tab offers the JSON export" | Out-Null
+    Assert-True -Condition (-not $doctorTabRun.Output.Contains("error=")) -Message "the doctor tab run reported no error" | Out-Null
 
     # 13. False positive resume: NtResumeProcess + WFP unblock + allowlist, over the real pipe.
     $resumeRun = Invoke-Tray -TrayArgs @("--action", "false-positive-resume", "--pid", [string]$simPid, "--note", "ci_smoke_false_positive")
@@ -1410,11 +1501,13 @@ finally {
     Remove-DirectoryWithRetry -Path $SandboxDir
     Remove-DirectoryWithRetry -Path $quarantineDir
     if (Test-Path $recoveredDir) { Remove-DirectoryWithRetry -Path $recoveredDir }
+    if (Test-Path $onlyDir) { Remove-DirectoryWithRetry -Path $onlyDir }
     if (Test-Path $doctorDir) { Remove-DirectoryWithRetry -Path $doctorDir }
+    if (Test-Path $trayDoctorDir) { Remove-DirectoryWithRetry -Path $trayDoctorDir }
 
     if ($script:failures -eq 0) {
         Write-Summary ("[smoke] packaging: driver staged in the MSI=" + $script:msiDriverStaged + " msi_bytes=" + $script:msiBytes + " driver_dir=" + $script:driverStagingDir)
-        Write-Summary "[smoke] RESULT: PASS - canary detection, suspension, dump, key recovery, the AES recovery assistant (dry run + byte-identical files), the seven doctor checks, the offline feed-sync fallback, kernel ETW attribution, the decoy watchdog freeze, the dashboard view model and the tray IPC actions (resume/terminate/host isolation) verified"
+        Write-Summary "[smoke] RESULT: PASS - canary detection, suspension, dump, key recovery, the AES recovery assistant (dry run + byte-identical files), the seven doctor checks, the offline feed-sync fallback, kernel ETW attribution, the decoy watchdog freeze, the three-tab dashboard view model (protection cards, threat banner, timeline, recovery wizard, doctor tab), the recovery selection (--recover-only) and the tray IPC actions (resume/terminate/host isolation) verified"
     } else {
         Write-Summary ("[smoke] RESULT: FAIL - " + $script:failures + " assertion(s) failed")
     }

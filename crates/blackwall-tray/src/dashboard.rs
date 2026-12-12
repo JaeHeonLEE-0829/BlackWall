@@ -1,4 +1,4 @@
-//! On-demand dashboard — the one screen that shows what BlackWall is doing.
+//! On-demand dashboard — the three screens that show what BlackWall is doing.
 //!
 //! ## Why it is not a window that always exists
 //!
@@ -7,54 +7,105 @@
 //! created when the user picks `[보호 상태 열기]` and **dropped the moment the window closes**
 //! ([`open`] returns and every `eframe`/`glow` resource goes with it).
 //!
-//! ## Layering
+//! ## The three tabs
+//!
+//! | tab | source of truth | what it is for |
+//! | :--- | :--- | :--- |
+//! | `보호 상태 · 위협 대응` | `StatusSnapshot` + `incident.json` + `--doctor --json` | is the host protected, what was frozen, what do I do now |
+//! | `추출 키 복구 위저드` | `blackwall-svc --recover … --json` | which `.locked` file can this extracted AES key open |
+//! | `자가진단 (--doctor)` | `blackwall-svc --doctor … --json` | are the seven components healthy, repair them |
+//!
+//! ## Layering (the rule that keeps CI honest)
 //!
 //! ```text
-//! TrayState (IPC status snapshot)
-//!      │  build_view()            ← platform independent, unit tested on Linux
-//!      ▼
-//! DashboardView  ── render_text() ──▶ `blackwall-tray --print-dashboard` (CI assertion)
-//!      │  draw()                 ← #[cfg(windows)] egui, no logic of its own
-//!      ▼
-//! buttons ──▶ DashboardAction ──▶ UserAction ──▶ \\.\pipe\BlackWallIPC
+//! TrayState ─┐
+//! incident.json ─┼─ built once a second ─▶ DashboardView / RecoverView / DoctorView
+//! doctor JSON ─┘                              │
+//!                                             ├─ render_text()  → `--print-dashboard`
+//!                                             │                     `--print-recover`
+//!                                             │                     `--print-doctor`
+//!                                             └─ draw()          ← #[cfg(windows)] egui
 //! ```
 //!
-//! The view model is plain data so the layout, the labels, the enabled rules and the action
-//! mapping are all verified without a window (the same reason `model::build_menu` exists,
-//! KH-017). Nothing in this file terminates a process by itself: the buttons send the same
-//! authorized IPC actions the menu does.
+//! Every label, badge rule, enable rule and action mapping lives in these view models, so the
+//! whole layout is asserted on Linux and in the Windows smoke test without a window (KH-028).
+//! `draw()` only paints what the model already decided.
+//!
+//! Nothing in this file terminates a process or writes a file by itself: the buttons send
+//! the same authorized IPC actions the tray menu does, and the recovery/doctor tabs run
+//! `blackwall-svc` as the *user*, never as a privileged helper.
 
-// The view model, the text renderer and the action mapping are used by `--print-dashboard`
-// on every platform, but several helpers (the font lookup, `open`, the button-to-action
-// lookup) are only reachable from the Windows `egui` layer.
+// The view model, the text renderer and the action mapping are used by the headless dumps on
+// every platform, but several helpers (the font lookup, `open`, the button-to-action lookup)
+// are only reachable from the Windows `egui` layer.
 #![cfg_attr(not(windows), allow(dead_code))]
+
+pub mod doctor;
+pub mod incident;
+pub mod overview;
+pub mod recover;
+pub mod run;
 
 use std::path::{Path, PathBuf};
 
 use blackwall_core::ipc::{StatusSnapshot, UserAction};
 
-use crate::model::{image_name, TrayState};
+use crate::model::TrayState;
+
+pub use doctor::DoctorView;
+// Re-exported for `main.rs` and the window: on Linux the module-level `dead_code` allowance
+// covers the items themselves, but a re-export that only the Windows path uses still trips
+// `unused_imports`.
+#[allow(unused_imports)]
+pub use overview::{build_view_with, DashboardInputs, DashboardView};
+pub use recover::RecoverView;
 
 /// Window title (also used by `--print-dashboard`).
-pub const TITLE: &str = "BlackWall — 보호 상태";
+pub const TITLE: &str = "BlackWall — 보호 상태 대시보드";
 /// Window size on first open.
 #[cfg(windows)]
-pub const DEFAULT_SIZE: [f32; 2] = [760.0, 540.0];
+pub const DEFAULT_SIZE: [f32; 2] = [880.0, 580.0];
 /// How often the open dashboard refreshes its snapshot.
 #[cfg(windows)]
 pub const REFRESH_MS: u64 = 1_000;
 
-/// Colour intent of one status value.
+/// The approved palette (from the UI mockups the user signed off).
+pub mod theme {
+    /// Window background.
+    pub const BG: (u8, u8, u8) = (27, 27, 30);
+    /// Panels and the tab strip.
+    pub const PANEL: (u8, u8, u8) = (36, 37, 42);
+    /// Cards, rows and buttons.
+    pub const CARD: (u8, u8, u8) = (45, 47, 54);
+    /// Interactive accents (links, the active tab, the recovery button).
+    pub const ACCENT: (u8, u8, u8) = (74, 144, 226);
+    /// Healthy.
+    pub const GOOD: (u8, u8, u8) = (62, 196, 125);
+    /// Needs attention.
+    pub const WARN: (u8, u8, u8) = (238, 179, 56);
+    /// A threat.
+    pub const BAD: (u8, u8, u8) = (232, 82, 82);
+    /// Primary text.
+    pub const TEXT: (u8, u8, u8) = (226, 228, 232);
+    /// Secondary text (labels, hints, paths).
+    pub const MUTED: (u8, u8, u8) = (150, 155, 166);
+    /// Hairline between cards.
+    pub const LINE: (u8, u8, u8) = (58, 60, 68);
+}
+
+/// Colour intent of one status value, badge or button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
     /// Everything is fine.
     Good,
-    /// Worth noticing (host isolated, service unreachable).
+    /// Worth noticing (host isolated, optional component absent).
     Warn,
-    /// A threat was detected.
+    /// A threat was detected, or a check failed.
     Bad,
     /// Plain information.
     Neutral,
+    /// Interactive accent (the recovery wizard, the active tab).
+    Accent,
 }
 
 impl Tone {
@@ -65,11 +116,88 @@ impl Tone {
             Self::Warn => "warn",
             Self::Bad => "bad",
             Self::Neutral => "neutral",
+            Self::Accent => "accent",
+        }
+    }
+
+    /// Palette entry for this intent.
+    pub const fn rgb(self) -> (u8, u8, u8) {
+        match self {
+            Self::Good => theme::GOOD,
+            Self::Warn => theme::WARN,
+            Self::Bad => theme::BAD,
+            Self::Neutral => theme::MUTED,
+            Self::Accent => theme::ACCENT,
         }
     }
 }
 
-/// One "label: value" row of the protection panel.
+/// A short status pill (`PASS`, `정상`, `최신`, `격리 대기`, …).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Badge {
+    /// Text inside the pill.
+    pub text: String,
+    /// Colour intent.
+    pub tone: Tone,
+}
+
+impl Badge {
+    /// Builds a badge.
+    pub fn new(text: impl Into<String>, tone: Tone) -> Self {
+        Self {
+            text: text.into(),
+            tone,
+        }
+    }
+
+    /// Badge for a doctor/recovery status word (`PASS` / `WARN` / `FAIL` / `VERIFIED`).
+    pub fn of_status(status: &str) -> Self {
+        match status {
+            "PASS" | "VERIFIED" => Self::new("PASS", Tone::Good),
+            "WARN" | "PROBABLE" => Self::new(status, Tone::Warn),
+            "FAIL" | "UNMATCHED" => Self::new(status, Tone::Bad),
+            other => Self::new(other, Tone::Neutral),
+        }
+    }
+}
+
+/// One of the three dashboard tabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    /// Protection status and threat response.
+    Overview,
+    /// The extracted-key recovery wizard.
+    Recover,
+    /// `--doctor` self-diagnostics.
+    Doctor,
+}
+
+impl Tab {
+    /// Tabs in draw order.
+    pub const ALL: [Tab; 3] = [Tab::Overview, Tab::Recover, Tab::Doctor];
+
+    /// Stable id used by the headless dump.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Overview => "overview",
+            Self::Recover => "recover",
+            Self::Doctor => "doctor",
+        }
+    }
+
+    /// Label on the tab button.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Overview => "보호 상태 · 위협 대응",
+            Self::Recover => "추출 키 복구 위저드",
+            Self::Doctor => "자가진단 (--doctor)",
+        }
+    }
+}
+
+/// One \"label: value\" row of the protection panel (kept from the single-tab dashboard: the
+/// Windows smoke test asserts on these ids, and they are the compact form of the numbers the
+/// cards show).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusRow {
     /// Row label.
@@ -80,7 +208,7 @@ pub struct StatusRow {
     pub tone: Tone,
 }
 
-/// One incident in the "recent incidents" list.
+/// One incident in the \"recent incidents\" list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IncidentRow {
     /// Process ID.
@@ -89,10 +217,22 @@ pub struct IncidentRow {
     pub image: String,
     /// Score at freeze time.
     pub score: u32,
-    /// Quarantine directory, when one was written.
+    /// Quarantine directory, when one can be derived.
     pub quarantine: Option<String>,
+    /// Dump file, when one was written.
+    pub dump_path: Option<String>,
     /// Freeze time in Unix epoch milliseconds.
     pub frozen_at_ms: u64,
+}
+
+impl IncidentRow {
+    /// Quarantine directory of this incident, when the snapshot tells us one.
+    pub fn quarantine_dir(&self) -> Option<String> {
+        self.quarantine.clone().or_else(|| {
+            incident::quarantine_dir_of(self.dump_path.as_deref())
+                .map(|path| path.display().to_string())
+        })
+    }
 }
 
 /// A button the user can press.
@@ -106,12 +246,33 @@ pub struct ActionButton {
     pub enabled: bool,
     /// What pressing it does.
     pub action: DashboardAction,
+    /// Button colour intent.
+    pub tone: Tone,
+}
+
+impl ActionButton {
+    /// Builds a button.
+    pub fn new(
+        id: impl Into<String>,
+        label: impl Into<String>,
+        enabled: bool,
+        action: DashboardAction,
+        tone: Tone,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            enabled,
+            action,
+            tone,
+        }
+    }
 }
 
 /// What a dashboard button means.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DashboardAction {
-    /// "False positive: resume" — resume, unblock and allowlist.
+    /// \"False positive: resume\" — resume, unblock and allowlist.
     Resume {
         /// Target process.
         pid: u32,
@@ -126,12 +287,28 @@ pub enum DashboardAction {
         /// `true` to isolate.
         isolate: bool,
     },
+    /// Switch to the recovery wizard with this incident folder pre-selected.
+    OpenRecover {
+        /// Quarantine folder of the incident, when known.
+        incident: Option<String>,
+    },
+    /// Run the recovery dry run (nothing is written).
+    RecoverDryRun,
+    /// Write the ticked, verified files.
+    RecoverApply,
+    /// Re-run `--doctor --no-repair`.
+    DoctorRescan,
+    /// Re-run `--doctor` with the repairs enabled.
+    DoctorRepair,
+    /// Save the last `--doctor --json` document to a file.
+    DoctorExport,
     /// Close the window (the tray keeps protecting).
     Close,
 }
 
 impl DashboardAction {
-    /// Maps the button to the IPC action it sends.
+    /// Maps the button to the IPC action it sends. Only the response buttons talk to the
+    /// service; every tab/tool action stays inside the dashboard process.
     pub fn to_user_action(&self) -> Option<UserAction> {
         match self {
             Self::Resume { pid } => Some(UserAction::FalsePositiveResume {
@@ -150,241 +327,14 @@ impl DashboardAction {
             } else {
                 UserAction::HostUnisolate
             }),
-            Self::Close => None,
+            _ => None,
         }
-    }
-}
-
-/// Everything the dashboard draws, as plain data.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DashboardView {
-    /// Title bar text.
-    pub title: String,
-    /// One-line summary (the tray's status line).
-    pub summary: String,
-    /// Protection panel.
-    pub status_rows: Vec<StatusRow>,
-    /// Recent incidents, newest first.
-    pub incidents: Vec<IncidentRow>,
-    /// Buttons, in draw order.
-    pub buttons: Vec<ActionButton>,
-    /// Result of the last action the user pressed.
-    pub last_result: Option<String>,
-    /// Last transport error, when the service could not be reached.
-    pub error: Option<String>,
-}
-
-impl DashboardView {
-    /// Plain-text rendering used by `--print-dashboard` (and by the smoke script).
-    pub fn render_text(&self) -> String {
-        let mut out = String::new();
-        out.push_str(&format!("title={}\n", self.title));
-        out.push_str(&format!("summary={}\n", self.summary));
-        for row in &self.status_rows {
-            out.push_str(&format!(
-                "status id={} tone={} value={}\n",
-                slug(&row.label),
-                row.tone.name(),
-                row.value
-            ));
-        }
-        if self.incidents.is_empty() {
-            out.push_str("incident none\n");
-        } else {
-            for incident in &self.incidents {
-                out.push_str(&format!(
-                    "incident pid={} score={} image={} frozen_at_ms={}\n",
-                    incident.pid, incident.score, incident.image, incident.frozen_at_ms
-                ));
-            }
-        }
-        for button in &self.buttons {
-            out.push_str(&format!(
-                "button id={} enabled={} label={}\n",
-                button.id, button.enabled, button.label
-            ));
-        }
-        if let Some(result) = &self.last_result {
-            out.push_str(&format!("last_result={result}\n"));
-        }
-        if let Some(error) = &self.error {
-            out.push_str(&format!("error={error}\n"));
-        }
-        out
-    }
-}
-
-/// Stable slug of a Korean label, used by the headless dump.
-fn slug(label: &str) -> String {
-    match label {
-        "보호 상태" => "protection".to_string(),
-        "동결된 프로세스" => "frozen".to_string(),
-        "감시 폴더" => "watch_dirs".to_string(),
-        "가동 시간" => "uptime".to_string(),
-        "서비스 버전" => "version".to_string(),
-        "호스트 격리" => "host_isolation".to_string(),
-        other => other.to_ascii_lowercase().replace(' ', "_"),
-    }
-}
-
-/// Builds the dashboard model from the last status snapshot.
-pub fn build_view(state: &TrayState) -> DashboardView {
-    let status = state.status.as_ref();
-    let frozen = status
-        .map(|snapshot| snapshot.frozen_processes.len())
-        .unwrap_or(0);
-
-    let protection = if !state.connected {
-        StatusRow {
-            label: "보호 상태".to_string(),
-            value: "서비스 연결 안 됨".to_string(),
-            tone: Tone::Warn,
-        }
-    } else if frozen > 0 {
-        StatusRow {
-            label: "보호 상태".to_string(),
-            value: format!("보호 중 — 위협 {frozen}건 동결"),
-            tone: Tone::Bad,
-        }
-    } else {
-        StatusRow {
-            label: "보호 상태".to_string(),
-            value: "보호 중".to_string(),
-            tone: Tone::Good,
-        }
-    };
-
-    let mut status_rows = vec![
-        protection,
-        StatusRow {
-            label: "동결된 프로세스".to_string(),
-            value: format!("{frozen}건"),
-            tone: if frozen > 0 { Tone::Bad } else { Tone::Good },
-        },
-        StatusRow {
-            label: "호스트 격리".to_string(),
-            value: if state.host_isolated() {
-                "켜짐 (루프백·DHCP만 허용)".to_string()
-            } else {
-                "꺼짐".to_string()
-            },
-            tone: if state.host_isolated() {
-                Tone::Warn
-            } else {
-                Tone::Neutral
-            },
-        },
-    ];
-
-    if let Some(snapshot) = status {
-        status_rows.push(StatusRow {
-            label: "감시 폴더".to_string(),
-            value: if snapshot.watched_directories.is_empty() {
-                "없음".to_string()
-            } else {
-                snapshot.watched_directories.join(", ")
-            },
-            tone: if snapshot.watched_directories.is_empty() {
-                Tone::Warn
-            } else {
-                Tone::Neutral
-            },
-        });
-        status_rows.push(StatusRow {
-            label: "가동 시간".to_string(),
-            value: format_duration(snapshot.uptime_secs),
-            tone: Tone::Neutral,
-        });
-        status_rows.push(StatusRow {
-            label: "서비스 버전".to_string(),
-            value: snapshot.service_version.clone(),
-            tone: Tone::Neutral,
-        });
-    }
-
-    let incidents: Vec<IncidentRow> = status
-        .map(|snapshot| {
-            let mut rows: Vec<IncidentRow> = snapshot
-                .frozen_processes
-                .iter()
-                .map(|process| IncidentRow {
-                    pid: process.pid,
-                    image: image_name(&process.image_path),
-                    score: process.score,
-                    quarantine: process.dump_path.clone(),
-                    frozen_at_ms: process.frozen_at_ms,
-                })
-                .collect();
-            rows.sort_by_key(|row| std::cmp::Reverse(row.frozen_at_ms));
-            rows
-        })
-        .unwrap_or_default();
-
-    // The buttons act on the newest freeze, exactly like the menu rows.
-    let target = incidents.first();
-    let buttons = vec![
-        ActionButton {
-            id: format!(
-                "dashboard:resume:{}",
-                target.map(|row| row.pid).unwrap_or(0)
-            ),
-            label: match target {
-                Some(row) => format!("[오탐: 재개] {} (PID {})", row.image, row.pid),
-                None => "[오탐: 재개]".to_string(),
-            },
-            enabled: target.is_some() && state.connected,
-            action: DashboardAction::Resume {
-                pid: target.map(|row| row.pid).unwrap_or(0),
-            },
-        },
-        ActionButton {
-            id: format!(
-                "dashboard:terminate:{}",
-                target.map(|row| row.pid).unwrap_or(0)
-            ),
-            label: match target {
-                Some(row) => format!("[프로세스 종료] {} (PID {})", row.image, row.pid),
-                None => "[프로세스 종료]".to_string(),
-            },
-            enabled: target.is_some() && state.connected,
-            action: DashboardAction::Terminate {
-                pid: target.map(|row| row.pid).unwrap_or(0),
-            },
-        },
-        ActionButton {
-            id: "dashboard:host_toggle".to_string(),
-            label: if state.host_isolated() {
-                "[호스트 격리 해제]".to_string()
-            } else {
-                "[호스트 격리]".to_string()
-            },
-            enabled: state.connected,
-            action: DashboardAction::SetHostIsolation {
-                isolate: !state.host_isolated(),
-            },
-        },
-        ActionButton {
-            id: "dashboard:close".to_string(),
-            label: "[닫기]".to_string(),
-            enabled: true,
-            action: DashboardAction::Close,
-        },
-    ];
-
-    DashboardView {
-        title: TITLE.to_string(),
-        summary: state.status_line(),
-        status_rows,
-        incidents,
-        buttons,
-        last_result: state.last_result.clone(),
-        error: state.last_error.clone(),
     }
 }
 
 /// Maps a button id back to its action (used by the smoke test and the egui layer).
-pub fn action_for(button_id: &str, view: &DashboardView) -> Option<DashboardAction> {
-    view.buttons
+pub fn action_for(button_id: &str, buttons: &[ActionButton]) -> Option<DashboardAction> {
+    buttons
         .iter()
         .find(|button| button.id == button_id && button.enabled)
         .map(|button| button.action.clone())
@@ -414,9 +364,44 @@ pub fn refresh(state: &mut TrayState, fetch: impl FnOnce() -> Result<StatusSnaps
     }
 }
 
+/// Stable slug of a Korean label, used by the headless dump.
+pub fn slug(label: &str) -> String {
+    match label {
+        "보호 상태" => "protection".to_string(),
+        "동결된 프로세스" => "frozen".to_string(),
+        "감시 폴더" => "watch_dirs".to_string(),
+        "가동 시간" => "uptime".to_string(),
+        "서비스 버전" => "version".to_string(),
+        "호스트 격리" => "host_isolation".to_string(),
+        other => other.to_ascii_lowercase().replace(' ', "_"),
+    }
+}
+
+/// Renders a `key=value` line, skipping `None` values (the dumps stay diffable).
+pub fn push_field(out: &mut String, key: &str, value: Option<&str>) {
+    if let Some(value) = value {
+        out.push_str(&format!(" {key}={}", one_line(value)));
+    }
+}
+
+/// `true` when `name` is safe to keep as a file name (export names, folder names).
+pub fn file_safe(name: &str) -> String {
+    name.chars()
+        .map(|ch| match ch {
+            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            other => other,
+        })
+        .collect()
+}
+
+/// Collapses newlines so one fact never breaks the line-oriented dump.
+pub fn one_line(text: &str) -> String {
+    text.replace(['\r', '\n'], " ").trim().to_string()
+}
+
 /// Location of a Korean-capable font, if one is installed.
 ///
-/// `egui`'s bundled fonts are Latin-only, so the Korean labels ("오탐: 재개") would render as
+/// `egui`'s bundled fonts are Latin-only, so the Korean labels (\"오탐: 재개\") would render as
 /// empty boxes. Windows always ships Malgun Gothic; reading it at start-up keeps
 /// `default_fonts` as the fallback and avoids embedding a multi-megabyte font in the binary.
 #[cfg(windows)]
@@ -446,7 +431,7 @@ pub fn open(initial: TrayState) -> Result<(), String> {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title(TITLE)
             .with_inner_size(DEFAULT_SIZE)
-            .with_min_inner_size([560.0, 400.0]),
+            .with_min_inner_size([680.0, 480.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -454,13 +439,14 @@ pub fn open(initial: TrayState) -> Result<(), String> {
         options,
         Box::new(move |cc| {
             configure_fonts(&cc.egui_ctx);
+            apply_theme(&cc.egui_ctx);
             Ok(Box::new(app))
         }),
     )
     .map_err(|err| err.to_string())
 }
 
-/// Non-Windows builds have no windowing backend; the text dump is the portable equivalent.
+/// Non-Windows builds have no windowing backend; the text dumps are the portable equivalent.
 #[cfg(not(windows))]
 pub fn open(_initial: TrayState) -> Result<(), String> {
     Err("the dashboard window is Windows-only; use --print-dashboard".to_string())
@@ -492,310 +478,578 @@ pub fn configure_fonts(ctx: &eframe::egui::Context) -> bool {
     true
 }
 
+/// Applies the approved dark palette to the whole context.
+#[cfg(windows)]
+pub fn apply_theme(ctx: &eframe::egui::Context) {
+    use eframe::egui::Stroke;
+
+    let mut visuals = eframe::egui::Visuals::dark();
+    visuals.panel_fill = rgb(theme::BG);
+    visuals.window_fill = rgb(theme::BG);
+    visuals.faint_bg_color = rgb(theme::PANEL);
+    visuals.extreme_bg_color = rgb(theme::PANEL);
+    visuals.override_text_color = Some(rgb(theme::TEXT));
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, rgb(theme::LINE));
+    visuals.widgets.inactive.bg_fill = rgb(theme::CARD);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, rgb(theme::TEXT));
+    visuals.widgets.hovered.bg_fill = rgb(theme::LINE);
+    visuals.widgets.active.bg_fill = rgb(theme::LINE);
+    visuals.selection.bg_fill = rgb(theme::ACCENT).gamma_multiply(0.45);
+    ctx.set_visuals(visuals);
+
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = eframe::egui::vec2(8.0, 8.0);
+    style.spacing.button_padding = eframe::egui::vec2(10.0, 6.0);
+    ctx.set_style(style);
+}
+
+/// `(u8, u8, u8)` → `Color32`.
+#[cfg(windows)]
+pub fn rgb(color: (u8, u8, u8)) -> eframe::egui::Color32 {
+    eframe::egui::Color32::from_rgb(color.0, color.1, color.2)
+}
+
+/// Blends two palette entries (`t = 0` → `a`, `t = 1` → `b`).
+#[cfg(windows)]
+pub fn mix(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> eframe::egui::Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let blend = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t) as u8;
+    eframe::egui::Color32::from_rgb(blend(a.0, b.0), blend(a.1, b.1), blend(a.2, b.2))
+}
+
+// ---------------------------------------------------------------------------------------
+// The window
+// ---------------------------------------------------------------------------------------
+
+/// A background job the window is waiting for (`--recover`, `--doctor`).
+///
+/// Both tools are child processes that can take seconds on a real quarantine folder, so they
+/// run on a worker thread and the frame loop polls the channel. The window never blocks.
+#[cfg(windows)]
+struct Job {
+    rx: std::sync::mpsc::Receiver<Result<serde_json::Value, String>>,
+    started: std::time::Instant,
+}
+
+#[cfg(windows)]
+impl Job {
+    fn spawn(work: impl FnOnce() -> Result<serde_json::Value, String> + Send + 'static) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(work());
+        });
+        Self {
+            rx,
+            started: std::time::Instant::now(),
+        }
+    }
+
+    /// `Some(result)` once the worker finished.
+    fn poll(&self) -> Option<Result<serde_json::Value, String>> {
+        match self.rx.try_recv() {
+            Ok(result) => Some(result),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Some(Err("작업이 예기치 않게 중단되었습니다".to_string()))
+            }
+        }
+    }
+
+    fn elapsed_label(&self) -> String {
+        format!("{:.1}s", self.started.elapsed().as_secs_f32())
+    }
+}
+
 #[cfg(windows)]
 struct DashboardApp {
+    tab: Tab,
     state: TrayState,
-    view: DashboardView,
+    overview: DashboardView,
+    recover: RecoverView,
+    doctor: DoctorView,
+    incident: Option<incident::IncidentSummary>,
+    incident_key: Option<(u32, u64)>,
+    doctor_job: Option<Job>,
+    recover_job: Option<Job>,
     last_refresh: std::time::Instant,
     last_action: Option<String>,
+    footer: Option<String>,
 }
 
 #[cfg(windows)]
 impl DashboardApp {
     fn new(state: TrayState) -> Self {
-        Self {
-            view: build_view(&state),
+        let recover = RecoverView::new();
+        let doctor = DoctorView::new();
+        let incident = incident::for_state(&state);
+        let incident_key = state
+            .recent_freeze()
+            .map(|process| (process.pid, process.frozen_at_ms));
+        let overview = build_view_with(
+            &state,
+            &DashboardInputs {
+                incident: incident.as_ref(),
+                doctor: Some(&doctor),
+                recover: Some(&recover),
+            },
+        );
+        let mut app = Self {
+            tab: Tab::Overview,
             state,
+            overview,
+            recover,
+            doctor,
+            incident,
+            incident_key,
+            doctor_job: None,
+            recover_job: None,
             last_refresh: std::time::Instant::now(),
             last_action: None,
-        }
+            footer: None,
+        };
+        // The cards on the first tab are doctor facts, so the window asks for them once on
+        // open. Until the answer arrives the cards say `확인 필요`.
+        app.start_doctor(false);
+        app
+    }
+
+    fn rebuild(&mut self) {
+        self.state.last_result = self.last_action.clone();
+        self.overview = build_view_with(
+            &self.state,
+            &DashboardInputs {
+                incident: self.incident.as_ref(),
+                doctor: Some(&self.doctor),
+                recover: Some(&self.recover),
+            },
+        );
     }
 
     fn refresh(&mut self) {
         refresh(&mut self.state, crate::fetch_status);
-        self.state.last_result = self.last_action.clone();
-        self.view = build_view(&self.state);
+        let key = self
+            .state
+            .recent_freeze()
+            .map(|process| (process.pid, process.frozen_at_ms));
+        if key != self.incident_key {
+            self.incident = incident::for_state(&self.state);
+            self.incident_key = key;
+        }
+        self.rebuild();
         self.last_refresh = std::time::Instant::now();
     }
 
-    fn press(&mut self, button_id: &str) {
-        let Some(action) =
-            action_for(button_id, &self.view).and_then(|action| action.to_user_action())
-        else {
+    /// Runs `--doctor` (optionally with the repairs) on a worker thread.
+    fn start_doctor(&mut self, repair: bool) {
+        if self.doctor_job.is_some() {
+            return;
+        }
+        self.doctor.set_repair_pending(repair);
+        let program = run::svc_program();
+        self.footer = Some(if repair {
+            "손상 파일 자동 복구를 실행하는 중…".to_string()
+        } else {
+            "자가진단을 실행하는 중…".to_string()
+        });
+        self.doctor_job = Some(Job::spawn(move || {
+            run::doctor_json(&run::ProcessRunner, &program, repair)
+        }));
+    }
+
+    /// Runs the recovery wizard's dry run (or the apply pass) on a worker thread.
+    fn start_recover(&mut self, apply: bool) {
+        if self.recover_job.is_some() {
+            return;
+        }
+        let Some(request) = self.recover.request(apply) else {
+            self.footer = Some("사건 폴더를 먼저 지정해 주십시오.".to_string());
             return;
         };
-        let outcome = match crate::send(&action) {
-            Ok(crate::pipe_client::ActionReply::Confirmed(result)) => {
-                if result.accepted {
-                    format!("{}: {}", result.action, result.detail)
-                } else {
-                    format!("{} 거부됨: {}", result.action, result.detail)
+        let program = run::svc_program();
+        self.footer = Some(if apply {
+            "선택한 파일을 복구하는 중…".to_string()
+        } else {
+            "추출 키로 암호화 파일을 미리 확인하는 중…".to_string()
+        });
+        self.recover_job = Some(Job::spawn(move || {
+            run::recover_json(&run::ProcessRunner, &program, &request)
+        }));
+    }
+
+    fn poll_jobs(&mut self) {
+        if let Some(job) = &self.doctor_job {
+            if let Some(result) = job.poll() {
+                let elapsed = job.elapsed_label();
+                match result {
+                    Ok(document) => {
+                        let repair_ran = self.doctor.repair_pending;
+                        self.doctor = DoctorView::from_document(&document, elapsed);
+                        if repair_ran {
+                            self.incident = incident::for_state(&self.state);
+                        }
+                    }
+                    Err(err) => self.doctor = DoctorView::failed(err),
                 }
+                self.doctor_job = None;
+                self.footer = Some(self.doctor.summary_line());
+                self.rebuild();
             }
-            Ok(crate::pipe_client::ActionReply::Unconfirmed(_)) => {
-                format!("{}: 서비스 응답 확인 불가", action.name())
+        }
+
+        if let Some(job) = &self.recover_job {
+            if let Some(result) = job.poll() {
+                let elapsed = job.elapsed_label();
+                let applied = self.recover.applying;
+                match result {
+                    Ok(document) => {
+                        self.recover.apply_document(&document, elapsed, applied);
+                    }
+                    Err(err) => self.recover.mark_failed(err),
+                }
+                self.recover_job = None;
+                self.footer = Some(self.recover.summary_line());
+                self.rebuild();
             }
-            Err(err) => format!("{}: {err}", action.name()),
+        }
+    }
+
+    fn press(&mut self, button_id: &str, ctx: &eframe::egui::Context) {
+        let buttons = match self.tab {
+            Tab::Overview => &self.overview.buttons,
+            Tab::Recover => &self.recover.buttons,
+            Tab::Doctor => &self.doctor.buttons,
         };
-        self.last_action = Some(outcome);
-        self.refresh();
+        let Some(action) = action_for(button_id, buttons) else {
+            return;
+        };
+
+        match action {
+            DashboardAction::Close => {
+                ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Close);
+            }
+            DashboardAction::OpenRecover { ref incident } => {
+                if let Some(dir) = incident {
+                    self.recover.set_incident(dir);
+                }
+                self.tab = Tab::Recover;
+            }
+            DashboardAction::DoctorRescan => self.start_doctor(false),
+            DashboardAction::DoctorRepair => self.start_doctor(true),
+            DashboardAction::DoctorExport => {
+                self.footer = Some(match self.doctor.export() {
+                    Ok(path) => format!("진단 JSON을 저장했습니다: {}", path.display()),
+                    Err(err) => format!("진단 JSON 저장 실패: {err}"),
+                });
+            }
+            DashboardAction::RecoverDryRun => {
+                self.recover.set_applying(false);
+                self.start_recover(false);
+            }
+            DashboardAction::RecoverApply => {
+                self.recover.set_applying(true);
+                self.start_recover(true);
+            }
+            // The response buttons send the same authorized IPC action the menu does.
+            action => {
+                let Some(user_action) = action.to_user_action() else {
+                    return;
+                };
+                let outcome = match crate::send(&user_action) {
+                    Ok(crate::pipe_client::ActionReply::Confirmed(result)) => {
+                        if result.accepted {
+                            format!("{}: {}", result.action, result.detail)
+                        } else {
+                            format!("{} 거부됨: {}", result.action, result.detail)
+                        }
+                    }
+                    Ok(crate::pipe_client::ActionReply::Unconfirmed(_)) => {
+                        format!("{}: 서비스 응답 확인 불가", user_action.name())
+                    }
+                    Err(err) => format!("{}: {err}", user_action.name()),
+                };
+                self.last_action = Some(outcome);
+                self.refresh();
+            }
+        }
     }
 }
 
 #[cfg(windows)]
 impl eframe::App for DashboardApp {
     fn update(&mut self, ctx: &eframe::egui::Context, _frame: &mut eframe::Frame) {
-        use eframe::egui::{self, Color32, RichText};
+        use eframe::egui::{self, Margin, RichText, Stroke};
 
+        self.poll_jobs();
         if self.last_refresh.elapsed().as_millis() as u64 >= REFRESH_MS {
             self.refresh();
         }
 
-        egui::TopBottomPanel::top("blackwall_header").show(ctx, |ui| {
-            ui.add_space(6.0);
-            ui.heading(TITLE);
-            ui.label(&self.view.summary);
-            ui.add_space(6.0);
-        });
-
-        egui::TopBottomPanel::bottom("blackwall_actions").show(ctx, |ui| {
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                for button in self.view.buttons.clone() {
-                    let response = ui.add_enabled(
-                        button.enabled,
-                        egui::Button::new(button.label.clone()).min_size(egui::vec2(0.0, 30.0)),
-                    );
-                    if response.clicked() {
-                        if matches!(button.action, DashboardAction::Close) {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        // Header: title, refresh hint and the tab strip (mockup 1..3, identical on all tabs).
+        egui::TopBottomPanel::top("blackwall_header")
+            .frame(
+                egui::Frame::none()
+                    .fill(rgb(theme::BG))
+                    .inner_margin(Margin::symmetric(16.0, 10.0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(TITLE).size(17.0).color(rgb(theme::TEXT)));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new("실시간 갱신 · 1s")
+                                .size(12.0)
+                                .color(rgb(theme::MUTED)),
+                        );
+                    });
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    for tab in Tab::ALL {
+                        let active = tab == self.tab;
+                        let (fill, stroke, text) = if active {
+                            (
+                                mix(theme::PANEL, theme::ACCENT, 0.25),
+                                rgb(theme::ACCENT),
+                                rgb(theme::TEXT),
+                            )
                         } else {
-                            self.press(&button.id);
+                            (rgb(theme::PANEL), rgb(theme::LINE), rgb(theme::MUTED))
+                        };
+                        let button =
+                            egui::Button::new(RichText::new(tab.label()).size(13.0).color(text))
+                                .min_size(egui::vec2(0.0, 30.0))
+                                .fill(fill)
+                                .stroke(Stroke::new(1.0_f32, stroke))
+                                .rounding(6.0);
+                        if ui.add(button).clicked() {
+                            self.tab = tab;
                         }
                     }
-                }
-            });
-            if let Some(result) = &self.view.last_result {
-                ui.label(RichText::new(result).small());
-            }
-            if let Some(error) = &self.view.error {
-                ui.label(
-                    RichText::new(error)
-                        .small()
-                        .color(Color32::from_rgb(200, 120, 0)),
-                );
-            }
-            ui.add_space(6.0);
-        });
-
-        egui::CentralPanel::default().show(ctx, |ui| {
-            egui::Grid::new("blackwall_status")
-                .num_columns(2)
-                .spacing([18.0, 6.0])
-                .striped(true)
-                .show(ui, |ui| {
-                    for row in &self.view.status_rows {
-                        ui.label(row.label.clone());
-                        let color = match row.tone {
-                            Tone::Good => Color32::from_rgb(40, 150, 70),
-                            Tone::Warn => Color32::from_rgb(190, 120, 0),
-                            Tone::Bad => Color32::from_rgb(190, 40, 40),
-                            Tone::Neutral => ui.visuals().text_color(),
-                        };
-                        ui.label(RichText::new(row.value.clone()).color(color));
-                        ui.end_row();
-                    }
                 });
+            });
 
-            ui.separator();
-            ui.label(RichText::new("최근 사건").strong());
-            if self.view.incidents.is_empty() {
-                ui.label("동결된 프로세스가 없습니다.");
-            } else {
-                egui::ScrollArea::vertical()
-                    .max_height(220.0)
-                    .show(ui, |ui| {
-                        for incident in &self.view.incidents {
-                            ui.horizontal(|ui| {
-                                ui.label(format!("PID {}", incident.pid));
-                                ui.label(RichText::new(&incident.image).monospace());
-                                ui.label(format!("점수 {}", incident.score));
-                            });
-                            if let Some(dir) = &incident.quarantine {
-                                ui.label(RichText::new(dir).small());
+        // Footer: the tab's action bar, then the last result/status line.
+        egui::TopBottomPanel::bottom("blackwall_actions")
+            .frame(
+                egui::Frame::none()
+                    .fill(rgb(theme::BG))
+                    .inner_margin(Margin::symmetric(16.0, 10.0)),
+            )
+            .show(ctx, |ui| {
+                let buttons = match self.tab {
+                    Tab::Overview => self.overview.buttons.clone(),
+                    Tab::Recover => self.recover.buttons.clone(),
+                    Tab::Doctor => self.doctor.buttons.clone(),
+                };
+                let mut pressed: Option<String> = None;
+                ui.horizontal(|ui| {
+                    for button in buttons
+                        .iter()
+                        .filter(|button| button.id != "dashboard:close")
+                    {
+                        if ui.add(button_widget(button)).clicked() {
+                            pressed = Some(button.id.clone());
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if let Some(close) = buttons.iter().find(|b| b.id == "dashboard:close") {
+                            if ui.add(button_widget(close)).clicked() {
+                                pressed = Some(close.id.clone());
                             }
                         }
                     });
-            }
-        });
+                });
+                if let Some(id) = pressed {
+                    self.press(&id, ctx);
+                }
+
+                let hint = match self.tab {
+                    Tab::Recover => self.recover.hint_line(),
+                    Tab::Doctor => self.doctor.export_line(),
+                    Tab::Overview => None,
+                };
+                let mut line = |text: &str, tone: Tone| {
+                    ui.label(RichText::new(text).size(11.5).color(rgb(tone.rgb())));
+                };
+                if let Some(hint) = hint {
+                    line(&hint, Tone::Neutral);
+                }
+                if let Some(job) = self.doctor_job.as_ref().or(self.recover_job.as_ref()) {
+                    line(
+                        &format!("작업 진행 중 · {}", job.elapsed_label()),
+                        Tone::Accent,
+                    );
+                }
+                if let Some(footer) = self.footer.clone() {
+                    line(&one_line(&footer), Tone::Neutral);
+                }
+                if let Some(result) = self.overview.last_result.clone() {
+                    line(&one_line(&result), Tone::Good);
+                }
+                if let Some(error) = self.overview.error.clone() {
+                    line(&one_line(&error), Tone::Warn);
+                }
+            });
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::none()
+                    .fill(rgb(theme::BG))
+                    .inner_margin(Margin::symmetric(16.0, 4.0)),
+            )
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| match self.tab {
+                        Tab::Overview => overview::draw(ui, &self.overview),
+                        Tab::Recover => recover::draw(ui, &mut self.recover),
+                        Tab::Doctor => doctor::draw(ui, &self.doctor),
+                    });
+            });
 
         // The dashboard is an on-demand view: poll only while it is open.
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        // Nothing to keep: the view model is plain data and the context is dropped by
+        // Nothing to keep: the view models are plain data and the context is dropped by
         // eframe right after this call (KH-003).
     }
+}
+
+/// Draws a status pill (`PASS`, `정상`, `격리 대기`, …) in its own colour.
+#[cfg(windows)]
+pub fn badge(ui: &mut eframe::egui::Ui, badge: &Badge) {
+    use eframe::egui::{Frame, Margin, RichText, Stroke};
+
+    Frame::none()
+        .fill(mix(theme::CARD, badge.tone.rgb(), 0.18))
+        .stroke(Stroke::new(1.0_f32, rgb(badge.tone.rgb())))
+        .rounding(4.0)
+        .inner_margin(Margin::symmetric(6.0, 2.0))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(&badge.text)
+                    .size(11.0)
+                    .color(rgb(badge.tone.rgb())),
+            );
+        });
+}
+
+/// One action-bar button in the approved style (dark fill, coloured text and border).
+#[cfg(windows)]
+pub fn button_widget(button: &ActionButton) -> eframe::egui::Button<'_> {
+    use eframe::egui::{Button, RichText, Stroke};
+
+    let color = if button.enabled {
+        rgb(button.tone.rgb())
+    } else {
+        rgb(theme::MUTED)
+    };
+    let fill = if button.enabled {
+        mix(theme::CARD, button.tone.rgb(), 0.12)
+    } else {
+        rgb(theme::PANEL)
+    };
+    let stroke = if button.enabled {
+        Stroke::new(1.0_f32, rgb(button.tone.rgb()))
+    } else {
+        Stroke::new(1.0_f32, rgb(theme::LINE))
+    };
+    Button::new(RichText::new(&button.label).size(13.0).color(color))
+        .min_size(eframe::egui::vec2(0.0, 32.0))
+        .fill(fill)
+        .stroke(stroke)
+        .rounding(6.0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blackwall_core::ipc::FrozenProcess;
 
-    fn status(frozen: Vec<FrozenProcess>, host_isolated: bool) -> StatusSnapshot {
-        let active_alerts = frozen.len() as u32;
-        StatusSnapshot {
-            protocol_version: blackwall_core::ipc::PROTOCOL_VERSION,
-            service_version: "0.1.0".to_string(),
-            protected: true,
-            host_isolated,
-            uptime_secs: 3_725,
-            frozen_processes: frozen,
-            active_alerts,
-            watched_directories: vec![r"C:\Users\me\Documents".to_string()],
-            captured_at_ms: 1_000,
+    #[test]
+    fn the_three_tabs_have_stable_ids_and_labels() {
+        assert_eq!(Tab::ALL.len(), 3);
+        assert_eq!(Tab::Overview.id(), "overview");
+        assert_eq!(Tab::Recover.id(), "recover");
+        assert_eq!(Tab::Doctor.id(), "doctor");
+        assert_eq!(Tab::Overview.label(), "보호 상태 · 위협 대응");
+        assert_eq!(Tab::Recover.label(), "추출 키 복구 위저드");
+        assert_eq!(Tab::Doctor.label(), "자가진단 (--doctor)");
+    }
+
+    #[test]
+    fn the_palette_matches_the_approved_mockups() {
+        assert_eq!(theme::BG, (27, 27, 30));
+        assert_eq!(theme::PANEL, (36, 37, 42));
+        assert_eq!(theme::CARD, (45, 47, 54));
+        assert_eq!(theme::ACCENT, (74, 144, 226));
+        assert_eq!(theme::GOOD, (62, 196, 125));
+        assert_eq!(theme::WARN, (238, 179, 56));
+        assert_eq!(theme::BAD, (232, 82, 82));
+        assert_eq!(Tone::Good.rgb(), theme::GOOD);
+        assert_eq!(Tone::Bad.name(), "bad");
+        assert_eq!(Tone::Accent.name(), "accent");
+    }
+
+    #[test]
+    fn badges_follow_the_doctor_and_recovery_vocabularies() {
+        assert_eq!(Badge::of_status("PASS"), Badge::new("PASS", Tone::Good));
+        assert_eq!(Badge::of_status("WARN"), Badge::new("WARN", Tone::Warn));
+        assert_eq!(Badge::of_status("FAIL"), Badge::new("FAIL", Tone::Bad));
+        assert_eq!(Badge::of_status("VERIFIED"), Badge::new("PASS", Tone::Good));
+        assert_eq!(Badge::of_status("PROBABLE").tone, Tone::Warn);
+        assert_eq!(Badge::of_status("UNMATCHED").tone, Tone::Bad);
+    }
+
+    #[test]
+    fn only_the_response_buttons_reach_the_service() {
+        assert!(DashboardAction::Resume { pid: 4 }
+            .to_user_action()
+            .is_some());
+        assert!(DashboardAction::Terminate { pid: 4 }
+            .to_user_action()
+            .is_some());
+        assert!(DashboardAction::SetHostIsolation { isolate: true }
+            .to_user_action()
+            .is_some());
+        for action in [
+            DashboardAction::Close,
+            DashboardAction::OpenRecover { incident: None },
+            DashboardAction::RecoverDryRun,
+            DashboardAction::RecoverApply,
+            DashboardAction::DoctorRescan,
+            DashboardAction::DoctorRepair,
+            DashboardAction::DoctorExport,
+        ] {
+            assert!(action.to_user_action().is_none(), "{action:?}");
         }
-    }
-
-    fn frozen(pid: u32, score: u32, frozen_at_ms: u64) -> FrozenProcess {
-        FrozenProcess {
-            pid,
-            group_id: u64::from(pid),
-            image_path: format!(r"C:\Users\me\Downloads\sim_{pid}.exe"),
-            score,
-            frozen_at_ms,
-            dump_path: Some(format!(
-                r"C:\ProgramData\BlackWall\Quarantine\{pid}\fast_rw_dump.bin"
-            )),
-        }
-    }
-
-    fn connected(snapshot: StatusSnapshot) -> TrayState {
-        let mut state = TrayState::disconnected("not queried");
-        state.apply_status(snapshot);
-        state
-    }
-
-    #[test]
-    fn a_healthy_service_shows_protection_and_no_incidents() {
-        let view = build_view(&connected(status(Vec::new(), false)));
-        assert!(view.incidents.is_empty());
-        assert_eq!(view.status_rows[0].value, "보호 중");
-        assert_eq!(view.status_rows[0].tone, Tone::Good);
-        assert_eq!(view.status_rows[1].value, "0건");
-        assert_eq!(view.status_rows[2].value, "꺼짐");
-
-        let text = view.render_text();
-        assert!(
-            text.contains("status id=protection tone=good value=보호 중"),
-            "{text}"
-        );
-        assert!(text.contains("incident none"), "{text}");
-        assert!(
-            text.contains("button id=dashboard:resume:0 enabled=false"),
-            "{text}"
-        );
-        assert!(
-            text.contains("button id=dashboard:host_toggle enabled=true"),
-            "{text}"
-        );
-    }
-
-    #[test]
-    fn a_frozen_process_fills_the_incident_list_and_the_action_buttons() {
-        let view = build_view(&connected(status(vec![frozen(4242, 100, 1_500)], false)));
-        assert!(!view.incidents.is_empty());
-        assert_eq!(view.incidents.len(), 1);
-        assert_eq!(view.incidents[0].pid, 4242);
-        assert_eq!(view.incidents[0].image, "sim_4242.exe");
-        assert_eq!(view.status_rows[0].tone, Tone::Bad);
-        assert!(view.status_rows[0].value.contains("1건"));
-
-        let text = view.render_text();
-        assert!(
-            text.contains("incident pid=4242 score=100 image=sim_4242.exe frozen_at_ms=1500"),
-            "{text}"
-        );
-        assert!(
-            text.contains("button id=dashboard:resume:4242 enabled=true"),
-            "{text}"
-        );
-        assert!(
-            text.contains("button id=dashboard:terminate:4242 enabled=true"),
-            "{text}"
-        );
-
-        let resume = action_for("dashboard:resume:4242", &view).expect("resume action");
-        assert_eq!(resume, DashboardAction::Resume { pid: 4242 });
-        let Some(UserAction::FalsePositiveResume {
-            pid,
-            add_to_whitelist,
-            ..
-        }) = resume.to_user_action()
-        else {
-            panic!("resume must map to FalsePositiveResume");
-        };
-        assert_eq!(pid, 4242);
-        assert!(add_to_whitelist);
-
-        let terminate = action_for("dashboard:terminate:4242", &view).expect("terminate");
-        assert!(matches!(
-            terminate.to_user_action(),
-            Some(UserAction::Terminate { pid: 4242, .. })
-        ));
-    }
-
-    #[test]
-    fn incidents_are_listed_newest_first() {
-        let view = build_view(&connected(status(
-            vec![frozen(1, 100, 100), frozen(2, 120, 900), frozen(3, 90, 500)],
-            false,
-        )));
-        assert_eq!(
-            view.incidents.iter().map(|row| row.pid).collect::<Vec<_>>(),
-            vec![2, 3, 1]
-        );
-        assert_eq!(view.incidents[0].score, 120);
-    }
-
-    #[test]
-    fn host_isolation_is_reflected_in_the_row_and_the_toggle() {
-        let view = build_view(&connected(status(Vec::new(), true)));
-        assert_eq!(view.status_rows[2].value, "켜짐 (루프백·DHCP만 허용)");
-        assert_eq!(view.status_rows[2].tone, Tone::Warn);
-        let toggle = action_for("dashboard:host_toggle", &view).expect("toggle");
-        assert_eq!(toggle, DashboardAction::SetHostIsolation { isolate: false });
-        assert!(matches!(
-            toggle.to_user_action(),
-            Some(UserAction::HostUnisolate)
-        ));
-    }
-
-    #[test]
-    fn a_disconnected_service_disables_every_action_but_close() {
-        let mut state = TrayState::disconnected("pipe unavailable");
-        state.apply_error("pipe unavailable");
-        let view = build_view(&state);
-        assert!(!view.buttons[0].enabled);
-        assert!(!view.buttons[1].enabled);
-        assert!(!view.buttons[2].enabled);
-        assert!(view.buttons[3].enabled, "close is always possible");
-        assert_eq!(view.status_rows[0].tone, Tone::Warn);
-        assert!(view.render_text().contains("error=pipe unavailable"));
     }
 
     #[test]
     fn action_for_ignores_disabled_buttons_and_unknown_ids() {
-        let view = build_view(&TrayState::disconnected("closed"));
-        assert_eq!(action_for("dashboard:resume:0", &view), None);
-        assert_eq!(action_for("dashboard:not_a_button", &view), None);
+        let buttons = vec![
+            ActionButton::new(
+                "dashboard:close",
+                "[닫기]",
+                true,
+                DashboardAction::Close,
+                Tone::Neutral,
+            ),
+            ActionButton::new(
+                "dashboard:resume:0",
+                "[오탐: 재개]",
+                false,
+                DashboardAction::Resume { pid: 0 },
+                Tone::Good,
+            ),
+        ];
         assert_eq!(
-            action_for("dashboard:close", &view),
+            action_for("dashboard:close", &buttons),
             Some(DashboardAction::Close)
         );
-        assert_eq!(DashboardAction::Close.to_user_action(), None);
+        assert_eq!(action_for("dashboard:resume:0", &buttons), None);
+        assert_eq!(action_for("nope", &buttons), None);
     }
 
     #[test]
@@ -826,13 +1080,39 @@ mod tests {
     #[test]
     fn the_refresh_path_applies_a_snapshot_or_an_error() {
         let mut state = TrayState::disconnected("not queried");
-        refresh(&mut state, || Ok(status(Vec::new(), false)));
+        refresh(&mut state, || {
+            Ok(StatusSnapshot {
+                protocol_version: blackwall_core::ipc::PROTOCOL_VERSION,
+                service_version: "0.1.0".to_string(),
+                protected: true,
+                host_isolated: false,
+                uptime_secs: 1,
+                frozen_processes: Vec::new(),
+                active_alerts: 0,
+                watched_directories: vec![r"C:\Users\me\Documents".to_string()],
+                captured_at_ms: 1,
+            })
+        });
         assert!(state.connected);
         assert!(state.last_error.is_none());
 
         refresh(&mut state, || Err("pipe unavailable".to_string()));
         assert!(!state.connected);
         assert_eq!(state.last_error.as_deref(), Some("pipe unavailable"));
+    }
+
+    #[test]
+    fn the_dump_stays_one_fact_per_line() {
+        let mut out = String::new();
+        push_field(&mut out, "detail", Some("first\nsecond"));
+        push_field(&mut out, "missing", None);
+        assert_eq!(out, " detail=first second");
+    }
+
+    #[test]
+    fn export_names_cannot_escape_their_folder() {
+        assert_eq!(file_safe("inc_1/../x"), "inc_1_.._x");
+        assert_eq!(file_safe("doctor-20261212.json"), "doctor-20261212.json");
     }
 
     #[cfg(not(windows))]

@@ -106,6 +106,7 @@ fn main() -> ExitCode {
             accept_probable: options.accept_probable,
             extra_keys: options.recover_keys.clone(),
             overwrite: options.overwrite,
+            only: options.recover_only.clone(),
         };
         return ExitCode::from(recover_cli::run(&request));
     }

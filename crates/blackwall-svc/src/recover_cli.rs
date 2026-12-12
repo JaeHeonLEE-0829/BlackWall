@@ -18,7 +18,7 @@
 //! Exit codes: `0` a file was (or, in a dry run, could be) recovered, `3` no candidate keys
 //! were found, `4` nothing was recoverable, `2` usage error.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use blackwall_core::recover::{
     apply_scan, load_candidates, scan_directory, AesMode, ApplyOptions, ApplyReport, KeyCandidate,
@@ -53,6 +53,11 @@ pub struct RecoverRequest {
     pub extra_keys: Vec<String>,
     /// Replace an existing target file instead of choosing a `.recovered` name.
     pub overwrite: bool,
+    /// Act only on these encrypted files (`--recover-only`, repeatable).
+    ///
+    /// Empty means "every file the scan finds". The dashboard's wizard sends the files the
+    /// user left ticked, so an unticked file is neither written nor listed.
+    pub only: Vec<PathBuf>,
 }
 
 /// Exit codes, mirrored in `USAGE`.
@@ -228,6 +233,7 @@ pub fn run(request: &RecoverRequest) -> u8 {
         }
     };
     warnings.extend(scan.warnings.iter().cloned());
+    let scan = restrict_to_selection(scan, &request.only, &mut warnings);
 
     let applied = if request.dry_run {
         None
@@ -403,6 +409,48 @@ fn print_human(document: &RecoverDocument) {
     if document.written == 0 && !document.dry_run && document.verified + document.probable > 0 {
         println!("[recover] nothing was written; re-run without --dry-run to write it");
     }
+}
+
+/// Keeps only the files the caller asked for (`--recover-only`).
+///
+/// The scan walks the whole directory, so the selection is applied afterwards: an unticked
+/// file then disappears from `files[]` and from the apply pass that follows. Matching is
+/// separator- and case-insensitive because the path the UI holds may have been through
+/// `canonicalize()` (`\\?\C:\…`) or come back with `/` from a JSON round trip (KH-030).
+fn restrict_to_selection(
+    mut scan: RecoveryScan,
+    only: &[PathBuf],
+    warnings: &mut Vec<String>,
+) -> RecoveryScan {
+    if only.is_empty() {
+        return scan;
+    }
+    let wanted: Vec<String> = only.iter().map(|path| normalise(path)).collect();
+    scan.files
+        .retain(|file| wanted.iter().any(|want| *want == normalise(&file.path)));
+    scan.files.shrink_to_fit();
+
+    let found = scan.files.len();
+    if found == 0 {
+        warnings.push(format!(
+            "--recover-only matched none of the {scanned} scanned file(s)",
+            scanned = scan.files_scanned
+        ));
+    } else if found < wanted.len() {
+        warnings.push(format!(
+            "--recover-only: {} of {} path(s) were not in the scan",
+            wanted.len() - found,
+            wanted.len()
+        ));
+    }
+    scan
+}
+
+/// Comparison key for a path: lower case with `/` separators and the verbatim prefix gone.
+fn normalise(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    text.replace('\\', "/").to_lowercase()
 }
 
 /// Small helper used by tests and the dashboard: does this status mean "safe to write"?
@@ -658,6 +706,111 @@ mod tests {
 
         let scan = scan_directory(&dir, &keys, &ScanOptions::default()).expect("scan");
         assert_eq!(scan.files[0].plaintext_sha256, sha256_hex(&plaintext));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Two encrypted files and one key: the shape the wizard's tick boxes act on.
+    fn two_file_incident(name: &str) -> (PathBuf, Vec<PathBuf>) {
+        let dir = temp_dir(name);
+        let mut written = Vec::new();
+        for file in ["report.docx.locked", "budget.xlsx.locked"] {
+            let path = dir.join(file);
+            std::fs::write(
+                &path,
+                encrypt_container(&KEY, AesMode::Cbc, &[3u8; 16], b"PK\x03\x04payload")
+                    .expect("encrypt"),
+            )
+            .expect("write");
+            written.push(path);
+        }
+        std::fs::write(
+            dir.join("key_candidates.json"),
+            format!(
+                r#"{{"candidates":[{{"key_hex":"{}"}}]}}"#,
+                blackwall_core::recover::hex_encode(&KEY)
+            ),
+        )
+        .expect("write");
+        (dir, written)
+    }
+
+    #[test]
+    fn only_the_selected_files_are_reported_and_written() {
+        let (dir, files) = two_file_incident("only");
+        let out = dir.join("out");
+        let request = RecoverRequest {
+            incident_dir: dir.clone(),
+            output_dir: Some(out.clone()),
+            only: vec![files[0].clone()],
+            ..RecoverRequest::default()
+        };
+        assert_eq!(run(&request), EXIT_OK);
+
+        let keys = gather_keys(&request).0;
+        let scan = scan_directory(&dir, &keys, &ScanOptions::default()).expect("scan");
+        let mut warnings = Vec::new();
+        let scan = restrict_to_selection(scan, &request.only, &mut warnings);
+        let document = build_document(
+            &request,
+            &scan,
+            None,
+            &None,
+            &warnings,
+            &dir.display().to_string(),
+        );
+        assert_eq!(document.files.len(), 1, "the unticked file is not listed");
+        assert!(document.files[0].path.ends_with("report.docx.locked"));
+        assert_eq!(document.verified, 1);
+        assert!(
+            warnings.is_empty(),
+            "a selection that matched is not a warning: {warnings:?}"
+        );
+
+        // Only the ticked file reached the output directory.
+        assert!(out.join("report.docx").is_file());
+        assert!(!out.join("budget.xlsx").exists());
+        // No backup directory was asked for, so the originals are untouched.
+        assert!(files[1].is_file());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_selection_that_matches_nothing_warns_instead_of_recovering_everything() {
+        let (dir, _files) = two_file_incident("only-miss");
+        let request = RecoverRequest {
+            incident_dir: dir.clone(),
+            dry_run: true,
+            only: vec![dir.join("does-not-exist.pdf.enc")],
+            ..RecoverRequest::default()
+        };
+        let keys = gather_keys(&request).0;
+        let scan = scan_directory(&dir, &keys, &ScanOptions::default()).expect("scan");
+        assert_eq!(scan.files.len(), 2, "the scan itself still sees both files");
+
+        let mut warnings = Vec::new();
+        let scan = restrict_to_selection(scan, &request.only, &mut warnings);
+        assert!(scan.files.is_empty());
+        assert_eq!(scan.verified(), 0, "nothing is written by accident");
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("matched none"), "{warnings:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_empty_selection_leaves_the_scan_untouched() {
+        let (dir, _files) = two_file_incident("only-empty");
+        let request = RecoverRequest {
+            incident_dir: dir.clone(),
+            dry_run: true,
+            ..RecoverRequest::default()
+        };
+        let keys = gather_keys(&request).0;
+        let scan = scan_directory(&dir, &keys, &ScanOptions::default()).expect("scan");
+        assert_eq!(scan.files.len(), 2);
+        let mut warnings = Vec::new();
+        let scan = restrict_to_selection(scan, &request.only, &mut warnings);
+        assert_eq!(scan.files.len(), 2);
+        assert!(warnings.is_empty());
         std::fs::remove_dir_all(&dir).ok();
     }
 

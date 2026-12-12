@@ -8,6 +8,7 @@ description = "BlackWall lightweight system tray UI (Session 1+)"
 
 [dependencies]
 blackwall-core = { path = "../blackwall-core" }
+serde = { workspace = true }
 serde_json = { workspace = true }
 
 # The tray icon, its menu and the on-demand dashboard only exist on Windows. Keeping them

@@ -1,0 +1,620 @@
+//! Reader for the `incident.json` the service writes into a quarantine folder.
+//!
+//! The dashboard has two data sources and they answer different questions:
+//!
+//! * the IPC status snapshot (a `StatusSnapshot`) says *what is frozen right now*,
+//! * `incident.json` says *what actually happened* — the signals that scored the process,
+//!   the response steps, the dump and the key-scan result.
+//!
+//! The banner ("동결·덤프·키 상태") and the response timeline are built from the second one,
+//! so they show measured facts instead of guessed ones. The file is written by the service
+//! with [`blackwall_svc::artifacts`]' schema 1 and lives next to `fast_rw_dump.bin`, which
+//! is the only quarantine path the status snapshot carries.
+//!
+//! Nothing here fails loudly: a quarantine folder can be cleaned, locked or owned by
+//! another account, and the dashboard still has to open. [`read`] returns a `Result` and
+//! the caller falls back to the snapshot-only view.
+
+#![cfg_attr(not(windows), allow(dead_code))]
+
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+use crate::model::TrayState;
+
+/// Artifact file written by `artifacts::write_quarantine_artifacts`.
+pub const INCIDENT_FILE: &str = "incident.json";
+/// Schema version this reader understands (the service's `artifacts::SCHEMA_VERSION`).
+pub const SUPPORTED_SCHEMA: u32 = 1;
+
+/// One scoring signal that fired, with the Korean label the UI shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignalRow {
+    /// Stable code (`canary_modify`, ...).
+    pub code: String,
+    /// Korean label for the code.
+    pub label: String,
+    /// Weight of one occurrence.
+    pub weight: u32,
+    /// Occurrences inside the scoring window.
+    pub occurrences: u32,
+}
+
+/// One step of the response the service executed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepRow {
+    /// Raw step (`suspend:4242:ok`).
+    pub raw: String,
+    /// Korean description for the timeline.
+    pub label: String,
+    /// Short right-hand value (`PID 4242`, `128 MiB`, ...).
+    pub value: String,
+    /// Whether the step succeeded.
+    pub ok: bool,
+}
+
+/// Dump section of the incident.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DumpRow {
+    /// Dump file path.
+    pub path: String,
+    /// Bytes written.
+    pub bytes: u64,
+    /// Memory regions included.
+    pub regions: u32,
+    /// Time the dump took.
+    pub elapsed_ms: u64,
+    /// Whether it was a full dump.
+    pub full_dump: bool,
+}
+
+/// The parts of `incident.json` the dashboard uses.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IncidentSummary {
+    /// Process the incident is about.
+    pub pid: u32,
+    /// Executable path as recorded.
+    pub image_path: String,
+    /// Score at detection time.
+    pub score: u32,
+    /// `critical` / `suspicious` / `normal`.
+    pub severity: String,
+    /// SHA-256 of the image, when it was hashed.
+    pub sha256: Option<String>,
+    /// Command line, when it was captured.
+    pub command_line: Option<String>,
+    /// Detection time (Unix epoch milliseconds).
+    pub detected_at_ms: u64,
+    /// Time the response started (Unix epoch milliseconds).
+    pub frozen_at_ms: u64,
+    /// Time the whole response took.
+    pub latency_ms: u64,
+    /// Whether the process tree was fully suspended.
+    pub frozen: bool,
+    /// How many processes were suspended.
+    pub suspended: usize,
+    /// Signals that scored the process.
+    pub signals: Vec<SignalRow>,
+    /// Response steps in the order the service ran them.
+    pub steps: Vec<StepRow>,
+    /// Dump, when one was written.
+    pub dump: Option<DumpRow>,
+    /// Key candidates found in the dump.
+    pub key_candidates: Option<usize>,
+    /// Key-scan failure, when the scan could not run.
+    pub key_scan_error: Option<String>,
+    /// Quarantine directory recorded by the service.
+    pub quarantine_dir: String,
+    /// Errors the response recorded.
+    pub errors: Vec<String>,
+}
+
+impl IncidentSummary {
+    /// File name of the image, for the banner headline.
+    pub fn image_name(&self) -> String {
+        crate::model::image_name(&self.image_path)
+    }
+
+    /// Korean label of the severity.
+    pub fn severity_label(&self) -> &'static str {
+        match self.severity.as_str() {
+            "critical" => "치명적",
+            "suspicious" => "의심",
+            _ => "정상",
+        }
+    }
+
+    /// One-line description of the freeze state for the banner badge.
+    pub fn freeze_label(&self) -> &'static str {
+        if self.frozen {
+            "동결됨"
+        } else {
+            "부분 동결"
+        }
+    }
+
+    /// One-line description of the dump state.
+    pub fn dump_label(&self) -> String {
+        match &self.dump {
+            Some(dump) => format!("덤프 {}", bytes_label(dump.bytes)),
+            None => "덤프 없음".to_string(),
+        }
+    }
+
+    /// One-line description of the key status.
+    pub fn key_label(&self) -> String {
+        match (self.key_candidates, &self.key_scan_error) {
+            (Some(count), _) if count > 0 => format!("추출 키 {count}건"),
+            (Some(_), _) => "추출 키 없음".to_string(),
+            (None, Some(_)) => "키 스캔 실패".to_string(),
+            (None, None) => "키 스캔 안 함".to_string(),
+        }
+    }
+
+    /// Signals as `카나리 변조 시도 +100 ×3` items, for the banner detail line.
+    pub fn signal_summary(&self) -> String {
+        if self.signals.is_empty() {
+            return "기록된 신호 없음".to_string();
+        }
+        self.signals
+            .iter()
+            .map(|signal| {
+                if signal.occurrences > 1 {
+                    format!("{} ×{}", signal.label, signal.occurrences)
+                } else {
+                    signal.label.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+}
+
+/// Reads and parses `incident.json` in `dir`.
+pub fn read(dir: &Path) -> Result<IncidentSummary, String> {
+    let path = dir.join(INCIDENT_FILE);
+    let text =
+        std::fs::read_to_string(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+    parse(&text)
+}
+
+/// The quarantine folder of the newest frozen process, when the snapshot tells us one.
+///
+/// The snapshot carries the dump path (`…\Quarantine\inc_…\fast_rw_dump.bin`), and the
+/// incident folder is its parent. A process frozen without a dump has no path to guess
+/// from, and the caller offers the manual input instead of inventing one.
+pub fn quarantine_dir_of(dump_path: Option<&str>) -> Option<PathBuf> {
+    parent_dir(dump_path?)
+}
+
+/// Parent of a Windows *or* POSIX path, taken as text.
+///
+/// `Path::parent` only knows the separator of the host it runs on, so on Linux it reads
+/// `C:\a\b.bin` as one file name and returns `""` — the trap KH-030 records. The tray's
+/// paths always come from the service on Windows, and the unit tests run on Linux, so the
+/// split is done on both separators explicitly.
+pub fn parent_dir(path: &str) -> Option<PathBuf> {
+    let trimmed = path.trim_end_matches(['\\', '/']);
+    let cut = trimmed.rfind(['\\', '/'])?;
+    if cut == 0 {
+        return None;
+    }
+    Some(PathBuf::from(&trimmed[..cut]))
+}
+
+/// Reads the incident of the newest freeze in `state`.
+pub fn for_state(state: &TrayState) -> Option<IncidentSummary> {
+    let process = state.recent_freeze()?;
+    let dir = quarantine_dir_of(process.dump_path.as_deref())?;
+    read(&dir).ok()
+}
+
+/// Parses an `incident.json` document.
+pub fn parse(text: &str) -> Result<IncidentSummary, String> {
+    let document: Document =
+        serde_json::from_str(text).map_err(|err| format!("incident.json: {err}"))?;
+    if document.schema_version > SUPPORTED_SCHEMA {
+        return Err(format!(
+            "incident.json: schema {} is newer than {SUPPORTED_SCHEMA}",
+            document.schema_version
+        ));
+    }
+
+    Ok(IncidentSummary {
+        pid: document.pid,
+        image_path: document.image_path,
+        score: document.score,
+        severity: document.severity,
+        sha256: document.sha256,
+        command_line: document.command_line,
+        detected_at_ms: document.detected_at_ms,
+        frozen_at_ms: document.generated_at_ms,
+        latency_ms: document.latency_ms,
+        frozen: document.frozen,
+        suspended: document.suspended_pids.len(),
+        signals: document
+            .signals
+            .iter()
+            .map(|signal| SignalRow {
+                code: signal.code.clone(),
+                label: signal_label(&signal.code).to_string(),
+                weight: signal.weight,
+                occurrences: signal.occurrences,
+            })
+            .collect(),
+        steps: document
+            .response_steps
+            .iter()
+            .map(|raw| describe_step(raw))
+            .collect(),
+        dump: document.dump.map(|dump| DumpRow {
+            path: dump.path,
+            bytes: dump.bytes_written,
+            regions: dump.regions,
+            elapsed_ms: dump.elapsed_ms,
+            full_dump: dump.full_dump,
+        }),
+        key_candidates: document.key_scan.as_ref().map(|scan| scan.candidate_count),
+        key_scan_error: document
+            .errors
+            .iter()
+            .find(|error| error.starts_with("key_scan"))
+            .cloned(),
+        quarantine_dir: document.quarantine_dir,
+        errors: document.errors,
+    })
+}
+
+/// Korean label of a scoring signal code.
+///
+/// Unknown codes keep their raw text: a new signal must still be visible in the timeline
+/// rather than silently disappearing (the same rule as the scorer's own log lines).
+pub fn signal_label(code: &str) -> &str {
+    match code {
+        "canary_modify" => "카나리 변조 시도",
+        "watchdog_kill_attempt" => "워치독 종료 시도",
+        "recovery_disable_cmd" => "복구 비활성화 명령",
+        "threat_intel_or_yara_match" => "위협 인텔·YARA 매치",
+        "c2_network_attempt" => "C2 연결 시도",
+        "mass_modify_or_ext_change" => "대량 파일 변경",
+        "entropy_spike" => "엔트로피 급증",
+        other => other,
+    }
+}
+
+/// Korean description of one `response_steps` entry (see `artifacts::describe_step`).
+fn describe_step(raw: &str) -> StepRow {
+    let mut parts = raw.splitn(4, ':');
+    let kind = parts.next().unwrap_or_default();
+    let first = parts.next().unwrap_or_default();
+    let second = parts.next().unwrap_or_default();
+    let rest = parts.next().unwrap_or_default();
+
+    let (label, value, ok) = match kind {
+        "tree" => (
+            "프로세스 트리 탐색 (NtQuerySystemInformation)".to_string(),
+            first.to_string(),
+            true,
+        ),
+        "suspend" => (
+            "프로세스 트리 동결 (NtSuspendProcess)".to_string(),
+            format!("PID {first}"),
+            second == "ok",
+        ),
+        "isolate" => (
+            "네트워크 차단 (WFP 아웃바운드)".to_string(),
+            format!("PID {first}"),
+            second == "ok",
+        ),
+        "dump" => (
+            "메모리 덤프 (MiniDumpWriteDump)".to_string(),
+            format!("{} · PID {first}", bytes_label(second.parse().unwrap_or(0))),
+            true,
+        ),
+        "dump_skipped" => (
+            "메모리 덤프 건너뜀".to_string(),
+            format!("PID {first} · {second} {rest}").trim().to_string(),
+            false,
+        ),
+        "failed" => (
+            format!("실패: {first}"),
+            format!("{second} {rest}").trim().to_string(),
+            false,
+        ),
+        other => (other.to_string(), rest.to_string(), true),
+    };
+
+    StepRow {
+        raw: raw.to_string(),
+        label,
+        value,
+        ok,
+    }
+}
+
+/// `1.4 MB` / `420 KB` style size for the UI.
+pub fn bytes_label(bytes: u64) -> String {
+    const KB: u64 = 1_024;
+    const MB: u64 = KB * 1_024;
+    const GB: u64 = MB * 1_024;
+    if bytes >= GB {
+        format!("{:.1} GB", bytes as f64 / GB as f64)
+    } else if bytes >= MB {
+        format!("{:.1} MB", bytes as f64 / MB as f64)
+    } else if bytes >= KB {
+        format!("{} KB", bytes / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// serde mirror of `blackwall_svc::artifacts::IncidentDocument` (schema 1)
+// ---------------------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct Document {
+    #[serde(default)]
+    schema_version: u32,
+    #[serde(default)]
+    pid: u32,
+    #[serde(default)]
+    image_path: String,
+    #[serde(default)]
+    command_line: Option<String>,
+    #[serde(default)]
+    sha256: Option<String>,
+    #[serde(default)]
+    score: u32,
+    #[serde(default)]
+    severity: String,
+    #[serde(default)]
+    signals: Vec<Signal>,
+    #[serde(default)]
+    detected_at_ms: u64,
+    #[serde(default)]
+    generated_at_ms: u64,
+    #[serde(default)]
+    frozen: bool,
+    #[serde(default)]
+    suspended_pids: Vec<u32>,
+    #[serde(default)]
+    latency_ms: u64,
+    #[serde(default)]
+    quarantine_dir: String,
+    #[serde(default)]
+    dump: Option<Dump>,
+    #[serde(default)]
+    key_scan: Option<KeyScan>,
+    #[serde(default)]
+    response_steps: Vec<String>,
+    #[serde(default)]
+    errors: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Signal {
+    #[serde(default)]
+    code: String,
+    #[serde(default)]
+    weight: u32,
+    #[serde(default)]
+    occurrences: u32,
+}
+
+#[derive(Debug, Deserialize)]
+struct Dump {
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    bytes_written: u64,
+    #[serde(default)]
+    regions: u32,
+    #[serde(default)]
+    elapsed_ms: u64,
+    #[serde(default)]
+    full_dump: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct KeyScan {
+    #[serde(default)]
+    candidate_count: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blackwall_core::ipc::FrozenProcess;
+
+    /// A trimmed `incident.json` as the service writes it (schema 1).
+    const SAMPLE: &str = r#"{
+        "schema_version": 1,
+        "event_id": "evt-1",
+        "pid": 14820,
+        "group_id": 14820,
+        "image_path": "C:\\BlackWallSandbox\\blackwall-sim.exe",
+        "command_line": "blackwall-sim.exe --target-dir C:\\BlackWallSandbox",
+        "sha256": "abc123",
+        "score": 125,
+        "severity": "critical",
+        "signals": [
+            {"code": "canary_modify", "weight": 100, "occurrences": 3, "first_seen_ms": 1},
+            {"code": "unknown_future_signal", "weight": 25, "occurrences": 1, "first_seen_ms": 2}
+        ],
+        "detected_at_ms": 1765500000000,
+        "generated_at_ms": 1765500000033,
+        "frozen": true,
+        "suspended_pids": [14820, 14821],
+        "terminated": false,
+        "latency_ms": 33,
+        "quarantine_dir": "C:\\ProgramData\\BlackWall\\Quarantine\\inc_1765500000000_14820",
+        "dump": {"path": "C:\\q\\fast_rw_dump.bin", "bytes_written": 1468006, "regions": 1200, "elapsed_ms": 9, "full_dump": false},
+        "key_scan": {"path": "C:\\q\\key_candidates.json", "candidate_count": 1, "truncated": false},
+        "response_steps": [
+            "tree:[14820, 14821]",
+            "suspend:14820:ok",
+            "isolate:14820:ok",
+            "dump:14820:1468006:C:\\q\\fast_rw_dump.bin"
+        ],
+        "errors": []
+    }"#;
+
+    #[test]
+    fn a_real_document_is_parsed_into_ui_facts() {
+        let incident = parse(SAMPLE).expect("parse");
+        assert_eq!(incident.pid, 14820);
+        assert_eq!(incident.image_name(), "blackwall-sim.exe");
+        assert_eq!(incident.score, 125);
+        assert_eq!(incident.severity_label(), "치명적");
+        assert!(incident.frozen);
+        assert_eq!(incident.freeze_label(), "동결됨");
+        assert_eq!(incident.suspended, 2);
+        assert_eq!(incident.latency_ms, 33);
+        assert_eq!(incident.frozen_at_ms, 1765500000033);
+
+        assert_eq!(incident.signals.len(), 2);
+        assert_eq!(incident.signals[0].label, "카나리 변조 시도");
+        assert_eq!(
+            incident.signals[1].label, "unknown_future_signal",
+            "an unknown signal keeps its code instead of vanishing"
+        );
+        assert_eq!(
+            incident.signal_summary(),
+            "카나리 변조 시도 ×3 · unknown_future_signal"
+        );
+
+        let dump = incident.dump.as_ref().expect("dump");
+        assert_eq!(dump.bytes, 1_468_006);
+        assert_eq!(incident.dump_label(), "덤프 1.4 MB");
+        assert_eq!(incident.key_label(), "추출 키 1건");
+        assert!(incident.quarantine_dir.ends_with("inc_1765500000000_14820"));
+    }
+
+    #[test]
+    fn response_steps_become_korean_timeline_rows() {
+        let incident = parse(SAMPLE).expect("parse");
+        let labels: Vec<&str> = incident
+            .steps
+            .iter()
+            .map(|step| step.label.as_str())
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                "프로세스 트리 탐색 (NtQuerySystemInformation)",
+                "프로세스 트리 동결 (NtSuspendProcess)",
+                "네트워크 차단 (WFP 아웃바운드)",
+                "메모리 덤프 (MiniDumpWriteDump)",
+            ]
+        );
+        assert!(incident.steps.iter().all(|step| step.ok));
+        assert_eq!(incident.steps[1].value, "PID 14820");
+        assert_eq!(incident.steps[3].value, "1.4 MB · PID 14820");
+    }
+
+    #[test]
+    fn failed_steps_are_visible_and_not_silently_healthy() {
+        let document = r#"{
+            "schema_version": 1,
+            "pid": 7,
+            "response_steps": ["suspend:7:fail", "dump_skipped:7:too_large", "failed:isolate:access_denied"],
+            "errors": ["key_scan: dump missing"]
+        }"#;
+        let incident = parse(document).expect("parse");
+        assert!(!incident.steps[0].ok);
+        assert_eq!(
+            incident.steps[0].label,
+            "프로세스 트리 동결 (NtSuspendProcess)"
+        );
+        assert!(!incident.steps[1].ok);
+        assert!(incident.steps[1].label.contains("건너뜀"));
+        assert!(!incident.steps[2].ok);
+        assert!(incident.steps[2].label.contains("실패: isolate"));
+        assert_eq!(incident.key_label(), "키 스캔 실패");
+        assert_eq!(incident.dump_label(), "덤프 없음");
+        assert_eq!(incident.freeze_label(), "부분 동결");
+    }
+
+    #[test]
+    fn a_newer_schema_is_reported_instead_of_misread() {
+        let error = parse(r#"{"schema_version": 2}"#).expect_err("newer schema");
+        assert!(error.contains("newer than 1"), "{error}");
+        assert!(parse("not json").is_err());
+    }
+
+    #[test]
+    fn reading_a_missing_file_is_an_error_not_a_panic() {
+        let dir = std::env::temp_dir().join("bw_tray_incident_missing");
+        assert!(read(&dir).is_err());
+    }
+
+    #[test]
+    fn reading_a_file_that_is_not_an_incident_is_an_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "bw_tray_incident_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(dir.join(INCIDENT_FILE), "{\"schema_version\":1}").expect("write");
+        let incident = read(&dir).expect("parse");
+        assert_eq!(incident.pid, 0);
+        assert!(incident.signals.is_empty());
+        assert_eq!(incident.dump_label(), "덤프 없음");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_quarantine_folder_comes_from_the_dump_path() {
+        let dir = quarantine_dir_of(Some(
+            r"C:\ProgramData\BlackWall\Quarantine\inc_1_2\fast_rw_dump.bin",
+        ))
+        .expect("parent");
+        assert_eq!(
+            dir.to_string_lossy().replace('\\', "/"),
+            "C:/ProgramData/BlackWall/Quarantine/inc_1_2"
+        );
+        assert_eq!(quarantine_dir_of(None), None);
+    }
+
+    #[test]
+    fn the_state_lookup_only_uses_a_real_incident_file() {
+        let mut state = TrayState::disconnected("test");
+        assert_eq!(for_state(&state), None, "no snapshot, no incident");
+
+        state.apply_status(blackwall_core::ipc::StatusSnapshot {
+            protocol_version: blackwall_core::ipc::PROTOCOL_VERSION,
+            service_version: "0.1.0".to_string(),
+            protected: true,
+            host_isolated: false,
+            uptime_secs: 1,
+            frozen_processes: vec![FrozenProcess {
+                pid: 1,
+                group_id: 1,
+                image_path: "C:\\x\\a.exe".to_string(),
+                score: 100,
+                frozen_at_ms: 1,
+                // A path that no incident file sits next to: the reader must say so.
+                dump_path: Some("C:\\definitely\\not\\here\\fast_rw_dump.bin".to_string()),
+            }],
+            active_alerts: 1,
+            watched_directories: Vec::new(),
+            captured_at_ms: 1,
+        });
+        assert_eq!(for_state(&state), None);
+    }
+
+    #[test]
+    fn sizes_read_like_a_human_wrote_them() {
+        assert_eq!(bytes_label(512), "512 B");
+        assert_eq!(bytes_label(1_024), "1 KB");
+        assert_eq!(bytes_label(430_080), "420 KB");
+        assert_eq!(bytes_label(1_468_006), "1.4 MB");
+        assert_eq!(bytes_label(3_221_225_472), "3.0 GB");
+    }
+}

@@ -1,0 +1,687 @@
+//! Tab 3 — `--doctor`: the seven checks, and the one button that repairs what is broken.
+//!
+//! The service owns the checks (`blackwall_svc::doctor`); this tab is a faithful view of one
+//! `--doctor --json` document plus three buttons:
+//!
+//! | button | command | writes |
+//! | :--- | :--- | :--- |
+//! | `[전체 다시 점검]` | `--doctor --json --no-repair` | nothing |
+//! | `[손상 파일 자동 복구]` | `--doctor --json` | renames a *corrupt* file to `.corrupt-<stamp>` and recreates it |
+//! | `[진단 JSON 내보내기]` | — | one JSON file under `%LOCALAPPDATA%\BlackWall\exports` |
+//!
+//! A tab that never ran keeps the seven slot names visible (`checks=0 loaded=false`) so the
+//! first paint is the mockup, not an empty box, and `--print-doctor` can be asserted before
+//! any child process exists.
+
+#![cfg_attr(not(windows), allow(dead_code))]
+
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+
+use super::{ActionButton, Badge, DashboardAction, Tone};
+
+/// Tab title.
+pub const TITLE: &str = "자가진단 (--doctor)";
+/// The checks the service reports, in the order the dashboard lists them.
+pub const CHECK_IDS: [&str; 7] = [
+    "kernel-port",
+    "etw",
+    "intel-db",
+    "config-json",
+    "font",
+    "data-dir",
+    "driver-staging",
+];
+
+/// One check result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoctorCheckRow {
+    /// Stable id (`kernel-port`, ...).
+    pub id: String,
+    /// Korean title from the service.
+    pub title: String,
+    /// What was measured.
+    pub detail: String,
+    /// `PASS` / `WARN` / `FAIL`.
+    pub status: String,
+    /// Outcome pill.
+    pub badge: Badge,
+    /// What to do about it.
+    pub remediation: Option<String>,
+    /// What this run changed (repairs only).
+    pub action: Option<String>,
+}
+
+/// Tab 3's view model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoctorView {
+    /// Tab title.
+    pub title: String,
+    /// `true` once a document has been folded in.
+    pub loaded: bool,
+    /// Worst status across the checks.
+    pub overall: String,
+    /// Checks that passed.
+    pub passed: usize,
+    /// Checks that warned.
+    pub warned: usize,
+    /// Checks that failed.
+    pub failed: usize,
+    /// Whether the service ran elevated.
+    pub elevated: bool,
+    /// Host platform the service reported.
+    pub platform: String,
+    /// When the service generated the answer.
+    pub generated_at_ms: u64,
+    /// The seven checks (fewer when a document is partial).
+    pub checks: Vec<DoctorCheckRow>,
+    /// Buttons, in draw order.
+    pub buttons: Vec<ActionButton>,
+    /// Failure of the last run, when it failed.
+    pub error: Option<String>,
+    /// How long the last run took.
+    pub elapsed: String,
+    /// The next run is the repair pass.
+    pub repair_pending: bool,
+    /// The raw document, kept verbatim for `[진단 JSON 내보내기]`.
+    pub raw_json: String,
+    /// Where the last export went.
+    pub last_export: Option<String>,
+}
+
+impl Default for DoctorView {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DoctorView {
+    /// An empty tab: the seven slot names, no data.
+    pub fn new() -> Self {
+        let mut view = Self {
+            title: TITLE.to_string(),
+            loaded: false,
+            overall: "WARN".to_string(),
+            passed: 0,
+            warned: 0,
+            failed: 0,
+            elevated: false,
+            platform: String::new(),
+            generated_at_ms: 0,
+            checks: Vec::new(),
+            buttons: Vec::new(),
+            error: None,
+            elapsed: String::new(),
+            repair_pending: false,
+            raw_json: String::new(),
+            last_export: None,
+        };
+        view.rebuild_buttons();
+        view
+    }
+
+    /// Replaces the view with a parsed `--doctor --json` document.
+    pub fn from_document(document: &Value, elapsed: String) -> Self {
+        let mut view = Self::new();
+        view.loaded = true;
+        view.elapsed = elapsed;
+        view.overall = text(document, "overall").unwrap_or_else(|| "WARN".to_string());
+        view.passed = number(document, "passed");
+        view.warned = number(document, "warned");
+        view.failed = number(document, "failed");
+        view.elevated = document
+            .get("elevated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        view.platform = text(document, "platform").unwrap_or_default();
+        view.generated_at_ms = document
+            .get("generated_at_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        view.checks = document
+            .get("checks")
+            .and_then(Value::as_array)
+            .map(|checks| {
+                checks
+                    .iter()
+                    .map(|check| {
+                        let status = text(check, "status").unwrap_or_else(|| "WARN".to_string());
+                        let id = text(check, "id").unwrap_or_default();
+                        DoctorCheckRow {
+                            title: title_for(&id, text(check, "title")),
+                            id,
+                            detail: text(check, "detail").unwrap_or_default(),
+                            badge: Badge::of_status(&status),
+                            status,
+                            remediation: text(check, "remediation"),
+                            action: text(check, "action"),
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        view.raw_json = serde_json::to_string_pretty(document).unwrap_or_default();
+        view.rebuild_buttons();
+        view
+    }
+
+    /// Records a failed run.
+    pub fn failed(error: String) -> Self {
+        let mut view = Self::new();
+        view.error = Some(error);
+        view.rebuild_buttons();
+        view
+    }
+
+    /// Marks whether the next run repairs.
+    pub fn set_repair_pending(&mut self, repair: bool) {
+        self.repair_pending = repair;
+    }
+
+    /// One-line result for the footer.
+    pub fn summary_line(&self) -> String {
+        if let Some(error) = &self.error {
+            return format!("자가진단 실행 실패: {error}");
+        }
+        if !self.loaded {
+            return "자가진단을 아직 실행하지 않았습니다.".to_string();
+        }
+        let mut line = format!(
+            "자가진단 {} — PASS {} · WARN {} · FAIL {}",
+            self.overall, self.passed, self.warned, self.failed
+        );
+        if !self.elapsed.is_empty() {
+            line.push_str(&format!(" ({})", self.elapsed));
+        }
+        line
+    }
+
+    /// Where the export went, for the action bar.
+    pub fn export_line(&self) -> Option<String> {
+        self.last_export
+            .as_ref()
+            .map(|path| format!("진단 JSON: {path}"))
+    }
+
+    /// Writes the last document next to the user's other BlackWall data.
+    pub fn export(&mut self) -> Result<PathBuf, String> {
+        if self.raw_json.is_empty() {
+            return Err("내보낼 진단 결과가 없습니다. 먼저 점검을 실행해 주십시오.".to_string());
+        }
+        let path = export_to(&export_dir(), &self.raw_json, now_ms())?;
+        self.last_export = Some(path.display().to_string());
+        Ok(path)
+    }
+
+    /// The seven checks as a fixed list, with missing ids shown as `미확인`.
+    pub fn ordered_checks(&self) -> Vec<DoctorCheckRow> {
+        CHECK_IDS
+            .iter()
+            .map(|id| {
+                self.checks
+                    .iter()
+                    .find(|check| check.id == *id)
+                    .cloned()
+                    .unwrap_or_else(|| DoctorCheckRow {
+                        id: (*id).to_string(),
+                        title: id_title(id).to_string(),
+                        detail: "아직 점검하지 않았습니다.".to_string(),
+                        status: "WARN".to_string(),
+                        badge: Badge::new("미확인", Tone::Neutral),
+                        remediation: None,
+                        action: None,
+                    })
+            })
+            .collect()
+    }
+
+    /// Tab 3 as `--print-doctor` prints it.
+    pub fn render_text(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!("title={}\n", self.title));
+        out.push_str(&format!("loaded={}\n", self.loaded));
+        out.push_str(&format!(
+            "doctor overall={} checks={} passed={} warned={} failed={} elevated={} platform={}\n",
+            self.overall,
+            self.checks.len(),
+            self.passed,
+            self.warned,
+            self.failed,
+            self.elevated,
+            if self.platform.is_empty() {
+                "unknown"
+            } else {
+                &self.platform
+            }
+        ));
+        out.push_str(&format!(
+            "summary={}\n",
+            super::one_line(&self.summary_line())
+        ));
+        for check in &self.checks {
+            out.push_str(&format!(
+                "check id={} status={} badge={} tone={} title={}",
+                check.id,
+                check.status,
+                check.badge.text,
+                check.badge.tone.name(),
+                super::one_line(&check.title)
+            ));
+            super::push_field(&mut out, "detail", Some(&check.detail));
+            super::push_field(&mut out, "remediation", check.remediation.as_deref());
+            super::push_field(&mut out, "action", check.action.as_deref());
+            out.push('\n');
+        }
+        if self.checks.is_empty() {
+            out.push_str("check none\n");
+        }
+        for button in &self.buttons {
+            out.push_str(&format!(
+                "button id={} enabled={} label={}\n",
+                button.id,
+                button.enabled,
+                super::one_line(&button.label)
+            ));
+        }
+        super::push_field(&mut out, "error", self.error.as_deref());
+        if out.ends_with(' ') {
+            out.pop();
+        }
+        out
+    }
+
+    fn rebuild_buttons(&mut self) {
+        self.buttons = vec![
+            ActionButton::new(
+                "dashboard:doctor_rescan",
+                "[전체 다시 점검]",
+                true,
+                DashboardAction::DoctorRescan,
+                Tone::Accent,
+            ),
+            ActionButton::new(
+                "dashboard:doctor_repair",
+                "[손상 파일 자동 복구]",
+                true,
+                DashboardAction::DoctorRepair,
+                Tone::Warn,
+            ),
+            ActionButton::new(
+                "dashboard:doctor_export",
+                "[진단 JSON 내보내기]",
+                self.loaded,
+                DashboardAction::DoctorExport,
+                Tone::Neutral,
+            ),
+            ActionButton::new(
+                "dashboard:close",
+                "[닫기]",
+                true,
+                DashboardAction::Close,
+                Tone::Neutral,
+            ),
+        ];
+    }
+}
+
+/// Korean title of a check: the dashboard's own naming, because the approved screen is
+/// Korean and the service reports English. A check this build does not know keeps whatever
+/// the service called it, so a new check is never labelled "unknown".
+pub fn title_for(id: &str, service_title: Option<String>) -> String {
+    let korean = id_title(id);
+    if korean == "알 수 없는 점검" {
+        service_title
+            .filter(|title| !title.is_empty())
+            .unwrap_or_else(|| id.to_string())
+    } else {
+        korean.to_string()
+    }
+}
+
+/// Korean title for a check the service did not report yet.
+pub fn id_title(id: &str) -> &'static str {
+    match id {
+        "kernel-port" => "커널 필터 포트 (BlackWallFltPort)",
+        "etw" => "ETW 실시간 세션 (Kernel-Process/File)",
+        "intel-db" => "위협 인텔 DB (intel.db WAL)",
+        "config-json" => "화이트리스트 / 디코이 레지스트리",
+        "font" => "대시보드 한글 폰트 (malgun.ttf)",
+        "data-dir" => "데이터 폴더 (%ProgramData%\\BlackWall)",
+        "driver-staging" => "서명 드라이버 스테이징",
+        _ => "알 수 없는 점검",
+    }
+}
+
+/// Folder exports go to (`%LOCALAPPDATA%\BlackWall\exports`).
+pub fn export_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("BlackWall")
+        .join("exports")
+}
+
+/// Writes `document` into `dir` as `doctor-YYYYMMDD-HHMMSS.json`.
+pub fn export_to(dir: &Path, document: &str, now_ms: u64) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|err| format!("{}: {err}", dir.display()))?;
+    let path = dir.join(format!("{}.json", export_stem(now_ms)));
+    std::fs::write(&path, document).map_err(|err| format!("{}: {err}", path.display()))?;
+    Ok(path)
+}
+
+/// `doctor-20261212-175834` for a Unix epoch millisecond stamp (UTC).
+pub fn export_stem(now_ms: u64) -> String {
+    let (year, month, day, hour, minute, second) = civil_utc(now_ms);
+    format!("doctor-{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}")
+}
+
+/// Current Unix epoch milliseconds.
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Split a Unix epoch millisecond stamp into UTC calendar fields.
+///
+/// `std` has no calendar, and a time zone would make the file name depend on the host, so the
+/// export stamp is UTC and says so in the docs (KH-050: no host assumptions).
+fn civil_utc(now_ms: u64) -> (i64, u32, u32, u32, u32, u32) {
+    let seconds = (now_ms / 1_000) as i64;
+    let days = seconds.div_euclid(86_400);
+    let rest = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    (
+        year,
+        month,
+        day,
+        (rest / 3_600) as u32,
+        ((rest % 3_600) / 60) as u32,
+        (rest % 60) as u32,
+    )
+}
+
+/// Howard Hinnant's `civil_from_days`: days since 1970-01-01 → (year, month, day).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097; // [0, 146096]
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+fn text(document: &Value, key: &str) -> Option<String> {
+    document
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+fn number(document: &Value, key: &str) -> usize {
+    document.get(key).and_then(Value::as_u64).unwrap_or(0) as usize
+}
+
+/// Draws tab 3 (Windows only; the model above holds every rule).
+#[cfg(windows)]
+pub fn draw(ui: &mut eframe::egui::Ui, view: &DoctorView) {
+    use eframe::egui::{self, Margin, RichText, Stroke};
+
+    use crate::dashboard::{rgb, theme};
+
+    egui::Frame::none()
+        .fill(rgb(theme::PANEL))
+        .stroke(Stroke::new(1.0_f32, rgb(theme::LINE)))
+        .rounding(8.0)
+        .inner_margin(Margin::same(12.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let title = if view.loaded {
+                format!(
+                    "자가진단 및 예상 오류 자동 대응 (--doctor) · {}",
+                    view.overall
+                )
+            } else {
+                "자가진단 및 예상 오류 자동 대응 (--doctor)".to_string()
+            };
+            ui.label(RichText::new(title).size(13.0).color(rgb(theme::TEXT)));
+            ui.label(
+                RichText::new(
+                    "원도우 실기 투입 전 환경·권한·DB 손상·폴백 경로를 한 번에 점검합니다.",
+                )
+                .size(11.5)
+                .color(rgb(theme::MUTED)),
+            );
+            ui.add_space(8.0);
+
+            for check in view.ordered_checks() {
+                egui::Frame::none()
+                    .fill(rgb(theme::CARD))
+                    .stroke(Stroke::new(1.0_f32, rgb(theme::LINE)))
+                    .rounding(6.0)
+                    .inner_margin(Margin::same(8.0))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new(&check.title)
+                                        .size(12.5)
+                                        .color(rgb(theme::TEXT)),
+                                );
+                                ui.label(
+                                    RichText::new(&check.detail)
+                                        .size(11.0)
+                                        .color(rgb(theme::MUTED)),
+                                );
+                                if let Some(remediation) = &check.remediation {
+                                    ui.label(
+                                        RichText::new(format!("→ {remediation}"))
+                                            .size(11.0)
+                                            .color(rgb(super::Tone::Warn.rgb())),
+                                    );
+                                }
+                                if let Some(action) = &check.action {
+                                    ui.label(
+                                        RichText::new(format!("✔ {action}"))
+                                            .size(11.0)
+                                            .color(rgb(super::Tone::Good.rgb())),
+                                    );
+                                }
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    super::badge(ui, &check.badge);
+                                },
+                            );
+                        });
+                    });
+                ui.add_space(6.0);
+            }
+
+            if let Some(error) = &view.error {
+                ui.label(
+                    RichText::new(error)
+                        .size(11.5)
+                        .color(rgb(super::Tone::Bad.rgb())),
+                );
+            }
+            if let Some(export) = view.export_line() {
+                ui.label(RichText::new(export).size(11.0).color(rgb(theme::MUTED)));
+            }
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn document() -> Value {
+        serde_json::json!({
+            "schema_version": 1,
+            "generated_at_ms": 1_765_500_000_000u64,
+            "platform": "windows",
+            "elevated": true,
+            "overall": "WARN",
+            "passed": 5,
+            "warned": 2,
+            "failed": 0,
+            "checks": [
+                {"id": "kernel-port", "title": "커널 필터 포트", "status": "WARN",
+                 "detail": "드라이버 미로드", "remediation": "MSI 설치"},
+                {"id": "etw", "title": "ETW 실시간 세션", "status": "PASS", "detail": "승격 토큰"},
+                {"id": "intel-db", "title": "위협 인텔 DB", "status": "PASS", "detail": "quick_check ok"},
+                {"id": "config-json", "title": "화이트리스트", "status": "PASS", "detail": "스키마 정상"},
+                {"id": "font", "title": "한글 폰트", "status": "PASS", "detail": "malgun.ttf"},
+                {"id": "data-dir", "title": "데이터 폴더", "status": "PASS", "detail": "쓰기 가능"},
+                {"id": "driver-staging", "title": "드라이버 스테이징", "status": "WARN",
+                 "detail": "Program Files 확인 불가", "remediation": "설치 확인"}
+            ]
+        })
+    }
+
+    #[test]
+    fn a_document_becomes_seven_checks_with_badges() {
+        let view = DoctorView::from_document(&document(), "0.4s".to_string());
+        assert!(view.loaded);
+        assert_eq!(view.overall, "WARN");
+        assert_eq!(view.checks.len(), 7);
+        assert_eq!(view.passed, 5);
+        assert_eq!(view.warned, 2);
+        assert!(view.elevated);
+        assert_eq!(view.platform, "windows");
+
+        let kernel = view
+            .checks
+            .iter()
+            .find(|c| c.id == "kernel-port")
+            .expect("kernel");
+        assert_eq!(kernel.badge, Badge::new("WARN", Tone::Warn));
+        assert_eq!(kernel.remediation.as_deref(), Some("MSI 설치"));
+        let etw = view.checks.iter().find(|c| c.id == "etw").expect("etw");
+        assert_eq!(etw.badge.tone, Tone::Good);
+        assert_eq!(etw.badge.text, "PASS");
+    }
+
+    #[test]
+    fn the_text_dump_is_what_the_smoke_test_reads() {
+        let view = DoctorView::from_document(&document(), String::new());
+        let text = view.render_text();
+        assert!(text.contains("title=자가진단 (--doctor)"), "{text}");
+        assert!(
+            text.contains("doctor overall=WARN checks=7 passed=5 warned=2 failed=0 elevated=true"),
+            "{text}"
+        );
+        assert!(
+            text.contains("check id=kernel-port status=WARN badge=WARN tone=warn"),
+            "{text}"
+        );
+        assert!(
+            text.contains("button id=dashboard:doctor_repair enabled=true"),
+            "{text}"
+        );
+        assert!(
+            text.contains("button id=dashboard:doctor_export enabled=true"),
+            "{text}"
+        );
+        assert!(!text.contains("error="), "{text}");
+    }
+
+    #[test]
+    fn the_empty_tab_still_shows_the_seven_slots() {
+        let view = DoctorView::new();
+        assert!(!view.loaded);
+        let slots = view.ordered_checks();
+        assert_eq!(slots.len(), 7);
+        assert_eq!(slots[0].id, "kernel-port");
+        assert_eq!(slots[0].badge.text, "미확인");
+        assert_eq!(slots[0].badge.tone, Tone::Neutral);
+        assert_eq!(
+            slots[5].title, "데이터 폴더 (%ProgramData%\\BlackWall)",
+            "the slot names are the mockup's"
+        );
+
+        let export = view
+            .buttons
+            .iter()
+            .find(|button| button.id == "dashboard:doctor_export")
+            .expect("export");
+        assert!(!export.enabled, "nothing to export before a run");
+        assert!(view.render_text().contains("check none"));
+    }
+
+    #[test]
+    fn an_unknown_check_keeps_the_service_title() {
+        let view = DoctorView::from_document(
+            &serde_json::json!({"overall": "WARN", "checks": [
+                {"id": "future-check", "title": "Future subsystem", "status": "WARN", "detail": "?"}
+            ]}),
+            String::new(),
+        );
+        assert_eq!(view.checks[0].title, "Future subsystem");
+        assert_eq!(view.checks[0].badge.text, "WARN");
+    }
+
+    #[test]
+    fn a_failed_run_keeps_its_reason() {
+        let mut view = DoctorView::failed("blackwall-svc.exe: not found".to_string());
+        assert!(!view.loaded);
+        assert!(view.summary_line().contains("not found"));
+        assert!(view.export().is_err(), "nothing to export");
+        view.set_repair_pending(true);
+        assert!(view.repair_pending);
+    }
+
+    #[test]
+    fn exporting_writes_the_verbatim_document() {
+        let dir = std::env::temp_dir().join(format!(
+            "bw_tray_doctor_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let mut view = DoctorView::from_document(&document(), String::new());
+        let path = export_to(&dir, &view.raw_json, 1_765_500_000_000).expect("export");
+        assert!(path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .starts_with("doctor-"));
+        let written = std::fs::read_to_string(&path).expect("read");
+        let parsed: Value = serde_json::from_str(&written).expect("json");
+        assert_eq!(parsed["overall"], "WARN");
+
+        // The button path records where it went.
+        view.last_export = Some(path.display().to_string());
+        assert!(view.export_line().unwrap_or_default().contains("doctor-"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_export_stamp_is_utc_and_sortable() {
+        assert_eq!(export_stem(0), "doctor-19700101-000000");
+        assert_eq!(export_stem(1_765_500_000_000), "doctor-20251212-004000");
+        assert_eq!(export_stem(1_765_534_800_000), "doctor-20251212-102000");
+        assert!(export_stem(1_765_500_000_000) < export_stem(1_765_500_001_000));
+    }
+
+    #[test]
+    fn the_export_default_folder_lives_in_the_user_profile() {
+        let dir = export_dir();
+        assert!(
+            dir.to_string_lossy().contains("BlackWall"),
+            "{}",
+            dir.display()
+        );
+        assert!(dir.to_string_lossy().ends_with("exports"));
+    }
+}

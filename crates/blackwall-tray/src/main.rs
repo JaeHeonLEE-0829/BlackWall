@@ -67,6 +67,8 @@ fn main() -> ExitCode {
         }
         Command::PrintMenu => print_menu(),
         Command::PrintDashboard => print_dashboard(),
+        Command::PrintRecover { incident, scan } => print_recover(&incident, scan.as_deref()),
+        Command::PrintDoctor => print_doctor(),
         Command::Status => print_status(),
         Command::Action(action) => send_action(&action),
         Command::Tray => run_tray(),
@@ -94,6 +96,11 @@ fn print_menu() -> ExitCode {
 }
 
 /// Dumps the dashboard view model exactly as the window would build it.
+///
+/// Tab 1 is built from the live snapshot plus the newest incident's `incident.json` (when it
+/// can be read), so the banner and the timeline are real. The other two tabs need a child
+/// process, so they have their own dumps ([`print_recover`], [`print_doctor`]) and are
+/// reported here as not yet loaded.
 fn print_dashboard() -> ExitCode {
     let state = match live_state_checked() {
         Ok(state) => state,
@@ -102,9 +109,58 @@ fn print_dashboard() -> ExitCode {
             return ExitCode::from(EXIT_UNAVAILABLE);
         }
     };
-    let view = dashboard::build_view(&state);
+    let incident = dashboard::incident::for_state(&state);
+    let recover = dashboard::RecoverView::new();
+    let doctor = dashboard::DoctorView::new();
+    let view = dashboard::build_view_with(
+        &state,
+        &dashboard::DashboardInputs {
+            incident: incident.as_ref(),
+            doctor: Some(&doctor),
+            recover: Some(&recover),
+        },
+    );
     print!("{}", view.render_text());
+    println!("recover loaded=false");
+    println!("doctor loaded=false");
     ExitCode::SUCCESS
+}
+
+/// Runs the recovery wizard's dry run and prints its view model (no window).
+///
+/// This is the same code path the window's `[미리보기 (Dry-Run)]` button takes: the same
+/// argument vector, the same parser, the same view model — only the drawing is missing.
+fn print_recover(incident: &std::path::Path, scan: Option<&std::path::Path>) -> ExitCode {
+    let runner = dashboard::run::ProcessRunner;
+    let program = dashboard::run::svc_program();
+    let mut wizard = dashboard::RecoverView::new().with_incident(&incident.display().to_string());
+    if let Some(scan) = scan {
+        wizard = wizard.with_scan_dir(&scan.display().to_string());
+    }
+    let Some(request) = wizard.request(false) else {
+        eprintln!("[tray] --print-recover needs an incident directory");
+        return ExitCode::from(EXIT_USAGE);
+    };
+    let view = dashboard::run::run_recover(&runner, &program, &request);
+    print!("{}", view.render_text());
+    if view.error.is_some() {
+        ExitCode::from(EXIT_UNAVAILABLE)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+/// Runs `--doctor --no-repair` and prints its view model (no window).
+fn print_doctor() -> ExitCode {
+    let runner = dashboard::run::ProcessRunner;
+    let program = dashboard::run::svc_program();
+    let view = dashboard::run::run_doctor(&runner, &program, false);
+    print!("{}", view.render_text());
+    if view.error.is_some() {
+        ExitCode::from(EXIT_UNAVAILABLE)
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 /// Prints the service status snapshot as JSON.
