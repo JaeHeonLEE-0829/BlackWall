@@ -243,7 +243,16 @@ function Invoke-Tray {
             $code = 3
             break
         }
-        if (-not $child.WaitForExit(15000)) {
+        # Poll `HasExited` with an explicit deadline instead of `WaitForExit(15000)`: the
+        # int overload blocks while the redirect readers PowerShell owns are still draining,
+        # which showed up once as a 40-minute silent hang after the terminate action. The
+        # child had written its whole reply by then, so nothing about the tray was wrong: the
+        # wait was (KH-054, the same discipline as KH-022's pipe deadlines).
+        $waitDeadline = (Get-Date).AddMilliseconds(15000)
+        while ((Get-Date) -lt $waitDeadline -and -not $child.HasExited) {
+            Start-Sleep -Milliseconds 50
+        }
+        if (-not $child.HasExited) {
             Stop-Process -Id $child.Id -Force -ErrorAction SilentlyContinue
             Write-Summary ("[smoke] WARNING: blackwall-tray " + ($TrayArgs -join " ") + " did not exit within 15s")
             $text = "timeout"
@@ -251,8 +260,16 @@ function Invoke-Tray {
             break
         }
         Start-Sleep -Milliseconds 50
-        if (Test-Path $outPath) { $text = (Get-Content -Path $outPath -Raw -Encoding UTF8) }
-        if (Test-Path $errPath) { $text = $text + (Get-Content -Path $errPath -Raw -Encoding UTF8) }
+        # The redirect copy can still hold the file for a moment after the child exits.
+        for ($readAttempt = 1; $readAttempt -le 5; $readAttempt++) {
+            try {
+                if (Test-Path $outPath) { $text = (Get-Content -Path $outPath -Raw -Encoding UTF8 -ErrorAction Stop) }
+                if (Test-Path $errPath) { $text = $text + (Get-Content -Path $errPath -Raw -Encoding UTF8 -ErrorAction Stop) }
+                break
+            } catch {
+                Start-Sleep -Milliseconds 200
+            }
+        }
         if ($null -eq $text) { $text = "" }
         $code = $child.ExitCode
         if ($code -ne 3) { break }
