@@ -1764,7 +1764,10 @@ try {
     for ($i = 1; $i -le 4; $i++) {
         $backupPath = Join-Path $retentionRoot ("blackwall_intel.db.corrupt-170000000000" + $i)
         Set-Content -Path $backupPath -Value "backup $i" -Encoding utf8
-        (Get-Item -LiteralPath $backupPath).LastWriteTime = $ancient
+        # Ten to thirteen days old: inside the 45-day age budget, so only the "keep the newest
+        # three" rule applies and exactly the oldest (#4) goes. Distinct timestamps keep the
+        # order deterministic.
+        (Get-Item -LiteralPath $backupPath).LastWriteTime = (Get-Date).AddDays(-(9 + $i))
     }
 
     $pruneRun = Invoke-Svc -SvcArgs @("--prune-only", "--json", "--quarantine-dir", $retentionQuarantine) -Label "prune"
@@ -1789,7 +1792,7 @@ try {
     Assert-True -Condition (Test-Path -LiteralPath (Join-Path $survivingAncient[0].FullName "incident.json")) -Message "a kept incident folder still holds its incident.json" | Out-Null
     $survivingBackups = @(Get-ChildItem -LiteralPath $retentionRoot -File | Where-Object { $_.Name -like "*.corrupt-*" })
     Assert-True -Condition ($survivingBackups.Count -eq 3) -Message ("three *.corrupt-* backups remain (" + $survivingBackups.Count + ")") | Out-Null
-    Assert-True -Condition (-not (Test-Path -LiteralPath (Join-Path $retentionRoot "blackwall_intel.db.corrupt-1700000000001"))) -Message "the oldest backup was removed" | Out-Null
+    Assert-True -Condition (-not (Test-Path -LiteralPath (Join-Path $retentionRoot "blackwall_intel.db.corrupt-1700000000004"))) -Message "the oldest backup was removed and the newest three were kept" | Out-Null
     Write-Summary ("[smoke] retention workspace kept for inspection: " + $retentionRoot)
 
     # 18. A second service on the same data folder must not fight the first one: it reports a
