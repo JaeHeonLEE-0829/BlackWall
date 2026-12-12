@@ -101,6 +101,10 @@
 | [KH-080](#kh-080-scm은-진행률만-본다--stop_pending-체크포인트preshutdown워커-종료-경합) | SCM은 진행률만 본다 — `STOP_PENDING` 체크포인트·`PRESHUTDOWN`·워커 종료 경합 | `crates/blackwall-svc/src/service.rs`, `shutdown.rs`, `main.rs` | `#windows-api` `#vm-test` `#security` | 2026-12-13 |
 | [KH-081](#kh-081-풍선-클릭에는-payload가-없다--마지막-표시를-기억하고-창은-메시지-루프-밖에서-열어라) | 풍선 클릭에는 payload가 없다 — 마지막 표시를 기억하고, 창은 메시지 루프 밖에서 열어라 | `crates/blackwall-tray/src/notify.rs`, `tray_win.rs`, `dashboard.rs` | `#ui` `#windows-api` `#rust` | 2026-12-13 |
 | [KH-082](#kh-082-점검이-늘어도-ui가-잘리지-않게-하려면-순서만-고정하고-나머지는-붙여라) | 점검이 늘어도 UI가 잘리지 않게 하려면 "순서"만 고정하고 나머지는 붙여라 | `crates/blackwall-tray/src/dashboard/doctor.rs` | `#ui` `#tooling` `#rust` | 2026-12-13 |
+| [KH-083](#kh-083-허용-목록은-경로가-아니라-파일에-결속한다--경로-일치는-후보일-뿐이다) | 허용 목록은 경로가 아니라 파일에 결속한다 — 경로 일치는 "후보"일 뿐이다 | `crates/blackwall-svc/src/allowlist.rs`, `whitelist.rs`, `runtime.rs` | `#security` `#rust` `#performance` | 2026-12-13 |
+| [KH-084](#kh-084-폭주는-큐에서-막고-상태는-ttl과-상한으로-막는다--10000-이벤트에도-메모리는-평평하다) | 폭주는 큐에서 막고 상태는 TTL과 상한으로 막는다 — 10,000 이벤트에도 메모리는 평평하다 | `crates/blackwall-svc/src/{watcher,runtime}.rs`, `crates/blackwall-core/src/scorer.rs` | `#performance` `#security` `#rust` | 2026-12-13 |
+| [KH-085](#kh-085-재연결은-공짜지만-다시-붙었다는-말은-공짜가-아니다--전이를-측정하고-지난-세션의-기억을-버려라) | 재연결은 공짜지만 "다시 붙었다"는 말은 공짜가 아니다 — 전이를 측정하고 지난 세션의 기억을 버려라 | `crates/blackwall-tray/src/reconnect.rs`, `notify.rs`, `tray_win.rs` | `#ui` `#rust` `#windows-api` | 2026-12-13 |
+| [KH-086](#kh-086-msi는-실패-조치를-3개까지만-쓴다--서비스가-매-기동마다-5단계-사다리를-스스로-재적용한다) | MSI는 실패 조치를 3개까지만 쓴다 — 서비스가 매 기동마다 5단계 사다리를 스스로 재적용한다 | `crates/blackwall-svc/src/scm_hardening.rs`, `installer/BlackWall.wxs` | `#windows-api` `#tooling` `#security` | 2026-12-13 |
 
 ---
 
@@ -1218,3 +1222,63 @@
 - **상황 / 증상**: KH-074에서 슬롯 목록을 서비스 목록에서 나오게 고쳤지만, 그 목록은 여전히 **고정 배열 10개**였다. `--doctor`가 11번째 검사(`intel-rules`)를 추가하자 같은 문제가 재발할 자리가 그대로였다: 배열에 없는 id는 그리지 않으므로 요약은 11건인데 목록은 10건이 된다.
 - **검증된 해결책**: `CHECK_IDS`를 **그리기 순서**로만 사용하고, 서비스 문서에 있으나 배열에 없는 검사는 **문서 순서대로 뒤에 붙인다**(`ordered_checks()`). 빈 탭은 알려진 슬롯을 `미확인`으로 채워 레이아웃이 안정적이고, 새 검사는 사라지지 않는다. 단위 테스트가 "모르는 12번째 검사"(`future-check`)를 문서에 넣어 목록 마지막에 나타나는지, `--print-doctor` 텍스트에도 남는지 고정한다.
 - **재발 방지 주의사항**: 데이터 기반 UI에서 하드코딩해도 되는 것은 **순서·라벨**뿐이다. "보여줄 집합"을 하드코딩하면 서버(서비스)가 늘어난 만큼 조용히 사라진다.
+
+### [KH-083] 허용 목록은 경로가 아니라 파일에 결속한다 — 경로 일치는 "후보"일 뿐이다
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/allowlist.rs`, `whitelist.rs`, `runtime.rs`
+- **태그**: `#security` `#rust` `#performance`
+- **상황 / 증상**: `[오탐: 재개]`로 사용자가 지운 프로그램은 `allowlist.json`에 **경로만**으로 저장되어(해시는 "감사용") 그 경로에 다른 바이너리가 놓이면 그대로 신뢰를 물려받았다. 사용자 폴더(`%LOCALAPPDATA%`, `%TEMP%`)는 공격자도 쓸 수 있으므로 이는 "한 번 허용한 경로는 영원한 우회로"라는 구멍이다.
+- **원인**: 핫 패스에서 해싱을 피하려고 경로 문자열 비교만 남긴 설계. 해시가 기록되어 있어도 비교에 쓰이지 않았다.
+- **검증된 해결책**:
+  - `AllowlistStore::check()`가 판정을 **4상태**로 돌려준다: `NotListed` / `Allowed`(해시 없는 옛 항목) / `Verified` / `HashMismatch` / `Unverified`. `bypasses()`는 `NotListed`와 `HashMismatch`에서만 false — 즉 **다른 파일이면 점수화 경로로 되돌아간다**(별도 가중치를 더하지 않는다; 오탐 위험 없이 기존 탐지가 처리한다).
+  - 비용은 경로가 목록에 **있고** 해시가 기록된 경우에만 발생한다. `(정규화 경로, 크기, mtime)` 키로 다이제스트를 캐시하고 **TTL 5초**를 둔다. burst에서 파일을 10번 검사해도 읽기는 1회(테스트로 고정). mtime을 되돌린 같은 크기 교체도 5초 안에 다시 읽혀 잡힌다 — 캐시를 영구히 믿지 않는다.
+  - 파일을 못 읽는 경우(Locked/삭제)는 **변조가 아니다**: 실행 중인 백업 에이전트는 자기 이미지를 잠근다. `Unverified`로 두고 통과시키되 카운터(`unverified_count`)로 남긴다. 반대로 `metadata()`가 성공했는데 해시가 다르면 그건 교체다.
+  - 경로 정규화를 한 곳으로 모았다: `\\?\`, `\\.\`, `\\?\UNC\`, `/` 구분자, 중복 구분자, `.` 컴포넌트, 컴포넌트 끝의 공백·마침표, 대소문자. 하나라도 빠지면 같은 파일이 다른 항목이 되어 **사용자가 지운 프로그램이 다시 동결**되거나, 반대로 항목이 영원히 매치되지 않는다.
+  - 무한 증가 방지: 로드 시 빈 경로·중복을 **최신 결정만 남겨** 정리하고(무엇을 버렸는지 `load_error`에 기록), `MAX_ENTRIES=512` 상한(가장 오래된 결정부터). `add()`도 같은 상한을 적용한다.
+  - `HashMismatch`는 `mismatch_count()`로 세고 `take_mismatch_notice()`로 **한 번만** 로그에 남긴다(`allowlist_hash_mismatch`, 조치 문장 포함). 조용히 무시하면 사용자는 왜 다시 동결됐는지 알 수 없다.
+- **재발 방지 주의사항**: "사용자가 허용했다"는 결정은 **그때 그 파일**에 대한 것이다. 경로만 저장하는 허용 목록은 사용자 폴더에서 곧 우회로가 된다. 해시를 저장했다면 **비교에도 써야** 하고, 비교 비용은 캐시(TTL 포함)로 다스려야 한다.
+
+### [KH-084] 폭주는 큐에서 막고 상태는 TTL과 상한으로 막는다 — 10,000 이벤트에도 메모리는 평평하다
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/watcher.rs`, `runtime.rs`, `crates/blackwall-core/src/scorer.rs`
+- **태그**: `#performance` `#security` `#rust`
+- **상황 / 증상**: 압축 해제·`cargo build`·`npm install`은 보호 폴더에 수천 개 파일을 몇 초에 만든다. 그때 ① `std::sync::mpsc::channel()`(무제한)에 통지가 쌓이고, ② 한 번의 `poll_events`가 **전부** `Vec`으로 긁어오고, ③ 런타임의 `handled: HashMap<PID, …>`·`records`·`alerts`가 사건마다 늘어나 아무것도 줄지 않았다. 일주일 켜두면 그대로 메모리 증가다.
+- **검증된 해결책**:
+  - 큐를 `sync_channel(4096)`으로 바꾸고 감시 스레드는 **`try_send`**만 쓴다(OS 콜백을 절대 막지 않는다). 가득 차면 **최신 통지**를 버리고 `AtomicU64`로 센다(`watch_dropped`). 안전한 이유: 디코이에 대한 첫 이벤트가 이미 +100이고, 큐 깊이는 10초 창에 필요한 양보다 훨씬 크다.
+  - `poll_events`는 **한 번에 1,024개**까지만 꺼낸다(`take_bounded`, 플랫폼 독립이라 Linux에서 테스트). 나머지는 큐에 남아 다음 tick에서 처리되므로 종료 체크포인트·파이프 서버가 폭주에 붙잡히지 않는다.
+  - 런타임 상태는 **상한 + TTL**: `handled`(PID 결정) 10분 TTL·4,096 상한(버스트가 끝난 뒤 재사용된 PID를 영원히 "이미 처리됨"으로 막지 않는다), 동결 레코드 512, 알림 이력 512(대기 수는 이력 길이가 아니라 별도 카운터 `pending_alerts`), 사용자 결정 감사 256. 30초마다 `prune_stale()`이 만료·유령 항목을 정리하고 `state_caps` 한 줄로 크기를 남긴다(`evicted=…` 포함).
+  - 스코어러는 프로세스 맵에 **4,096 상한**을 두되, 먼저 만료 창을 purge하고 그래도 가득이면 **가장 오래된 이벤트의 프로세스**를 내보낸다 — 살아있는 10초 창은 절대 먼저 버리지 않는다.
+- **재발 방지 주의사항**: 폭주 방어는 세 곳을 함께 봐야 한다: **생산자(큐 상한) · 소비자(회당 처리량) · 누적 상태(TTL·상한)**. 하나만 고치면 다른 곳에서 같은 일이 일어난다. 그리고 상한을 두면 **버린 것을 세어 로그에 남겨야** 한다 — 조용한 드롭은 다음 디버깅을 불가능하게 만든다.
+
+### [KH-085] 재연결은 공짜지만 "다시 붙었다"는 말은 공짜가 아니다 — 전이를 측정하고 지난 세션의 기억을 버려라
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `crates/blackwall-tray/src/reconnect.rs`, `notify.rs`, `tray_win.rs`
+- **태그**: `#ui` `#rust` `#windows-api`
+- **상황 / 증상**: 파이프는 요청당 1연결이라 서비스가 재시작해도 **다음 폴이 자동으로 새 인스턴스에 붙는다**. 그런데 사용자에게는 아무 일도 일어나지 않은 것처럼 보였고(2초 뒤 초록), 로그에도 흔적이 없었으며, 더 나쁘게 **풍선 알림 센터가 지난 세션의 동결 PID를 기억**해 새 세션의 첫 사건을 쿨다운으로 삼켜버릴 수 있었다.
+- **검증된 해결책**:
+  - `ReconnectTracker::observe(online, detail, now) -> Transition`(Unchanged/Lost/Restored{outage, failed_polls}). 첫 실패는 `Lost`(보호가 시작된 적이 없다는 사실도 알려야 한다), 연속 실패는 침묵(방패가 이미 말한다), 복구는 **중단 길이와 실패 횟수**를 담아 한 번만 말한다.
+  - 트레이 상태줄에 "서비스 재연결됨 — N초 끊겼다가 돌아왔습니다 (실패 M회)"가 남고, `eprintln`으로 `service_reconnected outage_ms=… failed_polls=…`가 로그에 남는다.
+  - 복구 시 `NotificationCenter::forget_session()`: `frozen:` 기억만 지우고 `was_isolated`/`was_protected` **기준선을 다시 배운다**(새 세션의 첫 스냅샷이 "보호 중단" 전이로 오해되지 않게). `doctor_failed` 같은 호스트 단위 쿨다운은 유지한다.
+  - 테스트는 **고정 `Instant` 기준점**을 하나 잡고 상대 시간으로 돈다. `Instant::now() + n`을 매번 부르면 테스트 자체의 마이크로초가 outage에 섞여 `outage == 4s` 같은 단언이 깨진다.
+  - 세션 없는 CI에서는 `--reconnect-selftest`가 7단계 스크립트를 출력해 `lost`/`restored outage_ms=4000 failed_polls=2`/`summary … outages=2 restores=2`를 단언한다.
+- **재발 방지 주의사항**: "자동으로 다시 붙는다"는 것은 **사용자에게 설명됐다**는 뜻이 아니다. 재연결에는 ① 전이(끊김/복구) ② 측정(얼마나) ③ **지난 세션 기억의 폐기**가 함께 있어야 한다. 그리고 시간 기반 상태 기계는 기준 시각을 한 번만 잡아야 테스트가 흔들리지 않는다.
+
+### [KH-086] MSI는 실패 조치를 3개까지만 쓴다 — 서비스가 매 기동마다 5단계 사다리를 스스로 재적용한다
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/scm_hardening.rs`, `installer/BlackWall.wxs`, `crates/blackwall-svc/src/main.rs`
+- **태그**: `#windows-api` `#tooling` `#security`
+- **상황 / 증상**: 설치 프로그램이 `util:ServiceConfig`로 1·2·3차 실패에 재시작(5초, 1일 후 카운터 리셋)을 걸어두었다. 그런데 SCM은 **N번째 실패에 N번째 조치**를 적용하고 조치가 떨어지면 더 이상 아무것도 하지 않는다 — 하루에 4번 죽으면(또는 재부팅 전까지) 그 PC는 **보호 없이** 남는다. 게다가 SCM 기본값은 "프로세스가 비정상 종료"만 실패로 보므로, `main`이 오류 코드를 돌려주며 `SERVICE_STOPPED`를 보고하면 재시작되지 않는다.
+- **원인 / 확인한 사실**:
+  - WiX **v4/v5**의 `util:ServiceConfig`에는 `SubsequentFailureActionType`도 `FailureActionsWhen`도 **없다**(v3에만 있었다). 문서에 있는 것은 First/Second/Third + `RestartServiceDelayInSeconds` + `ResetPeriodInDays`뿐이다. 여기에 v3 속성을 적으면 `wix build`가 스키마에서 실패한다.
+  - MSI의 `MsiServiceConfigFailureActions` 테이블(`Actions`/`DelayActions`, `~` 구분 배열)은 길이 제한을 두지 않지만, 설치 시점에만 쓰이고 "비정상 종료도 실패로" 플래그는 별도 테이블(`MsiServiceConfig`, ConfigType 4)이다. 우리 MSI는 그 테이블을 쓰지 않는다.
+  - `ChangeServiceConfig2W(SERVICE_CONFIG_FAILURE_ACTIONS)`는 `cActions` 배열을 **원하는 만큼** 받고, 배열보다 많은 실패에는 **마지막 조치를 반복**한다. `SERVICE_CONFIG_FAILURE_ACTIONS_FLAG=TRUE`가 "0이 아닌 종료 코드도 실패"를 켠다.
+- **검증된 해결책**:
+  - `scm_hardening::RecoveryPlan`(플랫폼 독립 데이터): 사다리 `restart/5s, 15s, 30s, 60s, 300s`, `reset=86400`, `fail_on_nonzero_exit=true`. **reboot 조치는 금지**(사용자 PC를 우리가 재부팅하지 않는다) — 테스트가 코드 값까지 고정한다.
+  - Windows에서는 서비스가 **매 기동마다**(콘솔 모드 제외) `OpenSCManagerW` → `OpenServiceW(SERVICE_CHANGE_CONFIG)` → `ChangeServiceConfig2W` 2회(조치 + 플래그)로 **스스로 재적용**한다. 설치 후 `sc failure`나 복구 도구가 바꿔놓아도 다음 기동이 되돌린다. 실패는 WARN 한 줄이고 기동을 막지 않는다.
+  - `blackwall-svc --service-hardening`(+`--verify`)이 계획과 `sc.exe failure …` 명령줄을 그대로 출력한다. 서비스가 없는 호스트(CI 러너·Linux)는 `status=not_installed`/`windows_only`로 **정직하게** 답하고, 그래서 스모크가 "applied라고 거짓말하지 않음"을 단언할 수 있다.
+  - `windows` 0.58 주의: 구조체 이름은 `SERVICE_FAILURE_ACTIONSW`이고 `lpRebootMsg`/`lpCommand`는 `PCWSTR`이 아니라 **`PWSTR`**(null은 `PWSTR::null()`), `TRUE`는 `Win32::Foundation`에 있다. `Win32_System_Services` 피처가 필요하다.
+- **재발 방지 주의사항**: 설치 프로그램에 쓴 "재시작 정책"은 **설치 시점의 설정**일 뿐 보장이 아니다. 서비스가 살아있는 동안 스스로 재적용하고, 그 사실을 헤드리스 명령으로 증명할 수 있어야 "죽으면 다시 살아난다"고 말할 수 있다.

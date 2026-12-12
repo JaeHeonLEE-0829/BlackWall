@@ -197,8 +197,8 @@
                day. The Windows Installer can only carry three actions, so this is the
                *floor*, not the whole contract: `blackwall-svc` re-applies a five-step ladder
                (5/15/30/60/300 s, the SCM repeats the last one) plus the "a non-zero exit is a
-               failure too" flag on every start (`--service-hardening` prints it). That is
-               what keeps protection from staying dead after a fourth crash. -->
+               failure too" flag on every start (the `service-hardening` switch prints it).
+               That is what keeps protection from staying dead after a fourth crash. -->
           <util:ServiceConfig FirstFailureActionType="restart"
                               SecondFailureActionType="restart"
                               ThirdFailureActionType="restart"
