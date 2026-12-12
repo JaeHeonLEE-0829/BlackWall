@@ -85,6 +85,8 @@ pub struct CommandOutput {
     pub stderr: String,
     /// `true` when the child was still running at the deadline and had to be killed.
     pub timed_out: bool,
+    /// `true` when the run was stopped because the user asked it to.
+    pub cancelled: bool,
 }
 
 impl CommandOutput {
@@ -95,6 +97,10 @@ impl CommandOutput {
                 "blackwall-svc did not finish within {} s and was stopped",
                 deadline_secs()
             );
+        }
+        if self.cancelled {
+            return "stopped on request — the finished files are kept and `--resume` continues"
+                .to_string();
         }
         let stderr = self.stderr.trim();
         let message = if !stderr.is_empty() {
@@ -127,10 +133,159 @@ fn deadline_secs() -> u64 {
         .unwrap_or(DEFAULT_DEADLINE_SECS)
 }
 
+/// How long a stop request waits for the batch to reach a file boundary before the child is
+/// killed.
+///
+/// The batch checks the stop file between files, and one file can legitimately take a while
+/// (a 500 MB document on a slow disk, an antivirus holding the handle). Waiting is the good
+/// outcome: the checkpoint stays consistent and the child writes its own document. The kill
+/// is only for a child that will never reach a boundary, so the grace is generous.
+pub const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(20);
+
+#[derive(Debug)]
+struct RunGuardInner {
+    stop_file: std::sync::Mutex<Option<PathBuf>>,
+    cancelled: std::sync::atomic::AtomicBool,
+    grace: std::time::Duration,
+}
+
+/// "Stop this run" shared between the window thread and the worker that waits on the child.
+///
+/// Two mechanisms, in this order, because the first one is the one that keeps the user's
+/// files safe:
+///
+/// 1. the **stop file** the child polls between files (`--stop-file`) — an ordinary end of
+///    the batch, with its checkpoint on disk;
+/// 2. if no boundary is reached within [`STOP_GRACE`], `Child::kill` — the batch is dead but
+///    still resumable, because the checkpoint is written per finished file.
+#[derive(Debug, Clone)]
+pub struct RunGuard {
+    inner: std::sync::Arc<RunGuardInner>,
+}
+
+impl Default for RunGuard {
+    fn default() -> Self {
+        Self::with_grace(STOP_GRACE)
+    }
+}
+
+impl RunGuard {
+    /// A guard with the default grace period.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A guard with an explicit grace (tests use a few hundred milliseconds).
+    pub fn with_grace(grace: std::time::Duration) -> Self {
+        Self {
+            inner: std::sync::Arc::new(RunGuardInner {
+                stop_file: std::sync::Mutex::new(None),
+                cancelled: std::sync::atomic::AtomicBool::new(false),
+                grace,
+            }),
+        }
+    }
+
+    /// Asks the run to stop; `stop_file` is the path the child already watches.
+    pub fn request_stop(&self, stop_file: Option<PathBuf>) {
+        if let Some(path) = stop_file {
+            if let Ok(mut slot) = self.inner.stop_file.lock() {
+                *slot = Some(path);
+            }
+        }
+        self.inner
+            .cancelled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// `true` once a stop was requested.
+    pub fn is_cancelled(&self) -> bool {
+        self.inner
+            .cancelled
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The stop file, when the caller named one.
+    pub fn stop_file(&self) -> Option<PathBuf> {
+        self.inner
+            .stop_file
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+    }
+
+    /// The grace period before the child is killed.
+    pub fn grace(&self) -> std::time::Duration {
+        self.inner.grace
+    }
+}
+
+/// What the wait loop should do about a stop request on this tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopAction {
+    /// Keep waiting; the batch has not been asked to stop.
+    Wait,
+    /// The stop was requested and the grace period has not run out: let the child finish the
+    /// file it is on.
+    WaitingForBoundary,
+    /// The grace period is over: kill the child.
+    Kill,
+}
+
+/// The stop policy of one wait loop, as a pure state machine (tested on both platforms).
+#[derive(Debug, Default)]
+pub struct StopWatch {
+    requested_at: Option<std::time::Instant>,
+    killed: bool,
+}
+
+impl StopWatch {
+    /// Feeds one tick.
+    pub fn tick(
+        &mut self,
+        cancelled: bool,
+        now: std::time::Instant,
+        grace: std::time::Duration,
+    ) -> StopAction {
+        if !cancelled {
+            return StopAction::Wait;
+        }
+        let started = *self.requested_at.get_or_insert(now);
+        if now.duration_since(started) < grace {
+            return StopAction::WaitingForBoundary;
+        }
+        if self.killed {
+            return StopAction::WaitingForBoundary;
+        }
+        self.killed = true;
+        StopAction::Kill
+    }
+
+    /// `true` once [`StopAction::Kill`] was returned (the wait loop uses it to shorten the
+    /// pipe drain; the tests assert it).
+    #[allow(dead_code)]
+    pub fn killed(&self) -> bool {
+        self.killed
+    }
+}
+
 /// Runs a program; the dashboard uses [`ProcessRunner`], the tests use a fake.
 pub trait Runner {
     /// Runs `program` with `args` and waits for it.
     fn run(&self, program: &Path, args: &[String]) -> Result<CommandOutput, String>;
+
+    /// Runs `program` with a stop request wired in.
+    ///
+    /// The default ignores the guard (a fake runner has nothing to kill); the real runner
+    /// overrides it.
+    fn run_controlled(
+        &self,
+        program: &Path,
+        args: &[String],
+        _guard: &RunGuard,
+    ) -> Result<CommandOutput, String> {
+        self.run(program, args)
+    }
 }
 
 /// The real runner: `std::process::Command`, no shell, no window.
@@ -144,6 +299,33 @@ pub struct ProcessRunner;
 
 impl Runner for ProcessRunner {
     fn run(&self, program: &Path, args: &[String]) -> Result<CommandOutput, String> {
+        self.run_guarded(program, args, &RunGuard::default())
+    }
+
+    fn run_controlled(
+        &self,
+        program: &Path,
+        args: &[String],
+        guard: &RunGuard,
+    ) -> Result<CommandOutput, String> {
+        self.run_guarded(program, args, guard)
+    }
+}
+
+impl ProcessRunner {
+    /// Runs a child and waits for it, honouring a stop request.
+    ///
+    /// The stop is two-stage (see [`RunGuard`]): the first stage writes the stop file the
+    /// batch polls, so the child can finish its file, save the checkpoint and print its own
+    /// document. Only a child that never reaches a boundary inside the grace period is
+    /// killed — and even then the checkpoint makes the work resumable, which is exactly what
+    /// the `--resume` contract promises.
+    pub fn run_guarded(
+        &self,
+        program: &Path,
+        args: &[String],
+        guard: &RunGuard,
+    ) -> Result<CommandOutput, String> {
         let mut child = std::process::Command::new(program)
             .args(args)
             .stdin(std::process::Stdio::null())
@@ -155,12 +337,17 @@ impl Runner for ProcessRunner {
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         // Two readers so a child that fills one pipe cannot dead-lock on the other.
-        let out_reader = std::thread::spawn(move || read_all(stdout));
-        let err_reader = std::thread::spawn(move || read_all(stderr));
+        let out_reader = spawn_reader(stdout);
+        let err_reader = spawn_reader(stderr);
 
         let deadline = std::time::Duration::from_secs(deadline_secs());
         let started = std::time::Instant::now();
+        let mut watch = StopWatch::default();
         let mut timed_out = false;
+        let mut cancelled = false;
+        // `true` only when *we* killed the child: a graceful stop still prints a document,
+        // a killed one has nothing left to say, so its pipes get a much shorter drain.
+        let mut killed = false;
         let code = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status.code().unwrap_or(-1),
@@ -169,8 +356,38 @@ impl Runner for ProcessRunner {
                     return Err(format!("{}: {err}", program.display()));
                 }
             }
+            match watch.tick(
+                guard.is_cancelled(),
+                std::time::Instant::now(),
+                guard.grace(),
+            ) {
+                StopAction::Wait => {}
+                StopAction::WaitingForBoundary => {
+                    cancelled = true;
+                    // The caller may have set the flag without writing the file (a kill-only
+                    // request); make sure the child's own mechanism is armed either way.
+                    if let Some(path) = guard.stop_file() {
+                        if !path.exists() {
+                            if let Some(parent) = path.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            let _ = std::fs::write(&path, b"stop requested\n");
+                        }
+                    }
+                }
+                StopAction::Kill => {
+                    cancelled = true;
+                    killed = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break -1;
+                }
+            }
+            // The deadline still applies: a stopped-and-killed run and a wedged run look the
+            // same to the caller, and the `cancelled` flag says which one it was.
             if started.elapsed() >= deadline {
-                timed_out = true;
+                timed_out = !cancelled;
+                killed = true;
                 let _ = child.kill();
                 let _ = child.wait();
                 break -1;
@@ -178,13 +395,51 @@ impl Runner for ProcessRunner {
             std::thread::sleep(std::time::Duration::from_millis(25));
         };
 
+        // One shared deadline: two sequential 5 s waits would make a cancel feel like a
+        // 10 s freeze.
+        let drain_grace = if killed {
+            KILLED_DRAIN_GRACE
+        } else {
+            DRAIN_GRACE
+        };
+        let deadline = std::time::Instant::now() + drain_grace;
         Ok(CommandOutput {
             code,
-            stdout: out_reader.join().unwrap_or_default(),
-            stderr: err_reader.join().unwrap_or_default(),
+            stdout: drain(out_reader, deadline),
+            stderr: drain(err_reader, deadline),
             timed_out,
+            cancelled,
         })
     }
+}
+
+/// How long the pipes get to close after the child is gone.
+///
+/// A killed child can leave a *grandchild* holding its inherited handles (`sh -c 'sleep 30'`
+/// is the classic case), and a blocking `join` would then wait for that grandchild — turning
+/// a 200 ms cancel into a 30 second one. After this grace the output is whatever arrived;
+/// for a killed run there is no document to lose anyway.
+const DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long a *killed* child's pipes get. There is no document to wait for, and a grandchild
+/// can hold the handles for minutes.
+const KILLED_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Reads one of the child's pipes on its own thread.
+fn spawn_reader(
+    source: Option<impl std::io::Read + Send + 'static>,
+) -> std::sync::mpsc::Receiver<String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(read_all(source));
+    });
+    rx
+}
+
+/// Collects a reader's output, never waiting past `deadline`.
+fn drain(reader: std::sync::mpsc::Receiver<String>, deadline: std::time::Instant) -> String {
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    reader.recv_timeout(left).unwrap_or_default()
 }
 
 fn read_all(source: Option<impl std::io::Read>) -> String {
@@ -221,6 +476,20 @@ pub fn recover_json(
     request: &RecoverRequestModel,
 ) -> Result<Value, String> {
     let output = runner.run(program, &request.args())?;
+    parse_json(&output, "recover")
+}
+
+/// Runs the recovery assistant with a stop request wired in.
+///
+/// Same command, same parser as [`recover_json`]; the only difference is that a stop request
+/// can end the wait (gracefully first, by killing the child last).
+pub fn recover_json_controlled(
+    runner: &dyn Runner,
+    program: &Path,
+    request: &RecoverRequestModel,
+    guard: &RunGuard,
+) -> Result<Value, String> {
+    let output = runner.run_controlled(program, &request.args(), guard)?;
     parse_json(&output, "recover")
 }
 
@@ -290,6 +559,7 @@ mod tests {
                     stdout: stdout.to_string(),
                     stderr: String::new(),
                     timed_out: false,
+                    cancelled: false,
                 }),
                 calls: RefCell::new(Vec::new()),
             }
@@ -302,6 +572,7 @@ mod tests {
                     stdout: String::new(),
                     stderr: stderr.to_string(),
                     timed_out: false,
+                    cancelled: false,
                 }),
                 calls: RefCell::new(Vec::new()),
             }
@@ -393,6 +664,8 @@ mod tests {
             )),
             only: vec![PathBuf::from(r"C:\Users\me\Documents\a.docx.locked")],
             resume: false,
+            // A dry run never watches a stop file; an apply pass does (see the wizard).
+            stop_file: None,
         };
         let view = run_recover(&fake, Path::new("blackwall-svc.exe"), &request);
         let args = fake.last_args();
@@ -468,6 +741,7 @@ mod tests {
             stdout: String::new(),
             stderr: String::new(),
             timed_out: true,
+            cancelled: false,
         };
         let message = output.describe_failure();
         assert!(message.contains("did not finish"), "{message}");
@@ -478,6 +752,7 @@ mod tests {
             stdout: String::new(),
             stderr: "nothing recoverable".to_string(),
             timed_out: false,
+            cancelled: false,
         };
         assert!(normal.describe_failure().contains("nothing recoverable"));
         let silent = CommandOutput {
@@ -485,8 +760,152 @@ mod tests {
             stdout: String::new(),
             stderr: String::new(),
             timed_out: false,
+            cancelled: false,
         };
         assert!(silent.describe_failure().contains("exited 9"));
         assert_eq!(deadline_secs(), DEFAULT_DEADLINE_SECS, "no override is set");
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Hardening wave 4: stopping a run without losing it
+    // -----------------------------------------------------------------------------------
+
+    #[test]
+    fn a_stop_request_waits_for_a_boundary_before_it_kills_anything() {
+        let grace = std::time::Duration::from_millis(500);
+        let mut watch = StopWatch::default();
+        let t0 = std::time::Instant::now();
+
+        // Nothing asked: the batch keeps running however long it takes.
+        assert_eq!(watch.tick(false, t0, grace), StopAction::Wait);
+        assert_eq!(
+            watch.tick(false, t0 + std::time::Duration::from_secs(60), grace),
+            StopAction::Wait
+        );
+
+        // Asked to stop: the first tick only starts the clock, it does not kill.
+        assert_eq!(watch.tick(true, t0, grace), StopAction::WaitingForBoundary);
+        assert_eq!(
+            watch.tick(true, t0 + std::time::Duration::from_millis(400), grace),
+            StopAction::WaitingForBoundary,
+            "still inside the grace period"
+        );
+        assert_eq!(
+            watch.tick(true, t0 + std::time::Duration::from_millis(600), grace),
+            StopAction::Kill
+        );
+        assert!(watch.killed());
+        // A kill is asked for exactly once: the wait loop breaks on it.
+        assert_eq!(
+            watch.tick(true, t0 + std::time::Duration::from_millis(900), grace),
+            StopAction::WaitingForBoundary
+        );
+    }
+
+    #[test]
+    fn a_guard_carries_the_stop_file_and_the_cancel_flag() {
+        let guard = RunGuard::with_grace(std::time::Duration::from_millis(10));
+        assert!(!guard.is_cancelled());
+        assert!(guard.stop_file().is_none());
+
+        guard.request_stop(Some(PathBuf::from(r"C:\out\recover_stop.flag")));
+        assert!(guard.is_cancelled());
+        assert_eq!(
+            guard.stop_file(),
+            Some(PathBuf::from(r"C:\out\recover_stop.flag"))
+        );
+
+        // A clone is the same guard: the window and the worker share one decision.
+        let clone = guard.clone();
+        assert!(clone.is_cancelled());
+        // A flag-only stop (no file) is still a stop.
+        let flag_only = RunGuard::new();
+        flag_only.request_stop(None);
+        assert!(flag_only.is_cancelled());
+        assert!(flag_only.stop_file().is_none());
+        assert_eq!(RunGuard::new().grace(), STOP_GRACE);
+    }
+
+    #[test]
+    fn a_cancelled_run_says_the_work_can_be_resumed() {
+        let output = CommandOutput {
+            code: -1,
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: false,
+            cancelled: true,
+        };
+        let message = output.describe_failure();
+        assert!(message.contains("stopped on request"), "{message}");
+        assert!(message.contains("--resume"), "{message}");
+    }
+
+    /// The real child, killed on the second stage.
+    ///
+    /// `sh -c 'sleep 30'` never looks at the stop file, which is exactly the "wedged child"
+    /// the grace period exists for. The whole point is that the wait loop returns in about
+    /// the grace period instead of in 30 seconds (or never).
+    #[cfg(unix)]
+    #[test]
+    fn a_guarded_run_kills_a_child_that_never_reaches_a_boundary() {
+        let guard = RunGuard::with_grace(std::time::Duration::from_millis(150));
+        let requester = guard.clone();
+        let started = std::time::Instant::now();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            requester.request_stop(None);
+        });
+
+        let output = ProcessRunner
+            .run_guarded(
+                Path::new("/bin/sh"),
+                &["-c".to_string(), "sleep 30".to_string()],
+                &guard,
+            )
+            .expect("the child starts");
+        assert!(output.cancelled, "{output:?}");
+        assert!(!output.timed_out, "a stop is not a timeout: {output:?}");
+        assert_eq!(output.code, -1);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "the grace period ended the wait (took {:?})",
+            started.elapsed()
+        );
+    }
+
+    /// The first stage: a child that watches a file stops by itself when it appears.
+    ///
+    /// This is the shape of the contract the service implements with `--stop-file`; the test
+    /// proves the tray writes a file the child can see and does *not* kill it.
+    #[cfg(unix)]
+    #[test]
+    fn a_guarded_run_writes_the_stop_file_and_lets_a_watching_child_exit() {
+        let dir = std::env::temp_dir().join(format!(
+            "bw_tray_stopfile_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let flag = dir.join("recover_stop.flag");
+
+        // A child that polls the file exactly like `--recover --stop-file` does.
+        let script = format!(
+            "for i in $(seq 1 60); do if [ -f '{flag}' ]; then echo stopped; exit 0; fi; sleep 0.05; done; echo timeout",
+            flag = flag.display()
+        );
+        let guard = RunGuard::with_grace(std::time::Duration::from_secs(5));
+        guard.request_stop(Some(flag.clone()));
+        let output = ProcessRunner
+            .run_guarded(Path::new("/bin/sh"), &["-c".to_string(), script], &guard)
+            .expect("child");
+        assert!(output.cancelled);
+        assert!(!output.timed_out);
+        assert_eq!(output.code, 0, "the child exited by itself: {output:?}");
+        assert!(output.stdout.contains("stopped"), "{output:?}");
+        assert!(flag.is_file(), "the guard created the file for the child");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

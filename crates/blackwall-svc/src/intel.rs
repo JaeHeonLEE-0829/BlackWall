@@ -31,6 +31,41 @@ pub struct IntelService {
     data_dir: PathBuf,
     open_error: Option<String>,
     memory_only: bool,
+    rules: RulesState,
+}
+
+/// What the installed rule bundle looked like at start-up.
+///
+/// The service logs this and `--doctor` can call it up: "you are running the built-in rules
+/// because your installed bundle would not load" is the difference between a degraded system
+/// and a broken one, and the user has to be able to see which it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RulesState {
+    /// `active`, `last_good` or `builtin`.
+    pub source: String,
+    /// Rules compiled from the installed bundle (0 for the built-in set).
+    pub rules: usize,
+    /// `true` when the active directory was replaced by the last known good copy.
+    pub rolled_back: bool,
+    /// Why the active bundle was rejected, and what the rollback did.
+    pub warnings: Vec<String>,
+}
+
+impl RulesState {
+    /// `source=active rules=12 rolled_back=false warnings=0`.
+    pub fn summary(&self) -> String {
+        format!(
+            "source={} rules={} rolled_back={} warnings={}",
+            if self.source.is_empty() {
+                "builtin"
+            } else {
+                &self.source
+            },
+            self.rules,
+            self.rolled_back,
+            self.warnings.len()
+        )
+    }
 }
 
 impl IntelService {
@@ -41,13 +76,24 @@ impl IntelService {
     /// protects nothing (KH-003).
     pub fn open(data_dir: PathBuf, now: i64) -> Self {
         let db_path = data_dir.join(DB_FILE_NAME);
+        // The installed rule bundle is loaded the same way a start-up loads it: verified,
+        // compiled from disk, and — if it will not load — replaced by the last known good
+        // copy instead of silently leaving the host with no behavioural rules (KH-076).
+        let (bundle, rules) = load_bundle(&data_dir);
         match IntelScanner::open(&db_path, now) {
-            Ok(scanner) => Self {
-                scanner: Mutex::new(scanner),
-                data_dir,
-                open_error: None,
-                memory_only: false,
-            },
+            Ok(scanner) => {
+                let scanner = match bundle {
+                    Some(engine) => scanner.with_yara(engine),
+                    None => scanner,
+                };
+                Self {
+                    scanner: Mutex::new(scanner),
+                    data_dir,
+                    open_error: None,
+                    memory_only: false,
+                    rules,
+                }
+            }
             Err(error) => {
                 let message = error.to_string();
                 // A failure to open the in-memory store too would be a programming error;
@@ -60,6 +106,7 @@ impl IntelService {
                     data_dir,
                     open_error: Some(message),
                     memory_only: true,
+                    rules,
                 }
             }
         }
@@ -72,7 +119,16 @@ impl IntelService {
             data_dir: PathBuf::new(),
             open_error: None,
             memory_only: true,
+            rules: RulesState {
+                source: "builtin".to_string(),
+                ..RulesState::default()
+            },
         }
+    }
+
+    /// What the installed rule bundle looked like at start-up.
+    pub fn rules_state(&self) -> &RulesState {
+        &self.rules
     }
 
     /// Where the database lives (empty for the in-memory service).
@@ -244,6 +300,26 @@ impl IntelService {
 
     /// Default scan deadline used by the runtime (kept here so tests can read it).
     pub const SCAN_TIMEOUT: Duration = blackwall_intel::yara_engine::DEFAULT_SCAN_TIMEOUT;
+}
+
+/// Loads `<data_dir>/rules` for the scanner, reporting what happened.
+///
+/// Returns the compiled engine (when the bundle provided one) and the state to log. A
+/// directory that does not exist yet is the normal first-run case and is not a warning the
+/// user must act on — it only says the built-in rules are in use.
+fn load_bundle(data_dir: &Path) -> (Option<blackwall_intel::YaraEngine>, RulesState) {
+    if data_dir.as_os_str().is_empty() {
+        return (None, RulesState::default());
+    }
+    let active = data_dir.join(blackwall_intel::RULES_SUBDIR);
+    let load = blackwall_intel::load_active_bundle(&active);
+    let state = RulesState {
+        source: load.source.name().to_string(),
+        rules: load.rules,
+        rolled_back: load.rolled_back,
+        warnings: load.warnings.clone(),
+    };
+    (load.into_engine(), state)
 }
 
 /// How one feed sync ended.
@@ -457,6 +533,99 @@ mod tests {
         assert!(service.is_memory_only());
         assert!(service.open_error().is_some());
         assert_eq!(service.ioc_count(), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Hardening wave 4: the installed rule bundle at start-up
+    // -----------------------------------------------------------------------------------
+
+    fn write_bundle(dir: &Path, rules: &str, version: &str) {
+        std::fs::create_dir_all(dir).expect("rules dir");
+        std::fs::write(dir.join(blackwall_intel::ACTIVE_RULES_FILE), rules).expect("rules");
+        let digest =
+            blackwall_intel::hex_encode(&<sha2::Sha256 as sha2::Digest>::digest(rules.as_bytes()));
+        let audit = serde_json::json!({
+            "version": version,
+            "rules_bytes": rules.len(),
+            "dry_run_rules": 1,
+            "active_dir": dir.display().to_string(),
+            "backup_dir": null,
+            "applied_at": 1,
+            "rules_sha256": digest,
+            "verified": true
+        });
+        std::fs::write(
+            dir.join("applied.json"),
+            serde_json::to_vec(&audit).expect("json"),
+        )
+        .expect("audit");
+    }
+
+    #[test]
+    fn a_service_without_an_installed_bundle_keeps_the_builtin_rules() {
+        let dir = temp_dir("rules-none");
+        let service = IntelService::open(dir.clone(), 0);
+        assert_eq!(service.rules_state().source, "builtin");
+        assert_eq!(service.rules_state().rules, 0);
+        assert!(!service.rules_state().rolled_back);
+        assert!(service.rule_count() >= 3, "the built-in bundle is loaded");
+        assert!(service.rules_state().summary().contains("source=builtin"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_installed_bundle_replaces_the_builtin_rules() {
+        let dir = temp_dir("rules-active");
+        let rules_dir = dir.join(blackwall_intel::RULES_SUBDIR);
+        write_bundle(
+            &rules_dir,
+            "rule Installed_One { strings: $a = \"INSTALLED_BUNDLE\" ascii condition: $a }",
+            "2026.12.4",
+        );
+        let service = IntelService::open(dir.clone(), 0);
+        assert_eq!(service.rules_state().source, "active");
+        assert_eq!(service.rules_state().rules, 1);
+        assert_eq!(
+            service.rule_count(),
+            1,
+            "only the installed rule set is compiled"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_broken_installed_bundle_is_replaced_by_the_last_known_good_one() {
+        let dir = temp_dir("rules-rollback");
+        let rules_dir = dir.join(blackwall_intel::RULES_SUBDIR);
+        write_bundle(&rules_dir, "rule Good { condition: true }", "2026.12.4");
+        let good = rules_dir.with_file_name("rules.good");
+        write_bundle(&good, "rule Old_Good { condition: true }", "2026.12.3");
+        // Break the installed one the way a killed download does.
+        std::fs::write(
+            rules_dir.join(blackwall_intel::ACTIVE_RULES_FILE),
+            b"rule Broken { condition: $missing }",
+        )
+        .expect("write");
+
+        let service = IntelService::open(dir.clone(), 0);
+        assert_eq!(service.rules_state().source, "last_good");
+        assert!(service.rules_state().rolled_back);
+        assert_eq!(service.rules_state().rules, 1);
+        assert_eq!(service.rule_count(), 1);
+        assert!(!service.rules_state().warnings.is_empty());
+        assert!(service
+            .rules_state()
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("did not load")));
+        // The rollback is on disk, so the next start is clean.
+        assert_eq!(
+            std::fs::read_to_string(rules_dir.join(blackwall_intel::ACTIVE_RULES_FILE))
+                .expect("rules"),
+            "rule Old_Good { condition: true }"
+        );
+        assert!(dir.join("rollback.json").is_file());
         std::fs::remove_dir_all(&dir).ok();
     }
 }

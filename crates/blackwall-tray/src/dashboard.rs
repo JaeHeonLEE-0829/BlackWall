@@ -297,6 +297,10 @@ pub enum DashboardAction {
     RecoverDryRun,
     /// Write the ticked, verified files.
     RecoverApply,
+    /// Stop the running batch (`[복구 중단]`).
+    RecoverStop,
+    /// Continue the work a stopped batch left (`[이어서 복구 (--resume)]` button).
+    RecoverResume,
     /// Re-run `--doctor --no-repair`.
     DoctorRescan,
     /// Re-run `--doctor` with the repairs enabled.
@@ -567,17 +571,22 @@ struct Job {
     /// When the checkpoint was last read, so a frame loop at 60 Hz does four reads a second
     /// instead of sixty.
     last_progress_read: std::time::Instant,
+    /// Shared with the worker thread: "the user asked this run to stop".
+    guard: run::RunGuard,
+    /// `true` once `[복구 중단]` was pressed for this run.
+    stop_requested: bool,
 }
 
 #[cfg(windows)]
 impl Job {
     fn spawn(work: impl FnOnce() -> Result<serde_json::Value, String> + Send + 'static) -> Self {
-        Self::spawn_with_checkpoint(work, None)
+        Self::spawn_with_checkpoint(work, None, run::RunGuard::new())
     }
 
     fn spawn_with_checkpoint(
         work: impl FnOnce() -> Result<serde_json::Value, String> + Send + 'static,
         checkpoint: Option<std::path::PathBuf>,
+        guard: run::RunGuard,
     ) -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -588,7 +597,29 @@ impl Job {
             started: std::time::Instant::now(),
             checkpoint,
             last_progress_read: std::time::Instant::now(),
+            guard,
+            stop_requested: false,
         }
+    }
+
+    /// `[복구 중단]`: the stop file is already on disk; this also arms the kill fallback.
+    fn request_stop(&mut self, stop_file: Option<std::path::PathBuf>) {
+        self.stop_requested = true;
+        self.guard.request_stop(stop_file);
+    }
+
+    /// `true` when a stop was requested for this run (delivered or killed, either way).
+    fn stop_requested(&self) -> bool {
+        self.stop_requested
+    }
+
+    /// Reads the checkpoint right now, ignoring the 250 ms throttle.
+    ///
+    /// Used after a stop: the numbers on screen must be the ones the interrupted batch left
+    /// behind, not the ones from a second ago.
+    fn read_checkpoint_now(&self) -> Option<serde_json::Value> {
+        let path = self.checkpoint.as_ref()?;
+        crate::dashboard::recover::RecoverView::read_checkpoint(path)
     }
 
     /// The child's checkpoint, at most every 250 ms.
@@ -602,12 +633,7 @@ impl Job {
             return None;
         }
         self.last_progress_read = std::time::Instant::now();
-        let metadata = std::fs::metadata(path).ok()?;
-        if metadata.len() > 4 * 1024 * 1024 {
-            return None;
-        }
-        let text = std::fs::read_to_string(path).ok()?;
-        serde_json::from_str(&text).ok()
+        crate::dashboard::recover::RecoverView::read_checkpoint(path)
     }
 
     /// `Some(result)` once the worker finished.
@@ -641,6 +667,8 @@ struct DashboardApp {
     last_refresh: std::time::Instant,
     last_action: Option<String>,
     footer: Option<String>,
+    /// Rate limiter for the balloon a failed `--doctor` earns.
+    notifier: crate::notify::NotificationCenter,
 }
 
 #[cfg(windows)]
@@ -674,6 +702,7 @@ impl DashboardApp {
             last_refresh: std::time::Instant::now(),
             last_action: None,
             footer: None,
+            notifier: crate::notify::NotificationCenter::new(crate::notify::DOCTOR_COOLDOWN),
         };
         // The cards on the first tab are doctor facts, so the window asks for them once on
         // open. Until the answer arrives the cards say `확인 필요`.
@@ -753,21 +782,31 @@ impl DashboardApp {
         if self.recover_job.is_some() {
             return;
         }
+        // A stop file left by an earlier stopped run would end this batch at its first file
+        // boundary, which looks exactly like a broken wizard (KH-075).
+        self.recover.clear_stop_flag();
         let Some(request) = self.recover.request(apply) else {
             self.footer = Some("사건 폴더를 먼저 지정해 주십시오.".to_string());
             return;
         };
         let program = run::svc_program();
+        self.recover.mark_running(apply);
         self.footer = Some(if apply {
-            "선택한 파일을 복구하는 중…".to_string()
+            "선택한 파일을 복구하는 중… ([복구 중단]으로 멈출 수 있습니다)".to_string()
         } else {
             "추출 키로 암호화 파일을 미리 확인하는 중…".to_string()
         });
         let checkpoint = request.checkpoint_path();
+        let guard = run::RunGuard::new();
+        let worker_guard = guard.clone();
         self.recover_job = Some(Job::spawn_with_checkpoint(
-            move || run::recover_json(&run::ProcessRunner, &program, &request),
+            move || {
+                run::recover_json_controlled(&run::ProcessRunner, &program, &request, &worker_guard)
+            },
             checkpoint,
+            guard,
         ));
+        self.rebuild();
     }
 
     fn poll_jobs(&mut self) {
@@ -780,6 +819,19 @@ impl DashboardApp {
                         self.doctor = DoctorView::from_document(&document, elapsed);
                         if repair_ran {
                             self.incident = incident::for_state(&self.state);
+                        }
+                        // A failed check that protection depends on is worth a balloon even
+                        // when the user is looking at the window: they may close it next
+                        // second and forget. The center's cooldown keeps a repeated rescan
+                        // from chattering.
+                        let due = self.notifier.doctor(
+                            &self.doctor.overall,
+                            self.doctor.failed,
+                            std::time::Instant::now(),
+                        );
+                        if !due.is_empty() {
+                            let sink = crate::notify::doctor_sink();
+                            self.notifier.dispatch(due, sink.as_ref());
                         }
                     }
                     Err(err) => self.doctor = DoctorView::failed(err),
@@ -809,11 +861,29 @@ impl DashboardApp {
             if let Some(result) = job.poll() {
                 let elapsed = job.elapsed_label();
                 let applied = self.recover.applying;
+                let stopped_by_user = job.stop_requested();
                 match result {
                     Ok(document) => {
                         self.recover.apply_document(&document, elapsed, applied);
+                        if self.recover.stopped {
+                            // The batch reached a boundary and said so itself; the numbers
+                            // are the ones it printed.
+                            self.recover.mark_stopped();
+                        }
                     }
-                    Err(err) => self.recover.mark_failed(err),
+                    Err(err) => {
+                        if stopped_by_user {
+                            // Killed inside the grace period, or a service too old to know
+                            // `--stop-file`. The checkpoint is the truth: read it now and
+                            // report a resumable stop rather than a failure.
+                            if let Some(document) = job.read_checkpoint_now() {
+                                self.recover.apply_progress_document(&document);
+                            }
+                            self.recover.mark_stopped();
+                        } else {
+                            self.recover.mark_failed(err);
+                        }
+                    }
                 }
                 self.recover_job = None;
                 self.footer = Some(self.recover.summary_line());
@@ -857,6 +927,33 @@ impl DashboardApp {
             DashboardAction::RecoverApply => {
                 self.recover.set_applying(true);
                 self.start_recover(true);
+            }
+            DashboardAction::RecoverResume => {
+                // One press continues exactly what the stop interrupted: every request
+                // already carries `--resume`, so the finished files are proved and skipped.
+                self.recover.set_applying(true);
+                self.start_recover(true);
+            }
+            DashboardAction::RecoverStop => {
+                // 1. The file the batch polls (it stops at its next file boundary).
+                // 2. The numbers on screen read the checkpoint immediately, so the user sees
+                //    how much is finished before the child has even exited.
+                // 3. The job arms the kill fallback for a batch that never reaches a
+                //    boundary (a wedged handle, an older service).
+                if let Some(flag) = self.recover.request_stop() {
+                    if let Some(document) = self
+                        .recover_job
+                        .as_ref()
+                        .and_then(|job| job.read_checkpoint_now())
+                    {
+                        self.recover.apply_progress_document(&document);
+                    }
+                    if let Some(job) = self.recover_job.as_mut() {
+                        job.request_stop(Some(flag));
+                    }
+                }
+                self.footer = Some(self.recover.summary_line());
+                self.rebuild();
             }
             // The response buttons send the same authorized IPC action the menu does.
             action => {
@@ -1128,6 +1225,8 @@ mod tests {
             DashboardAction::OpenRecover { incident: None },
             DashboardAction::RecoverDryRun,
             DashboardAction::RecoverApply,
+            DashboardAction::RecoverStop,
+            DashboardAction::RecoverResume,
             DashboardAction::DoctorRescan,
             DashboardAction::DoctorRepair,
             DashboardAction::DoctorExport,

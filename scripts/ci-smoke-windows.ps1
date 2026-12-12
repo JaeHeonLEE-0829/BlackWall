@@ -1395,6 +1395,55 @@ try {
             $checkpointText = Get-Content -Path $checkpointPath -Raw -Encoding UTF8
             Assert-True -Condition ($checkpointText.Contains("schema_version")) -Message "the fresh checkpoint is a real document" | Out-Null
         }
+
+        # (5) Hardening wave 4: the wizard's `[복구 중단]` button. The tray writes a stop file,
+        #     the batch notices it at a file boundary, saves its checkpoint and exits 0 — a
+        #     deliberate stop is not a failure, and "이어서 복구" finishes the work.
+        $stopFlag = Join-Path $resumeRoot "recover_stop.flag"
+        Set-Content -Path $stopFlag -Value "stop requested" -Encoding utf8 -NoNewline
+        $stopOut = Join-Path $resumeRoot "recovered-stop"
+        $stopRun = Invoke-Svc -SvcArgs @(
+            "--recover", $resumeIncident,
+            "--recover-scan", $resumeScan,
+            "--recover-output", $stopOut,
+            "--stop-file", $stopFlag,
+            "--json"
+        ) -Label "recover-stop"
+        $stopDocument = ConvertFrom-JsonDocument -Text $stopRun.Stdout
+        Assert-True -Condition ($null -ne $stopDocument) -Message "--recover --stop-file prints a JSON document" | Out-Null
+        if ($null -ne $stopDocument) {
+            $stopStopped = Get-JsonField -Document $stopDocument -Name "stopped"
+            $stopWritten = Get-JsonField -Document $stopDocument -Name "written"
+            Write-Summary ("[smoke] stop file: exit=" + $stopRun.ExitCode + " stopped=" + $stopStopped + " written=" + $stopWritten)
+            Assert-True -Condition ($stopRun.ExitCode -eq 0) -Message ("a deliberate stop exits 0, not 4 (got " + $stopRun.ExitCode + ")") | Out-Null
+            Assert-True -Condition ($stopStopped -eq $true) -Message "the document says the batch stopped on request" | Out-Null
+            Assert-True -Condition ($stopWritten -eq 0) -Message ("an immediate stop writes nothing (got " + $stopWritten + ")") | Out-Null
+        }
+        $stopCheckpoint = Join-Path $stopOut "recover_checkpoint.json"
+        Assert-True -Condition (Test-Path $stopCheckpoint) -Message "the stop left a checkpoint the next run continues from" | Out-Null
+        if (Test-Path $stopCheckpoint) {
+            $stopCheckpointText = Get-Content -Path $stopCheckpoint -Raw -Encoding UTF8
+            $filesTotalOk = $stopCheckpointText.Contains('"files_total":3') -or $stopCheckpointText.Contains('"files_total": 3')
+            Assert-True -Condition $filesTotalOk -Message "the checkpoint records how much work the stop left" | Out-Null
+        }
+        # The tray removes the flag before the next run; `--resume` then finishes the batch.
+        Remove-Item -LiteralPath $stopFlag -Force
+        $resumeAfterStop = Invoke-Svc -SvcArgs @(
+            "--recover", $resumeIncident,
+            "--recover-scan", $resumeScan,
+            "--recover-output", $stopOut,
+            "--resume", "--json"
+        ) -Label "recover-stop-resume"
+        $resumeAfterStopDocument = ConvertFrom-JsonDocument -Text $resumeAfterStop.Stdout
+        Assert-True -Condition ($null -ne $resumeAfterStopDocument) -Message "the run after a stop prints a JSON document" | Out-Null
+        if ($null -ne $resumeAfterStopDocument) {
+            $resumeAfterStopWritten = Get-JsonField -Document $resumeAfterStopDocument -Name "written"
+            $resumeAfterStopStopped = Get-JsonField -Document $resumeAfterStopDocument -Name "stopped"
+            Write-Summary ("[smoke] resume after stop: exit=" + $resumeAfterStop.ExitCode + " written=" + $resumeAfterStopWritten + " stopped=" + $resumeAfterStopStopped)
+            Assert-True -Condition ($resumeAfterStop.ExitCode -eq 0) -Message "the resumed pass exits 0" | Out-Null
+            Assert-True -Condition ($resumeAfterStopWritten -eq 3) -Message ("the resumed pass finished all three files (got " + $resumeAfterStopWritten + ")") | Out-Null
+            Assert-True -Condition ($resumeAfterStopStopped -eq $false) -Message "a run with no stop file is not reported as stopped" | Out-Null
+        }
     }
 
     # 10c. Self-diagnostics: seven checks, a versioned JSON document, and a non-failing run
@@ -1526,18 +1575,27 @@ try {
     $isoFixStatus = ""
     $isoFixAction = ""
     $isoFixDetail = ""
+    $isoFixFlag = $null
+    $isoFixCount = $null
     if ($null -ne $isoFixDocument) {
         foreach ($isoCheck in @(Get-JsonField -Document $isoFixDocument -Name "checks")) {
             if ([string](Get-JsonField -Document $isoCheck -Name "id") -eq "isolation-state") {
                 $isoFixStatus = [string](Get-JsonField -Document $isoCheck -Name "status")
                 $isoFixAction = [string](Get-JsonField -Document $isoCheck -Name "action")
                 $isoFixDetail = [string](Get-JsonField -Document $isoCheck -Name "detail")
+                $isoFixFlag = Get-JsonField -Document $isoCheck -Name "fixed"
             }
         }
+        $isoFixCount = Get-JsonField -Document $isoFixDocument -Name "fixed"
         Write-Summary ("[smoke] doctor isolation repair: status=" + $isoFixStatus + " action=" + $isoFixAction)
         Assert-True -Condition ($isoFixStatus -eq "WARN") -Message ("the repaired isolation is still reported as a WARN (got " + $isoFixStatus + ")") | Out-Null
         Assert-True -Condition ($isoFixAction.StartsWith("FIXED")) -Message ("the action says FIXED: " + $isoFixAction) | Out-Null
         Assert-True -Condition ($isoFixDetail.Contains("FIXED")) -Message ("the detail says FIXED: " + $isoFixDetail) | Out-Null
+        # Hardening wave 4: a repair is counted, not just described in prose.
+        Write-Summary ("[smoke] doctor fixed count: summary=" + $isoFixCount + " check=" + $isoFixFlag)
+        Assert-True -Condition ($null -ne $isoFixCount) -Message "the doctor summary carries the fixed count" | Out-Null
+        Assert-True -Condition ([int]$isoFixCount -ge 1) -Message ("the repair run counts at least one fixed check (got " + $isoFixCount + ")") | Out-Null
+        Assert-True -Condition ($isoFixFlag -eq $true) -Message ("the repaired check carries fixed=true (got " + $isoFixFlag + ")") | Out-Null
     }
     Assert-True -Condition (-not (Test-Path $isoMarker)) -Message "the doctor removed the stale isolation marker" | Out-Null
 
@@ -1663,6 +1721,77 @@ try {
         }
     }
 
+    # 10d-ter. Hardening wave 4: the installed rule bundle at start-up.
+    #
+    #          The updater verifies a signed bundle and checks what it activated; this proves
+    #          the *first-load* half on a real volume: a bundle that is tampered with after the
+    #          update, or that no longer compiles, never becomes the running rules. The last
+    #          known good copy is loaded instead, the active directory is repaired, and the
+    #          rollback is recorded — so the next start is clean.
+    $rulesRoot = Join-Path $env:TEMP ("BlackWallRules_CI_" + $stamp)
+    $rulesActive = Join-Path $rulesRoot "rules"
+    New-Item -ItemType Directory -Path $rulesActive -Force | Out-Null
+    $rulesText = "rule Smoke_Installed { strings: `$a = `"BLACKWALL_SMOKE_BUNDLE`" ascii condition: `$a }`r`n"
+    Set-Content -Path (Join-Path $rulesActive "rules.yar") -Value $rulesText -Encoding ascii -NoNewline
+    $rulesDigest = (Get-FileHash -LiteralPath (Join-Path $rulesActive "rules.yar") -Algorithm SHA256).Hash.ToLower()
+    $rulesAudit = @{
+        version = "2026.12.4"
+        rules_bytes = $rulesText.Length
+        dry_run_rules = 1
+        active_dir = $rulesActive
+        backup_dir = $null
+        applied_at = 1
+        rules_sha256 = $rulesDigest
+        verified = $true
+    } | ConvertTo-Json
+    Set-Content -Path (Join-Path $rulesActive "applied.json") -Value $rulesAudit -Encoding ascii
+
+    $rulesRun = Invoke-Svc -SvcArgs @("--intel-rules-check", $rulesRoot) -Label "intel-rules-active"
+    Write-Summary ("[smoke] intel rules (installed): exit=" + $rulesRun.ExitCode + " " + ($rulesRun.Output -replace "`r?`n", " "))
+    Assert-True -Condition ($rulesRun.ExitCode -eq 0) -Message ("--intel-rules-check exited 0 (got " + $rulesRun.ExitCode + ")") | Out-Null
+    Assert-True -Condition ($rulesRun.Output.Contains("source=active")) -Message "the verified installed bundle is the active one" | Out-Null
+    Assert-True -Condition ($rulesRun.Output.Contains("rolled_back=false")) -Message "a healthy bundle triggers no rollback" | Out-Null
+    Assert-True -Condition ($rulesRun.Output.Contains("rules=1")) -Message "the installed bundle compiled one rule" | Out-Null
+    Assert-True -Condition (-not (Test-Path (Join-Path $rulesRoot "rules.good"))) -Message "nothing is kept as last known good before an update exists" | Out-Null
+
+    # The last known good copy of the previous rule set, as an update would have left it.
+    $rulesGood = Join-Path $rulesRoot "rules.good"
+    New-Item -ItemType Directory -Path $rulesGood -Force | Out-Null
+    $goodText = "rule Smoke_Previous_Good { condition: true }`r`n"
+    Set-Content -Path (Join-Path $rulesGood "rules.yar") -Value $goodText -Encoding ascii -NoNewline
+    $goodDigest = (Get-FileHash -LiteralPath (Join-Path $rulesGood "rules.yar") -Algorithm SHA256).Hash.ToLower()
+    @{
+        version = "2026.12.3"
+        rules_bytes = $goodText.Length
+        dry_run_rules = 1
+        active_dir = $rulesGood
+        backup_dir = $null
+        applied_at = 0
+        rules_sha256 = $goodDigest
+        verified = $true
+    } | ConvertTo-Json | Set-Content -Path (Join-Path $rulesGood "applied.json") -Encoding ascii
+
+    # Tamper with the active rules without touching applied.json: the digest no longer matches.
+    $tamperedText = $rulesText.Replace("BLACKWALL_SMOKE_BUNDLE", "BLACKWALL_SMOKE_BUNDLX")
+    Set-Content -Path (Join-Path $rulesActive "rules.yar") -Value $tamperedText -Encoding ascii -NoNewline
+    $rulesRollbackRun = Invoke-Svc -SvcArgs @("--intel-rules-check", $rulesRoot) -Label "intel-rules-rollback"
+    Write-Summary ("[smoke] intel rules (tampered): exit=" + $rulesRollbackRun.ExitCode + " " + ($rulesRollbackRun.Output -replace "`r?`n", " "))
+    Assert-True -Condition ($rulesRollbackRun.ExitCode -eq 0) -Message ("--intel-rules-check exits 0 after a rollback (got " + $rulesRollbackRun.ExitCode + ")") | Out-Null
+    Assert-True -Condition ($rulesRollbackRun.Output.Contains("source=last_good")) -Message "the tampered bundle was replaced by the last known good one" | Out-Null
+    Assert-True -Condition ($rulesRollbackRun.Output.Contains("rolled_back=true")) -Message "the rollback is reported" | Out-Null
+    Assert-True -Condition ($rulesRollbackRun.Output.Contains("warning=")) -Message "the reason the bundle was rejected is in the report" | Out-Null
+    $restoredRules = Get-Content -Path (Join-Path $rulesActive "rules.yar") -Raw
+    Assert-True -Condition ($restoredRules.Contains("Smoke_Previous_Good")) -Message "the active directory now holds the previous good bundle" | Out-Null
+    Assert-True -Condition (Test-Path (Join-Path $rulesRoot "rollback.json")) -Message "the rollback is recorded next to the rule set" | Out-Null
+    $failedDirs = @(Get-ChildItem -Path $rulesRoot -Filter "rules.failed-*" -ErrorAction SilentlyContinue)
+    Assert-True -Condition ($failedDirs.Count -ge 1) -Message ("the rejected bundle was kept for a post-mortem (" + $failedDirs.Count + ")") | Out-Null
+
+    # A second check finds nothing to do: the installation healed itself.
+    $rulesCleanRun = Invoke-Svc -SvcArgs @("--intel-rules-check", $rulesRoot) -Label "intel-rules-healed"
+    Write-Summary ("[smoke] intel rules (healed): exit=" + $rulesCleanRun.ExitCode + " " + ($rulesCleanRun.Output -replace "`r?`n", " "))
+    Assert-True -Condition ($rulesCleanRun.Output.Contains("source=active")) -Message "the second check loads the restored bundle as active" | Out-Null
+    Assert-True -Condition ($rulesCleanRun.Output.Contains("rolled_back=false")) -Message "no second rollback is needed" | Out-Null
+
     # 11. Attribution method used by the watcher, for the record.
     if (Test-Path $svcLog) {
         $svcText = Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue
@@ -1708,6 +1837,44 @@ try {
     Assert-True -Condition ($menuRun.Output.Contains($resumeRow)) -Message ("menu offers a resume row for pid " + $simPid) | Out-Null
     Assert-True -Condition ($menuRun.Output.Contains($terminateRow)) -Message ("menu offers a terminate row for pid " + $simPid) | Out-Null
     Assert-True -Condition ($menuRun.Output.Contains("id=host_toggle")) -Message "menu offers the host isolation toggle" | Out-Null
+
+    # 12a-bis. Hardening wave 4: tray notifications.
+    #
+    #          `--notify-selftest` is the rate-limiting policy run over a scripted state machine
+    #          (fixed timestamps, recording sink): a freeze, the same freeze on the next poll
+    #          (no second balloon), isolation engaged then lifted, and a failed doctor run. It
+    #          proves the anti-spam rule without a notification area, which is what makes it
+    #          assertable on a session-less runner.
+    $notifySelfRun = Invoke-Tray -TrayArgs @("--notify-selftest")
+    Assert-True -Condition ($notifySelfRun.ExitCode -eq 0) -Message ("blackwall-tray --notify-selftest exited 0 (got " + $notifySelfRun.ExitCode + ")") | Out-Null
+    Write-Summary "[smoke] tray --notify-selftest:"
+    foreach ($notifyLine in ($notifySelfRun.Output -split "`r?`n")) {
+        if ($notifyLine.Trim().Length -gt 0) {
+            Write-Summary ("[smoke] | " + $notifyLine)
+        }
+    }
+    $noteLines = @(($notifySelfRun.Output -split "`r?`n") | Where-Object { $_.StartsWith("note kind=") })
+    Assert-True -Condition ($noteLines.Count -eq 3) -Message ("a repeated freeze raises no second balloon: " + $noteLines.Count + " notes for 5 polls") | Out-Null
+    Assert-True -Condition ($notifySelfRun.Output.Contains("kind=threat_frozen")) -Message "the frozen process raised a balloon" | Out-Null
+    Assert-True -Condition ($notifySelfRun.Output.Contains("kind=isolation_cleared")) -Message "lifting host isolation raised a balloon" | Out-Null
+    Assert-True -Condition ($notifySelfRun.Output.Contains("kind=doctor_failed")) -Message "a failed doctor run raised a balloon" | Out-Null
+    Assert-True -Condition ($notifySelfRun.Output.Contains("level=error")) -Message "a threat is an error-level balloon" | Out-Null
+    Assert-True -Condition ($notifySelfRun.Output.Contains("selftest notes=3")) -Message "the selftest counts its notes" | Out-Null
+
+    # The same policy against the live service: one freeze is on screen, so exactly one
+    # balloon is due — and the dump shows the cooldown the tray applies.
+    $notifyLiveRun = Invoke-Tray -TrayArgs @("--print-notify")
+    Assert-True -Condition ($notifyLiveRun.ExitCode -eq 0) -Message ("blackwall-tray --print-notify exited 0 (got " + $notifyLiveRun.ExitCode + ")") | Out-Null
+    Write-Summary ("[smoke] tray --print-notify: " + ($notifyLiveRun.Output -replace "`r?`n", " | "))
+    Assert-True -Condition ($notifyLiveRun.Output.Contains("kind=threat_frozen")) -Message "the live frozen process would raise a balloon" | Out-Null
+    Assert-True -Condition ($notifyLiveRun.Output.Contains("cooldown_secs=300")) -Message "the live dump reports the 5-minute cooldown" | Out-Null
+    $liveNoteLines = @(($notifyLiveRun.Output -split "`r?`n") | Where-Object { $_.StartsWith("note kind=") })
+    $liveDelivered = [regex]::Match($notifyLiveRun.Output, "delivered=(\d+)")
+    Assert-True -Condition ($liveNoteLines.Count -ge 1) -Message ("at least the frozen process is announced (" + $liveNoteLines.Count + ")") | Out-Null
+    Assert-True -Condition ($liveDelivered.Success) -Message "the live dump reports how many balloons were due" | Out-Null
+    if ($liveDelivered.Success) {
+        Assert-True -Condition ([int]$liveDelivered.Groups[1].Value -eq $liveNoteLines.Count) -Message ("every due note is counted as delivered (" + $liveDelivered.Groups[1].Value + " vs " + $liveNoteLines.Count + ")") | Out-Null
+    }
 
     # 12b. On-demand dashboard: the view model is built without a window, so CI verifies the
     #      layout, the incident list and the action buttons even in a session-less runner.
@@ -1778,7 +1945,10 @@ try {
     }
     Assert-True -Condition ($doctorTabRun.Output.Contains("loaded=true")) -Message "the doctor tab loaded a report" | Out-Null
     Assert-True -Condition ($doctorTabRun.Output.Contains("checks=10")) -Message "the doctor tab shows all ten checks" | Out-Null
-    foreach ($doctorCheckId in @("kernel-port", "etw", "intel-db", "config-json", "font", "data-dir", "driver-staging")) {
+    Assert-True -Condition ($doctorTabRun.Output.Contains("fixed=0")) -Message "the doctor tab reports the auto-fixed count (nothing to fix here)" | Out-Null
+    $autoFixedLabel = [string]([char]0xC790) + [char]0xB3D9 + [char]0xBCF5 + [char]0xAD6C
+    Assert-True -Condition ($doctorTabRun.Output.Contains($autoFixedLabel)) -Message "the doctor tab says the auto-fixed count in Korean" | Out-Null
+    foreach ($doctorCheckId in @("kernel-port", "etw", "intel-db", "config-json", "font", "data-dir", "driver-staging", "isolation-state", "retention", "startup-lock")) {
         Assert-True -Condition ($doctorTabRun.Output.Contains("check id=" + $doctorCheckId + " status=")) -Message ("the doctor tab lists " + $doctorCheckId) | Out-Null
     }
     Assert-True -Condition ($doctorTabRun.Output.Contains("button id=dashboard:doctor_rescan enabled=true")) -Message "the doctor tab offers a rescan" | Out-Null

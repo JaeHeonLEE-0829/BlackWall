@@ -32,6 +32,7 @@
 mod dashboard;
 mod instance;
 mod model;
+mod notify;
 mod options;
 mod pipe_client;
 
@@ -78,6 +79,8 @@ fn main() -> ExitCode {
             print_recover(&mut report, incident, scan.as_deref())
         }
         Command::PrintDoctor => print_doctor(&mut report),
+        Command::PrintNotify => print_notify(&mut report),
+        Command::NotifySelftest => print_notify_selftest(&mut report),
         Command::InstanceStatus => {
             // Probe and release: the lock is held only for the length of this call.
             let check = instance::acquire();
@@ -212,6 +215,53 @@ fn print_doctor(report: &mut String) -> ExitCode {
     } else {
         ExitCode::SUCCESS
     }
+}
+
+/// Prints the balloon notifications this moment would raise (no window, no balloon).
+///
+/// A freshly created [`notify::NotificationCenter`] has no memory, so what it prints is
+/// exactly "if the tray had just started and saw this state, this is what it would say".
+/// The live tray keeps one center for its lifetime, which is what stops the repeat.
+fn print_notify(report: &mut String) -> ExitCode {
+    let state = match live_state_checked() {
+        Ok(state) => state,
+        Err(message) => {
+            // No service answer means no state change to announce — the amber shield is the
+            // signal, and this command says the same thing in words.
+            report.push_str(&format!(
+                "notify unavailable: {}\n",
+                dashboard::one_line(&message)
+            ));
+            report.push_str("note none\n");
+            return ExitCode::from(EXIT_UNAVAILABLE);
+        }
+    };
+    let mut center = notify::NotificationCenter::default();
+    let sink = notify::NullSink;
+    let delivered = center.poll(&state, std::time::Instant::now(), &sink);
+    report.push_str(&notify::describe_history(&center));
+    report.push_str(&format!(
+        "notify observed={} delivered={} cooldown_secs={}\n",
+        center.history().len(),
+        delivered,
+        center.cooldown().as_secs()
+    ));
+    ExitCode::SUCCESS
+}
+
+/// Prints the scripted notification sequence with its rate-limiting decisions.
+///
+/// Deterministic on purpose (fixed timestamps, a recording sink): the Windows smoke test
+/// asserts that a repeated poll never repeats a balloon and that a doctor failure is
+/// announced once. Nothing here touches the service or the shell.
+fn print_notify_selftest(report: &mut String) -> ExitCode {
+    let lines = notify::selftest_lines();
+    for line in &lines {
+        report.push_str(line);
+        report.push('\n');
+    }
+    report.push_str(&format!("notify selftest notes={}\n", lines.len()));
+    ExitCode::SUCCESS
 }
 
 /// Prints the service status snapshot as JSON.

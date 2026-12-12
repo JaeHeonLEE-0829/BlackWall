@@ -53,7 +53,11 @@ pub use db::{
 };
 pub use scanner::{sha256_file, IntelScanner, ScannerStats};
 pub use transport::{FsTransport, HttpRequest, HttpResponse, HttpTransport, MockTransport};
-pub use updater::{ApplyReport, CheckOutcome, TrustStore, UpdateCheck, UpdateManifest, Updater};
+pub use updater::{
+    load_active_bundle, verify_rule_dir, ApplyReport, BundleLoad, BundleSource, CheckOutcome,
+    RollbackRecord, TrustStore, UpdateCheck, UpdateManifest, Updater, ACTIVE_RULES_FILE,
+    MAX_BACKUPS, RULES_SUBDIR, STAGING_SUBDIR,
+};
 pub use yara_engine::{RuleHit, YaraEngine, YaraScan, YaraSource};
 
 /// Errors raised by the intelligence layer.
@@ -91,6 +95,9 @@ pub enum IntelError {
     InvalidManifest(String),
     /// The staged rule set did not compile (staging dry-run failed).
     DryRun(String),
+    /// The new rule set was activated but failed the activation check (or the rollback
+    /// itself did); the message says whether protection is still intact.
+    Activation(String),
     /// Network/transport failure.
     Transport(String),
     /// Tier 2 was requested but no `Auth-Key` is configured.
@@ -121,6 +128,7 @@ impl std::fmt::Display for IntelError {
             Self::InvalidSignature => write!(f, "ed25519 signature verification failed"),
             Self::InvalidManifest(detail) => write!(f, "invalid manifest: {detail}"),
             Self::DryRun(detail) => write!(f, "staging dry-run failed: {detail}"),
+            Self::Activation(detail) => write!(f, "activation failed: {detail}"),
             Self::Transport(detail) => write!(f, "transport: {detail}"),
             Self::Tier2Disabled => write!(f, "tier 2 disabled: no abuse.ch Auth-Key configured"),
             Self::MissingTrustKey => write!(f, "no ed25519 trust anchor configured"),

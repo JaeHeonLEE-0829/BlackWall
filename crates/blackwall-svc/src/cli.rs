@@ -80,6 +80,16 @@ pub struct CliOptions {
     pub resume: bool,
     /// Recovery: print one JSON progress object per line on stderr.
     pub progress_jsonl: bool,
+    /// Validate (and, if needed, roll back) the installed rule bundle under this intel
+    /// directory, then exit (`--intel-rules-check`).
+    pub intel_rules_check: Option<PathBuf>,
+    /// Recovery: stop cleanly when this file appears (`--stop-file`).
+    ///
+    /// This is the dashboard's `[복구 중단]` button. The wizard creates the file and the
+    /// batch notices it **between files**, writes its checkpoint and stops — so a cancel is
+    /// an ordinary end of the batch that `--resume` continues, not a killed process whose
+    /// last file may be half-written (KH-075).
+    pub recover_stop_file: Option<PathBuf>,
     /// Recovery: only act on these encrypted files (repeatable; empty means all).
     ///
     /// The dashboard's recovery wizard lets the user untick files in the preview, and the
@@ -151,6 +161,8 @@ impl Default for CliOptions {
             recover_checkpoint: None,
             resume: false,
             progress_jsonl: false,
+            recover_stop_file: None,
+            intel_rules_check: None,
             json: false,
             doctor: false,
             unisolate: false,
@@ -217,7 +229,15 @@ OPTIONS:
                              With --recover: keep recover_checkpoint.json in DIR.
     --resume                 With --recover: skip files a previous run finished (re-verified).
     --progress-jsonl         With --recover: one JSON progress object per line on stderr.
+    --stop-file <PATH>       With --recover: stop between files as soon as PATH exists
+                             (the checkpoint stays valid; continue with --resume).
     --json                   Machine-readable output for --recover / --doctor.
+    --intel-rules-check <INTEL_DIR>
+                             Load INTEL_DIR\\rules like a start-up would, roll back to the
+                             last known good bundle if it will not load, and report.
+    --intel-rules-check <INTEL_DIR>
+                             Load INTEL_DIR\rules like a start-up would, roll back to the
+                             last known good bundle if it will not load, and report.
     --doctor                 Self-diagnostics: 10 checks with PASS/WARN/FAIL and a hint.
     --no-repair              With --doctor: report corrupt files but repair nothing.
     --unisolate              EMERGENCY: remove every BlackWall WFP filter and the isolation
@@ -338,6 +358,14 @@ where
             }
             "--resume" => options.resume = true,
             "--progress-jsonl" => options.progress_jsonl = true,
+            "--intel-rules-check" => {
+                options.intel_rules_check =
+                    Some(PathBuf::from(take_value(&flag, inline, &mut iter)?));
+            }
+            "--stop-file" => {
+                options.recover_stop_file =
+                    Some(PathBuf::from(take_value(&flag, inline, &mut iter)?));
+            }
             "--recover-only" => {
                 options
                     .recover_only

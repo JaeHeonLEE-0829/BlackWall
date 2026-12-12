@@ -45,6 +45,11 @@ pub enum Command {
     },
     /// Run `--doctor --no-repair` and print its view model (`--print-doctor`).
     PrintDoctor,
+    /// Observe the live state once and print the notifications it would raise (`--print-notify`).
+    PrintNotify,
+    /// Print the scripted notification sequence with its rate-limiting decisions
+    /// (`--notify-selftest`; deterministic, so the smoke test can assert it).
+    NotifySelftest,
     /// Report whether a tray already runs in this session and release the probe lock at once.
     InstanceStatus,
     /// Hold the single-instance lock for N milliseconds, then exit (harness only).
@@ -78,6 +83,8 @@ USAGE:
     blackwall-tray --print-recover <DIR> [--scan-dir <DIR>]
                                          Run the recovery dry run and print its view model
     blackwall-tray --print-doctor        Run --doctor and print its view model
+    blackwall-tray --print-notify        Print the balloon notifications this moment would raise
+    blackwall-tray --notify-selftest     Print the scripted notification sequence (rate limiting)
     blackwall-tray --action <NAME> [--pid <N>] [--no-whitelist] [--note <TEXT>]
     blackwall-tray --instance-status     Report whether a tray already runs in this session
     blackwall-tray --instance-hold <MS>  Hold the single-instance lock for MS milliseconds
@@ -125,6 +132,8 @@ where
             "--print-menu" => set_once(&mut command, Command::PrintMenu, &flag)?,
             "--print-dashboard" => set_once(&mut command, Command::PrintDashboard, &flag)?,
             "--print-doctor" => print_doctor = true,
+            "--print-notify" => set_once(&mut command, Command::PrintNotify, &flag)?,
+            "--notify-selftest" => set_once(&mut command, Command::NotifySelftest, &flag)?,
             "--instance-status" => set_once(&mut command, Command::InstanceStatus, &flag)?,
             "--instance-hold" => {
                 let value = take_value(&flag, inline, &mut iter)?;
@@ -460,6 +469,20 @@ mod tests {
         assert!(parse_args(&["--status", "--out"]).is_err(), "needs a path");
         assert!(parse_args(&["--status", "--out", "  "]).is_err());
         assert!(parse_args(&["--help", "--out", "x"]).is_ok());
+    }
+
+    #[test]
+    fn the_notification_dumps_are_parsed_and_exclusive() {
+        assert_eq!(
+            parse_args(&["--print-notify"]).expect("parse").command,
+            Command::PrintNotify
+        );
+        assert_eq!(
+            parse_args(&["--notify-selftest"]).expect("parse").command,
+            Command::NotifySelftest
+        );
+        assert!(parse_args(&["--notify-selftest", "--print-menu"]).is_err());
+        assert!(parse_args(&["--print-notify", "--print-doctor"]).is_err());
     }
 
     #[test]

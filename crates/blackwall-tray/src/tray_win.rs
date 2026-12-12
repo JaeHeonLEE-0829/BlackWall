@@ -23,6 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::model::{self, Command, MenuItemModel, MenuModel, ShieldColor, TrayState, ICON_SIZE};
+use crate::notify::{self, NotificationCenter};
 use crate::pipe_client::ActionReply;
 
 /// How often the tray asks the service for a fresh snapshot.
@@ -73,6 +74,10 @@ pub fn run() -> ExitCode {
 
     let mut last_poll = Instant::now();
     let mut last_result: Option<String> = None;
+    // One center for the whole session: its memory is what keeps a 2-second poll from
+    // turning one freeze into a balloon every two seconds.
+    let mut center = NotificationCenter::default();
+    let sink = notify::BalloonSink;
 
     loop {
         // 1. Menu clicks.
@@ -117,6 +122,14 @@ pub fn run() -> ExitCode {
                     state.last_result = last_result.clone();
                 }
                 Err(err) => state.apply_error(err),
+            }
+
+            // Notifications first: they describe what just changed, whatever the icon does
+            // with it.
+            let delivered = center.poll(&state, Instant::now(), &sink);
+            if delivered > 0 {
+                last_result = Some(format!("알림 {delivered}건 표시"));
+                state.last_result = last_result.clone();
             }
 
             let menu = model::build_menu(&state);

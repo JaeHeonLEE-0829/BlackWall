@@ -81,6 +81,25 @@ type Service = ServiceState<freezer::PlatformProcessControl, wfp::PlatformNetwor
 /// Exit code for a configuration error.
 const EXIT_CONFIG: u8 = 2;
 
+/// `--intel-rules-check <INTEL_DIR>`: load the installed rule bundle the way a start-up does.
+///
+/// Exit code is 0 whenever the answer is one the caller can read (including "the built-in
+/// rules are in use"); the document says which. A rollback is reported, not hidden: it
+/// changed the installation.
+fn print_intel_rules_check(intel_dir: &std::path::Path) -> u8 {
+    let active = intel_dir.join(blackwall_intel::RULES_SUBDIR);
+    let load = blackwall_intel::load_active_bundle(&active);
+    println!("intel_dir={}", intel_dir.display());
+    println!("active_dir={}", active.display());
+    println!("{}", load.summary());
+    println!("rules={}", load.rules);
+    println!("engine={}", load.engine.is_some());
+    for warning in &load.warnings {
+        println!("warning={}", warning.replace(['\r', '\n'], " "));
+    }
+    0
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
@@ -140,8 +159,16 @@ fn main() -> ExitCode {
             checkpoint: options.recover_checkpoint.clone(),
             resume: options.resume,
             progress_jsonl: options.progress_jsonl,
+            stop_file: options.recover_stop_file.clone(),
         };
         return ExitCode::from(recover_cli::run(&request));
+    }
+
+    // The installed rule bundle, checked exactly as a start-up checks it (and rolled back if
+    // it will not load). This is what the Windows smoke test drives to prove the rollback on
+    // a real NTFS volume.
+    if let Some(intel_dir) = options.intel_rules_check.clone() {
+        return ExitCode::from(print_intel_rules_check(&intel_dir));
     }
 
     // Self-diagnostics report and exit; they never start the protection loop.
@@ -608,6 +635,7 @@ pub(crate) fn run_service_loop(options: &CliOptions, stop: Arc<AtomicBool>) -> u
             ("intel_db", config.intel_dir.display().to_string()),
             ("intel_iocs", intel.ioc_count().to_string()),
             ("intel_rules", intel.rule_count().to_string()),
+            ("intel_rules_state", intel.rules_state().summary()),
             ("intel_memory_only", intel.is_memory_only().to_string()),
             ("flt_port", flt_bridge.is_some().to_string()),
             ("version", env!("CARGO_PKG_VERSION").to_string()),

@@ -88,6 +88,14 @@ pub struct CheckResult {
     /// What this run changed on disk (repairs only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
+    /// `true` when `action` is a repair that already happened, not an advisory.
+    ///
+    /// The distinction is the whole reason the field exists: `--doctor --json` used to say
+    /// "something was fixed" only inside a sentence, so a caller (and the dashboard) had to
+    /// grep prose to count repairs. A fix is a fact about the run, not a style of wording
+    /// (KH-073).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fixed: bool,
 }
 
 impl CheckResult {
@@ -99,6 +107,7 @@ impl CheckResult {
             detail: detail.into(),
             remediation: None,
             action: None,
+            fixed: false,
         }
     }
 
@@ -107,6 +116,7 @@ impl CheckResult {
             status: CheckStatus::Warn,
             remediation: None,
             action: None,
+            fixed: false,
             ..Self::pass(id, title, detail)
         }
     }
@@ -116,6 +126,7 @@ impl CheckResult {
             status: CheckStatus::Fail,
             remediation: None,
             action: None,
+            fixed: false,
             ..Self::pass(id, title, detail)
         }
     }
@@ -125,8 +136,20 @@ impl CheckResult {
         self
     }
 
+    /// An advisory: something the service will do by itself later (`--prune-only`).
+    ///
+    /// It carries an `action` for the human report but is **not** counted as a repair —
+    /// the run did not change anything here.
     fn with_action(mut self, action: impl Into<String>) -> Self {
         self.action = Some(action.into());
+        self.fixed = false;
+        self
+    }
+
+    /// A repair this run performed: `fixed` is what the summary counts.
+    fn with_fix(mut self, action: impl Into<String>) -> Self {
+        self.action = Some(action.into());
+        self.fixed = true;
         self
     }
 }
@@ -245,6 +268,13 @@ pub struct DoctorReport {
     pub warned: usize,
     /// Number of `FAIL` checks.
     pub failed: usize,
+    /// Number of checks this run repaired (`action` + `fixed`).
+    ///
+    /// An additional schema-1 field: `passed`/`warned`/`failed` keep their meaning, so an
+    /// older reader is unaffected, and a newer reader no longer has to infer repairs from
+    /// the wording of `action` (KH-073).
+    #[serde(default)]
+    pub fixed: usize,
     /// One entry per check, in reporting order.
     pub checks: Vec<CheckResult>,
 }
@@ -293,6 +323,7 @@ pub fn check_all(env: &DoctorEnv) -> DoctorReport {
         .iter()
         .filter(|check| check.status == CheckStatus::Fail)
         .count();
+    let fixed = checks.iter().filter(|check| check.fixed).count();
     let overall = if failed > 0 {
         CheckStatus::Fail
     } else if warned > 0 {
@@ -310,6 +341,7 @@ pub fn check_all(env: &DoctorEnv) -> DoctorReport {
         passed,
         warned,
         failed,
+        fixed,
         checks,
     }
 }
@@ -426,7 +458,7 @@ fn check_intel_db(env: &DoctorEnv) -> CheckResult {
                 );
             }
             match quarantine_and_rebuild(&env.intel_db, &stamp()) {
-                Ok(backup) => CheckResult::warn(ID, TITLE, detail).with_action(format!(
+                Ok(backup) => CheckResult::warn(ID, TITLE, detail).with_fix(format!(
                     "FIXED: moved the newer database aside to {} and rebuilt an empty one; the IOC set returns with the next feed sync",
                     backup.display()
                 )),
@@ -451,7 +483,7 @@ fn check_intel_db(env: &DoctorEnv) -> CheckResult {
                     .with_remediation("re-run without --no-repair to recreate the missing tables (no row is touched)");
             }
             match rebuild_schema(&env.intel_db) {
-                Ok(()) => CheckResult::warn(ID, TITLE, detail).with_action(
+                Ok(()) => CheckResult::warn(ID, TITLE, detail).with_fix(
                     "FIXED: recreated the missing table(s) with CREATE TABLE IF NOT EXISTS; every stored indicator was kept",
                 ),
                 Err(err) => CheckResult::fail(
@@ -480,7 +512,7 @@ fn check_intel_db(env: &DoctorEnv) -> CheckResult {
                         env.intel_db.display()
                     ),
                 )
-                .with_action(format!("moved the corrupt file to {}", backup.display())),
+                .with_fix(format!("FIXED: moved the corrupt file to {}", backup.display())),
                 Err(err) => CheckResult::fail(
                     ID,
                     TITLE,
@@ -594,7 +626,7 @@ fn check_config_json(env: &DoctorEnv) -> CheckResult {
         CheckResult::warn("config-json", "configuration files", problems.join("; "))
     };
     if !actions.is_empty() {
-        result = result.with_action(actions.join("; "));
+        result = result.with_fix(actions.join("; "));
     }
     result
 }
@@ -975,7 +1007,7 @@ pub(crate) fn check_isolation_state_with(
                         outcome.removed()
                     ),
                 )
-                .with_action(format!(
+                .with_fix(format!(
                     "FIXED: removed {} stale BlackWall filter(s) that no service owned",
                     outcome.removed()
                 )),
@@ -1009,7 +1041,7 @@ pub(crate) fn check_isolation_state_with(
                         marker.path().display()
                     ),
                 )
-                .with_action("FIXED: removed the finished-isolation marker"),
+                .with_fix("FIXED: removed the finished-isolation marker"),
                 Err(err) => CheckResult::warn(
                     ID,
                     TITLE,
@@ -1078,7 +1110,7 @@ pub(crate) fn check_isolation_state_with(
                         }
                     ),
                 )
-                .with_action(format!(
+                .with_fix(format!(
                     "FIXED: removed {} stale BlackWall filter(s){}",
                     report.filters_removed,
                     if report.marker_cleared {
@@ -1285,11 +1317,18 @@ fn print_human(report: &DoctorReport) {
             println!("      did:  {action}");
         }
     }
+    if report.fixed > 0 {
+        println!(
+            "auto-fixed: {} check(s) were repaired by this run",
+            report.fixed
+        );
+    }
     println!(
-        "summary: {} pass, {} warn, {} fail — overall {}",
+        "summary: {} pass, {} warn, {} fail, {} auto-fixed — overall {}",
         report.passed,
         report.warned,
         report.failed,
+        report.fixed,
         report.overall.name()
     );
     if let Some(reason) = report
@@ -1422,6 +1461,12 @@ mod tests {
         assert_eq!(check.status, CheckStatus::Warn, "{check:?}");
         let action = check.action.as_deref().unwrap_or_default();
         assert!(action.contains(".corrupt-"), "{action}");
+        // A repair is a fact about the run, counted in the summary — not a wording rule.
+        assert!(check.fixed, "{check:?}");
+        assert_eq!(report.fixed, 1, "one check was repaired: {report:?}");
+        let json = serde_json::to_value(&report).expect("json");
+        assert_eq!(json["fixed"], 1, "the summary carries the count");
+        assert_eq!(json["checks"][2]["fixed"], true, "and so does the check");
 
         // The old bytes are preserved under the backup name, and a database exists again.
         let parent = env.intel_db.parent().expect("parent").to_path_buf();
@@ -1645,6 +1690,14 @@ mod tests {
         );
         assert_eq!(json["checks"][0]["status"], "WARN");
         assert!(json["passed"].as_u64().unwrap_or(0) > 0);
+        // Schema 1 keeps its four counters and gains a fifth; a healthy run fixes nothing,
+        // and a check that did nothing must not carry the field at all.
+        assert_eq!(json["fixed"], 0, "nothing was repaired on a healthy host");
+        assert!(
+            json["checks"][0].get("fixed").is_none(),
+            "a clean check omits the flag: {}",
+            json["checks"][0]
+        );
 
         std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
     }
@@ -2005,5 +2058,29 @@ mod tests {
         // On this (non-Windows) host the stray check is not evaluated at all.
         assert_eq!(result.status, CheckStatus::Pass);
         assert!(purger.calls().is_empty());
+    }
+
+    #[test]
+    fn only_a_real_repair_counts_as_fixed() {
+        // A check that will fix something later (`--prune-only`, the 6-hour prune) carries an
+        // action but changed nothing in this run: counting it would tell the user a repair
+        // happened when it did not.
+        let advisory = CheckResult::pass("retention", "long-run storage", "over budget")
+            .with_action("the service prunes on start-up and every 6 hours");
+        assert!(advisory.action.is_some());
+        assert!(!advisory.fixed);
+
+        let repaired = CheckResult::warn("intel-db", "db", "was corrupt")
+            .with_fix("FIXED: moved the corrupt file aside");
+        assert!(repaired.fixed);
+        assert!(repaired
+            .action
+            .as_deref()
+            .unwrap_or_default()
+            .starts_with("FIXED"));
+
+        // `with_action` after `with_fix` must not resurrect a false count either.
+        let downgraded = repaired.clone().with_action("just a note");
+        assert!(!downgraded.fixed, "an advisory never counts as a repair");
     }
 }

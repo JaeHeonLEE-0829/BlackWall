@@ -69,6 +69,13 @@ pub struct RecoverRequest {
     pub resume: bool,
     /// Print one JSON progress object per line on stderr (`--progress-jsonl`).
     pub progress_jsonl: bool,
+    /// Stop the batch between files when this file exists (`--stop-file`).
+    ///
+    /// A file, not a signal, on purpose: the tray that pressed `[복구 중단]` is a different
+    /// process from the one doing the work, and `TerminateProcess` would cut a file in
+    /// half. The batch checks the path at every file boundary, so the stop lands in the gap
+    /// where the checkpoint is consistent (KH-075).
+    pub stop_file: Option<PathBuf>,
 }
 
 /// Exit codes, mirrored in `USAGE`.
@@ -182,6 +189,16 @@ pub struct FileEntry {
     /// `true` when a previous run already wrote this plaintext and the checkpoint proved it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub already_recovered: bool,
+}
+
+/// `true` when the user asked this batch to stop (`--stop-file`).
+///
+/// `Path::exists` is deliberately the whole test: the file may be created by another
+/// process at any moment, and "the file is there" is the entire protocol. A path that
+/// cannot be probed (a deleted folder) answers `false`, so a broken stop file never turns
+/// into a failed batch.
+fn stop_requested(stop_file: Option<&Path>) -> bool {
+    stop_file.is_some_and(Path::exists)
 }
 
 /// Collects the candidate keys: `key_candidates.json` first, then `--recover-key` extras.
@@ -318,6 +335,12 @@ pub fn run(request: &RecoverRequest) -> u8 {
             } else if !request.json && event.phase == ProgressPhase::File {
                 eprintln!("[recover] progress {}", event.describe());
             }
+            if stop_requested(request.stop_file.as_deref()) {
+                if !request.json && event.phase != ProgressPhase::Started {
+                    eprintln!("[recover] stopping as requested; continue with --resume");
+                }
+                return ProgressControl::Stop;
+            }
             ProgressControl::Continue
         };
         Some(apply_scan_with_progress(
@@ -360,6 +383,12 @@ pub fn run(request: &RecoverRequest) -> u8 {
         print_human(&document);
     }
 
+    // A stop the user asked for is not a failure: the batch did exactly what it was told and
+    // left a checkpoint the next run continues from. Exiting 4 ("nothing was recoverable")
+    // here would make the wizard show an error over a correct, deliberate stop.
+    if document.stopped {
+        return EXIT_OK;
+    }
     // A batch whose files are already on disk (proved by digest) did its job; only then is a
     // missing candidate list not a failure worth exiting 3 for.
     if document.written > 0
@@ -837,6 +866,79 @@ mod tests {
         assert_eq!(std::fs::read(&written).expect("read"), plaintext);
         assert!(backup.join("!00_bw_canary_01.docx.locked").is_file());
         assert!(!dir.join("!00_bw_canary_01.docx.locked").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_stop_file_ends_the_batch_between_files_and_leaves_it_resumable() {
+        // This is the `[복구 중단]` button: the wizard writes the stop file, the batch sees it
+        // at a file boundary, saves its checkpoint and stops — exit 0, not 4 (KH-075).
+        let (dir, paths) = two_file_incident("stop-file");
+        let out = dir.join("out");
+        let flag = dir.join("recover_stop.flag");
+        std::fs::write(&flag, b"stop").expect("flag");
+
+        let request = RecoverRequest {
+            incident_dir: dir.clone(),
+            output_dir: Some(out.clone()),
+            stop_file: Some(flag.clone()),
+            json: true,
+            ..RecoverRequest::default()
+        };
+        assert_eq!(
+            run(&request),
+            EXIT_OK,
+            "a deliberate stop is a successful, resumable end of the batch"
+        );
+        assert!(
+            !out.join("report.docx").exists() && !out.join("budget.xlsx").exists(),
+            "a stop before the first boundary must not write a file"
+        );
+        let checkpoint_path = RecoveryCheckpoint::path_in(&out);
+        let (checkpoint, warnings) = RecoveryCheckpoint::load(&checkpoint_path);
+        let checkpoint = checkpoint.expect("the stop left a checkpoint");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(checkpoint.files_total, paths.len());
+        assert_eq!(checkpoint.done_count(), 0);
+        assert!(!checkpoint.complete);
+
+        // "이어서 복구": the flag is gone (the tray removes it), `--resume` finishes the work.
+        std::fs::remove_file(&flag).expect("remove flag");
+        let resumed = RecoverRequest {
+            incident_dir: dir.clone(),
+            output_dir: Some(out.clone()),
+            resume: true,
+            json: true,
+            ..RecoverRequest::default()
+        };
+        assert_eq!(run(&resumed), EXIT_OK);
+        assert!(out.join("report.docx").is_file());
+        assert!(out.join("budget.xlsx").is_file());
+        let (done, _) = RecoveryCheckpoint::load(&checkpoint_path);
+        let done = done.expect("checkpoint");
+        assert!(done.complete, "the resumed batch ran to the end");
+        assert_eq!(done.done_count(), 2);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_stop_file_is_only_a_hint_a_broken_path_cannot_fail_the_batch() {
+        // A stop path inside a folder that does not exist (the user deleted the output
+        // folder while the batch ran) must mean "carry on", never an error.
+        let (dir, plaintext) = incident("stop-missing");
+        let request = RecoverRequest {
+            incident_dir: dir.clone(),
+            output_dir: Some(dir.join("out")),
+            stop_file: Some(dir.join("gone").join("recover_stop.flag")),
+            ..RecoverRequest::default()
+        };
+        assert_eq!(run(&request), EXIT_OK);
+        assert_eq!(
+            std::fs::read(dir.join("out").join("!00_bw_canary_01.docx")).expect("read"),
+            plaintext
+        );
+        assert!(!stop_requested(Some(&dir.join("gone").join("no.flag"))));
+        assert!(!stop_requested(None));
         std::fs::remove_dir_all(&dir).ok();
     }
 

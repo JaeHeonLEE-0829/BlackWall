@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::transport::{HttpRequest, HttpTransport};
-use crate::yara_engine::YaraEngine;
+use crate::yara_engine::{YaraEngine, YaraSource};
 use crate::{hex_decode, hex_encode, IntelError};
 
 /// Default GitHub Releases "latest" base URL of this repository.
@@ -43,6 +43,21 @@ pub const ACTIVE_RULES_FILE: &str = "rules.yar";
 pub const APPLIED_FILE: &str = "applied.json";
 /// Cached ETag of the last manifest check.
 pub const ETAG_FILE: &str = "manifest.etag";
+/// Suffix of the last-known-good copy of the active rule set (`<active>.good`).
+///
+/// It answers one question the active directory cannot: *which bundle was running before
+/// this update?* A bundle that compiled in isolation can still fail when the service loads
+/// it (a duplicate rule name across namespaces, a yara-x limit), and then the answer to
+/// "what do we go back to" must already be on disk (KH-076).
+pub const GOOD_SUFFIX: &str = ".good";
+/// Audit record of a rollback, written next to the active rule set.
+pub const ROLLBACK_FILE: &str = "rollback.json";
+/// How many `<active>.bak-<stamp>` directories are kept (newest first).
+pub const MAX_BACKUPS: usize = 3;
+/// Directory name of the active rule set inside the intel data directory.
+pub const RULES_SUBDIR: &str = "rules";
+/// Directory name of the staging area inside the intel data directory.
+pub const STAGING_SUBDIR: &str = "staging";
 
 /// The signed release manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,6 +240,18 @@ pub struct ApplyReport {
     pub backup_dir: Option<PathBuf>,
     /// Unix epoch seconds.
     pub applied_at: i64,
+    /// Lowercase hex SHA-256 of the rule text that is now active.
+    ///
+    /// The service re-checks this before it loads the bundle, so a file edited on disk after
+    /// the update is caught at start-up instead of being compiled and trusted.
+    #[serde(default)]
+    pub rules_sha256: String,
+    /// `true` when this release passed the post-swap activation check.
+    ///
+    /// A document written before this field existed reads as `false`; the loader then falls
+    /// back to verifying the digest itself rather than trusting the claim.
+    #[serde(default)]
+    pub verified: bool,
 }
 
 /// The updater: one transport, one trust anchor, two directories.
@@ -369,6 +396,21 @@ impl<T: HttpTransport> Updater<T> {
             return Err(error);
         }
 
+        // 4b. Read the staged copy *back from disk* and compile that.
+        //
+        // The in-memory dry run above compiles the bytes we just downloaded; this step proves
+        // that what actually landed on the disk is the same thing (a full volume, an
+        // antivirus rewriting the file, a bad sector would all pass step 4 and fail here).
+        let staged_rules =
+            match verify_rule_dir(&staged, Some(check.manifest.rules_sha256.as_str()), false) {
+                Ok(rules) => rules,
+                Err(error) => {
+                    let _ = std::fs::remove_dir_all(&staged);
+                    return Err(error);
+                }
+            };
+        let _ = staged_rules;
+
         // 5. Atomic swap.
         let mut backup_dir = None;
         if self.active_root.exists() {
@@ -390,17 +432,157 @@ impl<T: HttpTransport> Updater<T> {
             return Err(error.into());
         }
 
-        let report = ApplyReport {
+        // 6. Activation: what is now in the active directory is checked exactly the way the
+        //    service will check it at start-up (digest + compile from disk + audit document).
+        let mut report = ApplyReport {
             version: check.manifest.version.clone(),
             rules_bytes: bundle.body.len(),
             dry_run_rules,
             active_dir: self.active_root.clone(),
-            backup_dir,
+            backup_dir: backup_dir.clone(),
             applied_at: now,
+            rules_sha256: check.manifest.rules_sha256.to_ascii_lowercase(),
+            verified: false,
         };
         let audit = serde_json::to_vec_pretty(&report)?;
-        std::fs::write(self.active_root.join(APPLIED_FILE), audit)?;
+        if let Err(error) = std::fs::write(self.active_root.join(APPLIED_FILE), &audit) {
+            // The audit is part of activation: without it the next start-up cannot tell what
+            // is running, so this is a failed activation, not a cosmetic problem.
+            let rolled_back = self.roll_back(&backup_dir, ROLLBACK_FILE, now, &error.to_string());
+            return Err(IntelError::Activation(format!(
+                "the applied.json audit could not be written ({error}); {}",
+                rolled_back.describe()
+            )));
+        }
+
+        if let Err(error) = verify_rule_dir(
+            &self.active_root,
+            Some(check.manifest.rules_sha256.as_str()),
+            true,
+        ) {
+            let reason = error.to_string();
+            let rolled_back = self.roll_back(&backup_dir, ROLLBACK_FILE, now, &reason);
+            return Err(IntelError::Activation(format!(
+                "the new rule set failed the activation check ({reason}); {}",
+                rolled_back.describe()
+            )));
+        }
+        report.verified = true;
+        let audit = serde_json::to_vec_pretty(&report)?;
+        // A failed rewrite here only costs the forensic flag; the rules are verified and
+        // running, so it must not turn into a rollback.
+        let _ = std::fs::write(self.active_root.join(APPLIED_FILE), audit);
+
+        // 7. Keep the *previous* rule set as the last known good one.
+        if let Some(backup) = &backup_dir {
+            self.promote_good(backup);
+        }
+        self.prune_backups();
         Ok(report)
+    }
+
+    /// Restores `backup` as the active rule set after a failed activation.
+    ///
+    /// Returns what it did so the caller's error can say whether protection is intact. The
+    /// broken directory is renamed (never deleted) to `<active>.failed-<stamp>`, so a
+    /// post-mortem can look at exactly what was rejected.
+    fn roll_back(
+        &self,
+        backup: &Option<PathBuf>,
+        record_name: &str,
+        now: i64,
+        reason: &str,
+    ) -> RollbackRecord {
+        let failed = self.active_root.with_file_name(format!(
+            "{}.failed-{now}",
+            self.active_root
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_else(|| "rules".to_string())
+        ));
+        let moved = std::fs::rename(&self.active_root, &failed).is_ok();
+        let restored = match backup {
+            Some(backup) => std::fs::rename(backup, &self.active_root).is_ok(),
+            None => {
+                // No previous rule set: removing the broken one leaves the built-in bundle,
+                // which is the honest state ("we have no installed rules").
+                let _ = std::fs::remove_dir_all(&failed);
+                true
+            }
+        };
+        let record = RollbackRecord {
+            schema: 1,
+            at: now,
+            reason: reason.to_string(),
+            failed_dir: if moved { Some(failed.clone()) } else { None },
+            restored_from_backup: restored && backup.is_some(),
+            active_intact: restored,
+        };
+        // The record lives next to the staging root: it must survive the removal of the
+        // active directory it describes.
+        if let Ok(bytes) = serde_json::to_vec_pretty(&record) {
+            // Next to the active directory: a record of what was rejected must not live in a
+            // folder a later staging cleanup can remove.
+            let parent = self.active_root.parent().unwrap_or(&self.staging_root);
+            let _ = std::fs::create_dir_all(parent);
+            let _ = std::fs::write(parent.join(record_name), bytes);
+        }
+        record
+    }
+
+    /// Copies `source` into `<active>.good`, replacing the previous copy.
+    ///
+    /// A copy, not a rename: the backup directory stays for the audit trail while the stable
+    /// name is what a start-up reaches for when the active bundle will not load.
+    fn promote_good(&self, source: &Path) {
+        let good = self.active_root.with_file_name(format!(
+            "{}{GOOD_SUFFIX}",
+            self.active_root
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_else(|| "rules".to_string())
+        ));
+        let _ = std::fs::remove_dir_all(&good);
+        if copy_dir(source, &good).is_err() {
+            // Not fatal: the backup directory still exists, so a rollback has a source; the
+            // only loss is the stable name.
+            let _ = std::fs::remove_dir_all(&good);
+        }
+    }
+
+    /// Keeps the newest [`MAX_BACKUPS`] backup directories and removes the rest.
+    fn prune_backups(&self) {
+        let Some(name) = self
+            .active_root
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+        else {
+            return;
+        };
+        let Some(parent) = self.active_root.parent() else {
+            return;
+        };
+        let prefix = format!("{name}.bak-");
+        let mut backups: Vec<PathBuf> = std::fs::read_dir(parent)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|entry| {
+                        entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with(prefix.as_str())
+                    })
+                    .map(|entry| entry.path())
+                    .collect()
+            })
+            .unwrap_or_default();
+        // `<name>.bak-<unix seconds>` sorts correctly as text for ten-digit stamps.
+        backups.sort();
+        while backups.len() > MAX_BACKUPS {
+            let oldest = backups.remove(0);
+            let _ = std::fs::remove_dir_all(oldest);
+        }
     }
 
     fn write_stage(
@@ -433,6 +615,348 @@ impl<T: HttpTransport> Updater<T> {
             Err(error) => Err(error.into()),
         }
     }
+}
+
+/// What a failed activation did about it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RollbackRecord {
+    /// Version of this document.
+    pub schema: u32,
+    /// Unix epoch seconds.
+    pub at: i64,
+    /// Why the new rule set was rejected.
+    pub reason: String,
+    /// Where the rejected directory went (kept, never deleted).
+    pub failed_dir: Option<PathBuf>,
+    /// `true` when a previous rule set was put back.
+    pub restored_from_backup: bool,
+    /// `true` when the active directory ends this call in a usable state.
+    pub active_intact: bool,
+}
+
+impl RollbackRecord {
+    /// `rolled back to the previous rule set` / `no previous rule set: the built-in bundle is active`.
+    pub fn describe(&self) -> String {
+        match (self.active_intact, self.restored_from_backup) {
+            (true, true) => "rolled back to the previous rule set".to_string(),
+            (true, false) => {
+                "no previous rule set existed, so the built-in bundle is active".to_string()
+            }
+            (false, _) => format!(
+                "the rollback itself failed{}: the next start-up will fall back to the last known good bundle or the built-in rules",
+                self.failed_dir
+                    .as_ref()
+                    .map(|dir| format!(" (the rejected directory is at {})", dir.display()))
+                    .unwrap_or_default()
+            ),
+        }
+    }
+}
+
+/// Drops a UTF-8 byte-order mark.
+///
+/// A document re-saved in Notepad carries one, and a BOM is a formatting detail — treating it
+/// as "unparseable" would silently disable the digest check that catches a tampered bundle
+/// (the same rule `blackwall_core::robust` applies to the incident artifacts).
+fn strip_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
+/// Reads one file with a size cap, so a hostile or corrupted file cannot be pulled into
+/// memory whole.
+fn read_bounded(path: &Path, limit: u64) -> Result<String, IntelError> {
+    let metadata = std::fs::metadata(path)
+        .map_err(|err| IntelError::Io(format!("{}: {err}", path.display())))?;
+    if metadata.len() > limit {
+        return Err(IntelError::InvalidManifest(format!(
+            "{} is {} bytes (limit {limit})",
+            path.display(),
+            metadata.len()
+        )));
+    }
+    std::fs::read_to_string(path)
+        .map_err(|err| IntelError::Io(format!("{}: {err}", path.display())))
+}
+
+/// Reads, digest-checks and compiles one rule directory — the check the service performs on
+/// every start and the updater performs after every swap.
+///
+/// * `expected_sha256` is the digest the signed manifest (or `applied.json`) pinned. `None`
+///   means "the file's own digest is the reference", which is all a start-up can do for a
+///   bundle installed by an older build.
+/// * `require_audit` also parses `applied.json`. A document that does not parse means the
+///   directory is not something this build wrote, so it is not trusted to replace working
+///   rules.
+///
+/// Returns the number of compiled rules.
+pub fn verify_rule_dir(
+    dir: &Path,
+    expected_sha256: Option<&str>,
+    require_audit: bool,
+) -> Result<usize, IntelError> {
+    let rules_path = dir.join(ACTIVE_RULES_FILE);
+    let text = read_bounded(&rules_path, MAX_RULES_BYTES)?;
+    let actual = hex_encode(Sha256::digest(text.as_bytes()).as_slice());
+    if let Some(expected) = expected_sha256 {
+        if !actual.eq_ignore_ascii_case(expected.trim()) {
+            return Err(IntelError::HashMismatch {
+                expected: expected.trim().to_ascii_lowercase(),
+                actual,
+            });
+        }
+    }
+    if require_audit {
+        let audit_path = dir.join(APPLIED_FILE);
+        let audit = read_bounded(&audit_path, 256 * 1024).map_err(|err| {
+            IntelError::InvalidManifest(format!("the audit document is unreadable: {err}"))
+        })?;
+        let report: ApplyReport = serde_json::from_str(strip_bom(&audit)).map_err(|err| {
+            IntelError::InvalidManifest(format!("{}: {err}", audit_path.display()))
+        })?;
+        if !report.rules_sha256.is_empty() && !report.rules_sha256.eq_ignore_ascii_case(&actual) {
+            return Err(IntelError::HashMismatch {
+                expected: report.rules_sha256.to_ascii_lowercase(),
+                actual,
+            });
+        }
+    }
+    YaraEngine::validate_source(&text)
+}
+
+/// Copies a directory tree (the rule bundles are flat, but nothing here assumes it).
+fn copy_dir(source: &Path, target: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(target)?;
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = target.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir(&from, &to)?;
+        } else {
+            std::fs::copy(&from, &to)?;
+        }
+    }
+    Ok(())
+}
+
+/// Where a rule set came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BundleSource {
+    /// The installed, verified bundle.
+    Active,
+    /// The last known good copy, because the active one would not load.
+    LastGood,
+    /// Neither directory had usable rules: the built-in synthetic bundle is in force.
+    Builtin,
+}
+
+impl BundleSource {
+    /// Stable name for the log line, `--intel-rules-check` and the tests.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::LastGood => "last_good",
+            Self::Builtin => "builtin",
+        }
+    }
+}
+
+/// The outcome of loading the installed rule set at start-up.
+#[derive(Debug)]
+pub struct BundleLoad {
+    /// The compiled rules, when a directory provided them (`None` = keep the built-in set).
+    pub engine: Option<YaraEngine>,
+    /// Where the rules came from.
+    pub source: BundleSource,
+    /// Number of compiled rules (0 for the built-in set, which the caller keeps).
+    pub rules: usize,
+    /// Everything worth logging: why the active bundle was rejected, whether the rollback
+    /// worked, whether an audit document was missing.
+    pub warnings: Vec<String>,
+    /// `true` when the active directory was replaced by the last known good copy.
+    pub rolled_back: bool,
+}
+
+impl BundleLoad {
+    /// `source=active rules=12 rolled_back=false warnings=0`.
+    pub fn summary(&self) -> String {
+        format!(
+            "source={} rules={} rolled_back={} warnings={}",
+            self.source.name(),
+            self.rules,
+            self.rolled_back,
+            self.warnings.len()
+        )
+    }
+
+    /// Takes the engine out (the scanner owns it from here).
+    pub fn into_engine(self) -> Option<YaraEngine> {
+        self.engine
+    }
+}
+
+/// Loads the rule set the service should use, rolling back if the active one will not load.
+///
+/// This is the *first-load* half of the update contract. The updater proves a bundle compiles
+/// in isolation and verifies what it just activated; this function is what happens on the
+/// **next** start, when the service actually compiles it for scanning. When that fails the
+/// bundle is not merely skipped — the last known good copy is compiled, copied into the
+/// active directory and recorded in `rollback.json`, so the installation heals itself instead
+/// of failing the same way on every restart (KH-076).
+pub fn load_active_bundle(active_root: &Path) -> BundleLoad {
+    let mut warnings = Vec::new();
+    let good_root = active_root.with_file_name(format!(
+        "{}{GOOD_SUFFIX}",
+        active_root
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| "rules".to_string())
+    ));
+
+    // 1. The active bundle, exactly as start-up would use it.
+    let active_error = if active_root.join(ACTIVE_RULES_FILE).is_file() {
+        match load_installed(active_root) {
+            Ok((engine, rules)) => {
+                return BundleLoad {
+                    engine: Some(engine),
+                    source: BundleSource::Active,
+                    rules,
+                    warnings,
+                    rolled_back: false,
+                }
+            }
+            Err(error) => {
+                let message = format!(
+                    "the installed rule bundle at {} did not load ({error})",
+                    active_root.display()
+                );
+                warnings.push(message.clone());
+                Some(message)
+            }
+        }
+    } else {
+        warnings.push(format!(
+            "no installed rule bundle at {} — the built-in rules are in use",
+            active_root.display()
+        ));
+        None
+    };
+
+    // 2. The last known good copy.
+    if good_root.join(ACTIVE_RULES_FILE).is_file() {
+        match load_installed(&good_root) {
+            Ok((engine, rules)) => {
+                let restored = restore_good(active_root, &good_root, active_error.as_deref());
+                warnings.extend(restored.warnings);
+                return BundleLoad {
+                    engine: Some(engine),
+                    source: BundleSource::LastGood,
+                    rules,
+                    warnings,
+                    rolled_back: true,
+                };
+            }
+            Err(error) => warnings.push(format!(
+                "the last known good bundle at {} did not load either ({error})",
+                good_root.display()
+            )),
+        }
+    }
+
+    BundleLoad {
+        engine: None,
+        source: BundleSource::Builtin,
+        rules: 0,
+        warnings,
+        rolled_back: false,
+    }
+}
+
+/// Compiles one installed directory, checking its audit document when there is one.
+fn load_installed(dir: &Path) -> Result<(YaraEngine, usize), IntelError> {
+    let text = read_bounded(&dir.join(ACTIVE_RULES_FILE), MAX_RULES_BYTES)?;
+    let digest = hex_encode(Sha256::digest(text.as_bytes()).as_slice());
+    let audit_path = dir.join(APPLIED_FILE);
+    if audit_path.is_file() {
+        let audit = read_bounded(&audit_path, 256 * 1024)?;
+        match serde_json::from_str::<ApplyReport>(strip_bom(&audit)) {
+            Ok(report) if !report.rules_sha256.is_empty() => {
+                if !report.rules_sha256.eq_ignore_ascii_case(&digest) {
+                    return Err(IntelError::HashMismatch {
+                        expected: report.rules_sha256.to_ascii_lowercase(),
+                        actual: digest,
+                    });
+                }
+            }
+            Ok(_) => {}
+            // An unreadable audit is not proof of corruption: it can be as old as a build
+            // from before the field existed. The rule text is still compiled below.
+            Err(error) => {
+                let _ = error;
+            }
+        }
+    }
+    let rules = YaraEngine::validate_source(&text)?;
+    let engine = YaraEngine::compile(&[YaraSource::new("installed", text)])?;
+    Ok((engine, rules))
+}
+
+/// What a start-up rollback changed on disk.
+#[derive(Debug, Default)]
+struct RestoreOutcome {
+    warnings: Vec<String>,
+}
+
+/// Copies the last known good bundle over the active directory and records the rollback.
+fn restore_good(active_root: &Path, good_root: &Path, reason: Option<&str>) -> RestoreOutcome {
+    let mut outcome = RestoreOutcome::default();
+    let failed = active_root.with_file_name(format!(
+        "{}.failed-{}",
+        active_root
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| "rules".to_string()),
+        now_seconds()
+    ));
+    if active_root.exists() && std::fs::rename(active_root, &failed).is_err() {
+        // Falling through to the copy would mix two bundles in one directory.
+        outcome.warnings.push(format!(
+            "the rejected bundle at {} could not be moved aside, so the active directory was left untouched; the last known good rules are in force for this run",
+            active_root.display()
+        ));
+        return outcome;
+    }
+    if let Err(error) = copy_dir(good_root, active_root) {
+        outcome.warnings.push(format!(
+            "the last known good bundle could not be copied back to {} ({error}); it is in force for this run only",
+            active_root.display()
+        ));
+        return outcome;
+    }
+    let record = RollbackRecord {
+        schema: 1,
+        at: now_seconds(),
+        reason: reason
+            .unwrap_or("the active rule bundle did not load")
+            .to_string(),
+        failed_dir: active_root.exists().then(|| failed.clone()),
+        restored_from_backup: true,
+        active_intact: true,
+    };
+    if let Ok(bytes) = serde_json::to_vec_pretty(&record) {
+        let parent = active_root.parent().unwrap_or(active_root);
+        let _ = std::fs::create_dir_all(parent);
+        let _ = std::fs::write(parent.join(ROLLBACK_FILE), bytes);
+    }
+    outcome
+}
+
+/// Unix epoch seconds (the audit documents use the same unit).
+fn now_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 /// Snapshot of every file below `root` (path -> bytes), used by the tests to prove that a
@@ -956,6 +1480,289 @@ rule Bundle_V2_Note { strings: $a = "all your documents are locked" ascii nocase
         // A second run sees the cached ETag and gets a 304: no work at all.
         let outcome = updater.check().expect("second check");
         assert!(matches!(outcome, CheckOutcome::NotModified { .. }));
+        std::fs::remove_dir_all(&fixture.dir).ok();
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Hardening wave 4: activation proof, last known good, start-up rollback
+    // -----------------------------------------------------------------------------------
+
+    /// Applies `rules` as `version` through the real pipeline.
+    fn apply_release(fixture: &Fixture, rules: &str, version: &str, now: i64) -> ApplyReport {
+        let release = release(&fixture.signing, rules, version);
+        let updater = make_updater(fixture, release.responses());
+        let CheckOutcome::Available(check) = updater.check().expect("check") else {
+            panic!("expected an update");
+        };
+        updater.apply(&check, now).expect("apply")
+    }
+
+    fn good_dir(active: &Path) -> PathBuf {
+        active.with_file_name(format!(
+            "{}{GOOD_SUFFIX}",
+            active.file_name().unwrap().to_string_lossy()
+        ))
+    }
+
+    #[test]
+    fn a_verified_release_records_what_is_running_and_keeps_the_previous_one() {
+        let fixture = fixture("activate");
+        let v1 = apply_release(&fixture, RULES_V1, "2026.12.1", 1_000);
+        assert!(v1.verified, "the post-swap check ran and passed");
+        assert_eq!(
+            v1.rules_sha256,
+            hex_encode(&Sha256::digest(RULES_V1.as_bytes()))
+        );
+
+        // Nothing to keep yet: the first install has no previous rule set.
+        assert!(!good_dir(&fixture.active).exists());
+
+        let v2 = apply_release(&fixture, RULES_V2, "2026.12.2", 2_000);
+        assert!(v2.verified);
+        let good = good_dir(&fixture.active);
+        assert!(
+            good.join(ACTIVE_RULES_FILE).is_file(),
+            "the previous rule set is kept as the last known good one"
+        );
+        assert_eq!(
+            std::fs::read_to_string(good.join(ACTIVE_RULES_FILE)).expect("good rules"),
+            RULES_V1
+        );
+
+        // The audit document is what a start-up reads: it must parse and name this digest.
+        let audit: ApplyReport = serde_json::from_slice(
+            &std::fs::read(fixture.active.join(APPLIED_FILE)).expect("audit"),
+        )
+        .expect("audit parses");
+        assert!(audit.verified);
+        assert_eq!(audit.version, "2026.12.2");
+        assert_eq!(
+            audit.rules_sha256,
+            hex_encode(&Sha256::digest(RULES_V2.as_bytes()))
+        );
+
+        // And the loader agrees with all of it.
+        let load = load_active_bundle(&fixture.active);
+        assert_eq!(load.source, BundleSource::Active);
+        assert!(!load.rolled_back);
+        assert_eq!(load.rules, 1, "RULES_V2 has one rule");
+        assert!(load.engine.is_some());
+        std::fs::remove_dir_all(&fixture.dir).ok();
+    }
+
+    #[test]
+    fn a_rule_file_edited_after_the_update_rolls_back_at_start_up() {
+        let fixture = fixture("startup-rollback");
+        apply_release(&fixture, RULES_V1, "2026.12.1", 1_000);
+        apply_release(&fixture, RULES_V2, "2026.12.2", 2_000);
+
+        // Something (a user, a file injector, a bad sector) changed the active rules without
+        // touching applied.json: the digest no longer matches what was verified.
+        let mut tampered = RULES_V2.as_bytes().to_vec();
+        let last = tampered.len() - 1;
+        tampered[last] = b'X';
+        std::fs::write(fixture.active.join(ACTIVE_RULES_FILE), &tampered).expect("tamper");
+
+        let load = load_active_bundle(&fixture.active);
+        assert!(load.rolled_back, "{load:?}");
+        assert_eq!(load.source, BundleSource::LastGood);
+        assert_eq!(load.rules, 2, "the previous bundle (V1) has two rules");
+        assert!(
+            load.warnings
+                .iter()
+                .any(|warning| warning.contains("did not load")),
+            "{:?}",
+            load.warnings
+        );
+
+        // The installation healed itself: the active directory holds V1 again, the rejected
+        // bytes are kept aside, and the rollback is on the record.
+        assert_eq!(
+            std::fs::read_to_string(fixture.active.join(ACTIVE_RULES_FILE)).expect("active"),
+            RULES_V1
+        );
+        let record: RollbackRecord = serde_json::from_slice(
+            &std::fs::read(fixture.dir.join(ROLLBACK_FILE)).expect("rollback record"),
+        )
+        .expect("record parses");
+        assert!(record.active_intact);
+        assert!(record.restored_from_backup);
+        assert!(record.reason.contains("did not load"), "{}", record.reason);
+        assert!(record.failed_dir.is_some());
+        std::fs::remove_dir_all(&fixture.dir).ok();
+    }
+
+    #[test]
+    fn a_broken_active_bundle_never_becomes_the_running_rules() {
+        let fixture = fixture("broken-active");
+        apply_release(&fixture, RULES_V1, "2026.12.1", 1_000);
+        apply_release(&fixture, RULES_V2, "2026.12.2", 2_000);
+
+        // A bundle that does not compile at all — the shape a half-finished download has.
+        std::fs::write(
+            fixture.active.join(ACTIVE_RULES_FILE),
+            b"rule Broken { condition: $missing }",
+        )
+        .expect("write");
+
+        let load = load_active_bundle(&fixture.active);
+        assert_eq!(load.source, BundleSource::LastGood);
+        assert!(
+            load.engine.is_some(),
+            "the good bundle still produced rules"
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.active.join(ACTIVE_RULES_FILE)).expect("active"),
+            RULES_V1
+        );
+        std::fs::remove_dir_all(&fixture.dir).ok();
+    }
+
+    #[test]
+    fn when_nothing_loads_the_builtin_rules_are_active_and_it_says_why() {
+        let fixture = fixture("all-broken");
+        apply_release(&fixture, RULES_V1, "2026.12.1", 1_000);
+        apply_release(&fixture, RULES_V2, "2026.12.2", 2_000);
+        std::fs::write(fixture.active.join(ACTIVE_RULES_FILE), b"not yara at all").expect("write");
+        std::fs::write(
+            good_dir(&fixture.active).join(ACTIVE_RULES_FILE),
+            b"also not yara",
+        )
+        .expect("write");
+
+        let load = load_active_bundle(&fixture.active);
+        assert_eq!(load.source, BundleSource::Builtin);
+        assert!(load.engine.is_none(), "the caller keeps its built-in set");
+        assert!(!load.rolled_back);
+        assert!(
+            load.warnings.len() >= 2,
+            "both failures have to be explained: {:?}",
+            load.warnings
+        );
+        assert!(load.summary().contains("source=builtin"));
+        std::fs::remove_dir_all(&fixture.dir).ok();
+    }
+
+    #[test]
+    fn a_fresh_install_has_no_bundle_and_that_is_not_a_rollback() {
+        let fixture = fixture("fresh");
+        let load = load_active_bundle(&fixture.active);
+        assert_eq!(load.source, BundleSource::Builtin);
+        assert!(!load.rolled_back);
+        assert!(load.warnings[0].contains("no installed rule bundle"));
+        assert!(load.summary().contains("rules=0"));
+        assert!(!fixture.active.exists(), "nothing was created");
+        std::fs::remove_dir_all(&fixture.dir).ok();
+    }
+
+    #[test]
+    fn an_activation_failure_restores_the_previous_rules_and_is_recorded() {
+        let fixture = fixture("rollback-direct");
+        // A working previous rule set and a rejected new one.
+        std::fs::create_dir_all(&fixture.active).expect("active");
+        std::fs::write(fixture.active.join(ACTIVE_RULES_FILE), RULES_V2).expect("broken active");
+        let backup = fixture.dir.join("rules.bak-1");
+        std::fs::create_dir_all(&backup).expect("backup");
+        std::fs::write(backup.join(ACTIVE_RULES_FILE), RULES_V1).expect("good backup");
+
+        let updater = make_updater(&fixture, Vec::new());
+        let record = updater.roll_back(
+            &Some(backup.clone()),
+            ROLLBACK_FILE,
+            500,
+            "the new rule set failed the activation check",
+        );
+        assert!(record.active_intact);
+        assert!(record.restored_from_backup);
+        assert!(record.describe().contains("rolled back"));
+        assert_eq!(
+            std::fs::read_to_string(fixture.active.join(ACTIVE_RULES_FILE)).expect("active"),
+            RULES_V1
+        );
+        let kept = record
+            .failed_dir
+            .clone()
+            .expect("the rejected directory is kept");
+        assert_eq!(
+            std::fs::read_to_string(kept.join(ACTIVE_RULES_FILE)).expect("kept"),
+            RULES_V2
+        );
+        assert!(fixture.dir.join(ROLLBACK_FILE).is_file());
+        std::fs::remove_dir_all(&fixture.dir).ok();
+    }
+
+    #[test]
+    fn the_activation_check_rejects_a_missing_or_unusable_audit_document() {
+        let fixture = fixture("audit");
+        let staged = fixture.dir.join("staged");
+        std::fs::create_dir_all(&staged).expect("staged");
+        std::fs::write(staged.join(ACTIVE_RULES_FILE), RULES_V1).expect("rules");
+        let digest = hex_encode(&Sha256::digest(RULES_V1.as_bytes()));
+
+        // Without the audit requirement the rule text alone is enough (staging).
+        assert_eq!(
+            verify_rule_dir(&staged, Some(&digest), false).expect("rules"),
+            2
+        );
+        // With it, a missing document is a failure: this build did not write the directory.
+        let error = verify_rule_dir(&staged, Some(&digest), true).expect_err("no audit");
+        assert!(matches!(error, IntelError::InvalidManifest(_)), "{error}");
+
+        // A document from another rule set is a digest mismatch.
+        std::fs::write(
+            staged.join(APPLIED_FILE),
+            serde_json::to_vec(&ApplyReport {
+                version: "1".to_string(),
+                rules_bytes: 1,
+                dry_run_rules: 1,
+                active_dir: staged.clone(),
+                backup_dir: None,
+                applied_at: 1,
+                rules_sha256: hex_encode(&Sha256::digest(RULES_V2.as_bytes())),
+                verified: true,
+            })
+            .expect("json"),
+        )
+        .expect("audit");
+        let error = verify_rule_dir(&staged, Some(&digest), true).expect_err("audit mismatch");
+        assert!(matches!(error, IntelError::HashMismatch { .. }), "{error}");
+
+        // Garbage in the document is not trusted either.
+        std::fs::write(staged.join(APPLIED_FILE), b"{ not json").expect("audit");
+        let error = verify_rule_dir(&staged, Some(&digest), true).expect_err("bad audit");
+        assert!(matches!(error, IntelError::InvalidManifest(_)), "{error}");
+
+        // A wrong expected digest is caught before anything is compiled.
+        let error = verify_rule_dir(&staged, Some(&"00".repeat(32)), false).expect_err("digest");
+        assert!(matches!(error, IntelError::HashMismatch { .. }), "{error}");
+        std::fs::remove_dir_all(&fixture.dir).ok();
+    }
+
+    #[test]
+    fn only_the_newest_backups_are_kept() {
+        let fixture = fixture("prune");
+        for step in 0..6 {
+            apply_release(
+                &fixture,
+                RULES_V1,
+                &format!("2026.12.{}", step + 1),
+                1_000 + step,
+            );
+        }
+        let backups: Vec<String> = std::fs::read_dir(&fixture.dir)
+            .expect("read_dir")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| name.starts_with("rules.bak-"))
+            .collect();
+        assert!(
+            backups.len() <= MAX_BACKUPS,
+            "kept {backups:?} (limit {MAX_BACKUPS})"
+        );
+        assert!(
+            backups.iter().any(|name| name.ends_with("1004")),
+            "{backups:?}"
+        );
         std::fs::remove_dir_all(&fixture.dir).ok();
     }
 }

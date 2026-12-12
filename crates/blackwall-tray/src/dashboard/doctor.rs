@@ -24,7 +24,11 @@ use super::{ActionButton, Badge, DashboardAction, Tone};
 /// Tab title.
 pub const TITLE: &str = "자가진단 (--doctor)";
 /// The checks the service reports, in the order the dashboard lists them.
-pub const CHECK_IDS: [&str; 7] = [
+///
+/// Every id the service emits has to be listed here, or the window would silently drop it:
+/// `ordered_checks()` shows these slots and nothing else, so a check missing from this list
+/// is invisible in the screenshot while `--print-doctor` still counts it (KH-074).
+pub const CHECK_IDS: [&str; 10] = [
     "kernel-port",
     "etw",
     "intel-db",
@@ -32,6 +36,9 @@ pub const CHECK_IDS: [&str; 7] = [
     "font",
     "data-dir",
     "driver-staging",
+    "isolation-state",
+    "retention",
+    "startup-lock",
 ];
 
 /// One check result.
@@ -51,6 +58,8 @@ pub struct DoctorCheckRow {
     pub remediation: Option<String>,
     /// What this run changed (repairs only).
     pub action: Option<String>,
+    /// `true` when that change was a repair (not an advisory).
+    pub fixed: bool,
 }
 
 /// Tab 3's view model.
@@ -68,6 +77,8 @@ pub struct DoctorView {
     pub warned: usize,
     /// Checks that failed.
     pub failed: usize,
+    /// Checks this run repaired (`자동 복구 N건`).
+    pub fixed: usize,
     /// Whether the service ran elevated.
     pub elevated: bool,
     /// Host platform the service reported.
@@ -106,6 +117,7 @@ impl DoctorView {
             passed: 0,
             warned: 0,
             failed: 0,
+            fixed: 0,
             elevated: false,
             platform: String::new(),
             generated_at_ms: 0,
@@ -148,6 +160,19 @@ impl DoctorView {
                     .map(|check| {
                         let status = text(check, "status").unwrap_or_else(|| "WARN".to_string());
                         let id = text(check, "id").unwrap_or_default();
+                        let action = text(check, "action");
+                        // A document from a service older than this tray has no `fixed`
+                        // field; its repaired checks always say so at the start of `action`
+                        // ("FIXED: …"), so the count still works against an old binary.
+                        let fixed =
+                            check
+                                .get("fixed")
+                                .and_then(Value::as_bool)
+                                .unwrap_or_else(|| {
+                                    action
+                                        .as_deref()
+                                        .is_some_and(|action| action.starts_with("FIXED"))
+                                });
                         DoctorCheckRow {
                             title: title_for(&id, text(check, "title")),
                             id,
@@ -155,12 +180,20 @@ impl DoctorView {
                             badge: Badge::of_status(&status),
                             status,
                             remediation: text(check, "remediation"),
-                            action: text(check, "action"),
+                            action,
+                            fixed,
                         }
                     })
                     .collect()
             })
             .unwrap_or_default();
+        // The summary count is the service's own (it knows which actions were repairs); a
+        // document that predates the field is counted from the rows instead.
+        view.fixed = document
+            .get("fixed")
+            .and_then(Value::as_u64)
+            .map(|count| count as usize)
+            .unwrap_or_else(|| view.checks.iter().filter(|check| check.fixed).count());
         view.raw_json = serde_json::to_string_pretty(document).unwrap_or_default();
         view.rebuild_buttons();
         view
@@ -191,6 +224,9 @@ impl DoctorView {
             "자가진단 {} — PASS {} · WARN {} · FAIL {}",
             self.overall, self.passed, self.warned, self.failed
         );
+        if self.fixed > 0 {
+            line.push_str(&format!(" · 자동 복구 {}건", self.fixed));
+        }
         if !self.elapsed.is_empty() {
             line.push_str(&format!(" ({})", self.elapsed));
         }
@@ -231,6 +267,7 @@ impl DoctorView {
                         badge: Badge::new("미확인", Tone::Neutral),
                         remediation: None,
                         action: None,
+                        fixed: false,
                     })
             })
             .collect()
@@ -242,12 +279,13 @@ impl DoctorView {
         out.push_str(&format!("title={}\n", self.title));
         out.push_str(&format!("loaded={}\n", self.loaded));
         out.push_str(&format!(
-            "doctor overall={} checks={} passed={} warned={} failed={} elevated={} platform={}\n",
+            "doctor overall={} checks={} passed={} warned={} failed={} fixed={} elevated={} platform={}\n",
             self.overall,
             self.checks.len(),
             self.passed,
             self.warned,
             self.failed,
+            self.fixed,
             self.elevated,
             if self.platform.is_empty() {
                 "unknown"
@@ -270,6 +308,9 @@ impl DoctorView {
             ));
             super::push_field(&mut out, "detail", Some(&check.detail));
             super::push_field(&mut out, "remediation", check.remediation.as_deref());
+            if check.fixed {
+                out.push_str(" fixed=true");
+            }
             super::push_field(&mut out, "action", check.action.as_deref());
             out.push('\n');
         }
@@ -349,6 +390,9 @@ pub fn id_title(id: &str) -> &'static str {
         "font" => "대시보드 한글 폰트 (malgun.ttf)",
         "data-dir" => "데이터 폴더 (%ProgramData%\\BlackWall)",
         "driver-staging" => "서명 드라이버 스테이징",
+        "isolation-state" => "네트워크 격리 상태 (잔여 필터)",
+        "retention" => "장기 운용 저장소 (로그·격리 폴더)",
+        "startup-lock" => "중복 기동 잠금 (다른 서비스)",
         _ => "알 수 없는 점검",
     }
 }
@@ -506,6 +550,26 @@ pub fn draw(ui: &mut eframe::egui::Ui, view: &DoctorView) {
                 ui.add_space(6.0);
             }
 
+            // `자동 복구 N건` — the number the summary and `--print-doctor` carry, shown as
+            // its own line so the user sees what the repair pass actually changed.
+            if view.loaded {
+                let (text, tone) = if view.fixed > 0 {
+                    (
+                        format!(
+                            "자동 복구 {}건 — 이번 실행에서 고친 항목입니다.",
+                            view.fixed
+                        ),
+                        super::Tone::Good,
+                    )
+                } else {
+                    (
+                        "자동 복구 0건 — 고칠 것이 없었습니다.".to_string(),
+                        super::Tone::Neutral,
+                    )
+                };
+                ui.label(RichText::new(text).size(11.5).color(rgb(tone.rgb())));
+                ui.add_space(6.0);
+            }
             if let Some(error) = &view.error {
                 ui.label(
                     RichText::new(error)
@@ -576,7 +640,9 @@ mod tests {
         let text = view.render_text();
         assert!(text.contains("title=자가진단 (--doctor)"), "{text}");
         assert!(
-            text.contains("doctor overall=WARN checks=7 passed=5 warned=2 failed=0 elevated=true"),
+            text.contains(
+                "doctor overall=WARN checks=7 passed=5 warned=2 failed=0 fixed=0 elevated=true"
+            ),
             "{text}"
         );
         assert!(
@@ -595,11 +661,22 @@ mod tests {
     }
 
     #[test]
-    fn the_empty_tab_still_shows_the_seven_slots() {
+    fn the_empty_tab_still_shows_every_slot_the_service_reports() {
         let view = DoctorView::new();
         assert!(!view.loaded);
         let slots = view.ordered_checks();
-        assert_eq!(slots.len(), 7);
+        assert_eq!(slots.len(), CHECK_IDS.len());
+        assert_eq!(
+            slots.len(),
+            10,
+            "seven milestone checks plus three hardening ones"
+        );
+        assert_eq!(slots[7].id, "isolation-state");
+        assert_eq!(slots[8].id, "retention");
+        assert_eq!(slots[9].id, "startup-lock");
+        for slot in &slots {
+            assert_ne!(slot.title, "알 수 없는 점검", "{} has no title", slot.id);
+        }
         assert_eq!(slots[0].id, "kernel-port");
         assert_eq!(slots[0].badge.text, "미확인");
         assert_eq!(slots[0].badge.tone, Tone::Neutral);
@@ -683,5 +760,59 @@ mod tests {
             dir.display()
         );
         assert!(dir.to_string_lossy().ends_with("exports"));
+    }
+
+    #[test]
+    fn a_repaired_check_is_counted_and_said_out_loud() {
+        let document = serde_json::json!({
+            "schema_version": 1,
+            "platform": "windows",
+            "elevated": true,
+            "overall": "WARN",
+            "passed": 5,
+            "warned": 4,
+            "failed": 0,
+            "fixed": 2,
+            "checks": [
+                {"id": "intel-db", "status": "WARN", "detail": "was corrupt",
+                 "action": "FIXED: moved the corrupt file to intel.db.corrupt-1", "fixed": true},
+                {"id": "isolation-state", "status": "WARN", "detail": "stale marker",
+                 "action": "FIXED: removed the finished-isolation marker", "fixed": true},
+                {"id": "retention", "status": "WARN", "detail": "over budget",
+                 "action": "the service prunes on start-up and every 6 hours"}
+            ]
+        });
+        let view = DoctorView::from_document(&document, "0.5s".to_string());
+        assert_eq!(view.fixed, 2, "the service's own count wins");
+        assert!(
+            view.summary_line().contains("자동 복구 2건"),
+            "{}",
+            view.summary_line()
+        );
+        let text = view.render_text();
+        assert!(text.contains("fixed=2"), "{text}");
+        assert!(
+            text.contains("check id=intel-db status=WARN badge=WARN tone=warn title="),
+            "{text}"
+        );
+        assert!(text.contains(" fixed=true action=FIXED"), "{text}");
+        assert!(
+            !text.contains("check id=retention status=WARN badge=WARN tone=warn title=장기 운용 저장소 (로그·격리 폴더) detail=over budget fixed=true"),
+            "an advisory is not a repair: {text}"
+        );
+
+        // A document from an older service has no `fixed` field at all: the rows still
+        // carry the truth in "FIXED: …" and the tab must not claim nothing was fixed.
+        let legacy = serde_json::json!({
+            "overall": "WARN", "passed": 1, "warned": 1, "failed": 0,
+            "checks": [
+                {"id": "intel-db", "status": "WARN", "detail": "was corrupt",
+                 "action": "FIXED: moved the corrupt file to intel.db.corrupt-1"}
+            ]
+        });
+        let legacy_view = DoctorView::from_document(&legacy, String::new());
+        assert_eq!(legacy_view.fixed, 1);
+        assert!(legacy_view.summary_line().contains("자동 복구 1건"));
+        assert!(legacy_view.checks[0].fixed);
     }
 }

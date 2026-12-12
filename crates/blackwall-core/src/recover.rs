@@ -2178,9 +2178,25 @@ pub fn apply_scan_with_progress(
         total: scan.files.len(),
         ..Counters::default()
     };
-    report_progress(notify, &counters, ProgressPhase::Started, None);
+    // Record the batch's size before the first file: the wizard polls this file for
+    // "진행 0/40", and a stop at the very first boundary still leaves a checkpoint that
+    // knows how much work is left. It claims no finished file, so it can only save work.
+    if let (Some(saved), Some(path)) = (checkpoint.as_ref(), checkpoint_path.as_ref()) {
+        save_checkpoint(saved, path, &mut report.checkpoint_warnings);
+    }
+
+    // A stop that arrives before the first file (the user pressed `[복구 중단]` while the
+    // folder was still being scanned) has to end the batch here: otherwise one file would be
+    // written after the user asked it to stop, which is exactly the kind of "it ignored me"
+    // behaviour that makes people kill the process instead.
+    let stop_at_start = report_progress(notify, &counters, ProgressPhase::Started, None);
 
     for file in &scan.files {
+        if stop_at_start {
+            report.stopped = true;
+            report_progress(notify, &counters, ProgressPhase::Stopped, None);
+            break;
+        }
         let name = file_name_text(&file.path);
 
         // A file the scan itself proved finished (resumable scan) never touches the disk
@@ -3551,6 +3567,46 @@ mod tests {
         assert_eq!(scan.already_recovered(), 3);
         assert_eq!(scan.verified(), 3);
         assert_eq!(scan.files[0].entropy_before, 0.0, "the file was not read");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_stop_before_the_first_file_writes_nothing_at_all() {
+        // The user pressed `[복구 중단]` while the folder was still being scanned. Every file
+        // the batch touches would be a file the user asked it not to touch, so the very first
+        // `Started` report has to be able to end the run — with a checkpoint, so the plain
+        // "이어서 복구" button still knows where it stands.
+        let (dir, paths, keys) = three_file_batch("stop-at-start");
+        let out = dir.join("out");
+        let options = resumable_options(&out);
+        let scan = scan_directory(&dir, &keys, &ScanOptions::default()).expect("scan");
+
+        let mut phases = Vec::new();
+        let report = apply_scan_with_progress(&scan, &keys, &options, &mut |event| {
+            phases.push(event.phase);
+            if event.phase == ProgressPhase::Started {
+                ProgressControl::Stop
+            } else {
+                ProgressControl::Continue
+            }
+        });
+        assert!(report.stopped);
+        assert!(report.recovered.is_empty(), "nothing may be written");
+        assert_eq!(phases, vec![ProgressPhase::Started, ProgressPhase::Stopped]);
+
+        let (checkpoint, warnings) = RecoveryCheckpoint::load(&RecoveryCheckpoint::path_in(&out));
+        let checkpoint = checkpoint.expect("a checkpoint exists after a stop");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(checkpoint.files_total, paths.len());
+        assert_eq!(checkpoint.done_count(), 0);
+        assert!(!checkpoint.complete);
+
+        // And the continuation is a normal run: all three files.
+        let scan =
+            scan_directory_resumable(&dir, &keys, &ScanOptions::default(), Some(&checkpoint))
+                .expect("scan");
+        let report = apply_scan(&scan, &keys, &options);
+        assert_eq!(report.recovered.len(), 3);
         fs::remove_dir_all(&dir).ok();
     }
 

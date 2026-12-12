@@ -38,8 +38,64 @@ use crate::model::image_name;
 pub const KEY_CANDIDATES_FILE: &str = "key_candidates.json";
 /// Resume checkpoint the service keeps in the output folder (`recover::CHECKPOINT_FILE`).
 pub const CHECKPOINT_FILE: &str = "recover_checkpoint.json";
+/// Stop file the wizard creates when the user presses `[복구 중단]`.
+///
+/// The batch is a *child process*, so the wizard cannot call into it. A file is the smallest
+/// protocol that works across the process boundary and across Windows/UNIX: the child checks
+/// the path between files, saves its checkpoint and stops (`--stop-file`, KH-075).
+pub const STOP_FLAG_FILE: &str = "recover_stop.flag";
 /// Tab title.
 pub const TITLE: &str = "추출 키 복구 위저드";
+
+/// Where a wizard run stands, as far as the buttons and the header go.
+///
+/// The recovery tab has two long-running states (a preview and an apply pass) and one
+/// interruption path, and each of them enables a different button. Keeping that as an enum
+/// rather than three booleans is what lets the tests say "a stopped batch offers resume" and
+/// mean exactly one thing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RecoverStage {
+    /// Nothing has run yet.
+    #[default]
+    Idle,
+    /// A dry run is in flight.
+    Previewing,
+    /// An apply pass is in flight.
+    Applying,
+    /// The user pressed `[복구 중단]`; the child has not finished the boundary yet.
+    Stopping,
+    /// The last run stopped early on request; the work that is left is resumable.
+    Stopped,
+    /// The last run produced a document.
+    Finished,
+    /// The last run failed (or the child produced nothing usable).
+    Failed,
+}
+
+impl RecoverStage {
+    /// Stable name for `--print-recover` and the tests.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Previewing => "previewing",
+            Self::Applying => "applying",
+            Self::Stopping => "stopping",
+            Self::Stopped => "stopped",
+            Self::Finished => "finished",
+            Self::Failed => "failed",
+        }
+    }
+
+    /// `true` while a child process is (or should be) running.
+    pub const fn running(self) -> bool {
+        matches!(self, Self::Previewing | Self::Applying | Self::Stopping)
+    }
+
+    /// `true` when the stop button belongs on the bar.
+    pub const fn can_stop(self) -> bool {
+        matches!(self, Self::Previewing | Self::Applying)
+    }
+}
 
 /// One `blackwall-svc --recover` invocation the wizard can make.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +113,8 @@ pub struct RecoverRequestModel {
     /// Ask the service to skip files a previous run already finished (a dry run reads the
     /// checkpoint, but never writes one).
     pub resume: bool,
+    /// File whose appearance stops the batch between files (`--stop-file`).
+    pub stop_file: Option<PathBuf>,
 }
 
 impl RecoverRequestModel {
@@ -84,6 +142,10 @@ impl RecoverRequestModel {
         }
         if self.resume {
             args.push("--resume".to_string());
+        }
+        if let Some(stop) = &self.stop_file {
+            args.push("--stop-file".to_string());
+            args.push(stop.display().to_string());
         }
         args
     }
@@ -261,6 +323,14 @@ pub struct RecoverView {
     pub checkpoint: Option<String>,
     /// Live progress while an apply pass is running (read from the checkpoint).
     pub progress: Option<RecoverProgress>,
+    /// Where the current run stands (drives the buttons and the header).
+    pub stage: RecoverStage,
+    /// The stop file this run watches, once one was requested.
+    pub stop_file: Option<String>,
+    /// `true` when the last run stopped early on the user's request.
+    pub stopped: bool,
+    /// Files the last run has not handled yet (from its document or the checkpoint).
+    pub pending: usize,
     /// Buttons, in draw order.
     pub buttons: Vec<ActionButton>,
 }
@@ -301,6 +371,10 @@ impl RecoverView {
             resumed: false,
             checkpoint: None,
             progress: None,
+            stage: RecoverStage::Idle,
+            stop_file: None,
+            stopped: false,
+            pending: 0,
             buttons: Vec::new(),
         };
         view.rebuild_buttons();
@@ -367,6 +441,10 @@ impl RecoverView {
         };
         self.loaded = false;
         self.applying = false;
+        self.stage = RecoverStage::Idle;
+        self.stopped = false;
+        self.pending = 0;
+        self.progress = None;
         self.files.clear();
         self.keys.clear();
         self.written = 0;
@@ -442,6 +520,9 @@ impl RecoverView {
             // Both passes offer to resume: after an interrupted batch the *preview* must
             // show what is left instead of listing work that is already on disk.
             resume: true,
+            // Only an apply pass can be stopped: a preview writes nothing, and the stop file
+            // would be a promise the dry run cannot keep.
+            stop_file: if apply { self.stop_flag_path() } else { None },
         })
     }
 
@@ -493,6 +574,18 @@ impl RecoverView {
             .unwrap_or(false);
         self.checkpoint = text(document, "checkpoint_path");
         self.progress = None;
+        // A document can be the end of a batch the user stopped: it says `stopped: true`,
+        // and the tab then offers resume instead of pretending the work is finished.
+        self.stopped = document
+            .get("stopped")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        self.stage = if self.stopped {
+            RecoverStage::Stopped
+        } else {
+            RecoverStage::Finished
+        };
+        self.pending = self.remaining_count();
 
         let previous: Vec<(String, bool)> = self
             .files
@@ -602,6 +695,8 @@ impl RecoverView {
         }
         self.summary = if complete {
             format!("복구 완료 — {} (결과를 정리하는 중)", progress.line())
+        } else if self.stage == RecoverStage::Stopping {
+            format!("중단하는 중 — {} (파일 경계에서 멈춥니다)", progress.line())
         } else {
             format!("복구 중 — {}", progress.line())
         };
@@ -613,10 +708,151 @@ impl RecoverView {
         self.progress.as_ref().map(RecoverProgress::line)
     }
 
+    /// Where this wizard's stop file lives (`<출력 폴더>/recover_stop.flag`).
+    ///
+    /// The output folder is the one place both processes can write: the child creates it,
+    /// the user's profile owns it, and it is never a network share (the default output is
+    /// `%LOCALAPPDATA%\BlackWall\Recovered`). `None` before an incident is chosen — there is
+    /// nowhere to put the file, so there is nothing to stop either.
+    pub fn stop_flag_path(&self) -> Option<PathBuf> {
+        let output = self.output_dir.trim();
+        if output.is_empty() {
+            return None;
+        }
+        Some(PathBuf::from(output).join(STOP_FLAG_FILE))
+    }
+
+    /// Marks a run as started (the child is running on a worker thread).
+    pub fn mark_running(&mut self, apply: bool) {
+        self.stage = if apply {
+            RecoverStage::Applying
+        } else {
+            RecoverStage::Previewing
+        };
+        self.applying = apply;
+        self.stopped = false;
+        self.error = None;
+        self.progress = None;
+        self.pending = 0;
+        self.rebuild_buttons();
+    }
+
+    /// `[복구 중단]`: creates the file the running batch polls between files.
+    ///
+    /// Returns the path it wrote so the caller can hand it to the job, which will kill the
+    /// child if the batch does not reach a file boundary in time (a wedged child, a locked
+    /// file, or an older `blackwall-svc` that does not know `--stop-file`).
+    ///
+    /// The file is *created*, never truncated in place of the batch: a write failure is
+    /// swallowed on purpose — the caller's kill fallback is the answer, and an error dialog
+    /// over a stop button would be worse than a stop that is two seconds late.
+    pub fn request_stop(&mut self) -> Option<PathBuf> {
+        if !self.stage.can_stop() {
+            return None;
+        }
+        let path = self.stop_flag_path()?;
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&path, b"stop requested\n");
+        self.stop_file = Some(path.display().to_string());
+        self.stage = RecoverStage::Stopping;
+        self.summary = "중단하는 중 — 처리 중인 파일을 마치고 멈춥니다.".to_string();
+        self.rebuild_buttons();
+        Some(path)
+    }
+
+    /// Removes the stop file this wizard wrote (before the next run starts).
+    ///
+    /// A stop file that outlived its run would make the *next* batch stop at its first file
+    /// boundary, which looks exactly like a broken wizard. A crash can leave one behind, so
+    /// the well-known path is cleaned too.
+    pub fn clear_stop_flag(&mut self) {
+        if let Some(path) = self.stop_file.take() {
+            let _ = std::fs::remove_file(path);
+        }
+        if let Some(path) = self.stop_flag_path() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// How many files the batch has finished (document first, else the checkpoint).
+    pub fn done_count(&self) -> usize {
+        let from_document = self.written + self.already_done;
+        let from_checkpoint = self
+            .progress
+            .as_ref()
+            .map(|progress| progress.done)
+            .unwrap_or(0);
+        from_document.max(from_checkpoint)
+    }
+
+    /// How many files are still to do.
+    ///
+    /// A stopped batch that produced its document can answer exactly (`files_scanned` minus
+    /// what it finished); a batch that had to be killed can only answer from the checkpoint
+    /// it left behind.
+    pub fn remaining_count(&self) -> usize {
+        if self.files_scanned > 0 {
+            return self
+                .files_scanned
+                .saturating_sub(self.written + self.already_done);
+        }
+        self.progress
+            .as_ref()
+            .map(|progress| progress.total.saturating_sub(progress.done))
+            .unwrap_or(0)
+    }
+
+    /// Records a deliberate stop: what is done, what is left, and the resume button.
+    pub fn mark_stopped(&mut self) {
+        self.stage = RecoverStage::Stopped;
+        self.stopped = true;
+        self.applying = false;
+        self.pending = self.remaining_count();
+        self.summary = self.stop_summary();
+        self.rebuild_buttons();
+    }
+
+    /// `중단됨 — 완료 12건 · 남은 28건 … 중단해도 이어서 복구할 수 있습니다.`
+    pub fn stop_summary(&self) -> String {
+        let done = self.done_count();
+        let remaining = self.remaining_count();
+        if remaining == 0 {
+            format!("중단됨 — 완료 {done}건 · 남은 작업 없음 (원본 .locked 은 그대로입니다)")
+        } else {
+            format!(
+                "중단됨 — 완료 {done}건 · 남은 {remaining}건 · [이어서 복구 (--resume)]로 계속할 수 있습니다"
+            )
+        }
+    }
+
+    /// `true` when the resume button belongs on the action bar.
+    pub fn resume_available(&self) -> bool {
+        self.stage == RecoverStage::Stopped
+    }
+
+    /// Reads a checkpoint file from disk (missing/huge/unparsable → `None`).
+    ///
+    /// The service writes `tmp` → rename after every file, so a reader either sees a whole
+    /// checkpoint or the previous one; a 4 MiB cap keeps a corrupted or hostile file from
+    /// being pulled into the UI thread.
+    pub fn read_checkpoint(path: &Path) -> Option<Value> {
+        let metadata = std::fs::metadata(path).ok()?;
+        if metadata.len() > 4 * 1024 * 1024 {
+            return None;
+        }
+        let text = std::fs::read_to_string(path).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+
     /// Records a failed run.
     pub fn mark_failed(&mut self, error: String) {
         self.loaded = false;
         self.error = Some(error);
+        self.stage = RecoverStage::Failed;
+        self.stopped = false;
+        self.applying = false;
         self.summary = "실행하지 못했습니다.".to_string();
         self.rebuild_buttons();
     }
@@ -631,6 +867,16 @@ impl RecoverView {
     pub fn summary_line(&self) -> String {
         if let Some(error) = &self.error {
             return format!("복구 실행 실패: {error}");
+        }
+        if self.stage == RecoverStage::Stopping {
+            return self.summary.clone();
+        }
+        if self.stopped {
+            let mut line = self.stop_summary();
+            if !self.elapsed.is_empty() {
+                line.push_str(&format!(" ({})", self.elapsed));
+            }
+            return line;
         }
         if !self.loaded {
             return self.summary.clone();
@@ -706,6 +952,16 @@ impl RecoverView {
             "progress={}\n",
             super::one_line(&self.progress_line().unwrap_or_else(|| "none".to_string()))
         ));
+        out.push_str(&format!(
+            "stage={} stopped={} resume_available={} pending={}\n",
+            self.stage.name(),
+            self.stopped,
+            self.resume_available(),
+            self.remaining_count()
+        ));
+        if let Some(stop) = &self.stop_file {
+            out.push_str(&format!("stop_file={}\n", super::one_line(stop)));
+        }
         out.push_str(&format!(
             "summary={}\n",
             super::one_line(&self.summary_line())
@@ -846,29 +1102,66 @@ impl RecoverView {
     fn rebuild_buttons(&mut self) {
         let has_incident = !self.incident_dir.trim().is_empty();
         let can_apply = self.loaded && self.selected_verified() > 0;
-        self.buttons = vec![
-            ActionButton::new(
-                "dashboard:recover_preview",
-                "[미리보기 (Dry-Run)]",
-                has_incident,
-                DashboardAction::RecoverDryRun,
-                Tone::Accent,
-            ),
-            ActionButton::new(
+        let stage = self.stage;
+        let mut buttons = Vec::with_capacity(4);
+
+        // The stop button exists only while a batch runs: on every other screen a
+        // `[복구 중단]` would be a button that cannot do anything.
+        if stage.running() {
+            let stopping = stage == RecoverStage::Stopping;
+            buttons.push(ActionButton::new(
+                "dashboard:recover_stop",
+                if stopping {
+                    "[중단하는 중…]".to_string()
+                } else {
+                    "[복구 중단]".to_string()
+                },
+                stage.can_stop(),
+                DashboardAction::RecoverStop,
+                Tone::Bad,
+            ));
+        }
+
+        buttons.push(ActionButton::new(
+            "dashboard:recover_preview",
+            "[미리보기 (Dry-Run)]",
+            has_incident && !stage.running(),
+            DashboardAction::RecoverDryRun,
+            Tone::Accent,
+        ));
+
+        if stage == RecoverStage::Stopped {
+            // One press continues exactly the work the stop interrupted; `--resume` is
+            // already in every request, so the button carries no hidden options.
+            buttons.push(ActionButton::new(
+                "dashboard:recover_resume",
+                format!("[이어서 복구 (--resume)] 남은 {}건", self.remaining_count()),
+                true,
+                DashboardAction::RecoverResume,
+                Tone::Good,
+            ));
+        } else {
+            buttons.push(ActionButton::new(
                 "dashboard:recover_apply",
-                format!("[선택 파일 복구 실행] {}건", self.selected_verified()),
-                can_apply,
+                if stage == RecoverStage::Applying || stage == RecoverStage::Stopping {
+                    "[복구 실행 중…]".to_string()
+                } else {
+                    format!("[선택 파일 복구 실행] {}건", self.selected_verified())
+                },
+                can_apply && !stage.running(),
                 DashboardAction::RecoverApply,
                 Tone::Good,
-            ),
-            ActionButton::new(
-                "dashboard:close",
-                "[닫기]",
-                true,
-                DashboardAction::Close,
-                Tone::Neutral,
-            ),
-        ];
+            ));
+        }
+
+        buttons.push(ActionButton::new(
+            "dashboard:close",
+            "[닫기]",
+            true,
+            DashboardAction::Close,
+            Tone::Neutral,
+        ));
+        self.buttons = buttons;
     }
 }
 
@@ -1426,6 +1719,8 @@ mod tests {
             )),
             only: Vec::new(),
             resume: false,
+            // A dry run never watches a stop file; an apply pass does (see the wizard).
+            stop_file: None,
         };
         let args = request.args();
         assert_eq!(
@@ -1698,5 +1993,230 @@ mod tests {
             text.contains("checkpoint=C:\\out\\recover_checkpoint.json"),
             "{text}"
         );
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Hardening wave 4: `[복구 중단]` and `[이어서 복구 (--resume)]`
+    // -----------------------------------------------------------------------------------
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "bw_tray_cancel_{}_{}_{}",
+            std::process::id(),
+            name,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        dir
+    }
+
+    fn button<'a>(view: &'a RecoverView, id: &str) -> &'a ActionButton {
+        view.buttons
+            .iter()
+            .find(|button| button.id == id)
+            .unwrap_or_else(|| panic!("no {id} button: {:?}", view.buttons))
+    }
+
+    #[test]
+    fn a_running_apply_offers_stop_and_takes_apply_away() {
+        let dir = scratch("running");
+        let mut view = RecoverView::new().with_incident(&dir.join("inc").display().to_string());
+        view.output_dir = dir.join("out").display().to_string();
+        view.apply_document(&document(), String::new(), false);
+        view.set_applying(true);
+        view.mark_running(true);
+
+        assert_eq!(view.stage, RecoverStage::Applying);
+        assert!(view.stage.running());
+        let stop = button(&view, "dashboard:recover_stop");
+        assert!(stop.enabled, "the stop button is live while the batch runs");
+        assert_eq!(stop.label, "[복구 중단]");
+        assert_eq!(stop.action, DashboardAction::RecoverStop);
+        assert!(
+            !button(&view, "dashboard:recover_apply").enabled,
+            "a second apply pass must not start while one runs"
+        );
+        assert!(!button(&view, "dashboard:recover_preview").enabled);
+        assert!(view.render_text().contains("stage=applying stopped=false"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn pressing_stop_writes_the_file_and_says_it_is_stopping() {
+        let dir = scratch("stop");
+        let mut view = RecoverView::new().with_incident(&dir.join("inc").display().to_string());
+        view.output_dir = dir.join("out").display().to_string();
+        view.mark_running(true);
+
+        let flag = view.request_stop().expect("stop file path");
+        assert!(
+            flag.is_file(),
+            "the batch polls this file: {}",
+            flag.display()
+        );
+        assert!(flag.ends_with(STOP_FLAG_FILE));
+        assert_eq!(view.stage, RecoverStage::Stopping);
+        assert_eq!(
+            view.stop_file.as_deref(),
+            Some(flag.display().to_string().as_str())
+        );
+        let stop = button(&view, "dashboard:recover_stop");
+        assert!(!stop.enabled, "a second press is meaningless");
+        assert_eq!(stop.label, "[중단하는 중…]");
+        assert!(
+            view.summary_line().contains("중단하는 중"),
+            "{}",
+            view.summary_line()
+        );
+        assert!(view.render_text().contains("stop_file="));
+
+        // Nothing to stop when nothing runs.
+        assert!(view.request_stop().is_none());
+
+        // The next run must not inherit the file: it would stop at its first boundary.
+        view.clear_stop_flag();
+        assert!(!flag.exists());
+        assert!(view.stop_file.is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_stopped_batch_says_what_is_done_and_offers_resume() {
+        let dir = scratch("stopped");
+        let mut view = RecoverView::new().with_incident(&dir.join("inc").display().to_string());
+        view.output_dir = dir.join("out").display().to_string();
+        view.mark_running(true);
+
+        // The document the batch prints when it reaches a boundary and stops.
+        let mut stopped = document();
+        stopped["dry_run"] = serde_json::json!(false);
+        stopped["written"] = serde_json::json!(0);
+        stopped["already_done"] = serde_json::json!(0);
+        stopped["stopped"] = serde_json::json!(true);
+        stopped["files_scanned"] = serde_json::json!(3);
+        view.apply_document(&stopped, "2.0s".to_string(), true);
+
+        assert_eq!(view.stage, RecoverStage::Stopped);
+        assert!(view.stopped);
+        assert!(view.resume_available());
+        assert!(!view.loaded || !view.dry_run);
+        assert_eq!(view.remaining_count(), 3);
+        let summary = view.summary_line();
+        assert!(summary.contains("중단됨"), "{summary}");
+        assert!(summary.contains("남은 3건"), "{summary}");
+
+        let resume = button(&view, "dashboard:recover_resume");
+        assert!(resume.enabled);
+        assert_eq!(resume.action, DashboardAction::RecoverResume);
+        assert!(
+            resume.label.starts_with("[이어서 복구 (--resume)]"),
+            "{}",
+            resume.label
+        );
+        assert!(
+            !view
+                .buttons
+                .iter()
+                .any(|b| b.id == "dashboard:recover_apply"),
+            "resume replaces the apply button after a stop"
+        );
+
+        let text = view.render_text();
+        assert!(
+            text.contains("stage=stopped stopped=true resume_available=true pending=3"),
+            "{text}"
+        );
+        assert!(
+            text.contains("button id=dashboard:recover_resume enabled=true"),
+            "{text}"
+        );
+
+        // Resuming is exactly the same request with `--resume` (and a live stop file).
+        let request = view.request(true).expect("resume request");
+        assert!(request.resume);
+        assert!(request.args().contains(&"--resume".to_string()));
+        assert_eq!(request.stop_file, view.stop_flag_path());
+        assert!(request.args().contains(&"--stop-file".to_string()));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_killed_batch_reports_a_stop_from_the_checkpoint_it_left() {
+        let dir = scratch("killed");
+        let mut view = RecoverView::new().with_incident(&dir.join("inc").display().to_string());
+        view.output_dir = dir.join("out").display().to_string();
+        view.mark_running(true);
+
+        // The child had to be killed: no document arrives, only the checkpoint on disk.
+        view.apply_progress_document(&serde_json::json!({
+            "schema_version": 1,
+            "complete": false,
+            "files_total": 40,
+            "entries": [
+                {"encrypted_path": "a", "encrypted_bytes": 1, "output_path": "b", "plaintext_sha256": "00"},
+                {"encrypted_path": "c", "encrypted_bytes": 1, "output_path": "d", "plaintext_sha256": "00"}
+            ]
+        }));
+        view.mark_stopped();
+
+        assert_eq!(view.stage, RecoverStage::Stopped);
+        assert_eq!(view.done_count(), 2);
+        assert_eq!(view.remaining_count(), 38);
+        let summary = view.summary_line();
+        assert!(summary.contains("완료 2건"), "{summary}");
+        assert!(summary.contains("남은 38건"), "{summary}");
+        assert!(button(&view, "dashboard:recover_resume").enabled);
+        assert!(view
+            .render_text()
+            .contains("stage=stopped stopped=true resume_available=true pending=38"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_finished_run_is_not_a_stop_and_a_failed_one_offers_no_resume() {
+        let dir = scratch("finished");
+        let mut view = RecoverView::new().with_incident(&dir.join("inc").display().to_string());
+        view.mark_running(true);
+        let mut applied = document();
+        applied["dry_run"] = serde_json::json!(false);
+        applied["written"] = serde_json::json!(2);
+        view.apply_document(&applied, "1.1s".to_string(), true);
+        assert_eq!(view.stage, RecoverStage::Finished);
+        assert!(!view.stopped);
+        assert!(!view.resume_available());
+        assert!(!view
+            .buttons
+            .iter()
+            .any(|b| b.id == "dashboard:recover_resume"));
+        assert!(!view
+            .buttons
+            .iter()
+            .any(|b| b.id == "dashboard:recover_stop"));
+
+        view.mark_failed("blackwall-svc exited 3".to_string());
+        assert_eq!(view.stage, RecoverStage::Failed);
+        assert!(!view.resume_available());
+        assert!(view.render_text().contains("stage=failed"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_stage_words_are_stable_for_the_smoke_dump() {
+        assert_eq!(RecoverStage::Idle.name(), "idle");
+        assert_eq!(RecoverStage::Previewing.name(), "previewing");
+        assert_eq!(RecoverStage::Applying.name(), "applying");
+        assert_eq!(RecoverStage::Stopping.name(), "stopping");
+        assert_eq!(RecoverStage::Stopped.name(), "stopped");
+        assert_eq!(RecoverStage::Finished.name(), "finished");
+        assert_eq!(RecoverStage::Failed.name(), "failed");
+        assert!(RecoverStage::Previewing.can_stop());
+        assert!(RecoverStage::Applying.can_stop());
+        assert!(!RecoverStage::Stopping.can_stop());
+        assert!(!RecoverStage::Stopped.can_stop());
+        assert!(RecoverStage::Stopping.running());
+        assert!(!RecoverStage::Stopped.running());
     }
 }
