@@ -8,12 +8,12 @@
 
 | 항목 | 현재 값 |
 | :--- | :--- |
-| **현재 Phase** | Phase 1 완료(Milestone 1~3) → Phase 2 완료(Milestone 1~3) → **Phase 3 진행 중**: **Milestone 1**(커널 미니필터 + `ObRegisterCallbacks` 프로세스 보호 + 통신 포트) 완료, **Milestone 2**(스레드 핸들 보호 + 테스트 서명 + MSI 드라이버 스테이징) 완료, **Milestone 3**(추출 키 복구 어시스턴트 + `--doctor` 7항목 자가진단·자기치유 + WinHTTP 실제 TLS·재시도·오프라인 폴백) 완료, **Phase 3 후속 — 3탭 대시보드 UI 개편** 완료, **하드닝 Wave 1**(설치·기동·복구·장애 복원력) 완료, **하드닝 Wave 2**(네트워크 격리 영구 고립 방지 + 서비스 기동·중복 실행 복구 + 장기 운용 상한 + MSI 업그레이드/제거 안전성) 완료, **하드닝 Wave 3**(대용량 복구 중단·재개 체크포인트 + `intel.db` 동시성·스키마 다운그레이드 보호 + `--doctor` 격리 잔여 자동 정리) 완료 — 커널 실기 로드/차단 검증만 `[PENDING_WINDOWS_HOST_VERIFY]` |
+| **현재 Phase** | Phase 1 완료(Milestone 1~3) → Phase 2 완료(Milestone 1~3) → **Phase 3 진행 중**: **Milestone 1**(커널 미니필터 + `ObRegisterCallbacks` 프로세스 보호 + 통신 포트) 완료, **Milestone 2**(스레드 핸들 보호 + 테스트 서명 + MSI 드라이버 스테이징) 완료, **Milestone 3**(추출 키 복구 어시스턴트 + `--doctor` 7항목 자가진단·자기치유 + WinHTTP 실제 TLS·재시도·오프라인 폴백) 완료, **Phase 3 후속 — 3탭 대시보드 UI 개편** 완료, **하드닝 Wave 1**(설치·기동·복구·장애 복원력) 완료, **하드닝 Wave 2**(네트워크 격리 영구 고립 방지 + 서비스 기동·중복 실행 복구 + 장기 운용 상한 + MSI 업그레이드/제거 안전성) 완료, **하드닝 Wave 3**(대용량 복구 중단·재개 체크포인트 + `intel.db` 동시성·스키마 다운그레이드 보호 + `--doctor` 격리 잔여 자동 정리) 완료, **하드닝 Wave 4**(복구 위저드 `[복구 중단]`/`[이어서 복구]` + 룰 번들 활성화 검증·마지막 정상 본·자기 치유 롤백 + `--doctor --json` `fixed` + 트레이 풍선 알림) 완료 — 커널 실기 로드/차단·풍선 표시 검증만 `[PENDING_WINDOWS_HOST_VERIFY]` |
 | **에이전트 상태** | `ACTIVE` (가능한 상태: `ACTIVE` / `WAITING_QUOTA_RESET` / `BLOCKED`) |
-| **마지막 완료 커밋** | `7368592` (Run [49006994746](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/49006994746) **두 잡 PASS** — Linux 1분 4초 / Windows 7분 49초) — Wave 3 최종 tip. 코드 `a21e67c`(Wave 3 본체, Run [49004531736](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/49004531736) 두 잡 PASS — 수정 커밋 없이 첫 시도 통과) → `0baf89b`(문서, Run [49005443177](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/49005443177) PASS) → `7368592`(`--resume --dry-run` 미리보기) |
-| **현재 진행 중 작업** | 없음 (작업 트리 `CLEAN`) — 하드닝 Wave 3 완료, Wave 4 대기 |
-| **다음 예정 작업** | **하드닝 Wave 4 — 업데이트 경로·알림·남은 UX**: ① 업데이트 피드 실활성화(릴리스 서버 URL·Ed25519 공개키·YARA 룰 번들 배포)와 단계별 실패 시 롤백 ② 트레이 토스트 알림(동결·격리 즉시 통지, 현재는 아이콘 색만) ③ 복구 위저드 `취소` 버튼(현재는 창을 닫거나 프로세스를 끝내면 `--resume`으로 이어짐) ④ `--doctor --json`에 `fixed` 카운트(현재는 `action` 문자열로만 FIXED 표현) ⑤ VM 실기: `testsigning` 드라이버 로드·`taskkill` 차단·Driver Verifier 24시간·유휴 RAM·1클릭 설치(`[PENDING_WINDOWS_HOST_VERIFY]`) ⑥ 실사용 24시간 관찰(오탐률·유휴 CPU/RAM) |
-| **마지막 업데이트 (KST)** | `2026-12-13 02:45 KST` |
+| **마지막 완료 커밋** | `e8c7103` (Run [49015954266](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/49015954266) **두 잡 PASS** — Linux 46초 / Windows 12분 41초) — Wave 4 최종 tip. 코드 `cbcffde`(Wave 4 본체, Run [49013114334](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/49013114334) Windows 스모크 1건 실패: doctor 탭 `자동 복구` 문구가 덤프에 없음) → `78e1dba`(`fixed_line()` 추가, Run 49014316317 스모크 1건 실패: 한글 라벨에 공백 누락·스크립트 인코딩) → `e8c7103`(코드포인트 조합 + KNOWHOW 073~076) |
+| **현재 진행 중 작업** | 없음 (작업 트리 `CLEAN`) — 하드닝 Wave 4 완료, Wave 5 대기 |
+| **다음 예정 작업** | **하드닝 Wave 5 — 업데이트 피드 실활성화·알림 완성·VM 실기**: ① 서명된 릴리스 서버 URL·Ed25519 공개키 고정과 정기 확인 스케줄 ② `--doctor`에 `intel-rules` 검사 추가(현재는 `--intel-rules-check` 별도 명령) ③ 풍선 알림 클릭 동작(`[오탐: 재개]`/`[보호 상태 열기]`) ④ VM 실기: `testsigning` 드라이버 로드·`taskkill` 차단·Driver Verifier 24시간·유휴 RAM·1클릭 설치(`[PENDING_WINDOWS_HOST_VERIFY]`) ⑤ 풍선 알림 실제 표시 확인(집중 지원·알림 끄기 포함) ⑥ 실사용 24시간 관찰(오탐률·유휴 CPU/RAM·알림 빈도) |
+| **마지막 업데이트 (KST)** | `2026-12-13 04:40 KST` |
 
 ### 환경 및 검증 경계 (2026-12-11, 사용자와 합의된 전제)
 
@@ -208,15 +208,63 @@
 | **도달 한도 유형** | `-` (`Daily` / `Weekly` / `Both`) |
 | **추정 사용률 (%)** | `-` |
 | **다음 초기화 예정 시각 (KST)** | `-` |
-| **안정 커밋 해시 (`main`)** | `a21e67c` (하드닝 Wave 3 — Run 49004531736 두 잡 PASS, 재개 체크포인트·`--resume` 무중복, `intel.db` busy≠corrupt, doctor 격리 FIXED, MSI 4,374,528B(드라이버 스테이징)) |
+| **안정 커밋 해시 (`main`)** | `e8c7103` (하드닝 Wave 4 — Run 49015954266 두 잡 PASS, 복구 중단·재개, 룰 번들 활성화 검증·롤백·자기 치유, `--doctor fixed`, 풍선 알림 레이트리밋, MSI 4,390,912B(드라이버 스테이징)) |
 | **작업 트리 청결 여부** | `CLEAN` |
-| **재개 시 첫 번째 실행 지시** | `1) AGENTS.md, docs/PROGRESS.md, docs/KNOWHOW.md(KH-037~072) 읽기 -> 2) Tier 1(fmt/clippy/test host+msvc, CC/AR/링커=.toolchain/bin, CC_x86_64_pc_windows_msvc=/bin/false) 재실행 -> 3) 하드닝 Wave 4 착수(업데이트 피드 실활성화·트레이 토스트·복구 취소 버튼) 또는 VM 실기 검증(testsigning 드라이버 로드·taskkill 차단)` |
+| **재개 시 첫 번째 실행 지시** | `1) AGENTS.md, docs/PROGRESS.md, docs/KNOWHOW.md(KH-037~076) 읽기 -> 2) Tier 1(fmt/clippy/test host+msvc, CC/AR/링커=.toolchain/bin, CC_x86_64_pc_windows_msvc=/bin/false) 재실행 -> 3) 하드닝 Wave 5 착수(업데이트 피드 실활성화·`--doctor` intel-rules 검사·풍선 클릭 동작) 또는 VM 실기 검증(testsigning 드라이버 로드·taskkill 차단·풍선 표시)` |
 
 ---
 
 ## 3. 누적 커밋 및 UI·실검증 보고 아카이브
 
 > 기능 구현 → 코드검증 → 실검증 완료 시마다 아래 형식으로 최상단에 최신 커밋 보고를 누적 기록하십시오. UI 스크린샷은 반드시 `docs/reports/screenshots/YYYYMMDD_<slug>.png`에 저장·커밋한 뒤 상대 경로로 첨부합니다.
+
+### [2026-12-13 04:35 KST] `e8c7103` — 하드닝 Wave 4: 복구 중단·재개 · 룰 번들 활성화/롤백 · `--doctor` `fixed` · 트레이 알림
+
+- **Phase / 마일스톤**: Phase 3 후속 — 사용자 지시("아직 제 컴퓨터에서 시험할 때가 아니니 … 온갖 상황과 오류에 대비해서 대책을 만들고 시험하고 업데이트해주세요")에 따른 **하드닝 Wave 4**. 이번 Wave의 질문은 "끝까지 가나"가 아니라 **"사용자가 멈추고 싶을 때, 그리고 설치된 룰이 더 이상 로드되지 않을 때 무슨 일이 일어나나"** 였다.
+- **주요 변경점**:
+  - `crates/blackwall-tray/src/dashboard/recover.rs` (신규 6 tests): `RecoverStage`(idle·previewing·applying·stopping·stopped·finished·failed) 상태 기계. 실행 중에는 `[복구 중단]`, 누르면 `[중단하는 중…]`, 멈춘 뒤에는 **`[이어서 복구 (--resume)] 남은 N건`** 버튼만 남는다. `request_stop()`이 `recover_stop.flag`를 만들고 **체크포인트를 즉시 읽어** "완료 N건 · 남은 M건"을 표시하며, 다음 실행 전에 `clear_stop_flag()`로 지운다. 덤프에 `stage= stopped= resume_available= pending= stop_file=` 추가.
+  - `crates/blackwall-tray/src/dashboard/run.rs` (신규 6 tests): `RunGuard`(취소 플래그 + 중단 파일 + 유예)와 `StopWatch` 2단계 정책. 1단계는 자식이 파일 경계에서 스스로 멈추게 하고, 유예(`STOP_GRACE` 20초) 안에 끝나지 않으면 `kill`. **파이프 배수 상한**(정상 5초·강제 300ms, 공유 데드라인)으로 손자 프로세스가 핸들을 쥐고 있어도 취소가 즉시 끝난다. `CommandOutput.cancelled`.
+  - `crates/blackwall-svc/src/recover_cli.rs`·`cli.rs` (신규 2 tests) + `crates/blackwall-core/src/recover.rs` (신규 1 test): `--recover --stop-file <PATH>`(파일 경계마다 확인, 체크포인트 저장 **후** 정지, `stopped: true`, **종료 코드 0**), `Started` 단계 정지도 존중(한 파일도 쓰지 않음), 진행률이 0부터 보이도록 체크포인트를 **배치 시작 시 1회** 기록.
+  - `crates/blackwall-intel/src/updater.rs` (신규 9 tests): 스왑 **전** 스테이징 자기 사본을 다시 읽어 컴파일, 스왑 **후** 활성 디렉터리를 지문·`applied.json`·컴파일로 재검증(`verify_rule_dir`), 실패 시 `rules.failed-<stamp>`로 보존하며 `.bak` 복원 + `rollback.json` 기록. 이전 집합을 고정 이름 `<active>.good`으로 복사(마지막 정상 본), `.bak-*`는 최신 3개만 유지. `ApplyReport`에 `rules_sha256`·`verified` 추가(serde default).
+  - `crates/blackwall-intel/src/updater.rs` `load_active_bundle()`: **첫 로드 자기 치유** — 활성 번들이 로드되지 않으면 `.good`을 컴파일해 활성 디렉터리에 되돌려 놓고 롤백을 기록한다. 감사 문서의 BOM은 벗기고 읽는다(digest 검사가 조용히 꺼지지 않게).
+  - `crates/blackwall-svc/src/intel.rs` (신규 3 tests) + `main.rs`·`cli.rs`: 기동 시 번들을 실제로 로드하고 `RulesState`(source/rules/rolled_back/warnings)를 `ready` 로그에 남긴다. `blackwall-svc --intel-rules-check <INTEL_DIR>`로 같은 경로를 헤드리스로 실행.
+  - `crates/blackwall-svc/src/doctor.rs` (신규 1 + 보강 2 tests): `CheckResult.fixed`·`DoctorReport.fixed`(스키마 1 추가 필드). 실제 복구 지점만 `with_fix`, 예고(`--prune-only`)는 `with_action`(fixed=false). 사람용 요약에 `N auto-fixed`, `자동 복구 N건` 줄.
+  - `crates/blackwall-tray/src/dashboard/doctor.rs` (신규 1 test): `fixed` 파싱(구 서비스는 `action` 접두어 폴백), `fixed_line()`을 패널과 `--print-doctor`가 함께 사용, **점검 슬롯 7 → 10**(`isolation-state`·`retention`·`startup-lock`이 화면에서 사라져 있던 결함, KH-074).
+  - `crates/blackwall-tray/src/notify.rs` (신규, 10 tests) + `tray_win.rs`·`dashboard.rs`·`main.rs`·`options.rs`: 동결·격리 해제·보호 중단·`--doctor` 실패에 대한 **레이트리밋 풍선 알림**. 정책은 순수 데이터(동일 동결은 PID+시각으로 1회, 종류별 쿨다운 5분·자가진단 30분, 실패 폴은 상태 변화로 보지 않음, 기억 상한 256). Windows는 `Shell_NotifyIconW`/`NIF_INFO`(숨김 메시지 전용 창), 그 외는 `NullSink`. `--print-notify`(현재 상태 1회 관찰), `--notify-selftest`(스크립트 시퀀스).
+  - `scripts/ci-smoke-windows.ps1`: 신규 — stop-file 중단(exit 0·`stopped=true`·체크포인트) → `--resume` 완주, `--intel-rules-check` 3단계(active → 변조 rollback → healed), `--notify-selftest`(5회 폴 → 3건)·`--print-notify`, doctor `fixed` 카운트·`fixed=true`·`fixed_line=`, 점검 10개 id.
+- **코드 검증 결과 (Tier 1, Linux 로컬)**:
+  - `cargo fmt --all -- --check`: PASS
+  - `cargo clippy --workspace --all-targets -- -D warnings`: PASS
+  - `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings`: PASS (`CC_x86_64_pc_windows_msvc=/bin/false`)
+  - `cargo check --workspace --target x86_64-pc-windows-msvc`: PASS
+  - `cargo test --workspace`: PASS — **687 passed, 0 failed** (core 152→**153** + intel 104→**112** + sim 28 + svc 251→**257** + tray 114→**137**+1 ignored), 신규 **38개**. Windows 네이티브는 svc +2·tray +2로 **691 passed**.
+- **Windows 타깃 컴파일 주의**: 트레이 `Cargo.toml`의 windows 피처에 `Win32_UI_Shell`(`Shell_NotifyIconW`/`NOTIFYICONDATAW`)·`Win32_Graphics_Gdi`(`WNDCLASSW`/`RegisterClassW`가 GDI 핸들을 포함해 이 피처 뒤에 있다)·`Win32_System_LibraryLoader`를 추가했다. 크로스체크는 이 피처들이 C/asm 빌드를 요구하지 않음을 확인했다.
+- **실검증 결과 (Tier 2, `windows-latest`) — Run [49015954266](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/49015954266) (`e8c7103`), 두 잡 PASS**:
+
+  | 스모크 어서션 (Wave 4 신규) | 실측값 |
+  | :--- | :--- |
+  | `--recover --stop-file` (파일이 이미 존재) | PASS — exit **0**, `stopped=True`, `written=0` (한 파일도 쓰지 않음) |
+  | 중단 직후 체크포인트 | PASS — `recovered-stop\recover_checkpoint.json`, `files_total=3`, 끝난 파일 0 |
+  | 중단 → `--resume` 완주 | PASS — exit 0, `written=3`, `stopped=False` |
+  | `--intel-rules-check` 정상 번들 | PASS — `source=active rules=1 rolled_back=false warnings=0 engine=true` |
+  | 변조 후 롤백 | PASS — `source=last_good rolled_back=true`, 경고에 **두 digest**(기대 `fb0f2c17…` / 실제 `e37d24d5…`), 활성 디렉터리에 이전 번들 복원, `rollback.json` 생성, `rules.failed-*` 보존 |
+  | 롤백 후 재검사(자기 치유) | PASS — `source=active rules=1 rolled_back=false` (두 번째 실행은 아무것도 고칠 것이 없음) |
+  | `--notify-selftest` | PASS — **5회 폴 → 3건**(동결, 격리 해제, 자가진단 실패), `selftest notes=3`, 동일 동결 재폴은 무음 |
+  | `--print-notify` (실시간) | PASS — `note kind=threat_frozen level=error` (`blackwall-sim.exe PID 8924 점수 100`), `observed=1 delivered=1 cooldown_secs=300` |
+  | `--doctor` `fixed` 카운트 | PASS — `summary=1 check=True` (격리 마커 정리 1건) |
+  | doctor 탭 10검사 + `자동 복구` 문구 | PASS — `checks=10 fixed=0`, `fixed_line=자동 복구 0건 — 고칠 것이 없었습니다.` |
+  | 기존 전 항목(카나리·동결·덤프·키 복구·복구 어시스턴트·재개 4단계·BOM/0바이트/절단 키·잠긴 파일·한글 이름·오프라인 피드·ETW·디코이·3탭·`--unisolate`·`--prune-only`·중복 기동·디코이 워치독·MSI 정적 감사·IPC 액션) | 전부 PASS, MSI **4,390,912 B**(드라이버 스테이징), 드라이버 서명 `Valid` |
+  - 잡 소요: `linux-cross-check` **46초** / `windows-build-and-test` **12분 41초** |
+- **UI / 실행 화면 캡처**: 창 실물은 여전히 `[PENDING_WINDOWS_UI_CAPTURE]`. 이번 Wave의 UI 표면은 텍스트로 검증된다 — `stage=applying/stopping/stopped`, `button id=dashboard:recover_stop`, `button id=dashboard:recover_resume enabled=true label=[이어서 복구 (--resume)] 남은 N건`, `fixed_line=자동 복구 N건`, `note kind=threat_frozen …`.
+- **`[PENDING_WINDOWS_HOST_VERIFY]` 항목(기존 + 이번 Wave)**:
+  1. **풍선 알림 실제 표시**: `Shell_NotifyIconW(NIM_MODIFY, NIF_INFO)`가 숨김 아이콘에서 Windows 11 알림으로 뜨는지, 집중 지원/알림 끄기 상태에서 어떻게 되는지(정책·레이트리밋은 단위 테스트로 고정)
+  2. 1,000개 이상 폴더에서 `[복구 중단]` → `[이어서 복구]` 실측 시간과 진행률 체감
+  3. Word/Excel이 연 파일에서 중단 요청 시 유예(20초) 뒤 강제 종료 경로
+  4. 실제 업데이트(서명된 릴리스) 적용 → 변조 → `--intel-rules-check` 실기 경로
+  5. 나머지는 기존 항목(드라이버 로드·taskkill 차단·유휴 RAM·1클릭 설치·MSI 업그레이드/제거)
+- **신규 등록 노하우**: `KH-073`(자동 복구 N건은 스키마 필드), `KH-074`(UI 목록은 서비스 목록이어야 — 7슬롯에 10검사), `KH-075`(경계를 넘는 중단은 파일 + 2단계 + 파이프 배수 상한), `KH-076`(업데이트는 활성화 검증·마지막 정상 본·자기 치유까지)
+- **CI 반복 이력(수정 근거)**: `49013114334` doctor 탭의 `자동 복구` 문구가 창 안에만 있어 덤프에서 볼 수 없음 → `fixed_line()` 추가 · `49014316317` 스모크가 공백 없는 `자동복구`와 비교 + BOM 없는 UTF-8 스크립트의 한글 리터럴 → 코드포인트 조합으로 수정 · `49015954266` PASS (두 잡 모두, 수정 1회 뒤)
+- **Wave 5 제안**: ① 업데이트 피드 실활성화(릴리스 서버 URL·Ed25519 공개키·서명된 룰 번들 배포)와 정기 확인 스케줄 ② `--doctor`에 `intel-rules` 검사 추가(현재는 `--intel-rules-check` 별도 명령) ③ 풍선 알림에 `[오탐: 재개]`/`[보호 상태 열기]` 클릭 동작 ④ VM 실기: testsigning 드라이버 로드·taskkill 차단·Driver Verifier 24시간·유휴 RAM·1클릭 설치 ⑤ 실사용 24시간 관찰(오탐률·유휴 CPU/RAM·알림 빈도) ⑥ MSI 업그레이드/제거 실기.
 
 ### [2026-12-13 02:45 KST] `a21e67c` — 하드닝 Wave 3: 대용량 복구 중단·재개 · `intel.db` 동시성/스키마 보호 · `--doctor` 격리 자동 복구
 
