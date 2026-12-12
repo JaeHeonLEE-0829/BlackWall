@@ -1946,7 +1946,9 @@ try {
     Assert-True -Condition ($doctorTabRun.Output.Contains("loaded=true")) -Message "the doctor tab loaded a report" | Out-Null
     Assert-True -Condition ($doctorTabRun.Output.Contains("checks=10")) -Message "the doctor tab shows all ten checks" | Out-Null
     Assert-True -Condition ($doctorTabRun.Output.Contains("fixed=0")) -Message "the doctor tab reports the auto-fixed count (nothing to fix here)" | Out-Null
-    $autoFixedLabel = [string]([char]0xC790) + [char]0xB3D9 + [char]0xBCF5 + [char]0xAD6C
+    # Korean is built from code points: this file is UTF-8 without a BOM and PowerShell 5.1
+    # would read a literal as ANSI mojibake (KH-004).
+    $autoFixedLabel = [string]([char]0xC790) + [char]0xB3D9 + " " + [char]0xBCF5 + [char]0xAD6C
     Assert-True -Condition ($doctorTabRun.Output.Contains($autoFixedLabel)) -Message "the doctor tab says the auto-fixed count in Korean" | Out-Null
     foreach ($doctorCheckId in @("kernel-port", "etw", "intel-db", "config-json", "font", "data-dir", "driver-staging", "isolation-state", "retention", "startup-lock")) {
         Assert-True -Condition ($doctorTabRun.Output.Contains("check id=" + $doctorCheckId + " status=")) -Message ("the doctor tab lists " + $doctorCheckId) | Out-Null
