@@ -192,8 +192,13 @@
                         Type="ownProcess"
                         ErrorControl="normal"
                         Account="LocalSystem">
-          <!-- Crash recovery: the SCM restarts the service after each of the three
-               failures, 5 s later; the failure counter resets after one quiet day. -->
+          <!-- Crash recovery, first line: the SCM restarts the service after each of the
+               first three failures, 5 s later; the failure counter resets after one quiet
+               day. The Windows Installer can only carry three actions, so this is the
+               *floor*, not the whole contract: `blackwall-svc` re-applies a five-step ladder
+               (5/15/30/60/300 s, the SCM repeats the last one) plus the "a non-zero exit is a
+               failure too" flag on every start (`--service-hardening` prints it). That is
+               what keeps protection from staying dead after a fourth crash. -->
           <util:ServiceConfig FirstFailureActionType="restart"
                               SecondFailureActionType="restart"
                               ThirdFailureActionType="restart"

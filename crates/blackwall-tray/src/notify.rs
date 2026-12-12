@@ -383,6 +383,21 @@ impl NotificationCenter {
         &self.shown
     }
 
+    /// The service restarted: forget what belonged to the previous session.
+    ///
+    /// Frozen-PID identities are meaningless after a restart (the new service froze nothing,
+    /// and the old PIDs are likely recycled), and the isolation/protection baselines must be
+    /// re-learned so the first snapshot of the new session is a baseline rather than a
+    /// "protection lost" transition. Cooldowns for `doctor_failed` and similar stay: those
+    /// describe the host, not the service process (hardening wave 6, KH-085).
+    #[allow(dead_code)]
+    pub fn forget_session(&mut self) {
+        self.sent.retain(|key, _| !key.starts_with("frozen:"));
+        self.order.retain(|key| !key.starts_with("frozen:"));
+        self.was_isolated = None;
+        self.was_protected = None;
+    }
+
     /// The cooldown this center applies.
     pub fn cooldown(&self) -> Duration {
         self.cooldown
@@ -1017,6 +1032,60 @@ mod tests {
             0
         );
         assert_eq!(sink.count(), 0);
+    }
+
+    #[test]
+    fn a_restarted_service_starts_with_a_clean_notification_memory() {
+        // The service was restarted under the tray. The new session froze nothing, so the
+        // old session's frozen identities must not silence the first incident of the new one.
+        let mut center = NotificationCenter::default();
+        let sink = RecordingSink::default();
+        let t0 = Instant::now();
+        assert_eq!(
+            center.poll(
+                &connected(status(vec![frozen(4242, 111)], false, true)),
+                t0,
+                &sink
+            ),
+            1
+        );
+        assert_eq!(sink.count(), 1);
+
+        // A failed poll changes nothing (the tray cannot see the service).
+        assert_eq!(
+            center.poll(
+                &TrayState::disconnected("pipe unavailable"),
+                t0 + Duration::from_secs(2),
+                &sink
+            ),
+            0
+        );
+
+        // The service is back. Before `forget_session` the same identity (PID and freeze
+        // time) would be inside its cooldown and stay silent.
+        center.forget_session();
+        assert_eq!(
+            center.poll(
+                &connected(status(vec![frozen(4242, 111)], false, true)),
+                t0 + Duration::from_secs(4),
+                &sink
+            ),
+            1,
+            "a new session's freeze is a new event"
+        );
+        assert_eq!(center.history().len(), 2);
+        // The isolation/protection baselines were re-learned, so the first snapshot of the
+        // new session is a baseline rather than a "protection lost" transition.
+        assert_eq!(
+            center.poll(
+                &connected(status(vec![], true, true)),
+                t0 + Duration::from_secs(6),
+                &sink
+            ),
+            0
+        );
+        assert_eq!(sink.count(), 2);
+        let _ = t0;
     }
 
     #[test]

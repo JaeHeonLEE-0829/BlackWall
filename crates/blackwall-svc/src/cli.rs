@@ -92,6 +92,11 @@ pub struct CliOptions {
     /// Report whether a process image would be excluded from freezing, then exit
     /// (`--exclusion-check <IMAGE>`).
     pub exclusion_check: Option<PathBuf>,
+    /// Apply the SCM recovery contract to the installed service and report it, then exit
+    /// (`--service-hardening`, `--verify` to read it back).
+    pub service_hardening: bool,
+    /// With `--service-hardening`: read the SCM configuration back instead of applying it.
+    pub service_hardening_verify: bool,
     /// Recovery: stop cleanly when this file appears (`--stop-file`).
     ///
     /// This is the dashboard's `[복구 중단]` button. The wizard creates the file and the
@@ -174,6 +179,8 @@ impl Default for CliOptions {
             intel_rules_check: None,
             decoy_heal_check: None,
             exclusion_check: None,
+            service_hardening: false,
+            service_hardening_verify: false,
             json: false,
             doctor: false,
             unisolate: false,
@@ -202,6 +209,7 @@ USAGE:
     blackwall-svc --doctor [--json] [--no-repair]
     blackwall-svc --decoy-heal-check <DIR> [--json]
     blackwall-svc --exclusion-check <IMAGE> [--json]
+    blackwall-svc --service-hardening [--verify]
     blackwall-svc --unisolate [--dry-run] [--json] [--quarantine-dir <DIR>]
     blackwall-svc --prune-only [--json] [--quarantine-dir <DIR>]
     blackwall-svc --sync-feed-only [--sync-feed-url <URL>]
@@ -246,15 +254,15 @@ OPTIONS:
                              (the checkpoint stays valid; continue with --resume).
     --json                   Machine-readable output for --recover / --doctor.
     --intel-rules-check <INTEL_DIR>
-                             Load INTEL_DIR\\rules like a start-up would, roll back to the
-                             last known good bundle if it will not load, and report.
-    --intel-rules-check <INTEL_DIR>
                              Load INTEL_DIR\rules like a start-up would, roll back to the
                              last known good bundle if it will not load, and report.
     --doctor                 Self-diagnostics: 11 checks with PASS/WARN/FAIL and a hint.
     --no-repair              With --doctor: report corrupt files but repair nothing.
     --decoy-heal-check DIR   Re-create the decoys missing from DIR (as the service does every 5 s).
     --exclusion-check IMAGE  Would this process image be excluded from freezing? (OS/AV/sync/self)
+    --service-hardening      Apply the SCM failure-action ladder (5 restarts, non-zero exit counts
+                             as a failure) to the installed service and report it.
+    --verify                 With --service-hardening: read the SCM configuration back.
     --unisolate              EMERGENCY: remove every BlackWall WFP filter and the isolation
                              marker, so a crashed or wedged service can never leave the host
                              without internet. Needs Administrator. Alias: --clear-isolation.
@@ -385,6 +393,8 @@ where
                 options.exclusion_check =
                     Some(PathBuf::from(take_value(&flag, inline, &mut iter)?));
             }
+            "--service-hardening" => options.service_hardening = true,
+            "--verify" => options.service_hardening_verify = true,
             "--stop-file" => {
                 options.recover_stop_file =
                     Some(PathBuf::from(take_value(&flag, inline, &mut iter)?));

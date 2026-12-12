@@ -29,6 +29,16 @@ pub const SUSPICIOUS_THRESHOLD: u32 = 60;
 /// Upper bound on retained events per process.
 pub const MAX_EVENTS_PER_PROCESS: usize = 64;
 
+/// Upper bound on the number of processes the scorer tracks at once.
+///
+/// One map entry per PID is small, but a machine that runs for weeks and a tool that spawns
+/// thousands of short-lived processes (a `cargo build`, an installer, an archive extractor
+/// unpacking sources) would otherwise leave an entry behind for every process that ever
+/// touched a protected folder. Expired windows are purged first; only then is the entry with
+/// the oldest event evicted, so the cap never changes a decision inside the window that
+/// matters (hardening wave 6, KH-084).
+pub const MAX_TRACKED_PROCESSES: usize = 4_096;
+
 /// Detection signals and their TDD weights.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -139,6 +149,8 @@ pub struct ScorerConfig {
     pub suspicious_threshold: u32,
     /// Retained events per process.
     pub max_events_per_process: usize,
+    /// Tracked processes at once (see [`MAX_TRACKED_PROCESSES`]).
+    pub max_tracked_processes: usize,
 }
 
 impl Default for ScorerConfig {
@@ -148,6 +160,7 @@ impl Default for ScorerConfig {
             critical_threshold: CRITICAL_THRESHOLD,
             suspicious_threshold: SUSPICIOUS_THRESHOLD,
             max_events_per_process: MAX_EVENTS_PER_PROCESS,
+            max_tracked_processes: MAX_TRACKED_PROCESSES,
         }
     }
 }
@@ -283,6 +296,25 @@ impl BehavioralScorer {
         at_ms: u64,
     ) -> ScoreSnapshot {
         let config = self.config;
+        if !self.processes.contains_key(&pid)
+            && self.processes.len() >= config.max_tracked_processes
+        {
+            // Make room without losing a live window: purge first, then evict the process
+            // whose newest event is the oldest.
+            self.purge_expired(at_ms);
+            if self.processes.len() >= config.max_tracked_processes {
+                if let Some(stale) = self
+                    .processes
+                    .iter()
+                    .min_by_key(|(_, state)| {
+                        state.events.back().map(|event| event.at_ms).unwrap_or(0)
+                    })
+                    .map(|(pid, _)| *pid)
+                {
+                    self.processes.remove(&stale);
+                }
+            }
+        }
         let state = self
             .processes
             .entry(pid)
@@ -571,12 +603,59 @@ mod tests {
     }
 
     #[test]
+    fn a_ten_thousand_process_burst_keeps_the_map_bounded() {
+        let mut scorer = BehavioralScorer::with_config(ScorerConfig {
+            max_tracked_processes: 128,
+            ..ScorerConfig::default()
+        });
+        // A build/extract burst: 10,000 distinct PIDs inside one window.
+        for pid in 0..10_000u32 {
+            scorer.record_for_pid(pid, Signal::EntropySpike, u64::from(pid));
+            assert!(
+                scorer.tracked_processes() <= 128,
+                "the map must never pass the cap (pid {pid})"
+            );
+        }
+        // The newest processes — the live windows — are the ones that survive.
+        assert!(scorer.snapshot(9_999, 10_000).is_some());
+        assert!(scorer.snapshot(0, 10_000).is_none());
+    }
+
+    #[test]
+    fn expired_windows_are_purged_before_a_live_one_is_evicted() {
+        let mut scorer = BehavioralScorer::with_config(ScorerConfig {
+            max_tracked_processes: 2,
+            ..ScorerConfig::default()
+        });
+        scorer.record_for_pid(1, Signal::EntropySpike, 0);
+        scorer.record_for_pid(2, Signal::EntropySpike, 100);
+        // Far outside the 10 s window: both old entries are stale, so the overflow is
+        // absorbed by the purge instead of by evicting a live window.
+        scorer.record_for_pid(3, Signal::EntropySpike, 60_000);
+        assert_eq!(scorer.tracked_processes(), 1);
+        assert!(scorer.snapshot(3, 60_000).is_some());
+    }
+
+    #[test]
+    fn the_default_cap_does_not_change_scoring() {
+        assert_eq!(
+            ScorerConfig::default().max_tracked_processes,
+            MAX_TRACKED_PROCESSES
+        );
+        let mut scorer = BehavioralScorer::new();
+        let snapshot = scorer.record_for_pid(7, Signal::CanaryModify, 1_000);
+        assert_eq!(snapshot.score, 100);
+        assert_eq!(snapshot.severity, Severity::Critical);
+    }
+
+    #[test]
     fn custom_config_changes_classification() {
         let scorer = BehavioralScorer::with_config(ScorerConfig {
             window_ms: 1_000,
             critical_threshold: 40,
             suspicious_threshold: 20,
             max_events_per_process: 8,
+            max_tracked_processes: MAX_TRACKED_PROCESSES,
         });
         assert_eq!(scorer.config().max_events_per_process, 8);
         assert_eq!(Severity::from_score(50), Severity::Normal);

@@ -26,7 +26,7 @@ use blackwall_core::traits::{FileEvent, NetworkIsolator, ProcessControl, Process
 
 use crate::authz::{self, ClientPrivilege};
 use crate::logging::Logger;
-use crate::runtime::{EventVerdict, IntelVerdict, Runtime};
+use crate::runtime::{EventVerdict, IntelVerdict, Runtime, StateStats};
 
 /// What the pipe server may ask of the service.
 pub trait ActionDispatcher: Send + Sync {
@@ -113,6 +113,27 @@ impl<C: ProcessControl + Send, N: NetworkIsolator + Send> ServiceState<C, N> {
     /// Allowlist file in use, when the runtime has a persistent one.
     pub fn allowlist_path(&self) -> Option<&std::path::Path> {
         self.allowlist_path.as_deref()
+    }
+
+    /// Periodic bounded-state housekeeping (hardening wave 6).
+    ///
+    /// Called by the detection loop every 30 s: sweeps expired PID decisions, drops frozen
+    /// records whose process is gone, trims every capped collection and purges expired
+    /// scoring windows. Returns the sizes so the caller can log a flat line instead of
+    /// discovering a leak by watching the process in Task Manager.
+    pub fn prune_stale(&self, now_ms: u64) -> Option<StateStats> {
+        match self.runtime.lock() {
+            Ok(mut runtime) => Some(runtime.prune_stale(now_ms)),
+            Err(_) => None,
+        }
+    }
+
+    /// Takes the last allowlist digest mismatch so it is logged exactly once.
+    pub fn take_allowlist_mismatch(&self) -> Option<crate::allowlist::MismatchNotice> {
+        match self.runtime.lock() {
+            Ok(runtime) => runtime.allowlist().take_mismatch_notice(),
+            Err(_) => None,
+        }
     }
 
     /// Feeds one file event into the detector (detection loop side).

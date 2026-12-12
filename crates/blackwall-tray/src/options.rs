@@ -50,6 +50,8 @@ pub enum Command {
     /// Print the scripted notification sequence with its rate-limiting decisions
     /// (`--notify-selftest`; deterministic, so the smoke test can assert it).
     NotifySelftest,
+    /// Print the scripted tray ↔ service reconnection sequence (`--reconnect-selftest`).
+    ReconnectSelftest,
     /// Report whether a tray already runs in this session and release the probe lock at once.
     InstanceStatus,
     /// Hold the single-instance lock for N milliseconds, then exit (harness only).
@@ -85,6 +87,7 @@ USAGE:
     blackwall-tray --print-doctor        Run --doctor and print its view model
     blackwall-tray --print-notify        Print the balloon notifications this moment would raise
     blackwall-tray --notify-selftest     Print the scripted notification sequence (rate limiting)
+    blackwall-tray --reconnect-selftest  Print the scripted service reconnect sequence
     blackwall-tray --action <NAME> [--pid <N>] [--no-whitelist] [--note <TEXT>]
     blackwall-tray --instance-status     Report whether a tray already runs in this session
     blackwall-tray --instance-hold <MS>  Hold the single-instance lock for MS milliseconds
@@ -134,6 +137,7 @@ where
             "--print-doctor" => print_doctor = true,
             "--print-notify" => set_once(&mut command, Command::PrintNotify, &flag)?,
             "--notify-selftest" => set_once(&mut command, Command::NotifySelftest, &flag)?,
+            "--reconnect-selftest" => set_once(&mut command, Command::ReconnectSelftest, &flag)?,
             "--instance-status" => set_once(&mut command, Command::InstanceStatus, &flag)?,
             "--instance-hold" => {
                 let value = take_value(&flag, inline, &mut iter)?;
@@ -481,6 +485,13 @@ mod tests {
             parse_args(&["--notify-selftest"]).expect("parse").command,
             Command::NotifySelftest
         );
+        assert_eq!(
+            parse_args(&["--reconnect-selftest"])
+                .expect("parse")
+                .command,
+            Command::ReconnectSelftest
+        );
+        assert!(parse_args(&["--reconnect-selftest", "--print-menu"]).is_err());
         assert!(parse_args(&["--notify-selftest", "--print-menu"]).is_err());
         assert!(parse_args(&["--print-notify", "--print-doctor"]).is_err());
     }

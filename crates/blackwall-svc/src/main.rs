@@ -48,6 +48,7 @@ mod pipe_server;
 mod preflight;
 mod recover_cli;
 mod runtime;
+mod scm_hardening;
 mod shutdown;
 mod watchdog;
 mod watcher;
@@ -176,6 +177,41 @@ fn exclusion_check(image: &Path, json_output: bool) -> u8 {
     0
 }
 
+/// `--service-hardening`: apply (or read back) the SCM recovery contract.
+///
+/// The plan is printed either way, so a host without the service (a CI runner, a Linux build,
+/// a binary that runs only in console mode) still shows what BlackWall asks the SCM for. Exit
+/// code is always 0: this is a report, and an absent service is a normal answer.
+fn service_hardening(service_name: &str, verify: bool) -> u8 {
+    let plan = scm_hardening::RecoveryPlan::blackwall();
+    let command = plan.sc_command(service_name);
+    if verify {
+        match scm_hardening::observe(service_name) {
+            Some(observed) => println!(
+                "service_hardening status={} service={} matches={} difference={}",
+                if observed.matches(&plan) {
+                    "verified"
+                } else {
+                    "mismatch"
+                },
+                service_name,
+                observed.matches(&plan),
+                observed.difference(&plan)
+            ),
+            None => println!(
+                "service_hardening status=unavailable service={} (the SCM can only be read on \
+                 Windows with the service installed)",
+                service_name
+            ),
+        }
+        println!("command={command}");
+        return 0;
+    }
+    println!("{}", scm_hardening::apply(service_name));
+    println!("command={command}");
+    0
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
@@ -256,6 +292,19 @@ fn main() -> ExitCode {
     // printed, so the table can be checked on a real Windows install without writing a decoy.
     if let Some(image) = options.exclusion_check.clone() {
         return ExitCode::from(exclusion_check(&image, options.json));
+    }
+
+    // One-shot: what BlackWall asks the SCM to do after a failure (and, on Windows, applying
+    // it to the installed service). The CI smoke asserts the ladder from this line.
+    if options.service_hardening {
+        #[cfg(windows)]
+        let service_name = service::SERVICE_NAME;
+        #[cfg(not(windows))]
+        let service_name = "BlackWall";
+        return ExitCode::from(service_hardening(
+            service_name,
+            options.service_hardening_verify,
+        ));
     }
 
     // Self-diagnostics report and exit; they never start the protection loop.
@@ -375,6 +424,21 @@ pub(crate) fn run_service_loop(
             return EXIT_CONFIG;
         }
     };
+
+    // The SCM recovery contract is re-asserted on every start (hardening wave 6, KH-086):
+    // five restarts with growing delays, one-day reset, and a non-zero exit counted as a
+    // failure. The installer asks for the first three; this makes the running service the
+    // authority, so `sc failure` or a repair cannot silently leave protection one crash away
+    // from staying dead. A failure here is a warning, never a start-up failure.
+    #[cfg(windows)]
+    if !options.console {
+        let report = scm_hardening::apply(service::SERVICE_NAME);
+        if report.contains("status=applied") {
+            logger.info("service_recovery", &[("report", report)]);
+        } else {
+            logger.warn("service_recovery", &[("report", report)]);
+        }
+    }
 
     if let Err(err) = canary_deploy::ensure_directory(&config.quarantine_root) {
         logger.warn("quarantine_create_failed", &[("detail", err.to_string())]);
@@ -531,6 +595,8 @@ pub(crate) fn run_service_loop(
             protected_pids: std::iter::once(std::process::id())
                 .chain(config.protected_pids.iter().copied())
                 .collect(),
+            // Bounded state for a service that runs for weeks (hardening wave 6).
+            ..RuntimeConfig::new(config.quarantine_root.clone())
         },
         control,
         wfp::PlatformNetworkIsolator::new(),
@@ -770,6 +836,9 @@ pub(crate) fn run_service_loop(
     let mut decoy_heals = 0u64;
     let mut etw_canary_writes = 0u64;
     let mut etw_attributed = 0u64;
+    // A service that runs for weeks must show a flat memory line, and a swapped binary at an
+    // allowlisted path must reach the log rather than only the counter (hardening wave 6).
+    let mut last_state_caps = Instant::now();
 
     while !stop.load(Ordering::SeqCst) {
         if let Some(max_seconds) = config.max_seconds {
@@ -952,6 +1021,40 @@ pub(crate) fn run_service_loop(
                             hygiene::quota_summary(&config, options.log_file.as_deref())
                                 .describe(&hygiene::policy()),
                         ),
+                    ],
+                );
+            }
+        }
+
+        // Bounded state and the allowlist audit, every 30 s (hardening wave 6).
+        //
+        // The sweep itself is what keeps a month-old service the same size as a fresh one;
+        // the log line is what makes that visible. A digest mismatch means someone replaced
+        // a program the user cleared — the freeze already happened, this is the explanation.
+        if last_state_caps.elapsed() >= Duration::from_secs(30) {
+            last_state_caps = Instant::now();
+            if let Some(notice) = state.take_allowlist_mismatch() {
+                logger.warn(
+                    "allowlist_hash_mismatch",
+                    &[
+                        ("detail", notice.summary()),
+                        (
+                            "remediation",
+                            "the [오탐: 재개] decision was recorded for a different file at this \
+                             path, so it is not applied. If the new program is legitimate, decide \
+                             again in the tray; otherwise check what replaced it."
+                                .to_string(),
+                        ),
+                    ],
+                );
+            }
+            if let Some(stats) = state.prune_stale(now_ms()) {
+                logger.info(
+                    "state_caps",
+                    &[
+                        ("stats", stats.summary()),
+                        ("watch_dropped", watcher.dropped_events().to_string()),
+                        ("allowlist_entries", allowlist.len().to_string()),
                     ],
                 );
             }

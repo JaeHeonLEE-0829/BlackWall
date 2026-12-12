@@ -35,6 +35,21 @@ pub const IO_HISTORY_LEN: usize = 12;
 pub const IO_DELTA_MIN_BYTES: u64 = 4 * 1024;
 /// How old a process may be for the "recent process" fallback.
 pub const RECENT_PROCESS_WINDOW_MS: u64 = 180_000;
+/// How many file notifications may wait for the detection loop.
+///
+/// `ReadDirectoryChangesW` can report a whole archive extraction or a `cargo build` in a
+/// few hundred milliseconds. The pending queue is bounded so the process memory cannot be
+/// driven by how fast something writes into a protected folder; when it is full the newest
+/// notification is dropped and counted ([`PlatformFsWatcher::dropped_events`]). Dropping is
+/// safe here: the first event about a decoy already scores +100, and the queue depth is far
+/// beyond what one 10-second window can need (hardening wave 6, KH-084).
+pub const WATCH_QUEUE_CAPACITY: usize = 4_096;
+/// How many notifications one poll may hand to the runtime.
+///
+/// A single poll that processed a 10,000-event burst would also hold the shutdown/shutdown
+/// checkpoint and the pipe server for the whole burst; the rest stays queued and is handled
+/// on the next iteration (the loop ticks every few milliseconds).
+pub const MAX_EVENTS_PER_POLL: usize = 1_024;
 
 /// Decides when weak PID evidence is strong enough to freeze a process.
 ///
@@ -101,14 +116,42 @@ pub fn is_conclusive_attribution(method: &str) -> bool {
     matches!(method, "restart_manager" | "etw_file")
 }
 
+/// Appends at most `limit` events from `source` into `out`.
+///
+/// The pending queue is what absorbs a burst; one poll must not turn it into an unbounded
+/// `Vec` on the detection thread (the shutdown checkpoint and the pipe server share that
+/// thread). Platform independent so the bound is unit tested on Linux as well.
+pub fn take_bounded(
+    out: &mut Vec<FileEvent>,
+    source: &mut dyn Iterator<Item = FileEvent>,
+    limit: usize,
+) -> usize {
+    let mut taken = 0;
+    while taken < limit {
+        match source.next() {
+            Some(event) => {
+                out.push(event);
+                taken += 1;
+            }
+            None => break,
+        }
+    }
+    taken
+}
+
 /// File-system watcher used by the service.
 #[derive(Debug)]
 pub struct PlatformFsWatcher {
     directories: Vec<PathBuf>,
     #[cfg(windows)]
     receiver: Option<std::sync::mpsc::Receiver<FileEvent>>,
+    /// Bounded on purpose: `try_send` from the watch thread never blocks the OS callback
+    /// and never grows the queue past [`WATCH_QUEUE_CAPACITY`].
     #[cfg(windows)]
-    sender: Option<std::sync::mpsc::Sender<FileEvent>>,
+    sender: Option<std::sync::mpsc::SyncSender<FileEvent>>,
+    /// Notifications dropped because the queue was full (logged, never silent).
+    #[cfg(windows)]
+    dropped: std::sync::Arc<std::sync::atomic::AtomicU64>,
     #[cfg(windows)]
     correlator: Option<std::sync::Arc<imp::Correlator>>,
     #[cfg(windows)]
@@ -145,11 +188,12 @@ impl PlatformFsWatcher {
     pub fn new() -> Self {
         #[cfg(windows)]
         {
-            let (sender, receiver) = std::sync::mpsc::channel();
+            let (sender, receiver) = std::sync::mpsc::sync_channel(WATCH_QUEUE_CAPACITY);
             Self {
                 directories: Vec::new(),
                 receiver: Some(receiver),
                 sender: Some(sender),
+                dropped: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 correlator: None,
                 logger: None,
                 etw: None,
@@ -193,6 +237,33 @@ impl PlatformFsWatcher {
     /// `true` when this platform can watch directories natively.
     pub const fn available() -> bool {
         cfg!(windows)
+    }
+
+    /// Notifications dropped because the pending queue was full.
+    pub fn dropped_events(&self) -> u64 {
+        #[cfg(windows)]
+        {
+            self.dropped.load(std::sync::atomic::Ordering::Relaxed)
+        }
+        #[cfg(not(windows))]
+        {
+            0
+        }
+    }
+
+    /// `true` when more notifications are waiting than one poll takes.
+    pub fn has_backlog(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.receiver
+                .as_ref()
+                .map(|receiver| !receiver.try_iter().next().is_none())
+                .unwrap_or(false)
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
     }
 
     /// Declares that this process wrote `paths` at `now_ms`.
@@ -253,9 +324,8 @@ impl FsWatcher for PlatformFsWatcher {
                 let Some(receiver) = self.receiver.as_ref() else {
                     return Ok(0);
                 };
-                while let Ok(event) = receiver.try_recv() {
-                    drained.push(event);
-                }
+                // Bounded: the rest stays in the (bounded) channel for the next tick.
+                take_bounded(&mut drained, &mut receiver.try_iter(), MAX_EVENTS_PER_POLL);
             }
 
             // The integrity poll must not report a change the notification already
@@ -497,6 +567,27 @@ mod imp {
         IO_COUNTERS, PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION,
         PROCESS_QUERY_LIMITED_INFORMATION,
     };
+
+    /// Hands one notification to the bounded queue without ever blocking the watch thread.
+    ///
+    /// `try_send` instead of `send`: the OS callback must return quickly and the queue must
+    /// not grow with the burst. A full queue drops the *newest* notification and counts it;
+    /// the first canary event of an attack already scored +100, so a drop here cannot hide
+    /// the attack (KH-084). `false` means the receiver is gone and the thread should end.
+    fn offer(
+        sender: &std::sync::mpsc::SyncSender<FileEvent>,
+        dropped: &std::sync::atomic::AtomicU64,
+        event: FileEvent,
+    ) -> bool {
+        match sender.try_send(event) {
+            Ok(()) => true,
+            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                dropped.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
+        }
+    }
 
     use crate::logging::Logger;
 
@@ -1082,6 +1173,7 @@ mod imp {
             .sender
             .clone()
             .ok_or_else(|| OsError::new("watch", "watcher already stopped"))?;
+        let dropped = watcher.dropped.clone();
         let correlator = watcher.ensure_correlator();
         let logger = watcher.logger.clone();
         let stop = watcher.stop.clone();
@@ -1186,7 +1278,7 @@ mod imp {
                             }
                         }
 
-                        if sender.send(event).is_err() {
+                        if !offer(&sender, &dropped, event) {
                             return;
                         }
                     }
@@ -1382,5 +1474,57 @@ mod tests {
         // Each PID needs its own second poll, a real interval apart.
         assert!(gate.accept(11, "recent_process", 600));
         assert!(gate.accept(22, "recent_process", 700));
+    }
+
+    // ---------------------------------------------------------------- burst bounds
+
+    fn event(index: usize) -> FileEvent {
+        FileEvent {
+            path: PathBuf::from(format!("sandbox/file{index}.tmp")),
+            action: blackwall_core::traits::FileAction::Modified,
+            at_ms: index as u64,
+            pid: None,
+            old_path: None,
+        }
+    }
+
+    #[test]
+    fn one_poll_takes_at_most_its_share_of_a_burst() {
+        // 10,000 notifications from an archive extraction: the first poll hands over the
+        // cap, and every later poll picks up exactly where it left off.
+        let backlog: Vec<FileEvent> = (0..10_000).map(event).collect();
+        let mut source = backlog.into_iter();
+        let mut out: Vec<FileEvent> = Vec::new();
+
+        let mut polls = 0;
+        loop {
+            let taken = take_bounded(&mut out, &mut source, MAX_EVENTS_PER_POLL);
+            polls += 1;
+            if taken < MAX_EVENTS_PER_POLL {
+                break;
+            }
+            assert!(out.len() <= MAX_EVENTS_PER_POLL * polls);
+        }
+
+        assert_eq!(out.len(), 10_000, "nothing is lost, only delayed");
+        assert_eq!(polls, 10, "ten bounded polls instead of one unbounded Vec");
+    }
+
+    #[test]
+    fn a_small_burst_is_taken_in_one_poll() {
+        let backlog: Vec<FileEvent> = (0..3).map(event).collect();
+        let mut source = backlog.into_iter();
+        let mut out = Vec::new();
+        assert_eq!(take_bounded(&mut out, &mut source, MAX_EVENTS_PER_POLL), 3);
+        assert_eq!(out.len(), 3);
+        assert_eq!(take_bounded(&mut out, &mut source, MAX_EVENTS_PER_POLL), 0);
+    }
+
+    #[test]
+    fn the_pending_queue_is_bounded() {
+        // The queue depth is the memory ceiling for a burst; keep it a deliberate number
+        // rather than whatever the allocator happens to give.
+        assert_eq!(WATCH_QUEUE_CAPACITY, 4_096);
+        const { assert!(MAX_EVENTS_PER_POLL < WATCH_QUEUE_CAPACITY) };
     }
 }

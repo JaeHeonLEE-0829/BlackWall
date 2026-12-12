@@ -35,6 +35,7 @@ mod model;
 mod notify;
 mod options;
 mod pipe_client;
+mod reconnect;
 
 #[cfg(windows)]
 mod tray_win;
@@ -81,6 +82,7 @@ fn main() -> ExitCode {
         Command::PrintDoctor => print_doctor(&mut report),
         Command::PrintNotify => print_notify(&mut report),
         Command::NotifySelftest => print_notify_selftest(&mut report),
+        Command::ReconnectSelftest => print_reconnect_selftest(&mut report),
         Command::InstanceStatus => {
             // Probe and release: the lock is held only for the length of this call.
             let check = instance::acquire();
@@ -271,6 +273,19 @@ fn print_notify_selftest(report: &mut String) -> ExitCode {
         .filter(|line| line.starts_with("route kind="))
         .count();
     report.push_str(&format!("notify selftest notes={notes} routes={routes}\n"));
+    ExitCode::SUCCESS
+}
+
+/// Prints the scripted reconnection sequence (`--reconnect-selftest`).
+///
+/// Text instead of a claim: the Windows smoke test cannot restart a service inside one job
+/// and watch a real tray recover, so the state machine is exercised on a fixed script and
+/// the output is asserted (`restored outage_ms=…`, `outages=2`).
+fn print_reconnect_selftest(report: &mut String) -> ExitCode {
+    for line in reconnect::selftest_lines() {
+        report.push_str(&line);
+        report.push('\n');
+    }
     ExitCode::SUCCESS
 }
 

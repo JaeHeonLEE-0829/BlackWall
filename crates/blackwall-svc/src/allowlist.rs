@@ -5,21 +5,57 @@
 //! with `add_to_whitelist = true`. The process is resumed, its WFP block is lifted, and the
 //! executable is recorded here so the same binary is never frozen again:
 //!
-//! * the entry keeps the image path (matched case-insensitively) **and** its SHA-256 when
-//!   it could be computed, so the incident report and the user can see *what* was allowed,
+//! * an entry keeps the image path **and** the SHA-256 of the file at the moment of the
+//!   decision, and a path match is only a *candidate*: the file on disk is hashed again and
+//!   a different binary at the same path is **not** trusted ([`AllowlistMatch::HashMismatch`]),
 //! * the file is rewritten atomically (write to `*.tmp`, then rename) so a crash can never
 //!   leave a truncated allowlist behind,
+//! * entries are de-duplicated by normalised path and the file is capped at
+//!   [`MAX_ENTRIES`] (newest win), so a repeated `[오탐: 재개]` cannot grow the file without
+//!   bound,
 //! * a missing or unreadable file simply means "no allowlist entries yet" — an unreadable
 //!   allowlist must never stop the service from protecting the machine.
 //!
-//! Lookups on the detection fast path match **by path only**: hashing every candidate
-//! executable inside the 10-second scoring window would cost disk I/O on the hot path
-//! (TDD 4.1). The hash is stored for audit, not for matching.
+//! ## Why the digest is bound to the path (hardening wave 6)
+//!
+//! The first version matched **by path only**, and the hash was kept "for audit". That
+//! makes the allowlist a hole a dropper can walk through: write `%LOCALAPPDATA%\Backup
+//! Agent\agent.exe` over the file the user cleared (the folder is usually writable by the
+//! user, and the attacker already runs as the user) and the new binary inherits the trust
+//! the user gave the old one. Now a listed path with a recorded digest must still hash to
+//! that digest; otherwise the decision is ignored, the process is scored like any other,
+//! and the mismatch is counted ([`AllowlistStore::mismatch_count`]) and reported.
+//!
+//! ## Cost on the detection fast path
+//!
+//! Hashing is only reached when the path is on the allowlist *and* the entry carries a
+//! digest — the ordinary event (not a canary, not allowlisted) never gets here. The digest
+//! is cached per `(path, size, mtime)` for [`HASH_CACHE_TTL_MS`], so the steady-state cost
+//! of one allowlisted program touching a protected folder is one `metadata()` call per
+//! event and at most one read of the file every few seconds. Re-reading even when the
+//! metadata is unchanged is deliberate: a same-size swap that restores the mtime is caught
+//! within the TTL instead of being trusted forever (KH-083).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+
+/// Largest number of entries the file may hold.
+///
+/// A user who answers hundreds of false positives a day for years would otherwise grow
+/// `allowlist.json` (and every lookup over it) without bound. The oldest decisions are
+/// dropped first; the user can always allow the program again.
+pub const MAX_ENTRIES: usize = 512;
+
+/// Largest number of digests kept in memory.
+pub const MAX_HASH_CACHE: usize = 256;
+
+/// How long a cached digest is trusted without reading the file again.
+pub const HASH_CACHE_TTL_MS: u64 = 5_000;
 
 /// One allowed executable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +89,98 @@ impl AllowlistEntry {
     }
 }
 
+/// What the allowlist says about one image.
+///
+/// Only [`AllowlistMatch::Allowed`], [`AllowlistMatch::Verified`] and
+/// [`AllowlistMatch::Unverified`] may skip the detector; everything else is scored
+/// normally.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AllowlistMatch {
+    /// The path is not on the allowlist.
+    NotListed,
+    /// The path is listed and the entry has no digest (an older or hand-written entry).
+    ///
+    /// It still bypasses — the user's decision is the only evidence available — but the
+    /// service reports it as unverified so a hand-written entry is visible.
+    Allowed,
+    /// The path is listed and the file still hashes to the recorded digest.
+    Verified {
+        /// The digest that matched.
+        sha256: String,
+    },
+    /// The path is listed but **another binary** is there now.
+    ///
+    /// The bypass is void: the event is scored like any other process.
+    HashMismatch {
+        /// Digest recorded with the user's decision.
+        expected: String,
+        /// Digest of the file that is there now.
+        actual: String,
+    },
+    /// The path is listed with a digest but the file could not be read (locked, deleted,
+    /// permission denied). Not evidence of tampering — a running backup agent holds its
+    /// own image — so the decision stands, at the cost of one warning.
+    Unverified {
+        /// Why the file could not be hashed.
+        reason: String,
+    },
+}
+
+impl AllowlistMatch {
+    /// `true` when the match lets the process skip the detector.
+    pub fn bypasses(&self) -> bool {
+        !matches!(
+            self,
+            AllowlistMatch::NotListed | AllowlistMatch::HashMismatch { .. }
+        )
+    }
+
+    /// `true` when another binary replaced an allowlisted path.
+    pub fn is_mismatch(&self) -> bool {
+        matches!(self, AllowlistMatch::HashMismatch { .. })
+    }
+
+    /// Short, greppable description (`allowlisted_verified`, `allowlist_hash_mismatch`, …).
+    pub fn label(&self) -> &'static str {
+        match self {
+            AllowlistMatch::NotListed => "not_listed",
+            AllowlistMatch::Allowed => "allowlisted_no_digest",
+            AllowlistMatch::Verified { .. } => "allowlisted_verified",
+            AllowlistMatch::HashMismatch { .. } => "allowlist_hash_mismatch",
+            AllowlistMatch::Unverified { .. } => "allowlisted_unverified",
+        }
+    }
+}
+
+/// One recorded digest mismatch, kept so the service can log it exactly once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MismatchNotice {
+    /// Path the user allowlisted.
+    pub image_path: String,
+    /// Digest the decision recorded.
+    pub expected: String,
+    /// Digest of the file that is there now.
+    pub actual: String,
+    /// When the mismatch was seen, Unix epoch milliseconds.
+    pub at_ms: u64,
+}
+
+impl MismatchNotice {
+    /// A one-line, log-safe description (digests abbreviated).
+    pub fn summary(&self) -> String {
+        format!(
+            "{}: expected sha256 {}…, found {}… (the user's allowlist decision is not applied)",
+            self.image_path,
+            abbreviate(&self.expected),
+            abbreviate(&self.actual)
+        )
+    }
+}
+
+fn abbreviate(digest: &str) -> String {
+    digest.chars().take(16).collect()
+}
+
 /// File format: a JSON object with a version and the entries, so a later schema change
 /// can migrate instead of guessing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,6 +192,16 @@ struct AllowlistFile {
 /// Current on-disk format version.
 const FORMAT_VERSION: u32 = 1;
 
+/// One cached digest, valid while the file's size and mtime are unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CachedDigest {
+    size: u64,
+    modified_ms: u64,
+    /// `None` records a failed read, so a locked file is not re-tried on every event.
+    sha256: Option<String>,
+    checked_at_ms: u64,
+}
+
 /// In-memory allowlist, optionally backed by a JSON file.
 #[derive(Debug)]
 pub struct AllowlistStore {
@@ -71,26 +209,41 @@ pub struct AllowlistStore {
     entries: RwLock<Vec<AllowlistEntry>>,
     /// Problem met while loading, kept for the start-up log.
     load_error: Option<String>,
+    /// Digest cache, bounded by [`MAX_HASH_CACHE`] (KH-003: no unbounded growth).
+    hashes: Mutex<HashMap<String, CachedDigest>>,
+    /// Files actually read for a digest (tests assert the cache avoids re-reads).
+    hashed: AtomicU64,
+    verified: AtomicU64,
+    mismatches: AtomicU64,
+    unverified: AtomicU64,
+    /// The last mismatch, taken by the service so it is logged once.
+    last_mismatch: Mutex<Option<MismatchNotice>>,
 }
 
 impl AllowlistStore {
     /// Store that is never persisted (tests, platforms without a writable data folder).
     pub fn in_memory() -> Self {
+        Self::with_path(None)
+    }
+
+    fn with_path(path: Option<PathBuf>) -> Self {
         Self {
-            path: None,
+            path,
             entries: RwLock::new(Vec::new()),
             load_error: None,
+            hashes: Mutex::new(HashMap::new()),
+            hashed: AtomicU64::new(0),
+            verified: AtomicU64::new(0),
+            mismatches: AtomicU64::new(0),
+            unverified: AtomicU64::new(0),
+            last_mismatch: Mutex::new(None),
         }
     }
 
     /// Loads `path` (if any). A missing file is normal; a corrupt file is reported and
     /// treated as empty.
     pub fn load(path: Option<PathBuf>) -> Self {
-        let mut store = Self {
-            path,
-            entries: RwLock::new(Vec::new()),
-            load_error: None,
-        };
+        let mut store = Self::with_path(path);
 
         let Some(path) = store.path.clone() else {
             return store;
@@ -113,15 +266,24 @@ impl AllowlistStore {
                     });
                 match parsed {
                     Ok(file) => {
-                        if let Ok(mut entries) = store.entries.write() {
-                            *entries = file.entries;
+                        // A file written by hand (or by a tool) can hold duplicates and empty
+                        // paths; keep the newest decision per path and cap the size, but say
+                        // what was dropped instead of doing it silently (KH-055).
+                        let (entries, notes) = sanitize(file.entries);
+                        if let Ok(mut slot) = store.entries.write() {
+                            *slot = entries;
                         }
+                        let mut problems: Vec<String> = Vec::new();
                         if !artifact.notes.is_empty() {
-                            store.load_error = Some(format!(
-                                "{}: read despite damage ({})",
-                                path.display(),
+                            problems.push(format!(
+                                "read despite damage ({})",
                                 artifact.notes.join("; ")
                             ));
+                        }
+                        problems.extend(notes);
+                        if !problems.is_empty() {
+                            store.load_error =
+                                Some(format!("{}: {}", path.display(), problems.join("; ")));
                         }
                     }
                     Err(reason) => store.load_error = Some(format!("{}: {reason}", path.display())),
@@ -166,7 +328,10 @@ impl AllowlistStore {
             .unwrap_or_default()
     }
 
-    /// `true` when `image_path` is allowlisted (case-insensitive path comparison).
+    /// `true` when `image_path` is listed (path only, **no digest check**).
+    ///
+    /// Kept for audit/UI code that only asks "did the user ever clear this path?"; the
+    /// detection fast path must use [`AllowlistStore::check`] instead.
     pub fn contains(&self, image_path: &Path) -> bool {
         let needle = normalise(image_path);
         if needle.is_empty() {
@@ -180,6 +345,188 @@ impl AllowlistStore {
                     .any(|entry| normalise_str(&entry.image_path) == needle)
             })
             .unwrap_or(false)
+    }
+
+    /// Decides whether `image` may skip the detector, hashing it when the entry carries a
+    /// digest.
+    pub fn check(&self, image: &Path) -> AllowlistMatch {
+        self.check_at(image, now_ms())
+    }
+
+    /// [`AllowlistStore::check`] with an explicit clock (tests, and callers that already
+    /// have one).
+    pub fn check_at(&self, image: &Path, now_ms: u64) -> AllowlistMatch {
+        let needle = normalise(image);
+        if needle.is_empty() {
+            return AllowlistMatch::NotListed;
+        }
+
+        let entry = {
+            let Ok(entries) = self.entries.read() else {
+                return AllowlistMatch::NotListed;
+            };
+            entries
+                .iter()
+                .find(|entry| normalise_str(&entry.image_path) == needle)
+                .cloned()
+        };
+        let Some(entry) = entry else {
+            return AllowlistMatch::NotListed;
+        };
+        let Some(expected) = entry
+            .sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|digest| !digest.is_empty())
+        else {
+            return AllowlistMatch::Allowed;
+        };
+        let expected = expected.to_string();
+
+        let metadata = match std::fs::metadata(image) {
+            Ok(metadata) => metadata,
+            Err(err) => {
+                self.unverified.fetch_add(1, Ordering::Relaxed);
+                return AllowlistMatch::Unverified {
+                    reason: blackwall_core::robust::describe_io_error(&err),
+                };
+            }
+        };
+        let size = metadata.len();
+        let modified_ms = modified_ms(&metadata);
+
+        match self.lookup_digest(&needle, size, modified_ms, now_ms) {
+            Some(CachedDigest {
+                sha256: Some(actual),
+                ..
+            }) => self.judge(&entry.image_path, &expected, &actual, now_ms),
+            Some(CachedDigest { sha256: None, .. }) => {
+                self.unverified.fetch_add(1, Ordering::Relaxed);
+                AllowlistMatch::Unverified {
+                    reason: "the file could not be read when it was checked".to_string(),
+                }
+            }
+            None => {
+                let digest = crate::runtime::sha256_file(image);
+                if digest.is_some() {
+                    self.hashed.fetch_add(1, Ordering::Relaxed);
+                }
+                self.store_digest(&needle, size, modified_ms, digest.clone(), now_ms);
+                match digest {
+                    Some(actual) => self.judge(&entry.image_path, &expected, &actual, now_ms),
+                    None => {
+                        self.unverified.fetch_add(1, Ordering::Relaxed);
+                        AllowlistMatch::Unverified {
+                            reason: "the file could not be read".to_string(),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn judge(&self, image_path: &str, expected: &str, actual: &str, now_ms: u64) -> AllowlistMatch {
+        if hex_eq(expected, actual) {
+            self.verified.fetch_add(1, Ordering::Relaxed);
+            return AllowlistMatch::Verified {
+                sha256: actual.to_string(),
+            };
+        }
+        self.mismatches.fetch_add(1, Ordering::Relaxed);
+        let notice = MismatchNotice {
+            image_path: image_path.to_string(),
+            expected: expected.to_string(),
+            actual: actual.to_string(),
+            at_ms: now_ms,
+        };
+        if let Ok(mut slot) = self.last_mismatch.lock() {
+            *slot = Some(notice);
+        }
+        AllowlistMatch::HashMismatch {
+            expected: expected.to_string(),
+            actual: actual.to_string(),
+        }
+    }
+
+    fn lookup_digest(
+        &self,
+        key: &str,
+        size: u64,
+        modified_ms: u64,
+        now_ms: u64,
+    ) -> Option<CachedDigest> {
+        let cache = self.hashes.lock().ok()?;
+        let cached = cache.get(key)?;
+        if cached.size != size || cached.modified_ms != modified_ms {
+            return None;
+        }
+        if now_ms.saturating_sub(cached.checked_at_ms) >= HASH_CACHE_TTL_MS {
+            return None;
+        }
+        Some(cached.clone())
+    }
+
+    fn store_digest(
+        &self,
+        key: &str,
+        size: u64,
+        modified_ms: u64,
+        sha256: Option<String>,
+        now_ms: u64,
+    ) {
+        let Ok(mut cache) = self.hashes.lock() else {
+            return;
+        };
+        if cache.len() >= MAX_HASH_CACHE && !cache.contains_key(key) {
+            cache.retain(|_, value| now_ms.saturating_sub(value.checked_at_ms) < HASH_CACHE_TTL_MS);
+            if cache.len() >= MAX_HASH_CACHE {
+                // Still full of fresh entries: drop the least recently checked one.
+                if let Some(oldest) = cache
+                    .iter()
+                    .min_by_key(|(_, value)| value.checked_at_ms)
+                    .map(|(key, _)| key.clone())
+                {
+                    cache.remove(&oldest);
+                }
+            }
+        }
+        cache.insert(
+            key.to_string(),
+            CachedDigest {
+                size,
+                modified_ms,
+                sha256,
+                checked_at_ms: now_ms,
+            },
+        );
+    }
+
+    /// Number of digests actually read from disk (tests prove the cache works).
+    pub fn hashed_files(&self) -> u64 {
+        self.hashed.load(Ordering::Relaxed)
+    }
+
+    /// Number of checks that matched a recorded digest.
+    pub fn verified_count(&self) -> u64 {
+        self.verified.load(Ordering::Relaxed)
+    }
+
+    /// Number of checks that found a different binary at an allowlisted path.
+    pub fn mismatch_count(&self) -> u64 {
+        self.mismatches.load(Ordering::Relaxed)
+    }
+
+    /// Number of allowlisted paths that could not be hashed.
+    pub fn unverified_count(&self) -> u64 {
+        self.unverified.load(Ordering::Relaxed)
+    }
+
+    /// Takes the last mismatch so the caller can log it once.
+    pub fn take_mismatch_notice(&self) -> Option<MismatchNotice> {
+        self.last_mismatch
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
     }
 
     /// Adds an entry (replacing an entry with the same path) and persists the file.
@@ -196,6 +543,11 @@ impl AllowlistStore {
                 .map_err(|_| "allowlist lock poisoned".to_string())?;
             entries.retain(|existing| normalise_str(&existing.image_path) != needle);
             entries.push(entry);
+            if entries.len() > MAX_ENTRIES {
+                // Append order is decision order: the front is the oldest decision.
+                let excess = entries.len() - MAX_ENTRIES;
+                entries.drain(..excess);
+            }
             entries.len()
         };
         self.persist()?;
@@ -253,13 +605,139 @@ impl AllowlistStore {
     }
 }
 
-/// Lower-cased path string used for comparisons (Windows paths are case-insensitive).
+/// Drops empty and duplicate entries, keeps the newest decision per path, and caps the
+/// list. Returns the surviving entries and one note per repair.
+fn sanitize(entries: Vec<AllowlistEntry>) -> (Vec<AllowlistEntry>, Vec<String>) {
+    let mut notes = Vec::new();
+    let total = entries.len();
+
+    // Normalised path -> index of the entry that survives (highest `added_at_ms`, later on
+    // ties).
+    let mut keep: HashMap<String, usize> = HashMap::new();
+    let mut empty = 0usize;
+    for (index, entry) in entries.iter().enumerate() {
+        let key = normalise_str(&entry.image_path);
+        if key.is_empty() {
+            empty += 1;
+            continue;
+        }
+        match keep.get(&key).copied() {
+            Some(existing) if entries[existing].added_at_ms > entry.added_at_ms => {}
+            _ => {
+                keep.insert(key, index);
+            }
+        }
+    }
+    if empty > 0 {
+        notes.push(format!("dropped {empty} entries with an empty path"));
+    }
+
+    let mut indices: Vec<usize> = keep.values().copied().collect();
+    indices.sort_unstable();
+    let duplicates = total.saturating_sub(empty).saturating_sub(indices.len());
+    if duplicates > 0 {
+        notes.push(format!(
+            "collapsed {duplicates} duplicate path(s) to the newest decision"
+        ));
+    }
+
+    let mut kept: Vec<AllowlistEntry> = indices
+        .into_iter()
+        .map(|index| entries[index].clone())
+        .collect();
+    if kept.len() > MAX_ENTRIES {
+        let excess = kept.len() - MAX_ENTRIES;
+        // Oldest decisions go first; the append order is chronological, so drop the front.
+        kept.drain(..excess);
+        notes.push(format!(
+            "kept the newest {MAX_ENTRIES} of {} entries",
+            kept.len() + excess
+        ));
+    }
+
+    (kept, notes)
+}
+
+/// Lower-cased, separator-normalised path string used for comparisons.
+///
+/// Windows paths reach the service in several shapes for one file — a verbatim prefix
+/// (`\\?\C:\…`), forward slashes from a configuration file, a trailing dot or space that
+/// Win32 ignores — and a mismatch here either re-freezes a program the user cleared or,
+/// worse, leaves an allowlist entry that never matches. One normal form is used for the
+/// file and for every entry (KH-083).
 fn normalise(path: &Path) -> String {
     normalise_str(&path.to_string_lossy())
 }
 
 fn normalise_str(path: &str) -> String {
-    path.trim().to_lowercase()
+    let mut text = path.trim().to_string();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        text = format!(r"\\{rest}");
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        text = rest.to_string();
+    } else if let Some(rest) = text.strip_prefix(r"\\.\") {
+        text = rest.to_string();
+    }
+    text = text.replace('/', "\\");
+
+    let unc = text.starts_with(r"\\");
+    let mut out = String::with_capacity(text.len());
+    if unc {
+        out.push_str(r"\\");
+    }
+    let body = if unc {
+        text.trim_start_matches('\\')
+    } else {
+        text.as_str()
+    };
+
+    let mut first = true;
+    for component in body.split('\\') {
+        // `.` names the directory it sits in; Windows resolves it away before the file is
+        // opened, so the service must not treat `C:\Tools\.\agent.exe` as another file.
+        if component == "." {
+            continue;
+        }
+        // `C:\Tools\\Agent.exe` names the same file as `C:\Tools\Agent.exe`.
+        if component.is_empty() && !first {
+            continue;
+        }
+        let trimmed = trim_component(component);
+        if !first {
+            out.push('\\');
+        }
+        out.push_str(trimmed);
+        first = false;
+    }
+    out.to_lowercase()
+}
+
+/// Win32 ignores trailing dots and spaces of a component; `.` and `..` keep their meaning.
+fn trim_component(component: &str) -> &str {
+    if component.is_empty() || component.chars().all(|c| c == '.' || c == ' ') {
+        return component;
+    }
+    component.trim_end_matches([' ', '.'])
+}
+
+fn hex_eq(left: &str, right: &str) -> bool {
+    left.len() == right.len() && left.eq_ignore_ascii_case(right)
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn modified_ms(metadata: &std::fs::Metadata) -> u64 {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -278,6 +756,29 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("dir");
         dir
+    }
+
+    fn digest_of(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        let digest = hasher.finalize();
+        digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    fn image(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).expect("write image");
+        path
+    }
+
+    /// The surviving entry for `path`, as the store compares it.
+    fn entry_for(store: &AllowlistStore, path: &str) -> Option<AllowlistEntry> {
+        let needle = normalise_str(path);
+        store
+            .entries()
+            .into_iter()
+            .find(|entry| normalise_str(&entry.image_path) == needle)
     }
 
     #[test]
@@ -410,6 +911,7 @@ mod tests {
             .expect("add");
         assert!(!store.contains(Path::new("")));
         assert!(!store.contains(Path::new("C:/x/a.exe")));
+        assert_eq!(store.check(Path::new("")), AllowlistMatch::NotListed);
     }
 
     #[test]
@@ -421,5 +923,293 @@ mod tests {
             store.add(AllowlistEntry::new("C:/x/a.exe", None, None, 1)),
             Ok(1)
         );
+    }
+
+    // ---------------------------------------------------------------- hash binding
+
+    #[test]
+    fn a_swapped_binary_at_an_allowlisted_path_is_caught() {
+        // The attack this Wave exists for: the user cleared `agent.exe`, a dropper writes
+        // its own binary over the same path, and the path-only allowlist would have handed
+        // it the user's trust.
+        let dir = temp_dir("swap");
+        let path = image(&dir, "agent.exe", b"the backup agent the user cleared");
+        let store = AllowlistStore::in_memory();
+        store
+            .add(AllowlistEntry::new(
+                path.display().to_string(),
+                Some(digest_of(b"the backup agent the user cleared")),
+                Some("user confirmed".to_string()),
+                1,
+            ))
+            .expect("add");
+
+        let first = store.check_at(&path, 1_000);
+        assert!(
+            matches!(first, AllowlistMatch::Verified { .. }),
+            "{first:?}"
+        );
+        assert!(first.bypasses());
+
+        // Same length, different bytes: a size check alone would not notice.
+        std::fs::write(&path, b"RANSOMWARE PAYLOAD, same size!").expect("swap");
+        let after = store.check_at(&path, 2_000);
+        match &after {
+            AllowlistMatch::HashMismatch { expected, actual } => {
+                assert_eq!(expected, &digest_of(b"the backup agent the user cleared"));
+                assert_eq!(actual, &digest_of(b"RANSOMWARE PAYLOAD, same size!"));
+            }
+            other => panic!("expected a hash mismatch, got {other:?}"),
+        }
+        assert!(!after.bypasses(), "a swapped binary must be scored");
+        assert!(after.is_mismatch());
+        assert_eq!(store.mismatch_count(), 1);
+
+        let notice = store.take_mismatch_notice().expect("notice");
+        assert!(notice.summary().contains("agent.exe"));
+        assert!(store.take_mismatch_notice().is_none(), "reported once");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_digest_is_cached_until_the_file_changes() {
+        let dir = temp_dir("cache");
+        let path = image(&dir, "agent.exe", b"stable bytes");
+        let store = AllowlistStore::in_memory();
+        store
+            .add(AllowlistEntry::new(
+                path.display().to_string(),
+                Some(digest_of(b"stable bytes")),
+                None,
+                1,
+            ))
+            .expect("add");
+
+        // A burst of canary events from the same allowlisted program must not read the file
+        // 10,000 times.
+        for now in 1_000..1_010 {
+            assert!(store.check_at(&path, now).bypasses());
+        }
+        assert_eq!(store.hashed_files(), 1, "one read, nine cache hits");
+        assert_eq!(store.verified_count(), 10);
+
+        // A new mtime invalidates the cache: the file is read again. The mtime is forced to a
+        // fixed value when the filesystem's timestamp resolution is too coarse to notice the
+        // rewrite (some Windows-adjacent filesystems tick once a second).
+        let first_mtime = modified_ms(&std::fs::metadata(&path).expect("metadata"));
+        std::fs::write(&path, b"stable bytes").expect("rewrite");
+        let mut second_mtime = modified_ms(&std::fs::metadata(&path).expect("metadata"));
+        if second_mtime == first_mtime {
+            let file = std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .expect("open for mtime");
+            file.set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_500_000_000))
+                .expect("set mtime");
+            second_mtime = modified_ms(&std::fs::metadata(&path).expect("metadata"));
+        }
+        assert_ne!(first_mtime, second_mtime, "the rewrite moved the mtime");
+        assert!(store.check_at(&path, second_mtime + 10).bypasses());
+        assert_eq!(store.hashed_files(), 2, "the changed file is re-read");
+
+        // The TTL alone also forces a re-read, even when the metadata looks identical: a swap
+        // that restores the size and the mtime is caught within five seconds.
+        let before = store.hashed_files();
+        store.check_at(&path, second_mtime + 10 + HASH_CACHE_TTL_MS);
+        assert_eq!(store.hashed_files(), before + 1, "the TTL expired");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_entry_without_a_digest_still_bypasses_but_says_so() {
+        let dir = temp_dir("nodigest");
+        let path = image(&dir, "agent.exe", b"anything");
+        let store = AllowlistStore::in_memory();
+        store
+            .add(AllowlistEntry::new(
+                path.display().to_string(),
+                None,
+                None,
+                1,
+            ))
+            .expect("add");
+
+        let verdict = store.check_at(&path, 1);
+        assert_eq!(verdict, AllowlistMatch::Allowed);
+        assert!(verdict.bypasses());
+        assert_eq!(verdict.label(), "allowlisted_no_digest");
+        assert_eq!(store.hashed_files(), 0, "nothing to compare against");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_locked_or_missing_file_is_not_a_tamper_verdict() {
+        let dir = temp_dir("locked");
+        let path = image(&dir, "agent.exe", b"bytes");
+        let store = AllowlistStore::in_memory();
+        store
+            .add(AllowlistEntry::new(
+                path.display().to_string(),
+                Some(digest_of(b"bytes")),
+                None,
+                1,
+            ))
+            .expect("add");
+        std::fs::remove_file(&path).expect("remove the image");
+
+        let verdict = store.check_at(&path, 1);
+        assert!(
+            matches!(verdict, AllowlistMatch::Unverified { .. }),
+            "{verdict:?}"
+        );
+        assert!(
+            verdict.bypasses(),
+            "a running program that holds its own image must not be frozen"
+        );
+        assert_eq!(store.unverified_count(), 1);
+        assert_eq!(store.mismatch_count(), 0);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_missing_file_is_not_read_at_all() {
+        // The metadata call fails first, so a deleted allowlisted image costs one failed
+        // `metadata()` per event — never a read attempt.
+        let dir = temp_dir("failedcache");
+        let store = AllowlistStore::in_memory();
+        let missing = dir.join("gone.exe");
+        store
+            .add(AllowlistEntry::new(
+                missing.display().to_string(),
+                Some(digest_of(b"bytes")),
+                None,
+                1,
+            ))
+            .expect("add");
+
+        assert!(store.check_at(&missing, 1).bypasses());
+        assert!(store.check_at(&missing, 2).bypasses());
+        assert_eq!(store.hashed_files(), 0, "no read was attempted");
+        assert_eq!(store.unverified_count(), 2);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_digest_comparison_ignores_hex_case_and_whitespace() {
+        let dir = temp_dir("case");
+        let path = image(&dir, "agent.exe", b"bytes");
+        let upper = digest_of(b"bytes").to_uppercase();
+        let store = AllowlistStore::in_memory();
+        store
+            .add(AllowlistEntry::new(
+                path.display().to_string(),
+                Some(format!("  {upper}  ")),
+                None,
+                1,
+            ))
+            .expect("add");
+
+        let verdict = store.check_at(&path, 1);
+        assert!(
+            matches!(verdict, AllowlistMatch::Verified { .. }),
+            "{verdict:?}"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn one_path_has_one_normal_form() {
+        // Every pair is the same file for Windows; the service must treat it as one entry.
+        let pairs = [
+            (r"\\?\C:\Tools\Agent.EXE", r"C:\tools\agent.exe"),
+            ("C:/Tools/Agent.exe", r"C:\Tools\agent.exe"),
+            (r"C:\Tools\Agent.exe  ", r"C:\Tools\agent.exe"),
+            (r"C:\Tools\.\Agent.exe", r"C:\Tools\agent.exe"),
+            (r"\\?\UNC\server\share\a.exe", r"\\server\share\a.exe"),
+            (r"C:\Tools\\Agent.exe", r"C:\Tools\agent.exe"),
+        ];
+        for (left, right) in pairs {
+            assert_eq!(normalise_str(left), normalise_str(right), "{left}");
+        }
+        // A different file stays different.
+        assert_ne!(
+            normalise_str(r"C:\Tools\agent.exe"),
+            normalise_str(r"C:\Tools\other.exe")
+        );
+        // UNC shares keep their double separator.
+        assert!(normalise_str(r"\\server\share\a.exe").starts_with(r"\\"));
+    }
+
+    #[test]
+    fn a_verbatim_path_entry_matches_the_plain_path() {
+        let dir = temp_dir("verbatim");
+        let path = image(&dir, "agent.exe", b"bytes");
+        let store = AllowlistStore::in_memory();
+        // The service can see `\\?\C:\...` for a long path while the tray recorded `C:\...`.
+        let recorded = format!(r"\\?\{}", path.display());
+        store
+            .add(AllowlistEntry::new(
+                recorded,
+                Some(digest_of(b"bytes")),
+                None,
+                1,
+            ))
+            .expect("add");
+
+        assert!(store.check_at(&path, 1).bypasses());
+        assert!(store.contains(&path));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_file_is_capped_at_the_newest_entries() {
+        let store = AllowlistStore::in_memory();
+        for index in 0..(MAX_ENTRIES + 3) {
+            store
+                .add(AllowlistEntry::new(
+                    format!("C:/apps/app{index}.exe"),
+                    None,
+                    None,
+                    index as u64,
+                ))
+                .expect("add");
+        }
+        assert_eq!(store.len(), MAX_ENTRIES);
+        let entries = store.entries();
+        assert!(!entries
+            .iter()
+            .any(|entry| entry.image_path == "C:/apps/app0.exe"));
+        assert!(entries
+            .iter()
+            .any(|entry| entry.image_path == format!("C:/apps/app{}.exe", MAX_ENTRIES + 2)));
+    }
+
+    #[test]
+    fn loading_a_hand_written_file_collapses_duplicates_and_empty_paths() {
+        let dir = temp_dir("sanitize");
+        let path = dir.join("allowlist.json");
+        let body = r#"{"version":1,"entries":[
+                {"image_path":"C:/Apps/backup.exe","sha256":"aa","added_at_ms":5},
+                {"image_path":"","added_at_ms":6},
+                {"image_path":"c:\\apps\\BACKUP.exe","note":"newer","added_at_ms":9}
+            ]}"#;
+        std::fs::write(&path, body).expect("write");
+
+        let store = AllowlistStore::load(Some(path.clone()));
+        assert_eq!(store.len(), 1, "one path, one entry");
+        assert_eq!(store.entries()[0].note.as_deref(), Some("newer"));
+        assert!(entry_for(&store, "c:/apps/backup.exe").is_some_and(|entry| entry.added_at_ms == 9));
+        let error = store.load_error().unwrap_or_default();
+        assert!(error.contains("empty path"), "{error}");
+        assert!(error.contains("duplicate"), "{error}");
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

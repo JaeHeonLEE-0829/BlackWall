@@ -509,6 +509,15 @@ function Invoke-StaticChecks {
         Assert-True -Condition (-not $serviceClosed) -Message "the MSI never force-closes blackwall-svc.exe (it would strand suspended processes)" | Out-Null
         $allowlistComponent = $wxsCode -match 'allowlist\.json'
         Assert-True -Condition (-not $allowlistComponent) -Message "no MSI component claims allowlist.json, so uninstall keeps the user's decisions" | Out-Null
+        # Hardening wave 6: a service that the SCM stops restarting is a PC left unprotected.
+        # The installer carries the first three restart actions (the Windows Installer limit);
+        # the service re-applies a five-step ladder at every start.
+        Assert-True -Condition ($wxsCode -match 'util:ServiceConfig[^>]*FirstFailureActionType="restart"') -Message "the MSI asks the SCM to restart the service after its first failure" | Out-Null
+        $restartActions = ([regex]::Matches($wxsCode, 'FailureActionType="restart"')).Count
+        Assert-True -Condition ($restartActions -ge 3) -Message ("the MSI restarts the service after each of the first three failures (found " + $restartActions + ")") | Out-Null
+        Assert-True -Condition ($wxsCode -match 'ResetPeriodInDays="1"') -Message "the SCM failure counter resets after one quiet day" | Out-Null
+        $rebootAction = $wxsCode -match 'FailureActionType="reboot"'
+        Assert-True -Condition (-not $rebootAction) -Message "the installer never reboots the user's machine after a failure" | Out-Null
     }
 
 }
@@ -1923,6 +1932,27 @@ try {
         }
     }
 
+    # 10d-septies. Hardening wave 6: the SCM recovery contract. The runner has no installed
+    #              BlackWall service, so the report must say so instead of claiming success —
+    #              and the ladder itself (five restarts, growing delays, non-zero exit counts)
+    #              is what this pins, because a crash that the SCM stops restarting is a PC
+    #              left unprotected.
+    $hardeningRun = Invoke-Svc -SvcArgs @("--service-hardening") -Label "service-hardening"
+    Assert-True -Condition ($hardeningRun.ExitCode -eq 0) -Message ("--service-hardening exited 0 (got " + $hardeningRun.ExitCode + ")") | Out-Null
+    Write-Summary ("[smoke] service hardening: " + ($hardeningRun.Output -replace "`r?`n", " | "))
+    Assert-True -Condition ($hardeningRun.Output.Contains("service_hardening status=")) -Message "--service-hardening reports a status" | Out-Null
+    $claimsApplied = $hardeningRun.Output.Contains("status=applied")
+    Assert-True -Condition (-not $claimsApplied) -Message "a runner without the service must not claim the configuration was applied" | Out-Null
+    Assert-True -Condition ($hardeningRun.Output.Contains("actions=5")) -Message "the recovery ladder carries five restart actions (the SCM default stops at three)" | Out-Null
+    Assert-True -Condition ($hardeningRun.Output.Contains("ladder=restart/5s,restart/15s,restart/30s,restart/60s,restart/300s")) -Message "the ladder backs off instead of spinning" | Out-Null
+    Assert-True -Condition ($hardeningRun.Output.Contains("non_crash_failures=true")) -Message "a non-zero exit counts as a failure too" | Out-Null
+    Assert-True -Condition ($hardeningRun.Output.Contains("reset_period_secs=86400")) -Message "a quiet day resets the failure counter" | Out-Null
+    Assert-True -Condition ($hardeningRun.Output.Contains("command=sc.exe failure BlackWall reset= 86400")) -Message "the plan is printable as an sc.exe command a user can run" | Out-Null
+    $verifyRun = Invoke-Svc -SvcArgs @("--service-hardening", "--verify") -Label "service-hardening-verify"
+    Assert-True -Condition ($verifyRun.ExitCode -eq 0) -Message ("--service-hardening --verify exited 0 (got " + $verifyRun.ExitCode + ")") | Out-Null
+    $verifyHonest = $verifyRun.Output.Contains("status=unavailable") -or $verifyRun.Output.Contains("status=verified") -or $verifyRun.Output.Contains("status=mismatch")
+    Assert-True -Condition $verifyHonest -Message "reading the configuration back is honest when the SCM cannot answer" | Out-Null
+
     # 11. Attribution method used by the watcher, for the record.
     if (Test-Path $svcLog) {
         $svcText = Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue
@@ -2000,6 +2030,22 @@ try {
     Assert-True -Condition ($notifySelfRun.Output.Contains("route kind=isolation_cleared tab=overview")) -Message "an isolation balloon opens the protection tab" | Out-Null
     Assert-True -Condition ($notifySelfRun.Output.Contains("route kind=doctor_failed tab=doctor")) -Message "a failed-doctor balloon opens the doctor tab" | Out-Null
     Assert-True -Condition ($notifySelfRun.Output.Contains("routes=3")) -Message "the selftest counts its routes" | Out-Null
+
+    # Hardening wave 6: the tray recovers from a service restart on its own, and says so.
+    # The runner cannot restart a service inside one job and watch a live tray reconnect, so
+    # the state machine is driven over a fixed script (offline, offline, online, online,
+    # offline, offline, online) and the transitions are asserted here instead.
+    $reconnectRun = Invoke-Tray -TrayArgs @("--reconnect-selftest")
+    Assert-True -Condition ($reconnectRun.ExitCode -eq 0) -Message ("blackwall-tray --reconnect-selftest exited 0 (got " + $reconnectRun.ExitCode + ")") | Out-Null
+    Write-Summary "[smoke] tray --reconnect-selftest:"
+    foreach ($reconnectLine in ($reconnectRun.Output -split "`r?`n")) {
+        if ($reconnectLine.Trim().Length -gt 0) {
+            Write-Summary ("[smoke] | " + $reconnectLine)
+        }
+    }
+    Assert-True -Condition ($reconnectRun.Output.Contains("lost")) -Message "a first failed poll is reported as a lost connection" | Out-Null
+    Assert-True -Condition ($reconnectRun.Output.Contains("restored outage_ms=4000 failed_polls=2")) -Message "the tray measures the outage and how many polls failed" | Out-Null
+    Assert-True -Condition ($reconnectRun.Output.Contains("summary online=true outages=2 restores=2")) -Message "two outages, two recoveries, and it ends online" | Out-Null
 
     # The same policy against the live service: one freeze is on screen, so exactly one
     # balloon is due — and the dump shows the cooldown the tray applies.

@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 
 use blackwall_core::traits::ProcessId;
 
-use crate::allowlist::AllowlistStore;
+use crate::allowlist::{AllowlistMatch, AllowlistStore};
 use crate::runtime::FastPathFilter;
 
 /// Signature state of one image.
@@ -125,10 +125,12 @@ impl FastPathFilter for WhitelistCache {
 /// Fast path used by the service: the user's own "false positive" allowlist first, then
 /// the Authenticode cache.
 ///
-/// The allowlist is checked before anything expensive because it is a plain string
-/// comparison, and it is the user's explicit decision — a signed program that touches a
-/// decoy is still frozen unless a signature check happens to vouch for it, but a program
-/// the user personally cleared is never frozen again.
+/// The allowlist is checked before anything expensive, and it is the user's explicit
+/// decision — a signed program that touches a decoy is still frozen unless a signature
+/// check happens to vouch for it, but a program the user personally cleared is never
+/// frozen again. The entry is bound to the file's SHA-256 when it was recorded, so a
+/// *different* binary at the same path does not inherit that decision (KH-083); it falls
+/// through to the ordinary scoring path and is frozen like anything else.
 pub struct ServiceFastPathFilter {
     signatures: WhitelistCache,
     allowlist: Arc<AllowlistStore>,
@@ -143,15 +145,21 @@ impl ServiceFastPathFilter {
         }
     }
 
-    /// `true` when the user allowlisted this image.
+    /// The allowlist decision for `image` (`Verified`, `Allowed`, `HashMismatch`, …).
+    pub fn allowlist_match(&self, image: &Path) -> AllowlistMatch {
+        self.allowlist.check(image)
+    }
+
+    /// `true` when the user allowlisted this image **and** the file is still the one they
+    /// cleared.
     pub fn is_allowlisted(&self, image: &Path) -> bool {
-        self.allowlist.contains(image)
+        self.allowlist.check(image).bypasses()
     }
 }
 
 impl FastPathFilter for ServiceFastPathFilter {
     fn skip_reason(&self, pid: ProcessId, image: &Path) -> Option<&'static str> {
-        if self.allowlist.contains(image) {
+        if self.allowlist.check(image).bypasses() {
             return Some(Self::ALLOWLISTED_REASON);
         }
         self.signatures.skip_reason(pid, image)
@@ -368,6 +376,39 @@ mod tests {
             filter.skip_reason(ProcessId(8), Path::new("C:\\x\\other.exe")),
             None
         );
+        std::fs::remove_dir_all(path.parent().expect("parent")).ok();
+    }
+
+    #[test]
+    fn a_swapped_binary_loses_the_allowlist_bypass() {
+        // The Wave 6 attack: the user cleared this path, the file at it is now different.
+        // The filter must fall through to the signature check (and then to scoring), not
+        // answer `user_allowlisted`.
+        let path = temp_file("swap", b"the program the user cleared");
+        let allowlist = Arc::new(AllowlistStore::in_memory());
+        let filter = ServiceFastPathFilter::new(allowlist.clone());
+        let digest = crate::runtime::sha256_file(&path);
+        allowlist
+            .add(crate::allowlist::AllowlistEntry::new(
+                path.display().to_string(),
+                digest,
+                Some("user confirmed".to_string()),
+                1,
+            ))
+            .expect("allowlist");
+
+        assert_eq!(
+            filter.skip_reason(ProcessId(7), &path),
+            Some("user_allowlisted")
+        );
+
+        std::fs::write(&path, b"a different binary, same path").expect("swap");
+        assert_eq!(filter.skip_reason(ProcessId(7), &path), None);
+        assert!(!filter.is_allowlisted(&path));
+        assert!(filter.allowlist_match(&path).is_mismatch());
+        // Every check of a swapped path is counted, and the notice is taken once for the log.
+        assert!(allowlist.mismatch_count() >= 1);
+        assert!(allowlist.take_mismatch_notice().is_some());
         std::fs::remove_dir_all(path.parent().expect("parent")).ok();
     }
 }

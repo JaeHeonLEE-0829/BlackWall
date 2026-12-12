@@ -48,6 +48,24 @@ pub const MAX_TREE_DEPTH: u8 = 8;
 /// PIDs that are never suspended: the idle and system processes.
 pub const MIN_PROTECTED_PID: u32 = 4;
 
+/// How long a "this PID was already answered" decision is remembered.
+///
+/// Windows delivers the buffered directory notifications of a process's open handles after
+/// it was suspended or terminated (KH-011), so the decision must outlive the burst — but
+/// only the burst. A long uptime with a lot of incidents must never accumulate one map
+/// entry per PID forever (hardening wave 6).
+pub const HANDLED_TTL_MS: u64 = 10 * 60 * 1_000;
+/// Upper bound on remembered PID decisions (also enforced by [`HANDLED_TTL_MS`]).
+pub const MAX_HANDLED_PIDS: usize = 4_096;
+/// Upper bound on the frozen-process list shown to the tray.
+pub const MAX_FROZEN_RECORDS: usize = 512;
+/// Upper bound on the alert history kept for the log/UI.
+pub const MAX_ALERT_HISTORY: usize = 512;
+/// Upper bound on the user-action audit trail.
+pub const MAX_ACTION_HISTORY: usize = 256;
+/// Upper bound on process entries the scorer tracks at once.
+pub const MAX_SCORER_PROCESSES: usize = 4_096;
+
 /// A filter that can veto a process before the scorer runs (whitelist, signatures, ...).
 pub trait FastPathFilter: Send + Sync {
     /// Returns a short reason when `pid`/`image` should be ignored.
@@ -73,6 +91,14 @@ pub struct RuntimeConfig {
     pub max_dump_bytes: u64,
     /// Extra PIDs that must never be suspended (on top of 0/4 and the service itself).
     pub protected_pids: Vec<u32>,
+    /// Upper bound on remembered PID decisions (see [`HANDLED_TTL_MS`]).
+    pub max_handled_pids: usize,
+    /// Upper bound on the frozen-process list shown to the tray.
+    pub max_frozen_records: usize,
+    /// Upper bound on the alert history.
+    pub max_alerts: usize,
+    /// Upper bound on the user-action audit trail.
+    pub max_actions: usize,
 }
 
 impl RuntimeConfig {
@@ -82,6 +108,10 @@ impl RuntimeConfig {
             quarantine_root: quarantine_root.into(),
             max_dump_bytes: 128 * 1024 * 1024,
             protected_pids: Vec::new(),
+            max_handled_pids: MAX_HANDLED_PIDS,
+            max_frozen_records: MAX_FROZEN_RECORDS,
+            max_alerts: MAX_ALERT_HISTORY,
+            max_actions: MAX_ACTION_HISTORY,
         }
     }
 }
@@ -189,6 +219,9 @@ pub struct FrozenRecord {
 struct HandledProcess {
     /// Image path resolved at decision time (empty when it could not be read).
     image_path: String,
+    /// When the decision was made, so a stale entry can expire instead of suppressing a
+    /// later process that reuses the PID.
+    recorded_at_ms: u64,
 }
 
 /// Result of executing one explicit [`UserAction`].
@@ -215,6 +248,57 @@ impl ActionOutcome {
     }
 }
 
+/// Sizes of the runtime's bounded collections, plus what the caps have thrown away.
+///
+/// A long-running service must keep every one of these flat; the periodic
+/// `state_caps` log line shows them so a leak is visible before it costs the user RAM
+/// (hardening wave 6, KH-084).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StateStats {
+    /// PID decisions remembered (`handled`).
+    pub handled_pids: usize,
+    /// Frozen records offered to the tray.
+    pub frozen_records: usize,
+    /// PIDs currently suspended.
+    pub frozen_pids: usize,
+    /// Alert history entries.
+    pub alerts: usize,
+    /// Alerts raised but not answered yet.
+    pub pending_alerts: u32,
+    /// User decisions in the audit trail.
+    pub actions: usize,
+    /// Processes the scorer tracks.
+    pub tracked_processes: usize,
+    /// PID decisions dropped by the cap.
+    pub evicted_handled: u64,
+    /// Frozen records dropped by the cap.
+    pub evicted_records: u64,
+    /// Alerts dropped by the cap.
+    pub evicted_alerts: u64,
+    /// Actions dropped by the cap.
+    pub evicted_actions: u64,
+}
+
+impl StateStats {
+    /// One-line, greppable summary for the service log.
+    pub fn summary(&self) -> String {
+        format!(
+            "handled={} records={} frozen={} alerts={}/{} actions={} scored={} evicted={},{},{},{}",
+            self.handled_pids,
+            self.frozen_records,
+            self.frozen_pids,
+            self.pending_alerts,
+            self.alerts,
+            self.actions,
+            self.tracked_processes,
+            self.evicted_handled,
+            self.evicted_records,
+            self.evicted_alerts,
+            self.evicted_actions
+        )
+    }
+}
+
 /// Detection runtime.
 pub struct Runtime<C: ProcessControl, N: NetworkIsolator> {
     pipeline: DefenderPipeline<C, N>,
@@ -226,7 +310,21 @@ pub struct Runtime<C: ProcessControl, N: NetworkIsolator> {
     records: Vec<FrozenRecord>,
     alerts: Vec<AlertEvent>,
     actions: Vec<ActionOutcome>,
-    handled_alerts: u32,
+    /// Alerts raised but not yet answered by the user (`alerts` itself is a bounded
+    /// history, so its length cannot be used for this any more).
+    pending_alerts: u32,
+    /// Caps for the collections above (see [`RuntimeConfig`]).
+    max_handled_pids: usize,
+    max_records: usize,
+    max_alerts: usize,
+    max_actions: usize,
+    /// Last time stale PID decisions were swept.
+    last_handled_prune_ms: u64,
+    /// Counters for what the caps threw away (logged, never silent).
+    evicted_handled: u64,
+    evicted_records: u64,
+    evicted_alerts: u64,
+    evicted_actions: u64,
     allowlist: Arc<AllowlistStore>,
     intel: Option<Arc<IntelService>>,
     ignored: u64,
@@ -260,7 +358,16 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
             records: Vec::new(),
             alerts: Vec::new(),
             actions: Vec::new(),
-            handled_alerts: 0,
+            pending_alerts: 0,
+            max_handled_pids: config.max_handled_pids.max(1),
+            max_records: config.max_frozen_records.max(1),
+            max_alerts: config.max_alerts.max(1),
+            max_actions: config.max_actions.max(1),
+            last_handled_prune_ms: 0,
+            evicted_handled: 0,
+            evicted_records: 0,
+            evicted_alerts: 0,
+            evicted_actions: 0,
             allowlist: Arc::new(AllowlistStore::in_memory()),
             intel: None,
             ignored: 0,
@@ -534,6 +641,9 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
         // One decision per process: without this, a process whose suspend failed (already
         // gone, or a leftover notification burst from a terminated process) would re-run
         // the whole response on every further event and pile up empty records (KH-019).
+        // Stale decisions are swept first so a PID recycled long after the burst is a new
+        // suspect again, and the map cannot grow with the uptime.
+        self.prune_handled(now_ms);
         if let Some(entry) = self.handled.get(&pid.as_u32()) {
             let image_path = &root.image_path;
             let recycled = !entry.image_path.is_empty()
@@ -575,7 +685,7 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
             self.frozen.insert(pid.as_u32());
             // Only a process that is really suspended is listed by the tray: a failed
             // suspend means nothing is frozen and the user has nothing to decide.
-            self.records.push(FrozenRecord {
+            self.push_record(FrozenRecord {
                 pid: pid.as_u32(),
                 group_id: alert.group_id,
                 image_path: alert.image_path.clone(),
@@ -589,9 +699,10 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
             pid.as_u32(),
             HandledProcess {
                 image_path: alert.image_path.clone(),
+                recorded_at_ms: now_ms,
             },
         );
-        self.alerts.push(alert.clone());
+        self.push_alert(alert.clone());
 
         // Phase 2: the incident also lands in SQLite, so the tray/timeline can query it
         // without walking the quarantine directories.
@@ -653,7 +764,7 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
                         .map(|path| path.display().to_string()),
                 })
                 .collect(),
-            active_alerts: (self.alerts.len() as u32).saturating_sub(self.handled_alerts),
+            active_alerts: self.pending_alerts,
             watched_directories: watched_directories
                 .iter()
                 .map(|dir| dir.display().to_string())
@@ -696,6 +807,7 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
             UserAction::HostUnisolate => self.unisolate_host(),
         };
         self.actions.push(outcome.clone());
+        self.bound_actions();
         outcome
     }
 
@@ -760,7 +872,7 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
         self.frozen.remove(&pid);
         self.handled.remove(&pid);
         self.forget_record(pid);
-        self.handled_alerts = self.handled_alerts.saturating_add(1);
+        self.pending_alerts = self.pending_alerts.saturating_sub(1);
 
         ActionOutcome {
             action: UserAction::FalsePositiveResume {
@@ -826,8 +938,14 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
             .unwrap_or_default();
         self.frozen.remove(&pid);
         self.forget_record(pid);
-        self.handled.insert(pid, HandledProcess { image_path });
-        self.handled_alerts = self.handled_alerts.saturating_add(1);
+        self.handled.insert(
+            pid,
+            HandledProcess {
+                image_path,
+                recorded_at_ms: _now_ms,
+            },
+        );
+        self.pending_alerts = self.pending_alerts.saturating_sub(1);
 
         ActionOutcome {
             action: UserAction::Terminate {
@@ -885,6 +1003,109 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
 
     fn forget_record(&mut self, pid: u32) {
         self.records.retain(|record| record.pid != pid);
+    }
+
+    /// Appends a frozen record, dropping the oldest when the cap is reached.
+    ///
+    /// The list is what the tray offers `[오탐: 재개]` for; the oldest entries are the ones
+    /// the user already scrolled past, and `frozen` (the set that actually decides about a
+    /// resume) is untouched.
+    fn push_record(&mut self, record: FrozenRecord) {
+        self.records.push(record);
+        if self.records.len() > self.max_records {
+            let excess = self.records.len() - self.max_records;
+            self.records.drain(..excess);
+            self.evicted_records = self.evicted_records.saturating_add(excess as u64);
+        }
+    }
+
+    /// Appends an alert to the bounded history and counts it as unanswered.
+    fn push_alert(&mut self, alert: AlertEvent) {
+        self.alerts.push(alert);
+        self.pending_alerts = self.pending_alerts.saturating_add(1);
+        if self.alerts.len() > self.max_alerts {
+            let excess = self.alerts.len() - self.max_alerts;
+            self.alerts.drain(..excess);
+            self.evicted_alerts = self.evicted_alerts.saturating_add(excess as u64);
+        }
+    }
+
+    /// Trims the user-action audit trail to its cap.
+    fn bound_actions(&mut self) {
+        if self.actions.len() > self.max_actions {
+            let excess = self.actions.len() - self.max_actions;
+            self.actions.drain(..excess);
+            self.evicted_actions = self.evicted_actions.saturating_add(excess as u64);
+        }
+    }
+
+    /// Forgets PID decisions older than [`HANDLED_TTL_MS`] and enforces the entry cap.
+    ///
+    /// Called before every critical response (cheap: at most once per 5 s unless the map is
+    /// full) and from the periodic housekeeping pass.
+    fn prune_handled(&mut self, now_ms: u64) {
+        if self.handled.len() < self.max_handled_pids
+            && now_ms.saturating_sub(self.last_handled_prune_ms) < 5_000
+        {
+            return;
+        }
+        self.last_handled_prune_ms = now_ms;
+        let ttl = HANDLED_TTL_MS;
+        self.handled
+            .retain(|_, entry| now_ms.saturating_sub(entry.recorded_at_ms) < ttl);
+        if self.handled.len() >= self.max_handled_pids {
+            // No ordering in the map: sort by the recorded time and drop the oldest.
+            let mut decisions: Vec<(u32, u64)> = self
+                .handled
+                .iter()
+                .map(|(pid, entry)| (*pid, entry.recorded_at_ms))
+                .collect();
+            decisions.sort_unstable_by_key(|(_, at)| *at);
+            let excess = self.handled.len() - self.max_handled_pids + 1;
+            for (pid, _) in decisions.into_iter().take(excess) {
+                self.handled.remove(&pid);
+            }
+            self.evicted_handled = self.evicted_handled.saturating_add(excess as u64);
+        }
+    }
+
+    /// Periodic housekeeping: sweeps expired PID decisions and scorer windows, drops frozen
+    /// records whose process is no longer frozen, and trims every bounded collection.
+    ///
+    /// Returns the state sizes so the caller can log them (a service that runs for weeks
+    /// must show a flat line here, not a rising one).
+    pub fn prune_stale(&mut self, now_ms: u64) -> StateStats {
+        self.prune_handled(now_ms);
+        let frozen = self.frozen.clone();
+        self.records.retain(|record| frozen.contains(&record.pid));
+        while self.records.len() > self.max_records {
+            self.records.remove(0);
+            self.evicted_records = self.evicted_records.saturating_add(1);
+        }
+        while self.alerts.len() > self.max_alerts {
+            self.alerts.remove(0);
+            self.evicted_alerts = self.evicted_alerts.saturating_add(1);
+        }
+        self.bound_actions();
+        self.scorer.purge_expired(now_ms);
+        self.state_stats()
+    }
+
+    /// Current sizes of the runtime's bounded collections.
+    pub fn state_stats(&self) -> StateStats {
+        StateStats {
+            handled_pids: self.handled.len(),
+            frozen_records: self.records.len(),
+            frozen_pids: self.frozen.len(),
+            alerts: self.alerts.len(),
+            pending_alerts: self.pending_alerts,
+            actions: self.actions.len(),
+            tracked_processes: self.scorer.tracked_processes(),
+            evicted_handled: self.evicted_handled,
+            evicted_records: self.evicted_records,
+            evicted_alerts: self.evicted_alerts,
+            evicted_actions: self.evicted_actions,
+        }
     }
 
     fn describe_process(&self, pid: ProcessId, _now_ms: u64) -> ProcessInfo {
@@ -1862,5 +2083,212 @@ mod tests {
             "{}",
             result.detail
         );
+    }
+
+    // ---------------------------------------------------------------- wave 6
+
+    /// Runtime with the service's real fast-path filter over a fresh allowlist.
+    fn runtime_with_allowlist(
+        image: &Path,
+        pid: u32,
+        name: &str,
+    ) -> (
+        Runtime<MockProcessControl, MockNetworkIsolator>,
+        Arc<AllowlistStore>,
+    ) {
+        let log = CallLog::new();
+        let control = MockProcessControl::with_log(log.clone());
+        control
+            .tree
+            .borrow_mut()
+            .push(ProcessInfo::root(pid, image.display().to_string(), 1));
+        let isolator = MockNetworkIsolator::with_log(log);
+        let allowlist = Arc::new(AllowlistStore::in_memory());
+        let filter = Box::new(crate::whitelist::ServiceFastPathFilter::new(
+            allowlist.clone(),
+        ));
+        let mut runtime = Runtime::new(
+            RuntimeConfig::new(quarantine_root(name)),
+            control,
+            isolator,
+            filter,
+        );
+        runtime.set_allowlist(allowlist.clone());
+        (runtime, allowlist)
+    }
+
+    fn unique_image(dir_name: &str, bytes: &[u8]) -> (PathBuf, PathBuf) {
+        let dir = quarantine_root(dir_name);
+        let image = dir.join("backup-agent.exe");
+        std::fs::write(&image, bytes).expect("image");
+        (dir, image)
+    }
+
+    #[test]
+    fn a_swapped_binary_at_an_allowlisted_path_is_frozen() {
+        // Wave 6: the user cleared this program; a different binary now sits at the same
+        // path. The allowlist must not answer for it, so the ordinary canary path freezes it.
+        let (dir, image) = unique_image("allow_swap", b"the agent the user cleared");
+        let (mut runtime, allowlist) = runtime_with_allowlist(&image, 4242, "allow_swap_q");
+        allowlist
+            .add(AllowlistEntry::new(
+                image.display().to_string(),
+                sha256_file(&image),
+                Some("user confirmed".to_string()),
+                1,
+            ))
+            .expect("allowlist");
+
+        assert_eq!(
+            runtime.on_file_event(&canary_event(4242), 1_000),
+            EventVerdict::Ignored("user_allowlisted")
+        );
+
+        std::fs::write(&image, b"a different binary, same path").expect("swap");
+        let verdict = runtime.on_file_event(&canary_event(4242), 2_000);
+        assert!(
+            matches!(verdict, EventVerdict::Frozen(_)),
+            "a swapped binary must be frozen, got {verdict:?}"
+        );
+        assert_eq!(allowlist.mismatch_count(), 1);
+        assert!(allowlist.take_mismatch_notice().is_some());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_allowlisted_path_with_the_same_binary_stays_quiet() {
+        let (dir, image) = unique_image("allow_same", b"unchanged bytes");
+        let (mut runtime, allowlist) = runtime_with_allowlist(&image, 4243, "allow_same_q");
+        allowlist
+            .add(AllowlistEntry::new(
+                image.display().to_string(),
+                sha256_file(&image),
+                None,
+                1,
+            ))
+            .expect("allowlist");
+
+        for now in 1_000..1_005 {
+            assert_eq!(
+                runtime.on_file_event(&canary_event(4243), now),
+                EventVerdict::Ignored("user_allowlisted")
+            );
+        }
+        assert_eq!(allowlist.mismatch_count(), 0);
+        assert!(runtime.frozen_records().is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_pid_decision_expires_so_a_recycled_pid_is_a_new_suspect() {
+        let (dir, image) = unique_image("pid_ttl", b"bytes");
+        let (mut runtime, _allowlist) = runtime_with_allowlist(&image, 4343, "pid_ttl_q");
+
+        assert!(matches!(
+            runtime.on_file_event(&canary_event(4343), 1_000),
+            EventVerdict::Frozen(_)
+        ));
+        assert_eq!(
+            runtime.on_file_event(&canary_event(4343), 2_000),
+            EventVerdict::AlreadyFrozen { pid: 4343 },
+            "the notification burst of the same process is still answered"
+        );
+
+        // Ten minutes later the PID may belong to another program: the stale decision is
+        // swept, so the same image at the same path is frozen again.
+        let later = 1_000 + HANDLED_TTL_MS + 1;
+        assert!(matches!(
+            runtime.on_file_event(&canary_event(4343), later),
+            EventVerdict::Frozen(_)
+        ));
+        assert_eq!(runtime.state_stats().handled_pids, 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn every_runtime_collection_is_bounded_by_its_cap() {
+        let mut config = RuntimeConfig::new(quarantine_root("caps"));
+        config.max_handled_pids = 2;
+        config.max_frozen_records = 2;
+        config.max_alerts = 2;
+        config.max_actions = 1;
+        let log = CallLog::new();
+        let control = MockProcessControl::with_log(log.clone());
+        for pid in 11..=15u32 {
+            control.tree.borrow_mut().push(ProcessInfo::root(
+                pid,
+                format!("sandbox/sim{pid}.exe"),
+                1,
+            ));
+        }
+        let isolator = MockNetworkIsolator::with_log(log);
+        let mut runtime = Runtime::new(config, control, isolator, Box::new(NoFastPathFilter));
+
+        for pid in 11..=15u32 {
+            assert!(matches!(
+                runtime.on_file_event(&canary_event(pid), u64::from(pid)),
+                EventVerdict::Frozen(_)
+            ));
+        }
+        let stats = runtime.state_stats();
+        assert!(stats.handled_pids <= 2, "{stats:?}");
+        assert!(stats.frozen_records <= 2, "{stats:?}");
+        assert!(stats.alerts <= 2, "{stats:?}");
+        assert!(stats.evicted_handled >= 3, "{stats:?}");
+        assert!(stats.evicted_records >= 3, "{stats:?}");
+        assert!(stats.evicted_alerts >= 3, "{stats:?}");
+        assert_eq!(
+            stats.pending_alerts, 5,
+            "every alert still awaits an answer"
+        );
+
+        // Two user decisions, one audit slot: the trail stays bounded too.
+        for pid in 11..=12u32 {
+            runtime.dispatch(
+                &UserAction::FalsePositiveResume {
+                    pid,
+                    add_to_whitelist: false,
+                    note: None,
+                },
+                10,
+            );
+        }
+        let stats = runtime.state_stats();
+        assert!(stats.actions <= 1, "{stats:?}");
+        assert_eq!(stats.evicted_actions, 1, "{stats:?}");
+        assert_eq!(
+            stats.pending_alerts, 3,
+            "answering an old alert still decrements the unanswered count"
+        );
+    }
+
+    #[test]
+    fn a_ten_thousand_event_burst_leaves_bounded_state() {
+        // The scenario from the brief: an archive extraction or a `cargo build` drops 10,000
+        // file events in a few seconds. None of them is a canary, and each comes from a
+        // different short-lived PID; the scorer map is the only state that grows, and it
+        // must stop at its cap.
+        let log = CallLog::new();
+        let control = MockProcessControl::with_log(log.clone());
+        let isolator = MockNetworkIsolator::with_log(log);
+        let mut runtime = runtime(control, isolator);
+
+        let image = Path::new("sandbox/build-tool.exe");
+        for pid in 1..=10_000u32 {
+            let _ = runtime.on_signal(ProcessId(pid), image, Signal::EntropySpike, u64::from(pid));
+        }
+
+        let stats = runtime.state_stats();
+        assert!(
+            stats.tracked_processes <= blackwall_core::scorer::MAX_TRACKED_PROCESSES,
+            "{stats:?}"
+        );
+        assert_eq!(stats.handled_pids, 0, "no freeze happened, so no decisions");
+        assert_eq!(stats.frozen_records, 0);
+
+        // One housekeeping pass after the window empties the map: long uptime is flat.
+        let stats = runtime.prune_stale(10_000 + blackwall_core::scorer::WINDOW_MS + 1);
+        assert_eq!(stats.tracked_processes, 0, "{stats:?}");
     }
 }

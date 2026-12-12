@@ -25,6 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::model::{self, Command, MenuItemModel, MenuModel, ShieldColor, TrayState, ICON_SIZE};
 use crate::notify::{self, NotificationCenter};
 use crate::pipe_client::ActionReply;
+use crate::reconnect::{ReconnectTracker, Transition};
 
 /// How often the tray asks the service for a fresh snapshot.
 const POLL_INTERVAL: Duration = Duration::from_millis(2_000);
@@ -77,6 +78,8 @@ pub fn run() -> ExitCode {
     // One center for the whole session: its memory is what keeps a 2-second poll from
     // turning one freeze into a balloon every two seconds.
     let mut center = NotificationCenter::default();
+    // A restarted service is a new session; this is what tells the tray so.
+    let mut tracker = ReconnectTracker::new();
     let sink = notify::BalloonSink;
 
     loop {
@@ -116,13 +119,47 @@ pub fn run() -> ExitCode {
         // 2. Status poll. One connection per poll keeps the protocol trivial.
         if last_poll.elapsed() >= POLL_INTERVAL {
             last_poll = Instant::now();
-            match crate::fetch_status() {
-                Ok(status) => {
-                    state.apply_status(status);
-                    state.last_result = last_result.clone();
+            let now = Instant::now();
+            let fetched = crate::fetch_status();
+            // The connection state is tracked separately from the snapshot: a service that an
+            // SCM restart brought back must be *announced*, and the previous session's frozen
+            // PIDs must not silence the next incident (hardening wave 6, KH-085).
+            let transition = tracker.observe(
+                fetched.is_ok(),
+                fetched.as_ref().err().map(String::as_str),
+                now,
+            );
+            if transition.is_restored() {
+                // A restarted service is a new session: the previous one's frozen PIDs must
+                // not silence (or duplicate) the next incident's balloon.
+                center.forget_session();
+            }
+            match transition {
+                Transition::Restored {
+                    outage,
+                    failed_polls,
+                } => {
+                    eprintln!(
+                        "[tray] service_reconnected outage_ms={} failed_polls={failed_polls}",
+                        outage.as_millis()
+                    );
+                    last_result = Transition::Restored {
+                        outage,
+                        failed_polls,
+                    }
+                    .describe();
                 }
+                Transition::Lost { detail } => {
+                    eprintln!("[tray] service_lost detail={detail}");
+                    last_result = Transition::Lost { detail }.describe();
+                }
+                Transition::Unchanged => {}
+            }
+            match fetched {
+                Ok(status) => state.apply_status(status),
                 Err(err) => state.apply_error(err),
             }
+            state.last_result = last_result.clone();
 
             // Notifications first: they describe what just changed, whatever the icon does
             // with it.
