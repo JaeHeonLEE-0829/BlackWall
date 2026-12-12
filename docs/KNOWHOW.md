@@ -1295,23 +1295,23 @@
 - **관련 크레이트/파일**: `crates/blackwall-core/src/links.rs`, `recover.rs`, `retention.rs`, `crates/blackwall-svc/src/canary_deploy.rs`, `decoy_guard.rs`
 - **태그**: `#windows-api` `#security` `#rust`
 - **상황 / 증상**: 복구 스캔·보존 정리·디코이 치유는 모두 "사용자의 폴더"를 재귀적으로 걷는다. 그 폴더 안의 링크 한 줄(`mklink /J loop .`)이면 끝나지 않는 순회가 되고, `mklink /J door D:\` 한 줄이면 읽지 말아야 할 파일을 읽고(그리고 보존 정리는 **삭제**) 다른 디스크로 나간다. 기존 코드는 `DirEntry::file_type().is_symlink()`로 막고 있었고, Linux 테스트는 전부 통과했다.
-- **원인 / 확인한 사실** (Windows의 같은 개념, 다른 두 이름):
+- **원인 / 확인한 사실** (Windows 러너가 실측한 표 — 추정이 아니라 CI 출력으로 확인):
 
-  | 항목 | `file_type().is_symlink()` | `FILE_ATTRIBUTE_REPARSE_POINT` |
-  | :--- | :---: | :---: |
-  | 심볼릭 링크(파일/디렉터리, `mklink`) | **true** | true |
-  | 정션(`mklink /J`) | **false** | true |
-  | 볼륨 탑재 지점 | **false** | true |
-  | OneDrive 자리표시자 / dedup 파일 | false | true |
+  | 항목 | `file_type().is_symlink()` | `is_dir()` | `FILE_ATTRIBUTE_REPARSE_POINT` |
+  | :--- | :---: | :---: | :---: |
+  | 심볼릭 링크(파일/디렉터리, `mklink`) | true | false | true |
+  | 정션(`mklink /J`) | **true** | **false** | true |
+  | 볼륨 탑재 지점 | true | false | true |
+  | OneDrive 자리표시자 / dedup / appexeclink | **false** | false | true |
 
-  즉 정션은 `is_dir() == true`로 보고되어 **평범한 폴더처럼 걸어 들어간다**. 게다가 `std::fs::metadata()`(링크를 따라감)로 크기를 재던 `directory_size`는 정션 대상 디스크 전체를 합산했고, `remove_dir_all` 계획에도 정션이 후보로 올라올 수 있었다.
+  두 가지가 따라온다. ① `std`는 **정션을 링크로 본다**(그래서 `is_symlink()`만으로도 최신 Rust에서는 링크를 건너뛴다 — 다만 이는 표준 라이브러리의 성질이고, 남은 리파스 태그는 링크로 보고되지 않으므로 속성 검사가 필요하다). ② 진짜 함정은 **`fs::metadata()`(링크를 따라감)로 크기를 재고 `is_dir()`로 판단하던 코드**다 — 정션의 `metadata()`는 대상 디렉터리를 돌려주므로 `is_dir()`가 true가 되고, 그때부터 순회는 폴더 밖으로 나가거나 `loop -> .`에서 끝나지 않는다. 실제로 `retention::directory_size`/`Entry::read`가 그랬고 `remove_dir_all` 계획에도 정션이 후보로 올라올 수 있었다.
 - **검증된 해결책**:
   - `blackwall_core::links`: `link_at(path) -> io::Result<Option<LinkKind>>`(심볼릭 vs 리파스 포인트), `link_kind_of(&Metadata)`(반드시 `symlink_metadata`/`DirEntry::file_type`처럼 **따라가지 않은** 메타데이터), `is_link`, 그리고 경고 문장 생성기 두 개(순회용·쓰기 차단용).
-  - 순회: 디렉터리로 내려가기 **전에** `link_at`을 묻고, 링크면 `skipped_links`를 세고 `"<path>: a reparse point (junction or mount point) is not followed"`를 warnings에 남긴다. 숫자를 세는 이유는 "폴더를 봤다"와 "폴더 밖으로 나가지 않았다"가 다른 주장이기 때문이다(`RecoveryScan.skipped_links`, `--recover --json`).
+  - 순회: 디렉터리로 내려가기 **전에** `link_at`(=`symlink_metadata`)을 묻고, 링크면 `skipped_links`를 세고 `"<path>: a symbolic link or junction is not followed"` / `"… a reparse point that is not a symbolic link is not followed"`를 warnings에 남긴다. 숫자를 세는 이유는 "폴더를 봤다"와 "폴더 밖으로 나가지 않았다"가 다른 주장이기 때문이다(`RecoveryScan.skipped_links`, `--recover --json`).
   - 보존: `Entry::read`가 링크를 `ErrorKind::InvalidInput`으로 **거부**하고, `apply()`가 계획에 링크가 들어 있어도 지우지 않고 오류로 보고하며, `directory_size`는 링크를 0바이트로 보고 들어가지 않는다.
   - 디코이: `symlink_metadata`로 먼저 보고 링크면 `withheld + reason=decoy_path_is_link`, 쓰기는 `OpenOptions::create_new(true)`(=CREATE_NEW) — 검사와 쓰기 사이에 링크가 생겨도 **따라 쓰지 않고 `AlreadyExists`로 실패**한다(TOCTOU 봉합).
-  - 테스트는 `#[cfg(unix)]` 심볼릭 링크로 같은 세 가지(밖으로 나가기·자기 루프·끊긴 링크)를 고정하고, Windows 정션은 CI 스모크가 `New-Item -ItemType Junction`으로 실제로 만들어 검증한다(정션 생성에는 권한이 필요 없다).
-- **재발 방지 주의사항**: 크로스 플랫폼 코드에서 "링크"를 `is_symlink()` 하나로 판단하지 마십시오. 그리고 **쓰기 경로**에도 같은 검사가 필요합니다 — 순회에서 건너뛰는 것만으로는 디코이 이름을 링크로 바꿔치기해 폴더 밖 파일을 덮어쓰는 공격을 막지 못합니다.
+  - 테스트는 `#[cfg(unix)]` 심볼릭 링크로 같은 세 가지(밖으로 나가기·자기 루프·끊긴 링크)를 고정하고, Windows 정션은 CI 스모크가 `New-Item -ItemType Junction`으로 실제로 만들어 검증한다(정션 생성에는 권한이 필요 없다). 첫 실행에서 **실측값이 내 가정을 뒤집었다**: `skipped_links=2, files_scanned=0`으로 두 정션을 모두 건너뛰었지만 경고 문구는 "symbolic link"였다(정션을 링크로 보는 `std`의 동작) → 표와 문구를 실측에 맞게 고치고, 스모크는 "**각 링크가 이름으로 보고된다**(조용히 건너뛰지 않는다)"를 단언하도록 바꿨다.
+- **재발 방지 주의사항**: 크로스 플랫폼 코드에서 "링크"를 `is_symlink()` 하나로 판단하지 말고, **`metadata()`(따라감) 대신 `symlink_metadata`/`DirEntry::file_type`(안 따라감)**을 쓰십시오. 그리고 **쓰기 경로**에도 같은 검사가 필요합니다 — 순회에서 건너뛰는 것만으로는 디코이 이름을 링크로 바꿔치기해 폴더 밖 파일을 덮어쓰는 공격을 막지 못합니다. 마지막으로, 플랫폼 동작을 문서에 표로 적을 때는 **그 플랫폼에서 실제로 돌려본 값**을 적으십시오(이 항목의 첫 표는 틀렸고 CI가 고쳤습니다).
 
 ### [KH-088] 읽지 못한 것은 다시 쓰지 않는다 — 삭제·치유·CLI가 공유하는 한 가지 규칙
 
