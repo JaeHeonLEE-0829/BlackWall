@@ -1195,9 +1195,11 @@ try {
             Assert-True -Condition ($errorDetail.Length -gt 0) -Message ("the ERROR row carries its reason: " + $errorDetail) | Out-Null
         }
         $koreanOut = Join-Path $partialOut ("[" + [char]0xC2E0 + [char]0xACE0 + [char]0xC11C + "] 2026 budget (draft) #1.xlsx")
-        Assert-True -Condition (Test-Path $koreanOut) -Message ("a Korean name with spaces, brackets and a hash was written intact: " + $koreanOut) | Out-Null
-        if (Test-Path $koreanOut) {
-            $koreanHash = (Get-FileHash -Path $koreanOut -Algorithm SHA256).Hash.ToLower()
+        # -LiteralPath on purpose: PowerShell reads `[...]` in -Path as a wildcard character
+        # class, so a plain Test-Path would report the file as missing even when it exists.
+        Assert-True -Condition (Test-Path -LiteralPath $koreanOut) -Message ("a Korean name with spaces, brackets and a hash was written intact: " + $koreanOut) | Out-Null
+        if (Test-Path -LiteralPath $koreanOut) {
+            $koreanHash = (Get-FileHash -LiteralPath $koreanOut -Algorithm SHA256).Hash.ToLower()
             $expectedNameHash = [string](Get-JsonField -Document $resilienceSource -Name "plaintext_sha256")
             Assert-True -Condition ($koreanHash -eq $expectedNameHash.ToLower()) -Message "the Korean-named plaintext is byte-identical to the original" | Out-Null
         }
