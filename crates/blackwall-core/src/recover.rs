@@ -2152,6 +2152,8 @@ mod tests {
 
         assert_eq!(report.recovered.len(), 2);
         assert!(report.failed.is_empty());
+        // Separators are normalised: on Windows `strip_prefix` yields `protected\doc.pdf`
+        // while the assertion compares the portable form (KH-030).
         let names: Vec<String> = report
             .recovered
             .iter()
@@ -2160,7 +2162,7 @@ mod tests {
                     .strip_prefix(&out)
                     .expect("under output dir")
                     .to_string_lossy()
-                    .to_string()
+                    .replace('\\', "/")
             })
             .collect();
         assert!(
