@@ -10,10 +10,10 @@
 | :--- | :--- |
 | **현재 Phase** | Phase 1 완료(Milestone 1~3) → Phase 2 완료(Milestone 1~3) → **Phase 3 진행 중**: **Milestone 1**(커널 미니필터 + `ObRegisterCallbacks` 프로세스 보호 + 통신 포트) 완료, **Milestone 2**(스레드 핸들 보호 + 테스트 서명 + MSI 드라이버 스테이징) 완료, **Milestone 3**(추출 키 복구 어시스턴트 + `--doctor` 7항목 자가진단·자기치유 + WinHTTP 실제 TLS·재시도·오프라인 폴백) 완료, **Phase 3 후속 — 3탭 대시보드 UI 개편** 완료, **하드닝 Wave 1**(설치·기동·복구·장애 복원력) 완료, **하드닝 Wave 2**(네트워크 격리 영구 고립 방지 + 서비스 기동·중복 실행 복구 + 장기 운용 상한 + MSI 업그레이드/제거 안전성) 완료, **하드닝 Wave 3**(대용량 복구 중단·재개 체크포인트 + `intel.db` 동시성·스키마 다운그레이드 보호 + `--doctor` 격리 잔여 자동 정리) 완료, **하드닝 Wave 4**(복구 위저드 `[복구 중단]`/`[이어서 복구]` + 룰 번들 활성화 검증·마지막 정상 본·자기 치유 롤백 + `--doctor --json` `fixed` + 트레이 풍선 알림) 완료, **하드닝 Wave 5**(`--doctor` 11번째 `intel-rules` 검사 + 풍선 클릭 탭 이동(`NIN_BALLOONUSERCLICK`) + SCM `STOP`/`SHUTDOWN`/`PRESHUTDOWN` 체크포인트 플러시 + 디코이 자가 치유·시스템/백신/자기 제외) 완료, **하드닝 Wave 6**(`allowlist` 경로+해시 결속으로 바이너리 교체 방어 + SCM 재시작 5단계 사다리 자기 재적용(`--service-hardening`) + 10,000 이벤트 버스트 상한/백프레셔 + 트레이 재연결 전이 추적) 완료 — 커널 실기 로드/차단·풍선 실제 표시·실기 재시작 복구는 `[PENDING_WINDOWS_HOST_VERIFY]` |
 | **에이전트 상태** | `ACTIVE` (가능한 상태: `ACTIVE` / `WAITING_QUOTA_RESET` / `BLOCKED`) |
-| **마지막 완료 커밋** | 문서 tip (Wave 6 기록). 코드 `57cc5f0` (Wave 6 본체 + XML 주석 수정, Run [49031003104](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/49031003104) **두 잡 PASS** — Linux 58초 / Windows 16분 27초). 첫 푸시 `edbbb4c`는 `BlackWall.wxs`의 XML 주석에 `--`가 들어가 `wix build`가 exit 104로 실패(Run [49029730521](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/49029730521) Linux PASS / Windows FAIL 1건) → 주석만 고쳐 통과. 이전: `a770f36`/`cf5e19d`(Wave 5, Run 49023274833/49024387757 두 잡 PASS) |
+| **마지막 완료 커밋** | 코드 `92425b1` (Wave 6 최종: 허용 목록 해시 결속 + `--allowlist-check` + SCM 사다리 + 버스트 상한 + 재연결, Run [49033272103](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/49033272103) **두 잡 PASS** — Linux 59초 / Windows 9분 2초). 중간: `57cc5f0` (Run [49031003104](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/49031003104) 두 잡 PASS), `16d887f` (문서, Run [49032894037](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/49032894037) 두 잡 PASS). 첫 푸시 `edbbb4c`는 `BlackWall.wxs`의 XML 주석에 `--`가 들어가 `wix build` exit 104로 실패(Run [49029730521](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/49029730521) Linux PASS / Windows FAIL 1건). 이전: `a770f36`/`cf5e19d`(Wave 5, Run 49023274833/49024387757 두 잡 PASS) |
 | **현재 진행 중 작업** | 없음 (작업 트리 `CLEAN`) — 하드닝 Wave 6 완료, Wave 7 대기 |
 | **다음 예정 작업** | **하드닝 Wave 7 — 업데이트 피드 실활성화·실기 검증**: ① 서명된 릴리스 서버 URL·Ed25519 공개키 **실값 고정**과 정기 확인 스케줄(현재는 수동 `--feed-sync`) ② `allowlist_hash_mismatch` 뒤처리: 교체된 이미지를 격리 폴더로 옮길지, 사용자에게 물을지 정책 결정 ③ VM 실기: `testsigning` 드라이버 로드·`taskkill` 차단·Driver Verifier 24시간·유휴 RAM·1클릭 설치 + **SCM 재시작 사다리 실기**(서비스 강제 종료 4회 → `sc qfailure`·`service_recovery` 로그·자동 복귀) ④ 실사용 24시간 관찰(오탐률·유휴 CPU/RAM·`state_caps` 평탄성·`watch_dropped`) ⑤ MSI 업그레이드/제거 실기 |
-| **마지막 업데이트 (KST)** | `2026-12-13 07:12 KST` |
+| **마지막 업데이트 (KST)** | `2026-12-13 07:28 KST` |
 
 ### 환경 및 검증 경계 (2026-12-11, 사용자와 합의된 전제)
 
@@ -211,7 +211,7 @@
 | **도달 한도 유형** | `-` (`Daily` / `Weekly` / `Both`) |
 | **추정 사용률 (%)** | `-` |
 | **다음 초기화 예정 시각 (KST)** | `-` |
-| **안정 커밋 해시 (`main`)** | `57cc5f0` (하드닝 Wave 6 — Run 49031003104 두 잡 PASS, `allowlist` 해시 결속, SCM 5단계 재시작 사다리 `--service-hardening`, 버스트 상한·백프레셔, 트레이 재연결 추적, MSI 4,415,488B(드라이버 스테이징)) |
+| **안정 커밋 해시 (`main`)** | `92425b1` (하드닝 Wave 6 — Run 49033272103 두 잡 PASS, `allowlist` 경로+해시 결속·`--allowlist-check`, SCM 5단계 재시작 사다리 `--service-hardening`, 10,000 이벤트 상한·백프레셔, 트레이 재연결 추적, MSI 4,415,488B(드라이버 스테이징)) |
 | **작업 트리 청결 여부** | `CLEAN` |
 | **재개 시 첫 번째 실행 지시** | `1) AGENTS.md, docs/PROGRESS.md, docs/KNOWHOW.md(KH-037~086) 읽기 -> 2) Tier 1(fmt/clippy/test host+msvc, CC/AR/링커=.toolchain/bin, CC_x86_64_pc_windows_msvc=/bin/false) 재실행 -> 3) 하드닝 Wave 7 착수(업데이트 피드 실활성화·릴리스 서명 배포) 또는 VM 실기 검증(testsigning 드라이버 로드·taskkill 차단·`sc stop`/강제 종료 4회 후 자동 복귀·풍선 실제 표시)` |
 
@@ -221,7 +221,7 @@
 
 > 기능 구현 → 코드검증 → 실검증 완료 시마다 아래 형식으로 최상단에 최신 커밋 보고를 누적 기록하십시오. UI 스크린샷은 반드시 `docs/reports/screenshots/YYYYMMDD_<slug>.png`에 저장·커밋한 뒤 상대 경로로 첨부합니다.
 
-### [2026-12-13 07:12 KST] `57cc5f0`(+`edbbb4c`) — 하드닝 Wave 6: `allowlist` 해시 결속 · SCM 재시작 사다리 · 10,000 이벤트 버스트 상한 · 트레이 재연결
+### [2026-12-13 07:28 KST] `92425b1`(+`16d887f`/`57cc5f0`/`edbbb4c`) — 하드닝 Wave 6: `allowlist` 해시 결속 · SCM 재시작 사다리 · 10,000 이벤트 버스트 상한 · 트레이 재연결
 
 - **Phase / 마일스톤**: Phase 3 후속 — 사용자 지시("아직 제 컴퓨터에서 시험할 때가 아니니 … 온갖 상황과 오류에 대비해서 대책을 만들고 시험하고 업데이트해주세요")에 따른 **하드닝 Wave 6**. 이번 Wave의 질문은 "막나"가 아니라 **"사용자가 허용한 그 파일이 아직 그 파일인가, 서비스가 네 번째로 죽으면 보호는 돌아오나, 폴더에 1만 개 파일이 한꺼번에 생기면 메모리는 어디까지 가나, 서비스가 재시작한 것을 트레이가 말해 주나"** 였다.
 - **주요 변경점**:
@@ -240,21 +240,21 @@
   - `cargo clippy --workspace --all-targets -- -D warnings`: PASS
   - `cargo clippy -p blackwall-svc -p blackwall-tray --all-targets --target x86_64-pc-windows-msvc -- -D warnings`: PASS (`CC_x86_64_pc_windows_msvc=/bin/false`)
   - `cargo check --workspace --target x86_64-pc-windows-msvc`: PASS
-  - `cargo test --workspace`: PASS — **775 passed, 0 failed, 1 ignored** (core 153→**156** + intel 119 + sim 28 + svc 293→**320** + tray 146→**152**+1 ignored), 신규 **36개**. Windows 네이티브 **779 passed**(svc 324 = +4 `service.rs`).
-  - 로컬 실측: `blackwall-svc --service-hardening` → `status=windows_only … ladder=restart/5s,…,restart/300s` + `command=sc.exe failure …`; `blackwall-tray --reconnect-selftest` → `lost`(4초) `restored outage_ms=4000 failed_polls=2` ×2, `summary online=true outages=2 restores=2`; 콘솔 서비스 3초 기동·종료 `flush="reason=stop steps=7/7 complete=true"`.
-- **실검증 결과 (Tier 2, `windows-latest`) — Run [49031003104](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/49031003104) (`57cc5f0`), 두 잡 PASS**:
+  - `cargo test --workspace`: PASS — **776 passed, 0 failed, 1 ignored** (core 153→**156** + intel 119 + sim 28 + svc 293→**321** + tray 146→**152**+1 ignored), 신규 **37개**. Windows 네이티브 **780 passed**(svc 325 = +4 `service.rs`).
+  - 로컬 실측: `blackwall-svc --allowlist-check` → 같은 바이너리 `status=allowlisted_verified bypass=true`, 같은 경로를 다른 바이트로 덮은 뒤 `status=allowlist_hash_mismatch bypass=false`(두 다이제스트 출력); `blackwall-svc --service-hardening` → `status=windows_only … ladder=restart/5s,…,restart/300s` + `command=sc.exe failure …`; `blackwall-tray --reconnect-selftest` → `lost`(4초) `restored outage_ms=4000 failed_polls=2` ×2, `summary online=true outages=2 restores=2`; 콘솔 서비스 3초 기동·종료 `flush="reason=stop steps=7/7 complete=true"`.
+- **실검증 결과 (Tier 2, `windows-latest`) — Run [49031003104](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/49031003104) (`57cc5f0`) 및 최종 Run [49033272103](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/49033272103) (`92425b1`), 두 잡 PASS**:
 
   | 스모크 어서션 (Wave 6 신규) | 실측값 |
   | :--- | :--- |
   | MSI 실패 조치 정적 감사 | PASS — `util:ServiceConfig` 첫 실패 재시작·**restart 3개**·`ResetPeriodInDays=1`·**reboot 조치 없음** |
-  | `--allowlist-check` 같은 바이너리 | PASS — `listed=true status=allowlisted_verified bypass=true`, `expected_sha256`=`actual_sha256` |
-  | `--allowlist-check` **교체된** 바이너리 | PASS — 같은 경로·다른 바이트 → `status=allowlist_hash_mismatch bypass=false`, `--json`도 `bypass=false`/`status=allowlist_hash_mismatch` |
+  | `--allowlist-check` 같은 바이너리 | PASS — `listed=true status=allowlisted_verified bypass=true`, `expected_sha256=07ff43ac…`=`actual_sha256=07ff43ac…` |
+  | `--allowlist-check` **교체된** 바이너리 | PASS — 같은 경로·다른 바이트 → `status=allowlist_hash_mismatch bypass=false`, `expected=07ff43ac… / actual=d5a95ddd…`, `--json`도 `bypass=false` |
   | `--service-hardening` | PASS — `status=not_installed service=BlackWall actions=5 reset_period_secs=86400 non_crash_failures=true ladder=restart/5s,restart/15s,restart/30s,restart/60s,restart/300s` + `command=sc.exe failure BlackWall reset= 86400 actions= restart/5000/…/restart/300000` (러너에 서비스가 없으니 **applied라고 하지 않음**) |
   | `--service-hardening --verify` | PASS — `status=unavailable`(SCM을 읽을 수 없을 때 정직) |
   | `--reconnect-selftest` | PASS — `restored outage_ms=4000 failed_polls=2` 2회, `summary online=true outages=2 restores=2 last_outage_ms=4000 total_offline_ms=8000` |
   | `wix build` (v5.0.2) | PASS — MSI **4,415,488 B**(드라이버 스테이징 `True`), 정적 감사 전 항목 |
   | 기존 전 항목(카나리·동결·덤프·키 복구·복구 중단/재개·BOM/0바이트/절단 키·잠긴 파일·한글 이름·룰 번들 의사·디코이 치유·제외 판정·풍선 라우팅·`--unisolate`·`--prune-only`·중복 기동·MSI 감사·IPC 액션) | 전부 PASS |
-  - 잡 소요: `linux-cross-check` **58초** / `windows-build-and-test` **16분 27초**
+  - 잡 소요: `49031003104` Linux **58초** / Windows **16분 27초**, `49033272103` Linux **59초** / Windows **9분 2초**
   - **CI 반복 이력(수정 근거)**: `49029730521`(`edbbb4c`) Linux PASS / Windows **FAIL 1건** — `BlackWall.wxs`가 XML로 파싱되지 않음(`An XML comment cannot contain '--'`, line 200) → `wix build` exit 104, MSI 0바이트. 원인은 내가 새로 쓴 주석의 `` `--service-hardening` `` → 주석을 "the service-hardening switch"로 바꾸고 **푸시 전에 Python XML 파서로 검증**(`57cc5f0`) → `49031003104` 전 항목 PASS.
 - **UI / 실행 화면 캡처**: 창·풍선 실물은 여전히 `[PENDING_WINDOWS_UI_CAPTURE]`. 이번 Wave의 UI 표면은 텍스트로 고정된다 — `status=서비스 재연결됨 — 4초 끊겼다가 돌아왔습니다 (실패 2회)`, `service_reconnected outage_ms=4000`, `summary online=true outages=2 restores=2`.
 - **`[PENDING_WINDOWS_HOST_VERIFY]` 항목(이번 Wave에서 추가/갱신)**:
