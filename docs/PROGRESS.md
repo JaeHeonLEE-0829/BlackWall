@@ -8,12 +8,12 @@
 
 | 항목 | 현재 값 |
 | :--- | :--- |
-| **현재 Phase** | Phase 1 완료(Milestone 1~3) → Phase 2 완료(Milestone 1~3) → **Phase 3 진행 중**: **Milestone 1**(커널 미니필터 + `ObRegisterCallbacks` 프로세스 보호 + 통신 포트) 완료, **Milestone 2**(스레드 핸들 보호 + 테스트 서명 + MSI 드라이버 스테이징) 완료, **Milestone 3**(추출 키 복구 어시스턴트 + `--doctor` 7항목 자가진단·자기치유 + WinHTTP 실제 TLS·재시도·오프라인 폴백) 완료 — 커널 실기 로드/차단 검증만 `[PENDING_WINDOWS_HOST_VERIFY]` |
+| **현재 Phase** | Phase 1 완료(Milestone 1~3) → Phase 2 완료(Milestone 1~3) → **Phase 3 진행 중**: **Milestone 1**(커널 미니필터 + `ObRegisterCallbacks` 프로세스 보호 + 통신 포트) 완료, **Milestone 2**(스레드 핸들 보호 + 테스트 서명 + MSI 드라이버 스테이징) 완료, **Milestone 3**(추출 키 복구 어시스턴트 + `--doctor` 7항목 자가진단·자기치유 + WinHTTP 실제 TLS·재시도·오프라인 폴백) 완료, **Phase 3 후속 — 3탭 대시보드 UI 개편**(승인 목업 반영: 보호 상태·위협 대응 / 추출 키 복구 위저드 / 자가진단, `--print-dashboard`·`--print-recover`·`--print-doctor`로 CI 검증) 완료 — 커널 실기 로드/차단 검증만 `[PENDING_WINDOWS_HOST_VERIFY]` |
 | **에이전트 상태** | `ACTIVE` (가능한 상태: `ACTIVE` / `WAITING_QUOTA_RESET` / `BLOCKED`) |
-| **마지막 완료 커밋** | `692b60f` (문서) / 기능 `1a5e8f5` — Phase 3 Milestone 3, Run [48946632977](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48946632977) **두 잡 PASS**, 문서 Run [48948528616](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48948528616) PASS. 기능 커밋 `a13957f`(core 복구 엔진) · `f0c27ca`(시뮬레이터 실제 암호문) · `b60298c`(svc 복구 CLI·doctor·TLS), 수정 `ebd5d13`/`0ac32f1`/`1a5e8f5`. 스모크에서 **복구 4건 바이트 일치**, doctor 7검사(`overall=WARN`, exit 0), TLS `status=offline`·`attempts=2`, 드라이버 21,504B(서명 PASS), MSI **4,243,456B** |
+| **마지막 완료 커밋** | `1b9e499` (스모크 `--out`) — 3탭 대시보드 UI 개편, Run [48967317777](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48967317777) **두 잡 PASS**(Linux 1분 12초 / Windows 14분 38초). 기능 `49c9ac1` · 보완 `33d3e09`(버튼 라벨·stale 미리보기) · `a9beae6`(스모크 HasExited) · `ee1d097`(KH-051~053 + 미리보기 3장) · `1b9e499`(`--out` + 스모크 리다이렉션 제거). 스모크에서 `--print-dashboard`(탭·배너·4카드·타임라인), `--print-recover`(verified=4, 키 `426c…6963`), `--print-doctor`(7검사), `--recover-only`(1건만 기록) 전부 PASS, MSI **4,304,896B**
 | **현재 진행 중 작업** | 없음 (작업 트리 `CLEAN`) |
 | **다음 예정 작업** | ① 대시보드 UI 개편(사용자가 확정한 디자인 반영 — `--doctor --json`/`--recover --json`이 그 화면의 데이터源) ② 추출 키 복구를 대시보드에서 실행하는 버튼(현재는 CLI 전용) ③ 압데이트 피드 활성화: 릴리스 서버 URL·Ed25519 공개키·룰 번들 발행이 정해져야 `Updater` 호출 지점을 만들 수 있다(현재 `Updater`는 전송 계층만 실제) ④ VM 실기: `testsigning` 드라이버 로드·`taskkill` 차단·스레드 suspend 거부·Driver Verifier 24시간 ⑤ EV/Attestation 인증서로 실제 MS 서명 제출(수동 릴리스) ⑥ 유휴 RAM 실측·클린 VM 1클릭 설치(`[PENDING_WINDOWS_HOST_VERIFY]`) |
-| **마지막 업데이트 (KST)** | `2026-12-12 17:00 KST` |
+| **마지막 업데이트 (KST)** | `2026-12-12 20:15 KST` |
 
 ### 환경 및 검증 경계 (2026-12-11, 사용자와 합의된 전제)
 
@@ -210,13 +210,68 @@
 | **다음 초기화 예정 시각 (KST)** | `-` |
 | **안정 커밋 해시 (`main`)** | `1a5e8f5` (Phase 3 Milestone 3 — Run 48946632977 두 잡 PASS, 복구 4건 바이트 일치·doctor 7검사·TLS 오프라인 폴백·드라이버 21,504B 서명·MSI 4,243,456B) |
 | **작업 트리 청결 여부** | `CLEAN` |
-| **재개 시 첫 번째 실행 지시** | `1) AGENTS.md, docs/PROGRESS.md, docs/KNOWHOW.md(KH-037~050) 읽기 -> 2) Tier 1(fmt/clippy/test host+msvc, CC_x86_64_pc_windows_msvc=/bin/false) 재실행 -> 3) 대시보드 UI 개편 또는 VM 실기 검증(testsigning 드라이버 로드·taskkill 차단) 착수` |
+| **재개 시 첫 번째 실행 지시** | `1) AGENTS.md, docs/PROGRESS.md, docs/KNOWHOW.md(KH-037~054) 읽기 -> 2) Tier 1(fmt/clippy/test host+msvc, CC/AR/링커=.toolchain/bin, CC_x86_64_pc_windows_msvc=/bin/false) 재실행 -> 3) 대시보드 복구 위저드 문서 폴더 배선 또는 VM 실기 검증(testsigning 드라이버 로드·taskkill 차단) 착수` |
 
 ---
 
 ## 3. 누적 커밋 및 UI·실검증 보고 아카이브
 
 > 기능 구현 → 코드검증 → 실검증 완료 시마다 아래 형식으로 최상단에 최신 커밋 보고를 누적 기록하십시오. UI 스크린샷은 반드시 `docs/reports/screenshots/YYYYMMDD_<slug>.png`에 저장·커밋한 뒤 상대 경로로 첨부합니다.
+
+### [2026-12-12 20:15 KST] `49c9ac1`(+`33d3e09`/`a9beae6`/`ee1d097`/`1b9e499`) — 대시보드 3탭 UI 개편: 보호 상태 · 추출 키 복구 위저드 · 자가진단
+
+- **Phase / 마일스톤**: Phase 3 후속 — 사용자가 승인한 3탭 `egui` 대시보드 UX/UI 구현(승인 목업: `downloads/blackwall-ui-{overview,recover,doctor}.png`)
+- **주요 변경점**:
+  - `crates/blackwall-tray/src/dashboard.rs`(개편): 승인 팔레트(`BG 27,27,30` / `PANEL 36,37,42` / `CARD 45,47,54` / `ACCENT 74,144,226` / `GOOD 62,196,125` / `WARN 238,179,56` / `BAD 232,82,82`), 창 `880×580`, 탭 스트립·배지·버튼 위젯, 워커 스레드 `Job`(mpsc 폴링)로 `--recover`/`--doctor` 실행 중에도 창이 멈추지 않음. 온디맨드 구조(eframe/glow는 `[보호 상태 열기]`에서만, 닫으면 Drop)와 `malgun.ttf` 런타임 로딩 유지
+  - `dashboard/overview.rs`(신규): 위협 배너(동결/덤프/추출 키 상태) · 2×2 상태 카드(커널 미니필터 / ETW&디코이 / 인텔&TLS / 호스트 네트워크) · 대응 타임라인 · 하단 5버튼(오탐 재개 / 프로세스 종료 / 호스트 전체 격리 / 추출 키로 파일 복구 → / 닫기)
+  - `dashboard/recover.rs`(신규): 사건 폴더·대상 폴더 입력, 키 후보 마스킹(`4a9f…c812`) + 검증 건수, `VERIFIED/PROBABLE/UNMATCHED` 목록 + 체크박스, `[미리보기 (Dry-Run)]` → `[선택 파일 복구 실행]`, 원본 `.locked` 유지·평문은 `%LOCALAPPDATA%\BlackWall\Recovered\<사건>`
+  - `dashboard/doctor.rs`(신규): 7검사 한국어 제목 + PASS/WARN/FAIL 배지 + 조치 힌트, `[전체 다시 점검]`/`[손상 파일 자동 복구]`/`[진단 JSON 내보내기]`(→ `%LOCALAPPDATA%\BlackWall\exports\doctor-YYYYMMDD-HHMMSS.json`, UTC)
+  - `dashboard/incident.rs`(신규): 서비스의 `incident.json`(schema 1) 리더 — 배너·타임라인을 **측정값**으로 채우고, 읽을 수 없으면 스냅샷만으로 만든 2줄 타임라인으로 폴백
+  - `dashboard/run.rs`(신규): `Runner` 트레이트(주입식) + `ProcessRunner`, `blackwall-svc` 경로 해석(같은 폴더 → `%ProgramFiles%\BlackWall` → `BLACKWALL_SVC_EXE`)
+  - `crates/blackwall-svc/src/recover_cli.rs`·`cli.rs`: **`--recover-only <PATH>`(반복)** 추가 — 위저드의 체크박스가 실제 실행에 반영되도록 스캔 결과를 보고·적용 전에 필터(선택 0건이면 전체 복구로 되돌아가지 않고 경고)
+  - `crates/blackwall-tray/src/{main.rs,options.rs}`: `--print-recover <DIR> [--scan-dir <DIR>]`, `--print-doctor`, `--out <PATH>`(모든 헤드리스 명령의 보고를 파일로) 추가
+  - `scripts/ci-smoke-windows.ps1`: 12b-bis(탭·배너·4카드·타임라인·복구 버튼), 12c(`--print-recover`), 12d(`--print-doctor`, `%ProgramData%`를 임시 폴더로 돌려 러너 오염 방지), 10b-bis(`--recover-only`가 1건만 기록·나머지 미기록), `Invoke-Tray`가 `--out`으로 보고를 받도록 개편
+  - `docs/KNOWHOW.md`: `KH-051`(뷰 모델 + 주입식 Runner + `--print-*` 덤프로 Windows 전용 창을 CI가 검증), `KH-052`(체크박스는 명령줄이 따라와야 한다), `KH-053`(배너·타임라인은 `incident.json`에서), `KH-054`(`Start-Process -RedirectStandardOutput`은 프로세스가 아니라 상속된 핸들을 기다린다)
+- **코드 검증 결과 (Tier 1, Linux 로컬)**:
+  - `cargo fmt --all -- --check`: PASS
+  - `cargo test --workspace`: PASS — **510 passed, 0 failed** (core 98 + intel 97 + sim 28 + svc 199 + tray 88)
+  - `cargo clippy --workspace --all-targets -- -D warnings`: PASS
+  - `cargo check --workspace --target x86_64-pc-windows-msvc`: PASS (C 컴파일러 없이)
+  - `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings`: PASS
+  - PowerShell 5.1 구조 린트(`/workspace/tools/pslint.py`): PASS
+  - 이 환경에서는 `CC`/`AR`/링커를 모두 `.toolchain/bin`(zigcc-target·zigar)로 지정해야 한다(계획에는 CC/링커만 안내되어 있었음)
+- **인터페이스 (이번에 추가/고정)**:
+  - `blackwall-tray --print-dashboard` → 탭1 덤프 + `recover loaded=false` / `doctor loaded=false`
+  - `blackwall-tray --print-recover <DIR> [--scan-dir <DIR>]` → 위저드 뷰 모델(`recover verified=… files_scanned=… dry_run=…`, `key …`, `file index=… status=… badge=… selected=…`, `button id=dashboard:recover_preview|recover_apply`)
+  - `blackwall-tray --print-doctor` → `doctor overall=… checks=7 …` + `check id=… status=… badge=…` 7건
+  - `blackwall-tray <COMMAND> --out <PATH>` → 보고를 파일로(표준출력 비움)
+  - `blackwall-svc --recover <DIR> … --recover-only <PATH>`(반복) → 선택한 파일만 보고·기록
+- **실검증 결과 (Tier 2, `windows-latest` = Windows Server 2025)** — Run [48967317777](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48967317777), **두 잡 모두 PASS**:
+
+  | 항목 | 실측값 |
+  | :--- | :--- |
+  | `linux-cross-check` | PASS — fmt, msvc 크로스체크, `cargo test -p blackwall-core` **98**, 1분 12초 |
+  | `windows-build-and-test` | PASS — fmt, clippy `-D warnings`, `cargo test --workspace` **516**, `cargo build --workspace --release`, 스모크 전 항목, 드라이버·MSI, **14분 38초** |
+  | Windows 테스트 분포 | core 98 / intel 97 / sim 28 / svc 201 / tray 92(+1 ignored: 미리보기 생성기) |
+  | **`--print-dashboard`** | PASS — `tab id=overview active=true`, `banner pid=1800 … badge=동결됨`, 4카드(`kernel-filter`·`etw-decoy`·`intel-tls`·`host-network`), `timeline step=1..7`(점수 +100 → 동결 → WFP → 덤프 728 KB → 키 1건 → `+7ms` 대응 완료), `button id=dashboard:recover:1800 enabled=true` |
+  | **`--print-recover`** | PASS — `verified=4 probable=0 unmatched=1 files_scanned=5`, `key index=0 AES-256 (240B) preview=426c…6963 verified_files=4`, 4건 `selected=true`, `[선택 파일 복구 실행]` 활성 |
+  | **`--print-doctor`** | PASS — `overall=WARN checks=7 passed=3 warned=4 failed=0 elevated=true`, 7개 id 전부, `error=` 없음 |
+  | **`--recover-only`** | PASS — `written=1 verified=1 files=1`, 선택한 1건만 디스크에 기록되고 나머지 트윈은 생성되지 않음 |
+  | 복구 dry-run / 실행(회귀) | PASS — `verified=4 written=0 keys=1`, `written=4` 바이트 일치 |
+  | doctor·TLS(회귀) | PASS — `overall=WARN checks=7`, `status=offline attempts=2` |
+  | 드라이버·MSI(회귀) | PASS — `signature status=Valid`, MSI **4,304,896 B**(드라이버 스테이징 True) |
+  | 스모크 최종 | `[smoke] RESULT: PASS` |
+- **Tier 2가 드러낸 결함과 수정 (이번 개편에서 해결)**:
+
+  | # | 증상 | 원인 | 수정 커밋 | 노하우 |
+  | :--- | :--- | :--- | :--- | :--- |
+  | 1 | 스모크가 `terminate` 단계에서 **40분간 무출력 정지**(2회 연속, 같은 지점) — 그런데 `tray-…-12.log`에는 `accepted=true; detail=terminate:1800:ok`가 완전히 기록되어 있었다 | `Start-Process -RedirectStandardOutput`의 복사 루프는 **프로세스 종료가 아니라 상속된 핸들이 모두 닫힐 때** 끝난다. `WaitForExit(15000)`으로는 그 대기를 끊을 수 없다 | `a9beae6`(HasExited 폴링+읽기 재시도) → `1b9e499`(**`--out <PATH>`로 트레이가 직접 보고를 쓰게** 하고 스모크는 리다이렉션 제거) | KH-054 |
+- **UI 캡처 (Linux에서 캡처 가능한 것만)** — 승인 레이아웃을 **뷰 모델 덤프에서** 렌더한 미리보기 3장(실제 `egui` 픽셀 아님, `scripts/preview-dashboard.py`로 재생성 가능):
+  - [탭1 보호 상태 · 위협 대응](./reports/screenshots/20261212_blackwall_dashboard_overview_preview.png)
+  - [탭2 추출 키 복구 위저드](./reports/screenshots/20261212_blackwall_dashboard_recover_preview.png)
+  - [탭3 자가진단 (--doctor)](./reports/screenshots/20261212_blackwall_dashboard_doctor_preview.png)
+  - 실제 창 렌더링(한글 폰트·배지·체크박스 실물)은 `[PENDING_WINDOWS_UI_CAPTURE]` — 사용자 PC에서 `blackwall-tray.exe` 실행 → 트레이 `[보호 상태 열기]` 한 번이면 확인된다
+- **다음 예정 작업**: ① 대시보드에서 실제 사용자 문서 폴더를 대상으로 복구하는 배선(현재는 사건 폴더/대상 폴더를 직접 입력) ② 업데이트 피드 활성화(릴리스 서버 URL·Ed25519 공개키·룰 번들) ③ VM 실기: `testsigning` 드라이버 로드·`taskkill` 차단·스레드 suspend 거부·Driver Verifier 24시간 ④ EV/Attestation 인증서로 실제 MS 서명 제출 ⑤ 유휴 RAM 실측·클린 VM 1클릭 설치(`[PENDING_WINDOWS_HOST_VERIFY]`)
 
 ### [2026-12-12 16:40 KST] `1a5e8f5` — Phase 3 Milestone 3: 추출 키 복구 어시스턴트 · `--doctor` 자가진단 · 실제 TLS 전송
 

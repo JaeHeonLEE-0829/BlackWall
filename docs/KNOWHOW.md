@@ -72,6 +72,7 @@
 | [KH-051](#kh-051-창은-windows에만-있는데-3탭-ui를-ci가-검증하게-만드는-법--뷰-모델--주입식-runner---print--덤프) | 창은 Windows에만 있는데 3탭 UI를 CI가 검증하게 만드는 법 — 뷰 모델 + 주입식 Runner + `--print-*` 덤프 | `crates/blackwall-tray/src/dashboard*`, `scripts/ci-smoke-windows.ps1` | `#ui`, `#rust`, `#tooling` | 2026-12-12 |
 | [KH-052](#kh-052-체크박스를-만드는-순간-명령줄이-따라와야-한다---recover-only가-없으면-ui는-거짓말이-된다) | 체크박스를 만드는 순간 명령줄이 따라와야 한다 — `--recover-only`가 없으면 UI는 거짓말이 된다 | `crates/blackwall-svc/src/recover_cli.rs`, `cli.rs`, `crates/blackwall-tray/src/dashboard/recover.rs` | `#ui`, `#security`, `#rust` | 2026-12-12 |
 | [KH-053](#kh-053-대시보드의-배너타임라인은-incidentjson에서-읽는다--추측-대신-측정값) | 대시보드의 배너·타임라인은 `incident.json`에서 읽는다 — 추측 대신 측정값 | `crates/blackwall-tray/src/dashboard/incident.rs`, `overview.rs` | `#ui`, `#security`, `#rust` | 2026-12-12 |
+| [KH-054](#kh-054-start-process--redirectstandardoutput은-프로세스가-아니라-상속된-핸들을-기다린다--헤드리스-보고는-자식이-파일로-쓰게-하라) | `Start-Process -RedirectStandardOutput`은 프로세스가 아니라 상속된 핸들을 기다린다 — 헤드리스 보고는 자식이 파일로 쓰게 하라 | `scripts/ci-smoke-windows.ps1`, `crates/blackwall-tray/src/{main.rs,options.rs}` | `#tooling`, `#vm-test`, `#rust` | 2026-12-12 |
 
 ---
 
@@ -823,3 +824,16 @@
   - 카드 4종은 `--doctor --json`의 `kernel-port`/`etw`/`data-dir`/`intel-db`에서 채우고, 아직 실행 전이면 배지를 `확인 필요`(중립)로 둔다 — "없음"과 "아직 모름"을 구분한다.
   - 경로 분해는 `Path::parent` 대신 **양쪽 구분자를 직접 처리**했다(`incident::parent_dir`) — Linux 단위 테스트에서 `C:\…\fast_rw_dump.bin`의 부모를 찾기 위해서다(KH-030).
 - **재발 방지 주의사항**: 화면에 시간·개수·상태를 넣기 전에 "이 값을 누가 측정했는가"를 물어라. 측정값이 없으면 표시하지 않거나 "모름"으로 표시한다. 스냅샷 스키마를 늘리는 것보다 이미 있는 사건 기록을 읽는 편이 계약 변경이 적다.
+
+### [KH-054] `Start-Process -RedirectStandardOutput`은 프로세스가 아니라 상속된 핸들을 기다린다 — 헤드리스 보고는 자식이 파일로 쓰게 하라
+
+- **작성일**: 2026-12-12
+- **관련 크레이트/파일**: `scripts/ci-smoke-windows.ps1`, `crates/blackwall-tray/src/main.rs`, `crates/blackwall-tray/src/options.rs`
+- **태그**: `#tooling` `#vm-test` `#rust`
+- **상황 / 증상**: 3탭 대시보드를 올린 뒤 Windows 스모크가 **두 번 연속 같은 지점**(`tray --action terminate` 직후)에서 **40분 넘게 무출력으로 멈췄다**. 그런데 그 호출의 출력 파일(`tray-…-12.log`)에는 `accepted=true; detail=terminate:1800:ok`가 **완전히** 기록되어 있었다 — 자식은 할 일을 다 했고, 부모(PowerShell)가 돌아오지 않았다. 취소한 러너의 아티팩트에서 스모크 요약 로그가 정확히 그 줄에서 끝난 것으로 위치를 확정했다.
+- **원인**: `Start-Process -RedirectStandardOutput/-RedirectStandardError`는 파이프를 만들어 자식의 출력을 파일로 **복사**하고, 그 복사 루프는 **모든 상속된 쓰기 핸들이 닫힐 때** 끝난다. 프로세스 종료(`WaitForExit(15000)`)로는 이 대기를 끊을 수 없어 15초 데드라인도, `HasExited` 폴링도 소용이 없었다. (스모크가 GUI/자식 프로세스를 다루기 시작하면서 이 경로가 처음으로 밟혔다.)
+- **검증된 해결책**:
+  - 자식이 **보고를 직접 파일로 쓰게** 했다: `blackwall-tray <COMMAND> --out <PATH>`(모든 헤드리스 명령 공통). 표준출력은 비고, PowerShell은 파이프를 소유하지 않는다. GUI에서 실행되는 도구에는 원래 콘솔이 없으므로 이 플래그 자체가 제품 기능이기도 하다.
+  - 스모크의 `Invoke-Tray`는 `Start-Process`를 **리다이렉션 없이** 호출하고, `HasExited` 폴링(15초) + 보고 파일 읽기(5회 재시도)로 바뀌었다. 이제 대기와 읽기 어디에도 무한 블록이 없다.
+  - 디버깅 순서로도 유효했다: ① 요약 로그가 멈춘 줄 = 블록 지점 ② 그 호출의 출력 파일 내용 = 자식은 정상 ③ 둘을 합치면 "부모의 대기"가 범인.
+- **재발 방지 주의사항**: CI 스크립트에서 자식의 stdout을 파일로 받아야 할 때 `-RedirectStandardOutput`을 무조건 신뢰하지 말 것. 자식이 손자 프로세스를 띄우는 순간 복사 루프의 종료 조건이 프로세스 수명과 분리된다. ① 자식에게 `--out` 같은 파일 출력을 주고 ② 부모는 종료 코드와 파일만 보며 ③ 대기는 항상 명시적 데드라인을 둔다(KH-022와 같은 규칙).
