@@ -8,12 +8,12 @@
 
 | 항목 | 현재 값 |
 | :--- | :--- |
-| **현재 Phase** | Phase 1 완료(Milestone 1~3) → Phase 2 완료(Milestone 1~3) → **Phase 3 진행 중**: **Milestone 1**(커널 미니필터 + `ObRegisterCallbacks` 프로세스 보호 + 통신 포트) 완료, **Milestone 2**(스레드 핸들 보호 + 테스트 서명 + MSI 드라이버 스테이징) 완료, **Milestone 3**(추출 키 복구 어시스턴트 + `--doctor` 7항목 자가진단·자기치유 + WinHTTP 실제 TLS·재시도·오프라인 폴백) 완료, **Phase 3 후속 — 3탭 대시보드 UI 개편** 완료, **하드닝 Wave 1**(설치·기동·복구·장애 복원력) 완료, **하드닝 Wave 2**(네트워크 격리 영구 고립 방지 + 서비스 기동·중복 실행 복구 + 장기 운용 상한 + MSI 업그레이드/제거 안전성) 완료, **하드닝 Wave 3**(대용량 복구 중단·재개 체크포인트 + `intel.db` 동시성·스키마 다운그레이드 보호 + `--doctor` 격리 잔여 자동 정리) 완료, **하드닝 Wave 4**(복구 위저드 `[복구 중단]`/`[이어서 복구]` + 룰 번들 활성화 검증·마지막 정상 본·자기 치유 롤백 + `--doctor --json` `fixed` + 트레이 풍선 알림) 완료, **하드닝 Wave 5**(`--doctor` 11번째 `intel-rules` 검사 + 풍선 클릭 탭 이동(`NIN_BALLOONUSERCLICK`) + SCM `STOP`/`SHUTDOWN`/`PRESHUTDOWN` 체크포인트 플러시 + 디코이 자가 치유·시스템/백신/자기 제외) 완료 — 커널 실기 로드/차단·풍선 실제 표시는 `[PENDING_WINDOWS_HOST_VERIFY]` |
+| **현재 Phase** | Phase 1 완료(Milestone 1~3) → Phase 2 완료(Milestone 1~3) → **Phase 3 진행 중**: **Milestone 1**(커널 미니필터 + `ObRegisterCallbacks` 프로세스 보호 + 통신 포트) 완료, **Milestone 2**(스레드 핸들 보호 + 테스트 서명 + MSI 드라이버 스테이징) 완료, **Milestone 3**(추출 키 복구 어시스턴트 + `--doctor` 7항목 자가진단·자기치유 + WinHTTP 실제 TLS·재시도·오프라인 폴백) 완료, **Phase 3 후속 — 3탭 대시보드 UI 개편** 완료, **하드닝 Wave 1**(설치·기동·복구·장애 복원력) 완료, **하드닝 Wave 2**(네트워크 격리 영구 고립 방지 + 서비스 기동·중복 실행 복구 + 장기 운용 상한 + MSI 업그레이드/제거 안전성) 완료, **하드닝 Wave 3**(대용량 복구 중단·재개 체크포인트 + `intel.db` 동시성·스키마 다운그레이드 보호 + `--doctor` 격리 잔여 자동 정리) 완료, **하드닝 Wave 4**(복구 위저드 `[복구 중단]`/`[이어서 복구]` + 룰 번들 활성화 검증·마지막 정상 본·자기 치유 롤백 + `--doctor --json` `fixed` + 트레이 풍선 알림) 완료, **하드닝 Wave 5**(`--doctor` 11번째 `intel-rules` 검사 + 풍선 클릭 탭 이동(`NIN_BALLOONUSERCLICK`) + SCM `STOP`/`SHUTDOWN`/`PRESHUTDOWN` 체크포인트 플러시 + 디코이 자가 치유·시스템/백신/자기 제외) 완료, **하드닝 Wave 6**(`allowlist` 경로+해시 결속으로 바이너리 교체 방어 + SCM 재시작 5단계 사다리 자기 재적용(`--service-hardening`) + 10,000 이벤트 버스트 상한/백프레셔 + 트레이 재연결 전이 추적) 완료 — 커널 실기 로드/차단·풍선 실제 표시·실기 재시작 복구는 `[PENDING_WINDOWS_HOST_VERIFY]` |
 | **에이전트 상태** | `ACTIVE` (가능한 상태: `ACTIVE` / `WAITING_QUOTA_RESET` / `BLOCKED`) |
-| **마지막 완료 커밋** | 문서 tip `cf5e19d` (Wave 5 기록, Run [49024387757](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/49024387757) **두 잡 PASS** — Linux 46초 / Windows 8분 56초). 코드 `a770f36` (Wave 5 본체, Run [49023274833](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/49023274833) **두 잡 PASS** — Linux 1분 5초 / Windows 8분 4초, **첫 시도 통과**). 이전: `4c53fb0`/`e8c7103`(Wave 4, Run [49015954266](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/49015954266) 두 잡 PASS) |
-| **현재 진행 중 작업** | 없음 (작업 트리 `CLEAN`) — 하드닝 Wave 5 완료, Wave 6 대기 |
-| **다음 예정 작업** | **하드닝 Wave 6 — 업데이트 피드 실활성화·알림 완성·VM 실기**: ① 서명된 릴리스 서버 URL·Ed25519 공개키 **실값 고정**과 정기 확인 스케줄(현재는 수동 `--feed-sync`) ② 풍선 알림의 **실기** 표시·클릭(집중 지원/알림 끄기 포함, 라우팅은 단위·CI 검증 완료) ③ VM 실기: `testsigning` 드라이버 로드·`taskkill` 차단·Driver Verifier 24시간·유휴 RAM·1클릭 설치(`[PENDING_WINDOWS_HOST_VERIFY]`) ④ 실사용 24시간 관찰(오탐률·유휴 CPU/RAM·알림 빈도) ⑤ **오탐 재개 후 학습**: 사용자가 `[오탐: 재개]`를 누른 이미지를 자동 allowlist로 승격할지 정책 결정 ⑥ MSI 업그레이드/제거 실기 |
-| **마지막 업데이트 (KST)** | `2026-12-13 05:50 KST` |
+| **마지막 완료 커밋** | 문서 tip (Wave 6 기록). 코드 `57cc5f0` (Wave 6 본체 + XML 주석 수정, Run [49031003104](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/49031003104) **두 잡 PASS** — Linux 58초 / Windows 16분 27초). 첫 푸시 `edbbb4c`는 `BlackWall.wxs`의 XML 주석에 `--`가 들어가 `wix build`가 exit 104로 실패(Run [49029730521](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/49029730521) Linux PASS / Windows FAIL 1건) → 주석만 고쳐 통과. 이전: `a770f36`/`cf5e19d`(Wave 5, Run 49023274833/49024387757 두 잡 PASS) |
+| **현재 진행 중 작업** | 없음 (작업 트리 `CLEAN`) — 하드닝 Wave 6 완료, Wave 7 대기 |
+| **다음 예정 작업** | **하드닝 Wave 7 — 업데이트 피드 실활성화·실기 검증**: ① 서명된 릴리스 서버 URL·Ed25519 공개키 **실값 고정**과 정기 확인 스케줄(현재는 수동 `--feed-sync`) ② `allowlist_hash_mismatch` 뒤처리: 교체된 이미지를 격리 폴더로 옮길지, 사용자에게 물을지 정책 결정 ③ VM 실기: `testsigning` 드라이버 로드·`taskkill` 차단·Driver Verifier 24시간·유휴 RAM·1클릭 설치 + **SCM 재시작 사다리 실기**(서비스 강제 종료 4회 → `sc qfailure`·`service_recovery` 로그·자동 복귀) ④ 실사용 24시간 관찰(오탐률·유휴 CPU/RAM·`state_caps` 평탄성·`watch_dropped`) ⑤ MSI 업그레이드/제거 실기 |
+| **마지막 업데이트 (KST)** | `2026-12-13 07:12 KST` |
 
 ### 환경 및 검증 경계 (2026-12-11, 사용자와 합의된 전제)
 
@@ -211,15 +211,57 @@
 | **도달 한도 유형** | `-` (`Daily` / `Weekly` / `Both`) |
 | **추정 사용률 (%)** | `-` |
 | **다음 초기화 예정 시각 (KST)** | `-` |
-| **안정 커밋 해시 (`main`)** | `a770f36` (하드닝 Wave 5 — Run 49023274833 두 잡 PASS, `--doctor` `intel-rules` 11번째 검사, 풍선 클릭 탭 이동, SCM 프리셧다운/체크포인트 플러시, 디코이 자가 치유, 시스템/백신/자기 제외, MSI 4,403,200B(드라이버 스테이징)) |
+| **안정 커밋 해시 (`main`)** | `57cc5f0` (하드닝 Wave 6 — Run 49031003104 두 잡 PASS, `allowlist` 해시 결속, SCM 5단계 재시작 사다리 `--service-hardening`, 버스트 상한·백프레셔, 트레이 재연결 추적, MSI 4,415,488B(드라이버 스테이징)) |
 | **작업 트리 청결 여부** | `CLEAN` |
-| **재개 시 첫 번째 실행 지시** | `1) AGENTS.md, docs/PROGRESS.md, docs/KNOWHOW.md(KH-037~082) 읽기 -> 2) Tier 1(fmt/clippy/test host+msvc, CC/AR/링커=.toolchain/bin, CC_x86_64_pc_windows_msvc=/bin/false) 재실행 -> 3) 하드닝 Wave 6 착수(업데이트 피드 실활성화·릴리스 서명 배포) 또는 VM 실기 검증(testsigning 드라이버 로드·taskkill 차단·풍선 실제 표시)` |
+| **재개 시 첫 번째 실행 지시** | `1) AGENTS.md, docs/PROGRESS.md, docs/KNOWHOW.md(KH-037~086) 읽기 -> 2) Tier 1(fmt/clippy/test host+msvc, CC/AR/링커=.toolchain/bin, CC_x86_64_pc_windows_msvc=/bin/false) 재실행 -> 3) 하드닝 Wave 7 착수(업데이트 피드 실활성화·릴리스 서명 배포) 또는 VM 실기 검증(testsigning 드라이버 로드·taskkill 차단·`sc stop`/강제 종료 4회 후 자동 복귀·풍선 실제 표시)` |
 
 ---
 
 ## 3. 누적 커밋 및 UI·실검증 보고 아카이브
 
 > 기능 구현 → 코드검증 → 실검증 완료 시마다 아래 형식으로 최상단에 최신 커밋 보고를 누적 기록하십시오. UI 스크린샷은 반드시 `docs/reports/screenshots/YYYYMMDD_<slug>.png`에 저장·커밋한 뒤 상대 경로로 첨부합니다.
+
+### [2026-12-13 07:12 KST] `57cc5f0`(+`edbbb4c`) — 하드닝 Wave 6: `allowlist` 해시 결속 · SCM 재시작 사다리 · 10,000 이벤트 버스트 상한 · 트레이 재연결
+
+- **Phase / 마일스톤**: Phase 3 후속 — 사용자 지시("아직 제 컴퓨터에서 시험할 때가 아니니 … 온갖 상황과 오류에 대비해서 대책을 만들고 시험하고 업데이트해주세요")에 따른 **하드닝 Wave 6**. 이번 Wave의 질문은 "막나"가 아니라 **"사용자가 허용한 그 파일이 아직 그 파일인가, 서비스가 네 번째로 죽으면 보호는 돌아오나, 폴더에 1만 개 파일이 한꺼번에 생기면 메모리는 어디까지 가나, 서비스가 재시작한 것을 트레이가 말해 주나"** 였다.
+- **주요 변경점**:
+  - `crates/blackwall-svc/src/allowlist.rs` (재작성, 7 → **17 tests**): **경로 일치는 "후보"일 뿐**이다. `AllowlistStore::check()`가 `NotListed`/`Allowed`(해시 없는 옛 항목)/`Verified`/`HashMismatch`/`Unverified` 5상태를 돌려주고, `bypasses()`는 `NotListed`·`HashMismatch`에서만 false — **같은 경로에 다른 바이너리가 있으면 사용자의 결정을 적용하지 않고 평소대로 점수화**한다(별도 가중치 없음 → 오탐 위험 0). 다이제스트는 `(정규화 경로, 크기, mtime)` 키로 **TTL 5초** 캐시 → burst 10회 검사에 파일 읽기 1회(테스트 고정), mtime을 되돌린 같은 크기 교체도 5초 안에 다시 읽혀 잡힌다. 파일을 못 읽는 것(Locked/삭제)은 **변조가 아니라 `Unverified`**(실행 중인 백업 에이전트는 자기 이미지를 잠근다). 경로 정규화 단일화(`\\?\`, `\\.\`, `\\?\UNC\`, `/`, 중복 구분자, `.` 컴포넌트, 끝 공백·마침표, 대소문자) — 하나만 빠져도 지운 프로그램이 다시 동결되거나 항목이 영원히 매치되지 않는다. 무한 증가 방지: 로드 시 빈 경로·중복을 **최신 결정만 남겨** 정리(사유를 `load_error`에 기록) + `MAX_ENTRIES=512`(가장 오래된 결정부터) + `add()`도 같은 상한. `HashMismatch`는 `mismatch_count()`로 세고 `take_mismatch_notice()`로 **한 번만** `allowlist_hash_mismatch` WARN(조치 문장 포함).
+  - `crates/blackwall-svc/src/whitelist.rs` (+1 test): `ServiceFastPathFilter`가 `contains()`(경로만) 대신 `check().bypasses()`를 쓴다. `allowlist_match()`/`is_allowlisted()`가 같은 판정을 공유한다.
+  - `crates/blackwall-svc/src/runtime.rs` (신규 5 tests, +`StateStats`): **TTL·상한** 도입 — `handled`(PID 결정) `HANDLED_TTL_MS=10분` + 4,096 상한(버스트 뒤 재사용된 PID를 "이미 처리됨"으로 영원히 막지 않는다, 5초 간격 스윕), 동결 레코드 512, 알림 이력 512(대기 수는 이력 길이가 아니라 **별도 카운터** `pending_alerts`), 사용자 결정 256. `prune_stale()`이 30초마다 만료·유령 항목 정리 후 `state_caps` 한 줄(`handled= records= frozen= alerts=/ actions= scored= evicted=…`)을 남긴다. 상한은 `RuntimeConfig` 필드로 주입 가능(테스트가 2/2/2/1로 eviction을 직접 확인).
+  - `crates/blackwall-core/src/scorer.rs` (신규 3 tests): `MAX_TRACKED_PROCESSES=4,096`. `record()`는 새 PID일 때 **만료 창을 먼저 purge**하고, 그래도 가득이면 **가장 오래된 이벤트의 프로세스**를 내보낸다 — 살아있는 10초 창은 절대 먼저 버리지 않는다.
+  - `crates/blackwall-svc/src/watcher.rs` (신규 3 tests): 큐를 `sync_channel(4096)`으로 바꾸고 감시 스레드는 **`try_send`**만 쓴다(OS 콜백을 막지 않음, 가득 차면 최신 통지 드롭 + `AtomicU64` 계수 = `watch_dropped`). `poll_events`는 **회당 1,024개**(`take_bounded`, 플랫폼 독립이라 Linux에서 10,000개 버스트 = 10회 폴로 검증) — 종료 체크포인트·파이프 서버가 폭주에 붙잡히지 않는다.
+  - `crates/blackwall-svc/src/scm_hardening.rs` (신규 8 tests) + `main.rs`·`cli.rs`: **SCM 재시작 사다리 자기 재적용**. `RecoveryPlan` = `restart/5s,15s,30s,60s,300s` + `reset=86400` + `fail_on_nonzero_exit=true`(**reboot 금지** — 테스트가 코드 값까지 고정). 서비스는 **매 기동마다**(콘솔 모드 제외) `ChangeServiceConfig2W`로 조치 배열과 `SERVICE_CONFIG_FAILURE_ACTIONS_FLAG`를 다시 적용하고 `service_recovery` 로그를 남긴다 → 설치 후 `sc failure`·복구 도구가 바꿔놔도 다음 기동이 되돌린다. `blackwall-svc --service-hardening [--verify]`가 계획·`sc.exe failure` 명령줄을 출력하고, 서비스가 없는 호스트는 `status=not_installed`/`windows_only`로 **정직하게** 답한다. `windows` 0.58 주의: `SERVICE_FAILURE_ACTIONSW`, `PWSTR::null()`, `TRUE`는 `Win32::Foundation`, `Win32_System_Services` 피처 필요.
+  - `crates/blackwall-tray/src/reconnect.rs` (신규, 5 tests) + `notify.rs`(+1)·`tray_win.rs`·`main.rs`·`options.rs`: `ReconnectTracker::observe()` → `Transition::{Unchanged, Lost, Restored{outage, failed_polls}}`. 첫 실패는 `Lost`, 연속 실패는 침묵, 복구는 **중단 길이·실패 횟수**와 함께 한 번. 상태줄 "서비스 재연결됨 — N초 끊겼다가 돌아왔습니다 (실패 M회)" + 로그 `service_reconnected outage_ms=…`. 복구 시 `NotificationCenter::forget_session()`이 **지난 세션의 `frozen:` 기억만** 버리고 `was_isolated`/`was_protected` 기준선을 다시 배운다(새 세션 첫 스냅샷이 "보호 중단"으로 오해되지 않게; `doctor_failed` 쿨다운은 유지). 세션 없는 CI용 `--reconnect-selftest`(7단계 고정 스크립트).
+  - `installer/BlackWall.wxs`: 실패 조치 주석을 "설치 시점의 바닥"으로 정정(3개는 Windows Installer 한계, 5단계는 서비스가 재적용). **XML 주석에 `--`를 넣을 수 없다**는 규칙에 걸려 첫 푸시가 `wix build` exit 104로 실패 → 주석만 수정(`57cc5f0`).
+  - `scripts/ci-smoke-windows.ps1` (신규 어서션): MSI 정적 감사에 `util:ServiceConfig` 재시작 3회·`ResetPeriodInDays=1`·**reboot 조치 없음**, `--service-hardening`(사다리 5단계·`non_crash_failures=true`·`reset_period_secs=86400`·`sc.exe failure` 명령줄·**applied라고 거짓말하지 않음**)·`--verify` 정직성, `--reconnect-selftest`(lost/restored/summary).
+- **코드 검증 결과 (Tier 1, Linux 로컬)**:
+  - `cargo fmt --all -- --check`: PASS
+  - `cargo clippy --workspace --all-targets -- -D warnings`: PASS
+  - `cargo clippy -p blackwall-svc -p blackwall-tray --all-targets --target x86_64-pc-windows-msvc -- -D warnings`: PASS (`CC_x86_64_pc_windows_msvc=/bin/false`)
+  - `cargo check --workspace --target x86_64-pc-windows-msvc`: PASS
+  - `cargo test --workspace`: PASS — **775 passed, 0 failed, 1 ignored** (core 153→**156** + intel 119 + sim 28 + svc 293→**320** + tray 146→**152**+1 ignored), 신규 **36개**. Windows 네이티브 **779 passed**(svc 324 = +4 `service.rs`).
+  - 로컬 실측: `blackwall-svc --service-hardening` → `status=windows_only … ladder=restart/5s,…,restart/300s` + `command=sc.exe failure …`; `blackwall-tray --reconnect-selftest` → `lost`(4초) `restored outage_ms=4000 failed_polls=2` ×2, `summary online=true outages=2 restores=2`; 콘솔 서비스 3초 기동·종료 `flush="reason=stop steps=7/7 complete=true"`.
+- **실검증 결과 (Tier 2, `windows-latest`) — Run [49031003104](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/49031003104) (`57cc5f0`), 두 잡 PASS**:
+
+  | 스모크 어서션 (Wave 6 신규) | 실측값 |
+  | :--- | :--- |
+  | MSI 실패 조치 정적 감사 | PASS — `util:ServiceConfig` 첫 실패 재시작·**restart 3개**·`ResetPeriodInDays=1`·**reboot 조치 없음** |
+  | `--service-hardening` | PASS — `status=not_installed service=BlackWall actions=5 reset_period_secs=86400 non_crash_failures=true ladder=restart/5s,restart/15s,restart/30s,restart/60s,restart/300s` + `command=sc.exe failure BlackWall reset= 86400 actions= restart/5000/…/restart/300000` (러너에 서비스가 없으니 **applied라고 하지 않음**) |
+  | `--service-hardening --verify` | PASS — `status=unavailable`(SCM을 읽을 수 없을 때 정직) |
+  | `--reconnect-selftest` | PASS — `restored outage_ms=4000 failed_polls=2` 2회, `summary online=true outages=2 restores=2 last_outage_ms=4000 total_offline_ms=8000` |
+  | `wix build` (v5.0.2) | PASS — MSI **4,415,488 B**(드라이버 스테이징 `True`), 정적 감사 전 항목 |
+  | 기존 전 항목(카나리·동결·덤프·키 복구·복구 중단/재개·BOM/0바이트/절단 키·잠긴 파일·한글 이름·룰 번들 의사·디코이 치유·제외 판정·풍선 라우팅·`--unisolate`·`--prune-only`·중복 기동·MSI 감사·IPC 액션) | 전부 PASS |
+  - 잡 소요: `linux-cross-check` **58초** / `windows-build-and-test` **16분 27초**
+  - **CI 반복 이력(수정 근거)**: `49029730521`(`edbbb4c`) Linux PASS / Windows **FAIL 1건** — `BlackWall.wxs`가 XML로 파싱되지 않음(`An XML comment cannot contain '--'`, line 200) → `wix build` exit 104, MSI 0바이트. 원인은 내가 새로 쓴 주석의 `` `--service-hardening` `` → 주석을 "the service-hardening switch"로 바꾸고 **푸시 전에 Python XML 파서로 검증**(`57cc5f0`) → `49031003104` 전 항목 PASS.
+- **UI / 실행 화면 캡처**: 창·풍선 실물은 여전히 `[PENDING_WINDOWS_UI_CAPTURE]`. 이번 Wave의 UI 표면은 텍스트로 고정된다 — `status=서비스 재연결됨 — 4초 끊겼다가 돌아왔습니다 (실패 2회)`, `service_reconnected outage_ms=4000`, `summary online=true outages=2 restores=2`.
+- **`[PENDING_WINDOWS_HOST_VERIFY]` 항목(이번 Wave에서 추가/갱신)**:
+  1. **SCM 재시작 사다리 실기**: 설치된 서비스를 4회 이상 강제 종료 → `sc qfailure BlackWall`이 5개 조치·`RESET_PERIOD 86400`·`FAILURE_ACTIONS_FLAG`를 보이는지, 네 번째부터 `300 s` 뒤 자동 복귀하는지, 시작 로그에 `service_recovery status=applied`가 찍히는지
+  2. **비정상 종료도 실패로**: `main`이 0이 아닌 코드로 `STOPPED`를 보고할 때 SCM이 실제로 재시작하는지(플래그 실효)
+  3. **허용 목록 교체 실기**: 사용자 폴더의 허용된 exe를 같은 이름·다른 바이트로 바꾼 뒤 디코이를 건드리면 동결되는지, `allowlist_hash_mismatch` 로그와 `mismatch_count`가 남는지, 잠긴 exe(백업 에이전트 실행 중)는 동결되지 않는지
+  4. **10,000 파일 버스트 실측**: 실제 압축 해제 중 서비스 Working Set이 평평한지, `state_caps`/`watch_dropped` 수치, 동결 지연(<150ms) 유지
+  5. 나머지는 기존 항목(드라이버 로드·taskkill 차단·Driver Verifier·유휴 RAM·1클릭 설치·MSI 업그레이드/제거·풍선 실기)
+- **신규 등록 노하우**: `KH-083`(허용 목록은 경로가 아니라 파일에 결속), `KH-084`(폭주는 큐·회당 처리량·누적 상태 셋을 함께 막아라), `KH-085`(재연결은 공짜지만 "다시 붙었다"는 말은 공짜가 아니다), `KH-086`(MSI는 실패 조치를 3개까지만 쓴다 — 서비스가 스스로 재적용)
+- **Wave 7 제안**: ① 업데이트 피드 **실활성화**(서명된 릴리스 서버 URL·Ed25519 공개키 실값, 정기 확인 스케줄) ② `allowlist_hash_mismatch` 정책(교체된 이미지를 격리로 옮길지·사용자에게 물을지) ③ `--doctor`에 `service-recovery` 검사(SCM 조치·플래그를 읽어 FAIL/WARN) ④ VM 실기 묶음(위 1~4) ⑤ 실사용 24시간 관찰(`state_caps`·`watch_dropped`·오탐률) ⑥ MSI 업그레이드/제거 실기.
 
 ### [2026-12-13 05:40 KST] `a770f36` — 하드닝 Wave 5: `--doctor` 11번째 `intel-rules` · 풍선 클릭 탭 이동 · SCM 종료 안전성 · 디코이 자가 치유/오탐 방어
 
