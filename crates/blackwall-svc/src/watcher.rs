@@ -44,6 +44,13 @@ pub const RECENT_PROCESS_WINDOW_MS: u64 = 180_000;
 /// win that ranking by coincidence; one such poll is therefore withheld, and only a *second
 /// poll* blaming the same PID is believed. A real encryptor sweeping a folder produces
 /// exactly that repetition (KH-023).
+///
+/// "A second poll" means a second *scan round*, not a second event: the integrity scanner
+/// reports one event per decoy, and the main loop stamps each with its own millisecond, so
+/// four decoys examined 1 ms apart used to count as four polls and accepted the first guess
+/// on the spot. Run 48991600439 froze the GitHub runner's `Runner.Worker.exe` exactly that
+/// way (KH-064). Two counted polls must now be at least [`Self::MIN_POLL_GAP_MS`] apart,
+/// which is shorter than the 500 ms integrity scan and far longer than a burst.
 #[derive(Debug, Default)]
 pub struct WeakAttributionGate {
     hits: std::collections::HashMap<u32, (u64, u32)>,
@@ -52,6 +59,8 @@ pub struct WeakAttributionGate {
 impl WeakAttributionGate {
     /// Number of separate polls required before weak evidence is accepted.
     pub const REQUIRED_POLLS: u32 = 2;
+    /// Minimum time between two *counted* polls (a burst counts once).
+    pub const MIN_POLL_GAP_MS: u64 = 400;
 
     /// Records one observation and reports whether it may be handed to the runtime.
     pub fn accept(&mut self, pid: u32, method: &str, now_ms: u64) -> bool {
@@ -64,7 +73,7 @@ impl WeakAttributionGate {
         // at, and the correlator's 2 s burst cache repeats that answer without asking the
         // OS again.
         let entry = self.hits.entry(pid).or_insert((now_ms, 1));
-        if entry.0 != now_ms {
+        if now_ms.saturating_sub(entry.0) >= Self::MIN_POLL_GAP_MS {
             entry.0 = now_ms;
             entry.1 = entry.1.saturating_add(1);
         }
@@ -622,6 +631,16 @@ mod imp {
             (pid, method)
         }
 
+        /// Bytes the writer must have transferred to produce a decoy of this size.
+        ///
+        /// The I/O-counter guess used to accept any 4 KiB of background traffic; a 12 KiB
+        /// decoy rewritten by an unknown process then pointed at whichever busy process
+        /// happened to write 8 KiB in the same window. Requiring the delta to cover the file
+        /// is what makes the guess about *this* decoy (KH-064).
+        fn expected_write_bytes(path: &Path) -> Option<u64> {
+            std::fs::metadata(path).ok().map(|meta| meta.len())
+        }
+
         fn attribute_slow(&self, path: &Path) -> (Option<u32>, &'static str) {
             for attempt in 0..2 {
                 if let Some(pid) = restart_manager_owner(path, self.self_pid) {
@@ -632,7 +651,7 @@ mod imp {
                 }
             }
 
-            if let Some(pid) = self.io_delta_owner() {
+            if let Some(pid) = self.io_delta_owner(Self::expected_write_bytes(path)) {
                 return (Some(pid), "io_counter_delta");
             }
 
@@ -643,7 +662,7 @@ mod imp {
             (None, "unattributed")
         }
 
-        fn io_delta_owner(&self) -> Option<u32> {
+        fn io_delta_owner(&self, expected_bytes: Option<u64>) -> Option<u32> {
             let current = sample_writes(self.self_pid);
             let baseline = {
                 let history = self.history.lock().ok()?;
@@ -658,12 +677,15 @@ mod imp {
                     .map(|snapshot| snapshot.writes.clone())
             }?;
 
+            // A candidate must have moved at least the file's current size (when it can be
+            // read): background traffic of a few kilobytes is not evidence about this decoy.
+            let minimum = IO_DELTA_MIN_BYTES.max(expected_bytes.unwrap_or(0));
             let mut deltas: Vec<(u32, u64)> = current
                 .iter()
                 .filter_map(|(pid, writes)| {
                     let before = baseline.get(pid).copied().unwrap_or(0);
                     let delta = writes.saturating_sub(before);
-                    (delta >= IO_DELTA_MIN_BYTES).then_some((*pid, delta))
+                    (delta >= minimum).then_some((*pid, delta))
                 })
                 .collect();
             deltas.sort_by_key(|entry| std::cmp::Reverse(entry.1));
@@ -1284,14 +1306,29 @@ mod tests {
     }
 
     #[test]
+    fn a_burst_of_events_one_millisecond_apart_is_a_single_poll() {
+        // The integrity scanner reports one event per decoy and the main loop stamps each
+        // with its own millisecond: this used to count as four polls and froze the runner's
+        // `Runner.Worker.exe` (run 48991600439).
+        let mut gate = WeakAttributionGate::default();
+        assert!(!gate.accept(980, "io_counter_delta", 12_432));
+        assert!(!gate.accept(980, "io_counter_delta", 12_433));
+        assert!(!gate.accept(980, "io_counter_delta", 12_434));
+        assert!(!gate.accept(980, "io_counter_delta", 12_435));
+        assert_eq!(gate.polls_for(980), 1);
+        // The next integrity scan (500 ms later) is a real second poll.
+        assert!(gate.accept(980, "io_counter_delta", 12_932));
+    }
+
+    #[test]
     fn the_gate_keeps_pids_apart() {
         let mut gate = WeakAttributionGate::default();
         assert!(!gate.accept(11, "recent_process", 100));
         assert!(!gate.accept(22, "recent_process", 100));
         assert_eq!(gate.polls_for(11), 1);
         assert_eq!(gate.polls_for(22), 1);
-        // Each PID needs its own second poll.
-        assert!(gate.accept(11, "recent_process", 200));
-        assert!(gate.accept(22, "recent_process", 300));
+        // Each PID needs its own second poll, a real interval apart.
+        assert!(gate.accept(11, "recent_process", 600));
+        assert!(gate.accept(22, "recent_process", 700));
     }
 }

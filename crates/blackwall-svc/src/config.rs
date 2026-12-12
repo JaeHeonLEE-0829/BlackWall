@@ -26,6 +26,8 @@ pub const WATCHDOG_REPORT_SUBDIR: &str = "watchdog-attempts";
 pub struct ServiceConfig {
     /// Directories to protect.
     pub watch_dirs: Vec<PathBuf>,
+    /// PIDs that must never be suspended (test harness only).
+    pub protected_pids: Vec<u32>,
     /// Quarantine root for dumps and incident reports.
     pub quarantine_root: PathBuf,
     /// Persistent allowlist file ("false positive" decisions).
@@ -85,6 +87,7 @@ impl ServiceConfig {
 
         Ok(Self {
             watch_dirs,
+            protected_pids: options.protect_pids.clone(),
             quarantine_root: options
                 .quarantine_dir
                 .clone()
@@ -131,6 +134,7 @@ impl ServiceConfig {
         let quarantine_root = quarantine_root_from(options);
         Self {
             watch_dirs: options.watch_dirs.clone(),
+            protected_pids: options.protect_pids.clone(),
             watchdog_dir: default_watchdog_dir(&quarantine_root),
             quarantine_root,
             allowlist_path: options

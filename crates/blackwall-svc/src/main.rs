@@ -385,6 +385,11 @@ pub(crate) fn run_service_loop(options: &CliOptions, stop: Arc<AtomicBool>) -> u
     // 3. OS layers + runtime.
     let mut control = freezer::PlatformProcessControl::new(config.max_dump_bytes);
     control.protect(std::process::id());
+    // Test harness only: a CI runner cannot click "resume" on itself, so its own process
+    // chain is exempt (KH-064).
+    for pid in &config.protected_pids {
+        control.protect(*pid);
+    }
 
     #[cfg(windows)]
     let filter: Box<dyn runtime::FastPathFilter> =
@@ -396,7 +401,9 @@ pub(crate) fn run_service_loop(options: &CliOptions, stop: Arc<AtomicBool>) -> u
         RuntimeConfig {
             quarantine_root: config.quarantine_root.clone(),
             max_dump_bytes: config.max_dump_bytes,
-            protected_pids: vec![std::process::id()],
+            protected_pids: std::iter::once(std::process::id())
+                .chain(config.protected_pids.iter().copied())
+                .collect(),
         },
         control,
         wfp::PlatformNetworkIsolator::new(),

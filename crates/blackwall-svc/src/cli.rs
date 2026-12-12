@@ -91,6 +91,8 @@ pub struct CliOptions {
     pub prune_only: bool,
     /// Start even when another instance holds this data folder (`--allow-multiple`).
     pub allow_multiple: bool,
+    /// TEST HARNESS ONLY: PIDs that must never be suspended (`--protect-pid`, repeatable).
+    pub protect_pids: Vec<u32>,
     /// Doctor: report problems but repair nothing.
     pub no_repair: bool,
     /// Run one abuse.ch Tier 1 sync at start-up (service mode does this by default).
@@ -145,6 +147,7 @@ impl Default for CliOptions {
             unisolate: false,
             prune_only: false,
             allow_multiple: false,
+            protect_pids: Vec::new(),
             no_repair: false,
             feed_sync: false,
             feed_sync_only: false,
@@ -210,6 +213,9 @@ OPTIONS:
     --clear-isolation        Alias of --unisolate.
     --prune-only             Run the log-rotation and retention pass once, report it and exit.
     --allow-multiple         Start even when another instance already holds this data folder.
+    --protect-pid <N>        TEST HARNESS ONLY: never suspend this PID (repeatable). The Windows
+                             smoke protects its own PowerShell and the Runner.Worker processes,
+                             because a frozen runner cannot resume itself.
     --sync-feed              Run one abuse.ch Tier 1 sync before the service loop.
     --sync-feed-only         Run one Tier 1 sync and exit (CI/offline check).
     --sync-feed-url <URL>    Override the Tier 1 feed URL.
@@ -281,6 +287,12 @@ where
             "--unisolate" | "--clear-isolation" => options.unisolate = true,
             "--prune-only" => options.prune_only = true,
             "--allow-multiple" => options.allow_multiple = true,
+            "--protect-pid" => {
+                let value = parse_number(&flag, inline, &mut iter)?;
+                options
+                    .protect_pids
+                    .push(u32::try_from(value).unwrap_or(u32::MAX));
+            }
             "--no-repair" => options.no_repair = true,
             "--sync-feed" => options.feed_sync = true,
             "--sync-feed-only" => {
@@ -596,6 +608,15 @@ mod tests {
 
         let defaults = parse_args(&[]).expect("parse");
         assert!(!defaults.unisolate && !defaults.prune_only && !defaults.allow_multiple);
+        assert!(defaults.protect_pids.is_empty());
+    }
+
+    #[test]
+    fn the_harness_can_protect_extra_pids() {
+        let options = parse_args(&["--console", "--protect-pid", "980", "--protect-pid", "1234"])
+            .expect("parse");
+        assert_eq!(options.protect_pids, vec![980, 1234]);
+        assert!(parse_args(&["--protect-pid", "runner"]).is_err());
     }
 
     #[test]

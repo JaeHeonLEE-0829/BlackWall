@@ -735,6 +735,21 @@ try {
     New-Item -ItemType Directory -Path $quarantineDir -Force | Out-Null
 
     # 2. Start the service in console mode.
+    #
+    # The harness process chain is exempt from suspension. A CI runner has nobody to click
+    # "resume on false positive": freezing Runner.Worker stalls the job until it is canceled,
+    # which is a property of the *runner*, not of the product (KH-064). The service's own
+    # detection of the simulator is untouched, because the simulator is not in this list.
+    $harnessPids = @($PID)
+    foreach ($worker in @(Get-Process -Name "Runner.Worker" -ErrorAction SilentlyContinue)) {
+        $harnessPids += $worker.Id
+    }
+    $protectArgs = @()
+    foreach ($harnessPid in $harnessPids) {
+        $protectArgs += @("--protect-pid", [string]$harnessPid)
+    }
+    Write-Summary ("[smoke] harness pids exempt from suspension: " + ($harnessPids -join ","))
+
     $svcArgs = @(
         "--console",
         "--watch-dir", $SandboxDir,
@@ -747,7 +762,7 @@ try {
         # Test harness only: the simulator reports its own kill attempt here so the
         # KilledProcessCanary path is deterministic (a real attacker writes nothing).
         "--watchdog-report-dir", $watchdogReportDir
-    )
+    ) + $protectArgs
     Write-Summary ("[smoke] starting service: " + $svcExe + " " + ($svcArgs -join " "))
     $script:svcProcess = Start-Process -FilePath $svcExe -ArgumentList $svcArgs -PassThru -NoNewWindow -RedirectStandardOutput $svcOut -RedirectStandardError $svcErr
     if ($null -eq $script:svcProcess) {
