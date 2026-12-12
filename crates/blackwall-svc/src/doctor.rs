@@ -1180,7 +1180,9 @@ mod tests {
             .decoy_registry
             .ends_with("Quarantine/watchdogs/registry.json"));
         assert!(!env.repair);
-        assert!(!env.elevated, "tests do not run elevated");
+        // Never hard-code the host's elevation: a CI runner is an Administrator, a
+        // developer shell usually is not. Assert the resolver, not the answer.
+        assert_eq!(env.elevated, authz::process_is_elevated());
         assert_eq!(env.watch_dirs.len(), 1);
     }
 }
