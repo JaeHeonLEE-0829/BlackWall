@@ -26,6 +26,12 @@ pub struct Logger {
 
 impl Logger {
     /// Opens (or creates) the log file, if any.
+    ///
+    /// A log that has grown past [`blackwall_core::retention::RetentionPolicy::log_max_bytes`]
+    /// is rotated first (`svc.log.1`, `svc.log.2`, …). The service appends for months, so
+    /// without this the file the installer points at would eventually be the largest thing on
+    /// the volume — and a rotation failure is never fatal, it just means the file keeps
+    /// growing.
     pub fn new(log_file: Option<PathBuf>, verbose: bool) -> std::io::Result<Self> {
         let file = match log_file {
             Some(path) => {
@@ -34,6 +40,12 @@ impl Logger {
                         std::fs::create_dir_all(parent)?;
                     }
                 }
+                let policy = blackwall_core::retention::RetentionPolicy::default();
+                let _ = blackwall_core::retention::rotate_log(
+                    &path,
+                    policy.log_max_bytes,
+                    policy.log_keep,
+                );
                 Some(Mutex::new(
                     OpenOptions::new().create(true).append(true).open(&path)?,
                 ))
@@ -148,6 +160,35 @@ mod tests {
         // Nothing to assert on stdout; the important property is that sanitising never panics.
         logger.error("boom", &[("detail", "line1\nline2\"quoted\"".to_string())]);
         assert!(logger.is_verbose());
+    }
+
+    #[test]
+    fn an_oversized_log_is_rotated_before_it_is_appended_to() {
+        let dir = std::env::temp_dir().join(format!(
+            "bw_log_rotate_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("svc.log");
+        let policy = blackwall_core::retention::RetentionPolicy::default();
+        let big = vec![b'x'; (policy.log_max_bytes + 16) as usize];
+        std::fs::write(&path, &big).expect("big log");
+
+        let logger = Logger::new(Some(path.clone()), false).expect("logger");
+        logger.info("after_rotation", &[]);
+        drop(logger);
+
+        let text = std::fs::read_to_string(&path).expect("active log");
+        assert!(text.contains("after_rotation"), "{text}");
+        assert!(
+            std::fs::metadata(blackwall_core::retention::slot_path(&path, 1)).is_ok(),
+            "the old content must be kept as svc.log.1"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

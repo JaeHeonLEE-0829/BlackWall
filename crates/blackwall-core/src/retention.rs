@@ -1,0 +1,872 @@
+//! Long-running hygiene: bounded logs, bounded quarantine, and a dump that fits on disk.
+//!
+//! BlackWall is meant to sit on a PC for years. Everything it writes — the service log, one
+//! quarantine folder per incident with a memory dump inside, the `*.corrupt-<stamp>` copies
+//! the doctor leaves behind, the plaintext the recovery wizard writes to
+//! `%LOCALAPPDATA%\BlackWall\Recovered` — grows without a limit unless something stops it.
+//! A defence tool that fills the user's disk is a defence tool that causes the outage it was
+//! installed to prevent.
+//!
+//! The policy is deliberately conservative, because the worst failure here is not "the disk
+//! filled up" but "a year of incidents disappeared the night before the user needed them":
+//!
+//! * **Nothing younger than [`RetentionPolicy::grace_ms`] is ever touched.** A run that
+//!   prunes at start-up cannot delete the incident the service is writing right now.
+//! * **The newest N incidents always survive**, whatever their age or size.
+//! * **User-recovered plaintext is never deleted** (it is counted and reported instead).
+//! * **`incident.json`, `key_candidates.json` and the dump inside a kept incident stay**;
+//!   retention removes *whole* incident folders, never files inside one.
+//!
+//! Everything in this module is platform independent and file-level: planning is a pure
+//! function over [`Entry`] values, so the Linux unit tests cover the age, count and byte
+//! budgets without a Windows host, and `apply` is the only part that touches the disk.
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Bytes in one MiB.
+pub const MIB: u64 = 1024 * 1024;
+/// Milliseconds in one day.
+pub const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// The retention budget for one data directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetentionPolicy {
+    /// Rotate the log when it reaches this size.
+    pub log_max_bytes: u64,
+    /// How many rotated logs to keep beside the active one (`svc.log.1` … `svc.log.N`).
+    pub log_keep: usize,
+    /// Delete rotated logs older than this.
+    pub log_max_age_days: u64,
+    /// Upper bound on incident folders.
+    pub incident_max_dirs: usize,
+    /// Upper bound on the bytes those folders occupy.
+    pub incident_max_bytes: u64,
+    /// Delete incidents older than this (the newest `incident_min_keep` still survive).
+    pub incident_max_age_days: u64,
+    /// The newest this many incidents are never removed.
+    pub incident_min_keep: usize,
+    /// How many `*.corrupt-*` backups to keep.
+    pub backup_keep: usize,
+    /// Delete `*.corrupt-*` backups older than this.
+    pub backup_max_age_days: u64,
+    /// Nothing younger than this is touched (protects the run in progress).
+    pub grace_ms: u64,
+    /// Free space below which a dump is not attempted.
+    pub disk_reserve_bytes: u64,
+}
+
+impl Default for RetentionPolicy {
+    fn default() -> Self {
+        Self {
+            log_max_bytes: 8 * MIB,
+            log_keep: 3,
+            log_max_age_days: 14,
+            incident_max_dirs: 60,
+            incident_max_bytes: 2 * 1024 * MIB,
+            incident_max_age_days: 365,
+            incident_min_keep: 5,
+            backup_keep: 3,
+            backup_max_age_days: 45,
+            grace_ms: 60 * 60 * 1000,
+            disk_reserve_bytes: 512 * MIB,
+        }
+    }
+}
+
+impl RetentionPolicy {
+    /// `true` when `path` is too young to delete.
+    pub fn within_grace(&self, modified_ms: Option<u64>, now_ms: u64) -> bool {
+        match modified_ms {
+            // An entry whose timestamp cannot be read is treated as new: refusing to delete
+            // is always the safer half of this decision.
+            None => true,
+            Some(at) => now_ms.saturating_sub(at) < self.grace_ms,
+        }
+    }
+}
+
+/// One candidate for pruning, as read from the disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    /// Full path.
+    pub path: PathBuf,
+    /// File or directory name (used for the `.corrupt-` and log-name tests).
+    pub name: String,
+    /// Bytes it occupies (recursive for a directory).
+    pub bytes: u64,
+    /// Last write time, Unix epoch milliseconds, when it could be read.
+    pub modified_ms: Option<u64>,
+    /// `true` for a directory (removed with `remove_dir_all`).
+    pub is_dir: bool,
+}
+
+impl Entry {
+    /// Builds an entry, reading the timestamps and (for a directory) the size.
+    pub fn read(path: PathBuf) -> io::Result<Self> {
+        let meta = std::fs::metadata(&path)?;
+        let is_dir = meta.is_dir();
+        let name = path
+            .file_name()
+            .map(|part| part.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let bytes = if is_dir {
+            directory_size(&path)
+        } else {
+            meta.len()
+        };
+        Ok(Self {
+            path,
+            name,
+            bytes,
+            modified_ms: meta.modified().ok().map(system_time_ms),
+            is_dir,
+        })
+    }
+
+    /// Age in milliseconds, when the timestamp is known.
+    pub fn age_ms(&self, now_ms: u64) -> Option<u64> {
+        self.modified_ms
+            .map(|modified| now_ms.saturating_sub(modified))
+    }
+}
+
+fn system_time_ms(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Recursive size of a directory, stopping early past `u64::MAX` (never: saturating).
+pub fn directory_size(path: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.is_dir() {
+                stack.push(entry.path());
+            } else {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+/// One thing the policy wants removed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PruneItem {
+    /// What to remove.
+    pub path: PathBuf,
+    /// Why: `age`, `count`, `bytes`, `backup_age`, `backup_count`.
+    pub reason: &'static str,
+    /// Bytes that will be freed (0 when unknown).
+    pub bytes: u64,
+    /// Directory (recursive removal) or single file.
+    pub is_dir: bool,
+}
+
+/// A planned prune: everything decided, nothing done yet.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrunePlan {
+    /// Entries to remove, oldest first.
+    pub removals: Vec<PruneItem>,
+    /// Entries the policy considered and kept.
+    pub kept: usize,
+    /// Total bytes that removal frees.
+    pub bytes_freed: u64,
+}
+
+impl PrunePlan {
+    /// `true` when there is nothing to do.
+    pub fn is_empty(&self) -> bool {
+        self.removals.is_empty()
+    }
+
+    fn push(&mut self, item: PruneItem) {
+        self.bytes_freed = self.bytes_freed.saturating_add(item.bytes);
+        self.removals.push(item);
+    }
+}
+
+/// Plans the removal of incident folders under a quarantine root.
+///
+/// `entries` are the incident folders (oldest or newest first — this sorts), and `in_use`
+/// is the folder the service is writing right now (never removed even if it is ancient,
+/// which can happen after the clock is corrected).
+pub fn plan_incidents(
+    entries: &[Entry],
+    now_ms: u64,
+    policy: &RetentionPolicy,
+    in_use: Option<&Path>,
+) -> PrunePlan {
+    let mut candidates: Vec<&Entry> = entries
+        .iter()
+        .filter(|entry| match in_use {
+            Some(path) => entry.path != path,
+            None => true,
+        })
+        .collect();
+    // Newest first: the budget is spent on the newest data.
+    candidates.sort_by_key(|entry| std::cmp::Reverse(entry.modified_ms));
+
+    let mut plan = PrunePlan::default();
+    let mut running_bytes = 0u64;
+
+    for (index, entry) in candidates.iter().enumerate() {
+        // The newest few are untouchable, and so is anything from the last grace window.
+        if index < policy.incident_min_keep || policy.within_grace(entry.modified_ms, now_ms) {
+            running_bytes = running_bytes.saturating_add(entry.bytes);
+            plan.kept += 1;
+            continue;
+        }
+
+        let age_days = entry
+            .age_ms(now_ms)
+            .map(|age| age / DAY_MS)
+            .unwrap_or(u64::MAX);
+
+        let reason = if age_days > policy.incident_max_age_days {
+            Some("age")
+        } else if index + 1 > policy.incident_max_dirs {
+            Some("count")
+        } else if running_bytes.saturating_add(entry.bytes) > policy.incident_max_bytes {
+            Some("bytes")
+        } else {
+            None
+        };
+
+        match reason {
+            Some(reason) => plan.push(PruneItem {
+                path: entry.path.clone(),
+                reason,
+                bytes: entry.bytes,
+                is_dir: entry.is_dir,
+            }),
+            None => {
+                running_bytes = running_bytes.saturating_add(entry.bytes);
+                plan.kept += 1;
+            }
+        }
+    }
+
+    plan
+}
+
+/// Plans the removal of `*.corrupt-<stamp>` backups (and `-wal`/`-shm` companions).
+pub fn plan_backups(entries: &[Entry], now_ms: u64, policy: &RetentionPolicy) -> PrunePlan {
+    let mut candidates: Vec<&Entry> = entries.iter().collect();
+    candidates.sort_by_key(|entry| std::cmp::Reverse(entry.modified_ms));
+
+    let mut plan = PrunePlan::default();
+    for (index, entry) in candidates.iter().enumerate() {
+        if policy.within_grace(entry.modified_ms, now_ms) {
+            plan.kept += 1;
+            continue;
+        }
+        let age_days = entry
+            .age_ms(now_ms)
+            .map(|age| age / DAY_MS)
+            .unwrap_or(u64::MAX);
+        let reason = if index >= policy.backup_keep {
+            Some("backup_count")
+        } else if age_days > policy.backup_max_age_days {
+            Some("backup_age")
+        } else {
+            None
+        };
+        match reason {
+            Some(reason) => plan.push(PruneItem {
+                path: entry.path.clone(),
+                reason,
+                bytes: entry.bytes,
+                is_dir: entry.is_dir,
+            }),
+            None => plan.kept += 1,
+        }
+    }
+    plan
+}
+
+/// What a prune actually did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ApplyReport {
+    /// Entries removed.
+    pub removed: usize,
+    /// Bytes freed (as measured while planning).
+    pub bytes_freed: u64,
+    /// `(path, reason)` for every removal that failed.
+    pub errors: Vec<String>,
+}
+
+impl ApplyReport {
+    /// Merges another report into this one.
+    pub fn merge(&mut self, other: ApplyReport) {
+        self.removed += other.removed;
+        self.bytes_freed = self.bytes_freed.saturating_add(other.bytes_freed);
+        self.errors.extend(other.errors);
+    }
+
+    /// Short `key=value` summary for the service log.
+    pub fn summary(&self) -> String {
+        format!(
+            "removed={} bytes_freed={} errors={}",
+            self.removed,
+            self.bytes_freed,
+            self.errors.len()
+        )
+    }
+}
+
+/// Removes everything the plan names. A failure on one entry never stops the rest.
+pub fn apply(plan: &PrunePlan) -> ApplyReport {
+    let mut report = ApplyReport::default();
+    for item in &plan.removals {
+        let result = if item.is_dir {
+            std::fs::remove_dir_all(&item.path)
+        } else {
+            std::fs::remove_file(&item.path)
+        };
+        match result {
+            Ok(()) => {
+                report.removed += 1;
+                report.bytes_freed = report.bytes_freed.saturating_add(item.bytes);
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                // Already gone (another run, a user): not an error.
+                report.removed += 1;
+                report.bytes_freed = report.bytes_freed.saturating_add(item.bytes);
+            }
+            Err(err) => report.errors.push(format!(
+                "{} ({}): {}",
+                item.path.display(),
+                item.reason,
+                crate::robust::describe_io_error(&err)
+            )),
+        }
+    }
+    report
+}
+
+/// Reads the entries of `root` that were modified long enough ago to be considered, sorted
+/// newest first. Unreadable entries are skipped (they are reported by `--doctor` instead).
+pub fn read_entries(root: &Path) -> Vec<Entry> {
+    let Ok(dir) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<Entry> = Vec::new();
+    for item in dir.flatten() {
+        let path = item.path();
+        let Ok(entry) = Entry::read(path) else {
+            continue;
+        };
+        entries.push(entry);
+    }
+    entries.sort_by_key(|entry| std::cmp::Reverse(entry.modified_ms));
+    entries
+}
+
+/// `true` when `name` is a doctor backup (`blackwall_intel.db.corrupt-1765…`, plus `-wal`).
+pub fn is_corrupt_backup(name: &str) -> bool {
+    name.to_ascii_lowercase().contains(".corrupt-")
+}
+
+/// What one rotation did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RotateOutcome {
+    /// `true` when the active file was rotated.
+    pub rotated: bool,
+    /// `svc.log.1` … paths that were deleted because `keep` was exceeded.
+    pub removed: Vec<PathBuf>,
+    /// Size of the file before rotation.
+    pub bytes: u64,
+}
+
+/// Rotates `path` to `path.1` when it has reached `max_bytes`, shifting `.1`…`(keep-1)` up.
+///
+/// Writes continue in a fresh file, so a log that is appended to for a year stays bounded
+/// even when nobody rotates it by hand. Failures are returned instead of panicking: not
+/// being able to rotate a log must never stop protection.
+pub fn rotate_log(path: &Path, max_bytes: u64, keep: usize) -> io::Result<RotateOutcome> {
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(RotateOutcome::default()),
+        Err(err) => return Err(err),
+    };
+    if meta.len() < max_bytes {
+        return Ok(RotateOutcome {
+            rotated: false,
+            removed: Vec::new(),
+            bytes: meta.len(),
+        });
+    }
+
+    let mut outcome = RotateOutcome {
+        rotated: true,
+        removed: Vec::new(),
+        bytes: meta.len(),
+    };
+
+    if keep == 0 {
+        // Nothing is kept: the content is simply dropped.
+        std::fs::remove_file(path)?;
+        return Ok(outcome);
+    }
+
+    // `.keep` is the oldest slot and is discarded; the rest shift by one.
+    let oldest = slot_path(path, keep);
+    if oldest.exists() {
+        std::fs::remove_file(&oldest)?;
+        outcome.removed.push(oldest);
+    }
+    for slot in (1..keep).rev() {
+        let from = slot_path(path, slot);
+        if from.exists() {
+            let to = slot_path(path, slot + 1);
+            let _ = std::fs::remove_file(&to);
+            std::fs::rename(&from, &to)?;
+        }
+    }
+    std::fs::rename(path, slot_path(path, 1))?;
+    Ok(outcome)
+}
+
+/// `path` with `.N` appended (`C:\logs\svc.log` → `C:\logs\svc.log.2`).
+pub fn slot_path(path: &Path, slot: usize) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(".{slot}"));
+    PathBuf::from(name)
+}
+
+/// How much a data directory holds today, for `--doctor` and the log.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QuotaSummary {
+    /// Incident folders in the quarantine root.
+    pub incidents: usize,
+    /// Bytes they occupy.
+    pub incident_bytes: u64,
+    /// Bytes of rotated plus active log files.
+    pub log_bytes: u64,
+    /// `*.corrupt-*` backups found in the data directory.
+    pub backups: usize,
+    /// Bytes of user-recovered plaintext (never pruned).
+    pub recovered_bytes: u64,
+    /// Free bytes on the volume, when the platform can say.
+    pub free_bytes: Option<u64>,
+}
+
+impl QuotaSummary {
+    /// `true` when the incident budget is already exceeded and the next run will prune.
+    pub fn over_quota(&self, policy: &RetentionPolicy) -> bool {
+        self.incidents > policy.incident_max_dirs || self.incident_bytes > policy.incident_max_bytes
+    }
+
+    /// `true` when the volume is closer to full than the dump reserve allows.
+    pub fn disk_low(&self, policy: &RetentionPolicy) -> bool {
+        matches!(self.free_bytes, Some(free) if free < policy.disk_reserve_bytes)
+    }
+
+    /// One line for the log and the doctor.
+    pub fn describe(&self, policy: &RetentionPolicy) -> String {
+        let free = match self.free_bytes {
+            Some(bytes) => format!("{} MiB free", bytes / MIB),
+            None => "free space unknown".to_string(),
+        };
+        format!(
+            "incidents={}/{} ({} MiB/{} MiB) logs={} MiB backups={}/{} recovered={} MiB, {free}",
+            self.incidents,
+            policy.incident_max_dirs,
+            self.incident_bytes / MIB,
+            policy.incident_max_bytes / MIB,
+            self.log_bytes / MIB,
+            self.backups,
+            policy.backup_keep,
+            self.recovered_bytes / MIB
+        )
+    }
+}
+
+/// Largest dump that may be written with `free` bytes available.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DumpAllowance {
+    /// Cap to hand to the dumper (0 when `skip`).
+    pub cap: u64,
+    /// `true` when there is not enough room to write a useful dump at all.
+    pub skip: bool,
+    /// Why the cap was reduced, for the incident record.
+    pub note: Option<&'static str>,
+}
+
+/// Smallest dump worth writing: below this the file holds no key material anyway.
+pub const MIN_DUMP_BYTES: u64 = MIB;
+
+/// Clamps a dump to what the disk can take, keeping `reserve` for the rest of the system.
+///
+/// `free` is `None` when the platform cannot report it (the Linux tests), in which case the
+/// requested cap is used unchanged: guessing is worse than trusting the caller.
+pub fn dump_allowance(requested: u64, free: Option<u64>, reserve: u64) -> DumpAllowance {
+    let Some(free) = free else {
+        return DumpAllowance {
+            cap: requested,
+            skip: false,
+            note: None,
+        };
+    };
+
+    let available = free.saturating_sub(reserve);
+    if available < MIN_DUMP_BYTES {
+        return DumpAllowance {
+            cap: 0,
+            skip: true,
+            note: Some("free disk space is below the BlackWall reserve"),
+        };
+    }
+    if available < requested {
+        return DumpAllowance {
+            cap: available,
+            skip: false,
+            note: Some("dump capped to the free disk space above the BlackWall reserve"),
+        };
+    }
+    DumpAllowance {
+        cap: requested,
+        skip: false,
+        note: None,
+    }
+}
+
+/// Current wall-clock milliseconds.
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(name: &str, bytes: u64, age_days: u64, now_ms: u64) -> Entry {
+        Entry {
+            path: PathBuf::from(format!("/q/{name}")),
+            name: name.to_string(),
+            bytes,
+            modified_ms: Some(now_ms.saturating_sub(age_days * DAY_MS)),
+            is_dir: true,
+        }
+    }
+
+    fn policy() -> RetentionPolicy {
+        RetentionPolicy {
+            incident_min_keep: 2,
+            incident_max_dirs: 4,
+            incident_max_bytes: 10 * MIB,
+            incident_max_age_days: 30,
+            backup_keep: 2,
+            backup_max_age_days: 10,
+            grace_ms: 0,
+            ..RetentionPolicy::default()
+        }
+    }
+
+    #[test]
+    fn the_newest_incidents_always_survive() {
+        let now = 1_000 * DAY_MS;
+        // Every entry is ancient and huge: only the count rule may apply, and the newest two
+        // are untouchable.
+        let entries: Vec<Entry> = (1..=5)
+            .map(|i| entry(&format!("d{i}"), MIB, 400, now))
+            .collect();
+        let plan = plan_incidents(&entries, now, &policy(), None);
+        assert!(plan
+            .removals
+            .iter()
+            .all(|item| item.path != *"/q/d1" && item.path != *"/q/d2"));
+        assert_eq!(plan.removals.len(), 3);
+        assert_eq!(plan.kept, 2);
+    }
+
+    #[test]
+    fn a_recent_incident_is_never_deleted_even_when_the_count_is_over_budget() {
+        let now = 1_000 * DAY_MS;
+        let mut entries: Vec<Entry> = (1..=6)
+            .map(|i| entry(&format!("d{i}"), MIB, 50, now))
+            .collect();
+        // The oldest one was touched a minute ago (a recovery run, a restore).
+        entries.push(Entry {
+            modified_ms: Some(now - 60_000),
+            ..entry("hot", MIB, 0, now)
+        });
+        let plan = plan_incidents(&entries, now, &policy(), None);
+        assert!(plan.removals.iter().all(|item| !item.path.ends_with("hot")));
+    }
+
+    #[test]
+    fn the_incident_in_use_is_never_planned_for_removal() {
+        let now = 1_000 * DAY_MS;
+        let entries: Vec<Entry> = (1..=6)
+            .map(|i| entry(&format!("d{i}"), MIB, 200, now))
+            .collect();
+        let plan = plan_incidents(&entries, now, &policy(), Some(Path::new("/q/d6")));
+        assert!(plan.removals.iter().all(|item| !item.path.ends_with("d6")));
+    }
+
+    #[test]
+    fn age_and_byte_budgets_both_apply() {
+        let now = 1_000 * DAY_MS;
+        let entries = vec![
+            entry("new", MIB, 1, now),
+            entry("mid", MIB, 2, now),
+            entry("old", MIB, 31, now),       // past the age limit
+            entry("older", 20 * MIB, 3, now), // blows the byte budget
+            entry("oldest", MIB, 4, now),
+        ];
+        let plan = plan_incidents(&entries, now, &policy(), None);
+        let removed: Vec<String> = plan
+            .removals
+            .iter()
+            .map(|item| {
+                item.path
+                    .file_name()
+                    .map(|part| part.to_string_lossy().to_string())
+                    .unwrap_or_default()
+            })
+            .collect();
+        let removed: Vec<&str> = removed.iter().map(String::as_str).collect();
+        assert!(removed.contains(&"old"), "age rule: {removed:?}");
+        assert!(removed.contains(&"older"), "byte rule: {removed:?}");
+        assert!(!removed.contains(&"new"));
+        assert!(!removed.contains(&"mid"));
+    }
+
+    #[test]
+    fn an_unknown_timestamp_counts_as_frame_new() {
+        let now = 1_000 * DAY_MS;
+        let mut entries: Vec<Entry> = (1..=4)
+            .map(|i| entry(&format!("d{i}"), MIB, 200, now))
+            .collect();
+        entries.push(Entry {
+            modified_ms: None,
+            ..entry("unknown", MIB, 0, now)
+        });
+        let plan = plan_incidents(&entries, now, &policy(), None);
+        assert!(plan
+            .removals
+            .iter()
+            .all(|item| !item.path.ends_with("unknown")));
+    }
+
+    #[test]
+    fn backups_keep_the_newest_few_and_drop_the_rest() {
+        let now = 1_000 * DAY_MS;
+        let entries = vec![
+            Entry {
+                path: PathBuf::from("/d/intel.db.corrupt-4"),
+                name: "intel.db.corrupt-4".to_string(),
+                bytes: 100,
+                modified_ms: Some(now - DAY_MS),
+                is_dir: false,
+            },
+            Entry {
+                path: PathBuf::from("/d/intel.db.corrupt-3"),
+                name: "intel.db.corrupt-3".to_string(),
+                bytes: 100,
+                modified_ms: Some(now - 2 * DAY_MS),
+                is_dir: false,
+            },
+            Entry {
+                path: PathBuf::from("/d/intel.db.corrupt-2"),
+                name: "intel.db.corrupt-2".to_string(),
+                bytes: 100,
+                modified_ms: Some(now - 3 * DAY_MS),
+                is_dir: false,
+            },
+            Entry {
+                path: PathBuf::from("/d/intel.db.corrupt-1"),
+                name: "intel.db.corrupt-1".to_string(),
+                bytes: 100,
+                modified_ms: Some(now - 40 * DAY_MS),
+                is_dir: false,
+            },
+        ];
+        let plan = plan_backups(&entries, now, &policy());
+        let names: Vec<String> = plan
+            .removals
+            .iter()
+            .map(|item| {
+                item.path
+                    .file_name()
+                    .map(|part| part.to_string_lossy().to_string())
+                    .unwrap_or_default()
+            })
+            .collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        assert_eq!(names.len(), 2);
+        assert!(names.contains(&"intel.db.corrupt-2"));
+        assert!(names.contains(&"intel.db.corrupt-1"));
+    }
+
+    #[test]
+    fn only_doctor_backups_are_recognised() {
+        assert!(is_corrupt_backup("blackwall_intel.db.corrupt-1765"));
+        assert!(is_corrupt_backup("allowlist.json.CORRUPT-1"));
+        assert!(!is_corrupt_backup("incident.json"));
+        assert!(!is_corrupt_backup("key_candidates.json"));
+    }
+
+    #[test]
+    fn a_plan_is_applied_file_by_file_and_survives_a_missing_entry() {
+        let root =
+            std::env::temp_dir().join(format!("bw_retention_{}_{}", std::process::id(), now_ms()));
+        let old = root.join("1700000000000-42");
+        std::fs::create_dir_all(&old).expect("dir");
+        std::fs::write(old.join("incident.json"), b"{}").expect("file");
+        let plan = PrunePlan {
+            removals: vec![
+                PruneItem {
+                    path: std::path::PathBuf::from("/definitely/not/here"),
+                    reason: "age",
+                    bytes: 0,
+                    is_dir: true,
+                },
+                PruneItem {
+                    path: old.clone(),
+                    reason: "count",
+                    bytes: 2,
+                    is_dir: true,
+                },
+            ],
+            kept: 0,
+            bytes_freed: 2,
+        };
+        let report = apply(&plan);
+        assert_eq!(report.removed, 2, "a missing folder is not a failure");
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(!old.exists());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn log_rotation_shifts_the_slots_and_keeps_the_newest() {
+        let root =
+            std::env::temp_dir().join(format!("bw_rotate_{}_{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&root).expect("dir");
+        let log = root.join("svc.log");
+        std::fs::write(&log, b"0123456789").expect("log");
+
+        let first = rotate_log(&log, 5, 2).expect("rotate");
+        assert!(first.rotated);
+        assert!(!log.exists(), "the active file is renamed away");
+        assert_eq!(
+            std::fs::read_to_string(slot_path(&log, 1)).expect("slot 1"),
+            "0123456789"
+        );
+
+        std::fs::write(&log, b"abcdef").expect("log2");
+        let second = rotate_log(&log, 5, 2).expect("rotate 2");
+        assert!(second.rotated);
+        assert_eq!(
+            std::fs::read_to_string(slot_path(&log, 1)).expect("slot 1"),
+            "abcdef"
+        );
+        assert_eq!(
+            std::fs::read_to_string(slot_path(&log, 2)).expect("slot 2"),
+            "0123456789"
+        );
+
+        std::fs::write(&log, b"xyzxyz").expect("log3");
+        let third = rotate_log(&log, 5, 2).expect("rotate 3");
+        assert_eq!(third.removed.len(), 1, "the oldest slot is dropped");
+        assert_eq!(
+            std::fs::read_to_string(slot_path(&log, 2)).expect("slot 2"),
+            "abcdef"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_small_or_missing_log_is_not_rotated() {
+        let root = std::env::temp_dir().join(format!(
+            "bw_rotate_small_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&root).expect("dir");
+        let log = root.join("svc.log");
+        std::fs::write(&log, b"tiny").expect("log");
+        let outcome = rotate_log(&log, 1024, 3).expect("rotate");
+        assert!(!outcome.rotated);
+        assert!(log.exists());
+
+        let missing = rotate_log(&root.join("nope.log"), 1, 3).expect("rotate");
+        assert!(!missing.rotated);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn dump_cap_follows_the_free_space() {
+        let unlimited = dump_allowance(128 * MIB, None, 512 * MIB);
+        assert_eq!(unlimited.cap, 128 * MIB);
+        assert!(!unlimited.skip);
+
+        let roomy = dump_allowance(128 * MIB, Some(4 * 1024 * MIB), 512 * MIB);
+        assert_eq!(roomy.cap, 128 * MIB);
+        assert!(roomy.note.is_none());
+
+        let tight = dump_allowance(128 * MIB, Some(600 * MIB), 512 * MIB);
+        assert_eq!(tight.cap, 88 * MIB);
+        assert!(!tight.skip);
+        assert!(tight.note.is_some());
+
+        let full = dump_allowance(128 * MIB, Some(512 * MIB), 512 * MIB);
+        assert!(full.skip);
+        assert_eq!(full.cap, 0);
+    }
+
+    #[test]
+    fn quota_summary_says_when_it_is_over_budget() {
+        let summary = QuotaSummary {
+            incidents: 61,
+            incident_bytes: 3 * 1024 * MIB,
+            log_bytes: 4 * MIB,
+            backups: 1,
+            recovered_bytes: 12 * MIB,
+            free_bytes: Some(100 * MIB),
+        };
+        assert!(summary.over_quota(&RetentionPolicy::default()));
+        assert!(summary.disk_low(&RetentionPolicy::default()));
+        let text = summary.describe(&RetentionPolicy::default());
+        assert!(text.contains("incidents=61/60"), "{text}");
+        assert!(text.contains("recovered=12 MiB"), "{text}");
+
+        let calm = QuotaSummary {
+            incidents: 3,
+            incident_bytes: MIB,
+            free_bytes: Some(10 * 1024 * MIB),
+            ..QuotaSummary::default()
+        };
+        assert!(!calm.over_quota(&RetentionPolicy::default()));
+        assert!(!calm.disk_low(&RetentionPolicy::default()));
+    }
+
+    #[test]
+    fn entries_measure_a_directory_recursively() {
+        let root =
+            std::env::temp_dir().join(format!("bw_entries_{}_{}", std::process::id(), now_ms()));
+        let incident = root.join("1700000000000-1");
+        std::fs::create_dir_all(incident.join("nested")).expect("dir");
+        std::fs::write(incident.join("incident.json"), b"12345").expect("a");
+        std::fs::write(incident.join("nested").join("dump.bin"), b"1234567890").expect("b");
+        let entry = Entry::read(incident.clone()).expect("entry");
+        assert!(entry.is_dir);
+        assert_eq!(entry.bytes, 15);
+        assert!(entry.modified_ms.is_some());
+        std::fs::remove_dir_all(&root).ok();
+    }
+}

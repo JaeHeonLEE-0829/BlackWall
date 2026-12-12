@@ -37,9 +37,13 @@ mod dumper;
 mod etw;
 mod flt_port;
 mod freezer;
+mod hygiene;
+mod instance;
 mod intel;
+mod isolation;
 mod logging;
 mod pipe_server;
+mod preflight;
 mod recover_cli;
 mod runtime;
 mod watchdog;
@@ -57,6 +61,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use blackwall_core::scorer::Signal;
+use blackwall_core::singleton::InstanceCheck;
 use blackwall_core::traits::{FileAction, FileEvent, FsWatcher, ProcessId};
 
 use action_service::{ActionDispatcher, ServiceState};
@@ -91,6 +96,31 @@ fn main() -> ExitCode {
     if options.help {
         print!("{}", cli::USAGE);
         return ExitCode::SUCCESS;
+    }
+
+    // The emergency escape hatch. It runs before anything else can fail: no service, no
+    // watch folder, no data directory, no pipe — just "remove our filters and say so".
+    if options.unisolate {
+        let config = ServiceConfig::for_maintenance(&options);
+        let marker = isolation::IsolationMarker::new(&config.quarantine_root);
+        let report = isolation::run_escape(
+            &marker,
+            &isolation::PlatformPurger,
+            authz::process_is_elevated(),
+            options.dry_run,
+            now_ms(),
+        );
+        if options.json {
+            println!("{}", report.json());
+        } else {
+            println!("{}", report.describe());
+        }
+        return ExitCode::from(report.exit_code());
+    }
+
+    // A retention pass without protection, for a quarantine that grew while nobody looked.
+    if options.prune_only {
+        return ExitCode::from(hygiene::run_prune_only(&options));
     }
 
     // The recovery assistant runs from the same binary so the installer ships one tool and
@@ -186,15 +216,32 @@ fn run_feed_sync_only(options: &CliOptions) -> u8 {
 }
 
 pub(crate) fn run_service_loop(options: &CliOptions, stop: Arc<AtomicBool>) -> u8 {
+    // 0. Logging must never be the reason protection is not running. An unwritable log file
+    //    used to end the process with EXIT_CONFIG, which the SCM then restarted into the same
+    //    failure — a crash loop that left the PC unprotected. Falling back to the console
+    //    keeps the protection loop alive and says what happened (KH-060).
     let logger = match Logger::new(options.log_file.clone(), options.verbose) {
         Ok(logger) => Arc::new(logger),
         Err(err) => {
-            eprintln!("[svc] cannot open log file: {err}");
-            return EXIT_CONFIG;
+            eprintln!("[svc] cannot open log file: {err} — continuing with console logging only");
+            let fallback = Arc::new(Logger::stdout(options.verbose));
+            fallback.warn(
+                "log_file_unavailable",
+                &[
+                    ("detail", err.to_string()),
+                    ("fallback", "console only".to_string()),
+                    (
+                        "remediation",
+                        "close the process holding the file or pass a writable --log-file"
+                            .to_string(),
+                    ),
+                ],
+            );
+            fallback
         }
     };
 
-    let config = match ServiceConfig::from_cli(options) {
+    let mut config = match ServiceConfig::from_cli(options) {
         Ok(config) => config,
         Err(message) => {
             logger.error("config_invalid", &[("detail", message)]);
@@ -204,6 +251,111 @@ pub(crate) fn run_service_loop(options: &CliOptions, stop: Arc<AtomicBool>) -> u
 
     if let Err(err) = canary_deploy::ensure_directory(&config.quarantine_root) {
         logger.warn("quarantine_create_failed", &[("detail", err.to_string())]);
+    }
+
+    // 0b. One service per data folder. A duplicate exits **successfully** with a WARN so the
+    //     SCM's failure/restart policy does not turn it into a restart storm; a stale lock
+    //     (dead PID, reused PID, corrupt file) is reclaimed instead of blocking the start.
+    let _instance_guard = if options.allow_multiple {
+        None
+    } else {
+        let image = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("blackwall-svc.exe"));
+        match instance::acquire(&config, &image, &logger) {
+            InstanceCheck::Duplicate { holder, .. } => {
+                logger.warn(
+                    "already_running",
+                    &[
+                        ("pid", holder.pid.to_string()),
+                        (
+                            "detail",
+                            "this data folder is already protected by another BlackWall service"
+                                .to_string(),
+                        ),
+                        (
+                            "remediation",
+                            "stop the other copy (sc stop BlackWall) or pass --allow-multiple"
+                                .to_string(),
+                        ),
+                    ],
+                );
+                return 0;
+            }
+            other => other.guard(),
+        }
+    };
+
+    // 0c. Did a previous run die while the host was isolated? The marker is the only trace it
+    //     can leave, and any BlackWall filter that exists *before* this process installs one
+    //     is stale by definition. Removing it here is what guarantees the user is never
+    //     locked out of the internet by a crash (KH-061).
+    let isolation_marker = isolation::IsolationMarker::new(&config.quarantine_root);
+    let marker_read = isolation_marker.read();
+    if marker_read.suggests_isolation() {
+        match wfp::purge_blackwall_filters(false) {
+            Ok(outcome) => logger.warn(
+                "stale_isolation_cleared",
+                &[
+                    ("marker", isolation_marker.path().display().to_string()),
+                    ("detail", marker_read.describe()),
+                    ("filters_removed", outcome.removed().to_string()),
+                    ("sublayer_removed", outcome.sublayer_removed.to_string()),
+                    ("errors", outcome.failures.join(" | ")),
+                ],
+            ),
+            Err(err) => logger.warn(
+                "stale_isolation_purge_failed",
+                &[
+                    ("marker", isolation_marker.path().display().to_string()),
+                    ("detail", err.to_string()),
+                    (
+                        "remediation",
+                        "run blackwall-svc --unisolate from an elevated prompt".to_string(),
+                    ),
+                ],
+            ),
+        }
+        match isolation_marker.clear() {
+            Ok(_) => {}
+            Err(err) => logger.warn(
+                "isolation_marker_clear_failed",
+                &[("detail", err.to_string())],
+            ),
+        }
+    }
+
+    // 0d. Preflight: every path the service writes to, with a remedy per finding. Nothing
+    //     here stops the start (KH-062).
+    let findings = preflight::check(&config, options.log_file.as_deref());
+    preflight::report(&logger, &findings);
+
+    // 0e. Two incidents and a hundred megabytes later: cap the dump by the free space now,
+    //     not by the number the user typed six months ago.
+    config.max_dump_bytes =
+        preflight::dump_cap(&config.quarantine_root, config.max_dump_bytes, &logger);
+
+    // 0f. Long-term hygiene before the first event, so a year of logs cannot bury the disk
+    //     the next incident needs.
+    let now_start = now_ms();
+    hygiene::run(
+        &config,
+        options.log_file.as_deref(),
+        None,
+        now_start,
+        &logger,
+    );
+    let quota = hygiene::quota_summary(&config, options.log_file.as_deref());
+    let quota_fields = [
+        ("quota", quota.describe(&hygiene::policy())),
+        (
+            "over_quota",
+            quota.over_quota(&hygiene::policy()).to_string(),
+        ),
+        ("disk_low", quota.disk_low(&hygiene::policy()).to_string()),
+    ];
+    if quota.over_quota(&hygiene::policy()) || quota.disk_low(&hygiene::policy()) {
+        logger.warn("quota", &quota_fields);
+    } else {
+        logger.info("quota", &quota_fields);
     }
 
     // 1. Decoys first, so the watcher never sees a folder without canaries.
@@ -284,12 +436,10 @@ pub(crate) fn run_service_loop(options: &CliOptions, stop: Arc<AtomicBool>) -> u
     runtime.set_intel(intel.clone());
 
     let started = Instant::now();
-    let state = Arc::new(ServiceState::new(
-        runtime,
-        logger.clone(),
-        config.watch_dirs.clone(),
-        started,
-    ));
+    let state = Arc::new(
+        ServiceState::new(runtime, logger.clone(), config.watch_dirs.clone(), started)
+            .with_isolation_marker(isolation_marker.clone()),
+    );
 
     // 3c. Phase 2 telemetry. The ETW consumer and the decoy watchdog share two small,
     //     bounded tables: exact writer PIDs for the directory watcher, and recent process
@@ -472,6 +622,9 @@ pub(crate) fn run_service_loop(options: &CliOptions, stop: Arc<AtomicBool>) -> u
     let mut stop_reason = "stop_requested";
     let mut last_watchdog_poll = Instant::now();
     let mut last_etw_stats = Instant::now();
+    // Cheap watches: a 200-byte marker file every 2 s, a retention pass every 6 h.
+    let mut last_isolation_check = Instant::now();
+    let mut last_retention = Instant::now();
     let mut watchdog_kills = 0u64;
     let mut recovery_commands = 0u64;
     let mut etw_canary_writes = 0u64;
@@ -579,6 +732,40 @@ pub(crate) fn run_service_loop(options: &CliOptions, stop: Arc<AtomicBool>) -> u
                         spawner: decoy_spawner.as_ref(),
                     },
                     now,
+                );
+            }
+        }
+
+        // Someone may have run `blackwall-svc --unisolate` while we were isolated. The
+        // filters are gone but our own state still says "isolated", which would keep the
+        // tray red and the user confused; follow the marker instead.
+        if last_isolation_check.elapsed() >= Duration::from_secs(2) {
+            last_isolation_check = Instant::now();
+            state.reconcile_isolation(now_ms());
+        }
+
+        // Long-term hygiene while the service runs: a log the user never rotates, a
+        // quarantine that fills over months.
+        if last_retention.elapsed() >= Duration::from_secs(6 * 60 * 60) {
+            last_retention = Instant::now();
+            let report = hygiene::run(
+                &config,
+                options.log_file.as_deref(),
+                None,
+                now_ms(),
+                &logger,
+            );
+            if report.removed > 0 {
+                logger.info(
+                    "retention",
+                    &[
+                        ("summary", report.summary()),
+                        (
+                            "quota",
+                            hygiene::quota_summary(&config, options.log_file.as_deref())
+                                .describe(&hygiene::policy()),
+                        ),
+                    ],
                 );
             }
         }

@@ -468,6 +468,26 @@ function Invoke-StaticChecks {
         Assert-True -Condition $wellFormed -Message ("WiX source is well-formed XML: " + $detail) | Out-Null
     }
 
+    # 3. Installer safety audit. `wix build` proves the MSI compiles; it does not prove the
+    #    *terms* of an upgrade or an uninstall, and installing for real on the runner is out of
+    #    scope. These assertions pin the four properties hardening wave 2 added, so a future
+    #    edit that drops one of them fails here instead of on the user's PC.
+    if ($wxsFiles.Count -gt 0) {
+        $wxsPath = $wxsFiles[0]
+        $wxsText = Get-Content -Path $wxsPath -Raw -Encoding UTF8
+        Assert-True -Condition ($wxsText -match "util:CloseApplication[^>]*Target=\"blackwall-tray\.exe\"") -Message "the MSI closes a running blackwall-tray.exe before replacing it" | Out-Null
+        Assert-True -Condition ($wxsText -match "TerminateProcess=\"1\"") -Message "the tray close escalates to termination instead of demanding a reboot" | Out-Null
+        Assert-True -Condition ($wxsText -match "IgnoreRemoveFailure=\"yes\"") -Message "a failed removal of the old version cannot abort the upgrade" | Out-Null
+        Assert-True -Condition ($wxsText -match "Stop=\"both\"") -Message "the service is stopped for both install and uninstall" | Out-Null
+        Assert-True -Condition ($wxsText -match "RemoveFolder[^>]*On=\"uninstall\"") -Message "uninstall removes the installed folders (only when empty)" | Out-Null
+        # The service must never be force-closed: a killed service leaves every suspended
+        # process suspended, so the tray-only close is a deliberate design decision.
+        $serviceClosed = $wxsText -match "util:CloseApplication[^>]*blackwall-svc\.exe"
+        Assert-True -Condition (-not $serviceClosed) -Message "the MSI never force-closes blackwall-svc.exe (it would strand suspended processes)" | Out-Null
+        $allowlistComponent = $wxsText -match "allowlist\.json"
+        Assert-True -Condition (-not $allowlistComponent) -Message "no MSI component claims allowlist.json, so uninstall keeps the user's decisions" | Out-Null
+    }
+
 }
 
 function Invoke-MsiBuild {
@@ -1224,7 +1244,7 @@ try {
         $doctorOverall = Get-JsonField -Document $doctorDocument -Name "overall"
         Write-Summary ("[smoke] doctor: schema=" + $doctorSchema + " overall=" + $doctorOverall + " checks=" + $doctorChecks.Count)
         Assert-True -Condition ($doctorSchema -eq 1) -Message ("doctor JSON schema_version is 1 (got " + $doctorSchema + ")") | Out-Null
-        Assert-True -Condition ($doctorChecks.Count -eq 7) -Message ("doctor reported 7 checks (got " + $doctorChecks.Count + ")") | Out-Null
+        Assert-True -Condition ($doctorChecks.Count -eq 10) -Message ("doctor reported 10 checks (got " + $doctorChecks.Count + ")") | Out-Null
         $doctorIds = @()
         foreach ($check in $doctorChecks) {
             $checkId = Get-JsonField -Document $check -Name "id"
@@ -1233,7 +1253,7 @@ try {
             Write-Summary ("[smoke] doctor check: " + $checkId + " = " + $checkStatus)
             Assert-True -Condition (@("PASS", "WARN", "FAIL") -contains [string]$checkStatus) -Message ("doctor check " + $checkId + " has a valid status") | Out-Null
         }
-        foreach ($requiredId in @("kernel-port", "etw", "intel-db", "config-json", "font", "data-dir", "driver-staging")) {
+        foreach ($requiredId in @("kernel-port", "etw", "intel-db", "config-json", "font", "data-dir", "driver-staging", "isolation-state", "retention", "startup-lock")) {
             Assert-True -Condition ($doctorIds -contains $requiredId) -Message ("doctor reports the " + $requiredId + " check") | Out-Null
         }
         # No driver is loaded on a runner, so that check must never claim PASS.
@@ -1418,7 +1438,7 @@ try {
         }
     }
     Assert-True -Condition ($doctorTabRun.Output.Contains("loaded=true")) -Message "the doctor tab loaded a report" | Out-Null
-    Assert-True -Condition ($doctorTabRun.Output.Contains("checks=7")) -Message "the doctor tab shows all seven checks" | Out-Null
+    Assert-True -Condition ($doctorTabRun.Output.Contains("checks=10")) -Message "the doctor tab shows all ten checks" | Out-Null
     foreach ($doctorCheckId in @("kernel-port", "etw", "intel-db", "config-json", "font", "data-dir", "driver-staging")) {
         Assert-True -Condition ($doctorTabRun.Output.Contains("check id=" + $doctorCheckId + " status=")) -Message ("the doctor tab lists " + $doctorCheckId) | Out-Null
     }
@@ -1549,6 +1569,54 @@ try {
         $loopbackOk = Test-LoopbackConnect -TimeoutMs 3000
         Assert-True -Condition $loopbackOk -Message "loopback TCP still connects while the host is isolated (TDD 3.2.C)" | Out-Null
 
+        # 15b. Emergency escape hatch, from a *different process* while the service is still
+        #      running and is still holding its WFP session: that is exactly the "the service
+        #      works but the tray cannot free me" situation the user must never be stuck in.
+        $markerPath = Join-Path $quarantineDir "state\host_isolation.json"
+        Assert-True -Condition (Test-Path -LiteralPath $markerPath) -Message ("the isolation marker was written: " + $markerPath) | Out-Null
+
+        $escapeRun = Invoke-Svc -SvcArgs @("--unisolate", "--json", "--quarantine-dir", $quarantineDir) -Label "unisolate"
+        Write-Summary ("[smoke] blackwall-svc --unisolate: exit=" + $escapeRun.ExitCode)
+        foreach ($escapeLine in ($escapeRun.Output -split "`r?`n")) {
+            if ($escapeLine.Trim().Length -gt 0) { Write-Summary ("[smoke] | " + $escapeLine) }
+        }
+        $escapeDocument = ConvertFrom-JsonDocument -Text $escapeRun.Output
+        Assert-True -Condition ($null -ne $escapeDocument) -Message "--unisolate --json printed a JSON document" | Out-Null
+        Assert-True -Condition ($escapeRun.ExitCode -eq 0) -Message ("--unisolate exited 0 (got " + $escapeRun.ExitCode + ")") | Out-Null
+        if ($null -ne $escapeDocument) {
+            $escapeStatus = [string](Get-JsonField -Document $escapeDocument -Name "status")
+            $escapeFound = Get-JsonField -Document $escapeDocument -Name "filters_found"
+            $escapeRemoved = Get-JsonField -Document $escapeDocument -Name "filters_removed"
+            $escapeCleared = Get-JsonField -Document $escapeDocument -Name "marker_cleared"
+            Write-Summary ("[smoke] escape: status=" + $escapeStatus + " found=" + $escapeFound + " removed=" + $escapeRemoved + " marker_cleared=" + $escapeCleared)
+            Assert-True -Condition ($escapeStatus -eq "clean") -Message ("--unisolate reports status=clean (got " + $escapeStatus + ")") | Out-Null
+            Assert-True -Condition ($escapeFound -ge 12) -Message ("--unisolate found the 12 host-isolation filters (" + $escapeFound + ")") | Out-Null
+            Assert-True -Condition ($escapeRemoved -ge 12) -Message ("--unisolate deleted the filters of another process's WFP session (" + $escapeRemoved + ")") | Out-Null
+            Assert-True -Condition ($escapeCleared -eq $true) -Message "the isolation marker was cleared" | Out-Null
+        }
+        Assert-True -Condition (-not (Test-Path -LiteralPath $markerPath)) -Message "the marker file is gone after --unisolate" | Out-Null
+
+        # The live service must notice that its record was cleared instead of keeping a red
+        # shield (and an "isolated" claim) for filters that no longer exist.
+        $reconcileStatus = $null
+        $reconcileDeadline = (Get-Date).AddSeconds(15)
+        while ((Get-Date) -lt $reconcileDeadline) {
+            $reconcileStatus = Invoke-Tray -TrayArgs @("--status")
+            if ($reconcileStatus.ExitCode -eq 0 -and $reconcileStatus.Output.Contains('"host_isolated": false')) {
+                break
+            }
+            Start-Sleep -Milliseconds 500
+        }
+        Assert-True -Condition ($null -ne $reconcileStatus -and $reconcileStatus.Output.Contains('"host_isolated": false')) -Message "the running service reconciled its isolation state after --unisolate" | Out-Null
+
+        # And it must be able to isolate again afterwards: the escape hatch deleted the WFP
+        # sub-layer, so the service has to re-create it before its next filter.
+        $secondIsolateRun = Invoke-Tray -TrayArgs @("--action", "host-isolate", "--note", "ci_smoke_host_isolation_again")
+        Write-Summary ("[smoke] tray --action host-isolate (after --unisolate): exit=" + $secondIsolateRun.ExitCode)
+        Assert-True -Condition ($secondIsolateRun.Output.Contains("accepted=true")) -Message "the service can isolate the host again after an external purge" | Out-Null
+        Assert-True -Condition (Test-Path -LiteralPath $markerPath) -Message "the marker is written again by the second isolation" | Out-Null
+        $script:hostIsolated = $secondIsolateRun.Output.Contains("accepted=true")
+
         $unisolateRun = Invoke-Tray -TrayArgs @("--action", "host-unisolate")
         Write-Summary ("[smoke] tray --action host-unisolate: exit=" + $unisolateRun.ExitCode)
         Assert-True -Condition ($unisolateRun.Output.Contains("accepted=true")) -Message "host isolation was lifted" | Out-Null
@@ -1654,6 +1722,95 @@ try {
         }
         Assert-True -Condition ($script:simProcess.HasExited) -Message "the watchdog simulator exited after the explicit terminate" | Out-Null
     }
+
+    # 17. Long-run hygiene: the retention pass keeps the newest data and removes the ancient.
+    $retentionRoot = Join-Path $env:TEMP ("BlackWallRetention_CI_" + $stamp)
+    $retentionQuarantine = Join-Path $retentionRoot "Quarantine"
+    New-Item -ItemType Directory -Path $retentionQuarantine -Force | Out-Null
+    $ancient = (Get-Date).AddDays(-500)
+    for ($i = 1; $i -le 7; $i++) {
+        $ancientDir = Join-Path $retentionQuarantine ("16000000000" + $i + "-" + $i)
+        New-Item -ItemType Directory -Path $ancientDir -Force | Out-Null
+        Set-Content -Path (Join-Path $ancientDir "incident.json") -Value '{"schema_version":1}' -Encoding utf8
+        Set-Content -Path (Join-Path $ancientDir "key_candidates.json") -Value '{"version":1,"candidates":[]}' -Encoding utf8
+        # The directory timestamp is what retention measures; set it after writing the files.
+        (Get-Item -LiteralPath $ancientDir).LastWriteTime = $ancient
+    }
+    $freshDir = Join-Path $retentionQuarantine ("1765000000000-4242")
+    New-Item -ItemType Directory -Path $freshDir -Force | Out-Null
+    Set-Content -Path (Join-Path $freshDir "incident.json") -Value '{"schema_version":1}' -Encoding utf8
+    for ($i = 1; $i -le 4; $i++) {
+        $backupPath = Join-Path $retentionRoot ("blackwall_intel.db.corrupt-170000000000" + $i)
+        Set-Content -Path $backupPath -Value "backup $i" -Encoding utf8
+        (Get-Item -LiteralPath $backupPath).LastWriteTime = $ancient
+    }
+
+    $pruneRun = Invoke-Svc -SvcArgs @("--prune-only", "--json", "--quarantine-dir", $retentionQuarantine) -Label "prune"
+    Write-Summary ("[smoke] blackwall-svc --prune-only: exit=" + $pruneRun.ExitCode)
+    $pruneDocument = ConvertFrom-JsonDocument -Text $pruneRun.Output
+    Assert-True -Condition ($null -ne $pruneDocument) -Message "--prune-only --json printed a JSON document" | Out-Null
+    Assert-True -Condition ($pruneRun.ExitCode -eq 0) -Message ("--prune-only exited 0 (got " + $pruneRun.ExitCode + ")") | Out-Null
+    if ($null -ne $pruneDocument) {
+        $prunedCount = Get-JsonField -Document $pruneDocument -Name "removed"
+        $prunedBytes = Get-JsonField -Document $pruneDocument -Name "bytes_freed"
+        $pruneQuota = Get-JsonField -Document $pruneDocument -Name "quota"
+        $quotaIncidents = Get-JsonField -Document $pruneQuota -Name "incidents"
+        Write-Summary ("[smoke] prune: removed=" + $prunedCount + " bytes_freed=" + $prunedBytes + " incidents_left=" + $quotaIncidents)
+        # 8 incident folders against a 5-folder minimum plus 4 backups against a 3-backup
+        # budget: three old incidents and one old backup go.
+        Assert-True -Condition ($prunedCount -eq 4) -Message ("the retention pass removed 3 ancient incidents and 1 old backup (" + $prunedCount + " total)") | Out-Null
+        Assert-True -Condition ($quotaIncidents -eq 5) -Message ("five incident folders remain (" + $quotaIncidents + ")") | Out-Null
+    }
+    Assert-True -Condition (Test-Path -LiteralPath (Join-Path $freshDir "incident.json")) -Message "the newest incident (and its incident.json) survived" | Out-Null
+    $survivingAncient = @(Get-ChildItem -LiteralPath $retentionQuarantine -Directory | Where-Object { $_.Name -like "1600000000*" })
+    Assert-True -Condition ($survivingAncient.Count -eq 4) -Message ("four of the seven ancient incidents were kept as the newest of the old set (" + $survivingAncient.Count + ")") | Out-Null
+    Assert-True -Condition (Test-Path -LiteralPath (Join-Path $survivingAncient[0].FullName "incident.json")) -Message "a kept incident folder still holds its incident.json" | Out-Null
+    $survivingBackups = @(Get-ChildItem -LiteralPath $retentionRoot -File | Where-Object { $_.Name -like "*.corrupt-*" })
+    Assert-True -Condition ($survivingBackups.Count -eq 3) -Message ("three *.corrupt-* backups remain (" + $survivingBackups.Count + ")") | Out-Null
+    Assert-True -Condition (-not (Test-Path -LiteralPath (Join-Path $retentionRoot "blackwall_intel.db.corrupt-1700000000001"))) -Message "the oldest backup was removed" | Out-Null
+    Write-Summary ("[smoke] retention workspace kept for inspection: " + $retentionRoot)
+
+    # 18. A second service on the same data folder must not fight the first one: it reports a
+    #     duplicate and exits successfully (a failure exit would make the SCM restart it).
+    if ($null -ne $script:svcProcess -and -not $script:svcProcess.HasExited) {
+        $duplicateLog = Join-Path $artifactsDir ("svc-duplicate-" + $stamp + ".log")
+        $duplicateRun = Invoke-Svc -SvcArgs @(
+            "--console",
+            "--watch-dir", $SandboxDir,
+            "--quarantine-dir", $quarantineDir,
+            "--log-file", $duplicateLog,
+            "--max-seconds", "10",
+            "--no-canary",
+            "--no-watchdog",
+            "--no-etw"
+        ) -Label "duplicate" -TimeoutMs 30000
+        Write-Summary ("[smoke] duplicate instance: exit=" + $duplicateRun.ExitCode)
+        if (Test-Path $duplicateLog) { Show-LogTail -Path $duplicateLog -Lines 12 }
+        Assert-True -Condition ($duplicateRun.ExitCode -eq 0) -Message ("a second service on the same data folder exits 0 (got " + $duplicateRun.ExitCode + ")") | Out-Null
+        Assert-True -Condition ($duplicateRun.Output.Contains("already_running") -or ((Test-Path $duplicateLog) -and ((Get-Content -Path $duplicateLog -Raw) -match "already_running"))) -Message "the second service logged already_running instead of starting" | Out-Null
+        Assert-True -Condition (-not $script:svcProcess.HasExited) -Message "the first service kept running" | Out-Null
+    } else {
+        Write-Summary "[smoke] SKIP duplicate instance check: the console service is no longer running"
+    }
+
+    # 19. The tray's single-instance guard, proven with two real processes: one holds the lock
+    #     while the other probes it.
+    if (Test-Path $trayExe) {
+        $holdOut = Join-Path $artifactsDir ("tray-hold-" + $stamp + ".log")
+        $holdArgLine = '--instance-hold 4000 --out "' + $holdOut + '"'
+        $hold = Start-Process -FilePath $trayExe -ArgumentList $holdArgLine -PassThru -NoNewWindow
+        Start-Sleep -Milliseconds 900
+        $duplicateProbe = Invoke-Tray -TrayArgs @("--instance-status")
+        Write-Summary ("[smoke] tray --instance-status while a tray holds the lock: exit=" + $duplicateProbe.ExitCode)
+        Assert-True -Condition ($duplicateProbe.Output.Contains("instance=duplicate")) -Message "a second tray launch reports instance=duplicate" | Out-Null
+        if ($null -ne $hold) {
+            $holdDeadline = (Get-Date).AddSeconds(15)
+            while ((Get-Date) -lt $holdDeadline -and -not $hold.HasExited) { Start-Sleep -Milliseconds 200 }
+            if (-not $hold.HasExited) { Stop-Process -Id $hold.Id -Force -ErrorAction SilentlyContinue }
+        }
+        $freeProbe = Invoke-Tray -TrayArgs @("--instance-status")
+        Assert-True -Condition ($freeProbe.Output.Contains("instance=acquired")) -Message ("the lock is free again once the holder exits (" + $freeProbe.Output.Trim() + ")") | Out-Null
+    }
 }
 catch {
     Write-Failure ($_.Exception.Message)
@@ -1685,10 +1842,11 @@ finally {
     if (Test-Path $trayDoctorDir) { Remove-DirectoryWithRetry -Path $trayDoctorDir }
     if (Test-Path $resilienceDir) { Remove-DirectoryWithRetry -Path $resilienceDir }
     if (Test-Path $bomDoctorDir) { Remove-DirectoryWithRetry -Path $bomDoctorDir }
+    if (-not [string]::IsNullOrWhiteSpace($retentionRoot) -and (Test-Path -LiteralPath $retentionRoot)) { Remove-DirectoryWithRetry -Path $retentionRoot }
 
     if ($script:failures -eq 0) {
         Write-Summary ("[smoke] packaging: driver staged in the MSI=" + $script:msiDriverStaged + " msi_bytes=" + $script:msiBytes + " driver_dir=" + $script:driverStagingDir)
-        Write-Summary "[smoke] RESULT: PASS - canary detection, suspension, dump, key recovery, the AES recovery assistant (dry run + byte-identical files), the extreme-condition recovery resilience (BOM, 0-byte and truncated key files, a file held open by another program, Korean/spaced names), the seven doctor checks, the offline feed-sync fallback, kernel ETW attribution, the decoy watchdog freeze, the three-tab dashboard view model (protection cards, threat banner, timeline, recovery wizard, doctor tab), the recovery selection (--recover-only) and the tray IPC actions (resume/terminate/host isolation) verified"
+        Write-Summary "[smoke] RESULT: PASS - canary detection, suspension, dump, key recovery, the AES recovery assistant (dry run + byte-identical files), the extreme-condition recovery resilience (BOM, 0-byte and truncated key files, a file held open by another program, Korean/spaced names), the ten doctor checks, the offline feed-sync fallback, the WFP emergency escape (--unisolate deleting another process's filters and the live service reconciling), the retention/disk guard (--prune-only), the single-instance guards for service and tray, the installer upgrade/uninstall audit, kernel ETW attribution, the decoy watchdog freeze, the three-tab dashboard view model (protection cards, threat banner, timeline, recovery wizard, doctor tab), the recovery selection (--recover-only) and the tray IPC actions (resume/terminate/host isolation) verified"
     } else {
         Write-Summary ("[smoke] RESULT: FAIL - " + $script:failures + " assertion(s) failed")
     }

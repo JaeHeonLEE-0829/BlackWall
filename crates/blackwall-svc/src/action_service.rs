@@ -50,6 +50,8 @@ pub struct ServiceState<C: ProcessControl + Send, N: NetworkIsolator + Send> {
     watch_dirs: Vec<PathBuf>,
     started: Instant,
     allowlist_path: Option<PathBuf>,
+    /// Written while the host is isolated so a crash is visible after a restart.
+    isolation_marker: Option<crate::isolation::IsolationMarker>,
 }
 
 impl<C: ProcessControl + Send, N: NetworkIsolator + Send> ServiceState<C, N> {
@@ -68,6 +70,43 @@ impl<C: ProcessControl + Send, N: NetworkIsolator + Send> ServiceState<C, N> {
             watch_dirs,
             started,
             allowlist_path,
+            isolation_marker: None,
+        }
+    }
+
+    /// Attaches the host-isolation marker, so `HostIsolate` / `HostUnisolate` leave a record
+    /// on disk (`isolation.rs`) and a shutdown that lifts isolation erases it.
+    pub fn with_isolation_marker(mut self, marker: crate::isolation::IsolationMarker) -> Self {
+        self.isolation_marker = Some(marker);
+        self
+    }
+
+    /// Lifts isolation if the marker disappeared underneath us (someone ran `--unisolate`).
+    ///
+    /// Returns the PIDs that were resumed by a shutdown, and `true` when isolation was
+    /// reconciled, so the caller can log exactly once.
+    pub fn reconcile_isolation(&self, now_ms: u64) -> bool {
+        let Some(marker) = self.isolation_marker.as_ref() else {
+            return false;
+        };
+        let isolated = self.status(now_ms).host_isolated;
+        if isolated && !marker.exists() {
+            match self.runtime.lock() {
+                Ok(mut runtime) => {
+                    let outcome = runtime.unisolate_host();
+                    self.logger.warn(
+                        "isolation_reconciled",
+                        &[
+                            ("reason", "marker_cleared_externally".to_string()),
+                            ("detail", outcome.detail.clone()),
+                        ],
+                    );
+                    outcome.accepted
+                }
+                Err(_) => false,
+            }
+        } else {
+            false
         }
     }
 
@@ -141,6 +180,24 @@ impl<C: ProcessControl + Send, N: NetworkIsolator + Send> ServiceState<C, N> {
 
     /// Resumes everything still frozen and returns the resumed PIDs (shutdown side).
     pub fn shutdown(&self) -> Vec<u32> {
+        // Isolation is lifted before the process exits, so a clean stop never depends on the
+        // WFP session being torn down by handle closure alone.
+        if let Some(marker) = self.isolation_marker.as_ref() {
+            if let Ok(mut runtime) = self.runtime.lock() {
+                let _ = runtime.unisolate_host();
+            }
+            match marker.clear() {
+                Ok(true) => self.logger.info(
+                    "isolation_marker_cleared",
+                    &[("reason", "shutdown".to_string())],
+                ),
+                Ok(false) => {}
+                Err(err) => self.logger.warn(
+                    "isolation_marker_clear_failed",
+                    &[("detail", err.to_string())],
+                ),
+            }
+        }
         match self.runtime.lock() {
             Ok(mut runtime) => runtime.shutdown(),
             Err(_) => {
@@ -216,6 +273,8 @@ impl<C: ProcessControl + Send, N: NetworkIsolator + Send> ActionDispatcher for S
             }
         };
 
+        self.record_isolation(action, &outcome, now_ms);
+
         let elapsed_ms = started.elapsed().as_millis() as u64;
         let fields = [
             ("action", outcome.action.clone()),
@@ -232,6 +291,45 @@ impl<C: ProcessControl + Send, N: NetworkIsolator + Send> ActionDispatcher for S
         }
 
         ActionResult::new(action, pid, outcome.accepted, outcome.detail, now_ms)
+    }
+}
+
+impl<C: ProcessControl + Send, N: NetworkIsolator + Send> ServiceState<C, N> {
+    /// Writes or erases the isolation marker after a host-wide action.
+    fn record_isolation(
+        &self,
+        action: &UserAction,
+        outcome: &crate::runtime::ActionOutcome,
+        now_ms: u64,
+    ) {
+        let Some(marker) = self.isolation_marker.as_ref() else {
+            return;
+        };
+        match action {
+            UserAction::HostIsolate { reason } if outcome.accepted => {
+                let state = crate::isolation::IsolationState::engaged(
+                    reason.as_deref().unwrap_or("host isolation requested"),
+                    "tray",
+                    crate::wfp::host_isolation_specs().len(),
+                    now_ms,
+                );
+                if let Err(err) = marker.write(&state) {
+                    self.logger.warn(
+                        "isolation_marker_write_failed",
+                        &[("detail", err.to_string())],
+                    );
+                }
+            }
+            UserAction::HostUnisolate if outcome.accepted => {
+                if let Err(err) = marker.clear() {
+                    self.logger.warn(
+                        "isolation_marker_clear_failed",
+                        &[("detail", err.to_string())],
+                    );
+                }
+            }
+            _ => {}
+        }
     }
 }
 

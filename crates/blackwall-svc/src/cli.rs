@@ -84,6 +84,13 @@ pub struct CliOptions {
     pub json: bool,
     /// Run the self-diagnostics (`--doctor`).
     pub doctor: bool,
+    /// Remove every BlackWall WFP filter and the isolation marker, then exit
+    /// (`--unisolate`, alias `--clear-isolation`).
+    pub unisolate: bool,
+    /// Run the retention pass once and exit (`--prune-only`).
+    pub prune_only: bool,
+    /// Start even when another instance holds this data folder (`--allow-multiple`).
+    pub allow_multiple: bool,
     /// Doctor: report problems but repair nothing.
     pub no_repair: bool,
     /// Run one abuse.ch Tier 1 sync at start-up (service mode does this by default).
@@ -135,6 +142,9 @@ impl Default for CliOptions {
             recover_only: Vec::new(),
             json: false,
             doctor: false,
+            unisolate: false,
+            prune_only: false,
+            allow_multiple: false,
             no_repair: false,
             feed_sync: false,
             feed_sync_only: false,
@@ -155,6 +165,8 @@ USAGE:
     blackwall-svc --service
     blackwall-svc --recover <INCIDENT_DIR> [--dry-run] [OPTIONS]
     blackwall-svc --doctor [--json] [--no-repair]
+    blackwall-svc --unisolate [--dry-run] [--json] [--quarantine-dir <DIR>]
+    blackwall-svc --prune-only [--json] [--quarantine-dir <DIR>]
     blackwall-svc --sync-feed-only [--sync-feed-url <URL>]
 
 OPTIONS:
@@ -190,8 +202,14 @@ OPTIONS:
     --recover-key <HEX>      Extra candidate key (repeatable).
     --recover-only <PATH>    With --recover: only act on this encrypted file (repeatable).
     --json                   Machine-readable output for --recover / --doctor.
-    --doctor                 Self-diagnostics: 7 checks with PASS/WARN/FAIL and a hint.
+    --doctor                 Self-diagnostics: 10 checks with PASS/WARN/FAIL and a hint.
     --no-repair              With --doctor: report corrupt files but repair nothing.
+    --unisolate              EMERGENCY: remove every BlackWall WFP filter and the isolation
+                             marker, so a crashed or wedged service can never leave the host
+                             without internet. Needs Administrator. Alias: --clear-isolation.
+    --clear-isolation        Alias of --unisolate.
+    --prune-only             Run the log-rotation and retention pass once, report it and exit.
+    --allow-multiple         Start even when another instance already holds this data folder.
     --sync-feed              Run one abuse.ch Tier 1 sync before the service loop.
     --sync-feed-only         Run one Tier 1 sync and exit (CI/offline check).
     --sync-feed-url <URL>    Override the Tier 1 feed URL.
@@ -260,6 +278,9 @@ where
             "--overwrite" => options.overwrite = true,
             "--json" => options.json = true,
             "--doctor" => options.doctor = true,
+            "--unisolate" | "--clear-isolation" => options.unisolate = true,
+            "--prune-only" => options.prune_only = true,
+            "--allow-multiple" => options.allow_multiple = true,
             "--no-repair" => options.no_repair = true,
             "--sync-feed" => options.feed_sync = true,
             "--sync-feed-only" => {
@@ -550,6 +571,31 @@ mod tests {
         let defaults = parse_args(&[]).expect("parse");
         assert!(!defaults.doctor && !defaults.feed_sync && !defaults.feed_sync_only);
         assert!(!defaults.json);
+    }
+
+    #[test]
+    fn the_escape_hatch_and_prune_modes_are_parsed() {
+        let escape = parse_args(&["--unisolate", "--json"]).expect("parse");
+        assert!(escape.unisolate && escape.json);
+        assert!(!escape.has_mode(), "an escape run is not a service mode");
+
+        // The long spelling docs and scripts use is the same switch.
+        let alias = parse_args(&["--clear-isolation"]).expect("parse");
+        assert!(alias.unisolate);
+
+        let dry = parse_args(&["--unisolate", "--dry-run"]).expect("parse");
+        assert!(dry.unisolate && dry.dry_run);
+
+        let prune =
+            parse_args(&["--prune-only", "--json", "--quarantine-dir", "/q"]).expect("parse");
+        assert!(prune.prune_only && prune.json);
+        assert_eq!(prune.quarantine_dir, Some(PathBuf::from("/q")));
+
+        let multiple = parse_args(&["--console", "--allow-multiple"]).expect("parse");
+        assert!(multiple.allow_multiple);
+
+        let defaults = parse_args(&[]).expect("parse");
+        assert!(!defaults.unisolate && !defaults.prune_only && !defaults.allow_multiple);
     }
 
     #[test]

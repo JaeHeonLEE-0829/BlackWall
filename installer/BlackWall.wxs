@@ -10,7 +10,9 @@
     * registers the Session 0 service `BlackWall` (LocalSystem, auto-start) and starts it,
     * asks the SCM to restart the service after a crash (1st/2nd/3rd failure, 5 s delay),
     * registers the logon auto-start for the tray (HKLM ...\CurrentVersion\Run),
-    * upgrades over an older version with a major upgrade and removes everything on uninstall.
+    * upgrades over an older version with a major upgrade and removes everything on uninstall,
+    * closes a running `blackwall-tray.exe` before replacing its binary (a tray that holds its
+      own .exe open is the classic cause of "the installer asked for a reboot").
 
   The `Protected` folder matters: when the SCM starts `blackwall-svc.exe` without
   arguments it protects `%ProgramData%\BlackWall\Protected` (see
@@ -43,6 +45,26 @@
   INF's job (`DefaultInstall`) once the driver carries a WHQL/attestation signature.
   Until then `scripts/vm-test/driver-verify.ps1` registers the test-signed driver in the
   VM (`sc create` + `Instances` + `fltmc load`).
+
+  Uninstall safety (hardening wave 2):
+
+    * The MSI never registers the minifilter, so an uninstall can never depend on a driver
+      being present, loaded or unloadable. It removes the staged files; if a *manually*
+      registered copy is loaded in a test VM, unload it first (`fltmc unload BlackWallFlt`)
+      or Windows schedules the delete for the next boot — `scripts/vm-test/run-e2e.ps1` does
+      exactly that before uninstalling.
+    * `util:CloseApplication` closes the tray gracefully (10 s, then terminates it) so the
+      upgrade does not hit "file in use". It deliberately does **not** touch
+      `blackwall-svc.exe`: killing the service instead of stopping it would leave every
+      suspended process suspended. The service is stopped through the SCM with `Wait="yes"`,
+      which also lets it resume what it froze.
+    * `IgnoreRemoveFailure="yes"` on the major upgrade keeps a failed removal of the *old*
+      version (a locked file, a busy folder) from aborting the install of the new one: the
+      user ends up on the new version either way.
+    * User data is never removed. `%ProgramData%\BlackWall` keeps `allowlist.json`,
+      `config.json` and everything in `Quarantine`; `RemoveFolder` only deletes a directory
+      that is empty, and no component claims those files. `%LOCALAPPDATA%\BlackWall`
+      (including `Recovered`) is not part of the MSI at all.
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
@@ -62,9 +84,24 @@
     <!-- A major upgrade replaces the previous version in one step; same-version
          reinstalls are allowed so the E2E script can repair an install. -->
     <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  IgnoreRemoveFailure="yes"
                   DowngradeErrorMessage="A newer version of BlackWall is already installed." />
 
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <!-- A running tray keeps its own executable open; without this the upgrade has to replace
+         a file in use, which is exactly what makes an installer ask for a reboot. The close
+         message is sent to the tray first (it is an ordinary UI process in the user's
+         session), and only after 10 s is the — stateless — UI terminated with exit code 1.
+         `RebootPrompt` must be "no" when `TerminateProcess` is set. CloseApplication lives
+         under Package: the schema allows it there, not inside a Component. -->
+    <util:CloseApplication Id="CloseTrayOnUpgrade"
+                           Target="blackwall-tray.exe"
+                           CloseMessage="yes"
+                           RebootPrompt="no"
+                           PromptToContinue="no"
+                           TerminateProcess="1"
+                           Timeout="10" />
 
     <Property Id="ARPNOMODIFY" Value="1" />
     <Property Id="ARPHELPLINK" Value="https://github.com/JaeHeonLEE-0829/BlackWall" />
@@ -144,6 +181,8 @@
         <File Id="BlackWallSvcExe"
               Source="$(var.SourceDir)\blackwall-svc.exe"
               KeyPath="yes" />
+        <!-- The folder itself is cleaned up only when it is empty; the data lives elsewhere. -->
+        <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
         <!-- Session 0 service. Name = SERVICE_NAME in crates/blackwall-svc/src/service.rs. -->
         <ServiceInstall Id="BlackWallServiceInstall"
                         Name="BlackWall"

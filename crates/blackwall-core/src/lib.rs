@@ -22,6 +22,8 @@
 //! | [`key_scanner`] | AES-128/192/256 key-schedule consistency scanner |
 //! | [`recover`] | Pure-Rust AES decryption, the `BWLK` container and the extracted-key recovery assistant |
 //! | [`robust`] | Reading damaged artifacts: BOM/UTF-16, empty or truncated JSON, key salvage, I/O messages |
+//! | [`singleton`] | One process per role: stale-lock reclamation, PID reuse, unwritable-folder fallback |
+//! | [`retention`] | Bounded logs/quarantine/backups, log rotation and the low-disk dump cap |
 //! | [`traits`] | `ProcessControl`, `NetworkIsolator`, `FsWatcher` abstractions + mocks |
 //! | [`pipeline`] | Suspend → isolate → dump responder built on those traits |
 
@@ -34,8 +36,10 @@ pub mod ipc;
 pub mod key_scanner;
 pub mod pipeline;
 pub mod recover;
+pub mod retention;
 pub mod robust;
 pub mod scorer;
+pub mod singleton;
 pub mod traits;
 
 pub use canary::{CanaryKind, CanaryPosition, CanarySpec};
@@ -45,10 +49,15 @@ pub use ipc::{AlertEvent, IpcMessage, SignalHit, StatusSnapshot, UserAction};
 pub use key_scanner::{AesVariant, ScheduleHit};
 pub use pipeline::{DefenderPipeline, ResponseOutcome, ResponseStep};
 pub use recover::{AesMode, KeyCandidate, RecoveryScan, RecoveryStatus};
+pub use retention::{
+    dump_allowance, rotate_log, ApplyReport, DumpAllowance, Entry, PruneItem, PrunePlan,
+    QuotaSummary, RetentionPolicy,
+};
 pub use robust::{
     decode_artifact, describe_io_error, parse_json, salvage_hex_values, ArtifactText,
 };
 pub use scorer::{BehavioralScorer, ScoreSnapshot, Severity, Signal};
+pub use singleton::{InstanceCheck, InstanceGuard, InstanceRecord, ProcessProbe, StaleReason};
 pub use traits::{
     CallLog, DumpReport, FileAction, FileEvent, FsWatcher, NetworkIsolator, OsError,
     ProcessControl, ProcessGroupId, ProcessId,

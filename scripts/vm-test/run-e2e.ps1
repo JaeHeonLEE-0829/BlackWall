@@ -1108,8 +1108,48 @@ function Invoke-UninstallSection {
             Add-Info ("could not stop the service before uninstall: " + $_.Exception.Message)
         }
     }
+    # The tray is closed by the MSI itself (util:CloseApplication), but stopping it here keeps
+    # the assertion below unambiguous.
+    Stop-TrackedProcess -Process $script:trayProcess -Label "tray"
+    $script:trayProcess = $null
     Stop-DecoyProcesses
     Start-Sleep -Milliseconds 800
+
+    # The MSI stages the minifilter but never registers it, so an uninstall can never depend on
+    # a driver. If this VM registered one by hand (driver-verify.ps1), unload it first: a loaded
+    # .sys is a file in use, and Windows would schedule its delete for the next boot instead.
+    $loadedFilter = ""
+    try {
+        $fltmcOutput = (& fltmc filters 2>&1 | Out-String)
+        foreach ($line in ($fltmcOutput -split "`r?`n")) {
+            if ($line -match "BlackWallFlt") { $loadedFilter = $line.Trim() }
+        }
+    } catch {
+        Add-Info ("fltmc is unavailable: " + $_.Exception.Message)
+    }
+    if (-not [string]::IsNullOrWhiteSpace($loadedFilter)) {
+        Write-ReportLine ("[e2e] unloading the test minifilter: " + $loadedFilter)
+        & fltmc unload BlackWallFlt 2>&1 | Out-Null
+        & sc.exe delete BlackWallFlt 2>&1 | Out-Null
+        Start-Sleep -Milliseconds 500
+    } else {
+        Add-Info "no BlackWallFlt minifilter is loaded (the MSI only stages it)"
+    }
+
+    # User data that must survive an uninstall: an allowlist entry the user created and one
+    # quarantine incident. Both are seeded here so the assertion means something.
+    $dataProbeDir = Join-Path $programDataBlackWall "Quarantine"
+    $dataProbeIncident = Join-Path $dataProbeDir "1700000000000-4242"
+    $dataProbeAllowlist = "C:\Users\Public\notepad.exe"
+    try {
+        New-Item -ItemType Directory -Path $dataProbeIncident -Force | Out-Null
+        Set-Content -Path (Join-Path $dataProbeIncident "incident.json") -Value '{"schema_version":1}' -Encoding utf8
+        $allowlistPath = Join-Path $programDataBlackWall "allowlist.json"
+        Set-Content -Path $allowlistPath -Value ('{"version":1,"entries":[{"path":"' + $dataProbeAllowlist + '","note":"e2e"}]}') -Encoding utf8
+        Add-Info ("seeded user data before uninstall: " + $dataProbeIncident)
+    } catch {
+        Add-Info ("could not seed the uninstall data probe: " + $_.Exception.Message)
+    }
 
     # Runtime leftovers are recorded, not deleted: removing user data is a product policy
     # decision, so the MSI's own artifacts are what the next assertions check.
@@ -1154,6 +1194,14 @@ function Invoke-UninstallSection {
 
     $remaining = @(Get-BlackWallProducts)
     Add-Check -Section $section -Name "ARP entry removed" -Condition ($remaining.Count -eq 0) -Detail ("entries=" + $remaining.Count) | Out-Null
+
+    # The point of the uninstall: the program goes, the user's data stays.
+    $allowlistKept = Test-Path (Join-Path $programDataBlackWall "allowlist.json")
+    Add-Check -Section $section -Name "allowlist.json survives the uninstall" -Condition $allowlistKept -Detail (Join-Path $programDataBlackWall "allowlist.json") | Out-Null
+    $incidentKept = Test-Path (Join-Path $dataProbeIncident "incident.json")
+    Add-Check -Section $section -Name "quarantine incident survives the uninstall" -Condition $incidentKept -Detail $dataProbeIncident | Out-Null
+    $driverGone = -not (Test-Path (Join-Path $programFilesBlackWall "driver\blackwall_flt.sys"))
+    Add-Check -Section $section -Name "staged driver files are removed (or scheduled)" -Condition $driverGone -Detail (Join-Path $programFilesBlackWall "driver") | Out-Null
 
     $settingsKeyGone = -not (Test-Path "HKLM:\SOFTWARE\BlackWall")
     Add-Check -Section $section -Name "HKLM\SOFTWARE\BlackWall removed" -Condition $settingsKeyGone -Detail "DataDir/QuarantineDir/... values are MSI components" | Out-Null

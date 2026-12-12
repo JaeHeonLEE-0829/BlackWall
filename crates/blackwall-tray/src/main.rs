@@ -30,6 +30,7 @@
 //! that polls for a report should not have to own the child's stdout pipe.
 
 mod dashboard;
+mod instance;
 mod model;
 mod options;
 mod pipe_client;
@@ -77,6 +78,18 @@ fn main() -> ExitCode {
             print_recover(&mut report, incident, scan.as_deref())
         }
         Command::PrintDoctor => print_doctor(&mut report),
+        Command::InstanceStatus => {
+            // Probe and release: the lock is held only for the length of this call.
+            let check = instance::acquire();
+            report.push_str(&instance::describe(&check));
+            ExitCode::SUCCESS
+        }
+        Command::InstanceHold(millis) => {
+            let check = instance::acquire();
+            report.push_str(&instance::describe(&check));
+            std::thread::sleep(std::time::Duration::from_millis(*millis));
+            ExitCode::SUCCESS
+        }
         Command::Status => print_status(&mut report),
         Command::Action(action) => send_action(&mut report, action),
         Command::Tray => return run_tray(),
@@ -257,7 +270,29 @@ fn send_action(report: &mut String, action: &UserAction) -> ExitCode {
 }
 
 /// Runs the tray on Windows; explains the platform limit elsewhere.
+///
+/// The single-instance guard runs before the message loop: a second launch hands over to the
+/// icon that is already in the notification area and exits successfully, which is what a
+/// double-click deserves. A stale lock from a crashed tray is reclaimed instead of blocking
+/// the start (`blackwall_core::singleton`).
 fn run_tray() -> ExitCode {
+    let check = instance::acquire();
+    match &check {
+        blackwall_core::singleton::InstanceCheck::Duplicate { holder, .. } => {
+            eprintln!(
+                "[tray] another BlackWall tray (pid {}) already runs in this session; nothing to do",
+                holder.pid
+            );
+            return ExitCode::SUCCESS;
+        }
+        blackwall_core::singleton::InstanceCheck::Unavailable { reason } => {
+            eprintln!("[tray] single-instance guard unavailable: {reason}");
+        }
+        _ => {}
+    }
+    // Hold the guard for the whole lifetime of the icon.
+    let _guard = check.guard();
+
     #[cfg(windows)]
     {
         tray_win::run()

@@ -15,6 +15,8 @@
 //! blackwall-tray.exe --action false-positive-resume --pid 4242
 //! blackwall-tray.exe --action terminate --pid 4242
 //! blackwall-tray.exe --action host-isolate | host-unisolate
+//! blackwall-tray.exe --instance-status                # does a tray already hold this session?
+//! blackwall-tray.exe --instance-hold 3000             # hold the lock for 3 s, then exit
 //! ```
 
 use std::path::PathBuf;
@@ -43,6 +45,10 @@ pub enum Command {
     },
     /// Run `--doctor --no-repair` and print its view model (`--print-doctor`).
     PrintDoctor,
+    /// Report whether a tray already runs in this session and release the probe lock at once.
+    InstanceStatus,
+    /// Hold the single-instance lock for N milliseconds, then exit (harness only).
+    InstanceHold(u64),
     /// Print usage.
     Help,
 }
@@ -73,6 +79,8 @@ USAGE:
                                          Run the recovery dry run and print its view model
     blackwall-tray --print-doctor        Run --doctor and print its view model
     blackwall-tray --action <NAME> [--pid <N>] [--no-whitelist] [--note <TEXT>]
+    blackwall-tray --instance-status     Report whether a tray already runs in this session
+    blackwall-tray --instance-hold <MS>  Hold the single-instance lock for MS milliseconds
     blackwall-tray <COMMAND> --out <PATH>
     blackwall-tray --help
 
@@ -117,6 +125,19 @@ where
             "--print-menu" => set_once(&mut command, Command::PrintMenu, &flag)?,
             "--print-dashboard" => set_once(&mut command, Command::PrintDashboard, &flag)?,
             "--print-doctor" => print_doctor = true,
+            "--instance-status" => set_once(&mut command, Command::InstanceStatus, &flag)?,
+            "--instance-hold" => {
+                let value = take_value(&flag, inline, &mut iter)?;
+                let millis = value
+                    .parse::<u64>()
+                    .map_err(|_| format!("--instance-hold expects milliseconds, got '{value}'"))?;
+                // Clamped: a harness that asks for an hour must not hold the icon's lock.
+                set_once(
+                    &mut command,
+                    Command::InstanceHold(millis.min(60_000)),
+                    &flag,
+                )?;
+            }
             "--print-recover" => {
                 if recover_dir.is_some() {
                     return Err("--print-recover takes one directory".to_string());
@@ -439,6 +460,22 @@ mod tests {
         assert!(parse_args(&["--status", "--out"]).is_err(), "needs a path");
         assert!(parse_args(&["--status", "--out", "  "]).is_err());
         assert!(parse_args(&["--help", "--out", "x"]).is_ok());
+    }
+
+    #[test]
+    fn the_instance_probe_modes_are_parsed() {
+        let status = parse_args(&["--instance-status"]).expect("parse");
+        assert_eq!(status.command, Command::InstanceStatus);
+        assert!(status.out.is_none());
+
+        let hold = parse_args(&["--instance-hold", "2500"]).expect("parse");
+        assert_eq!(hold.command, Command::InstanceHold(2500));
+
+        let clamped = parse_args(&["--instance-hold", "999999999"]).expect("parse");
+        assert_eq!(clamped.command, Command::InstanceHold(60_000));
+
+        assert!(parse_args(&["--instance-hold", "soon"]).is_err());
+        assert!(parse_args(&["--instance-hold", "--instance-status"]).is_err());
     }
 
     #[test]

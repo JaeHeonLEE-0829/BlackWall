@@ -592,7 +592,7 @@ fn cards_for(state: &TrayState, doctor: Option<&DoctorView>) -> Vec<StatusCard> 
         StatusCard {
             id: "host-network",
             title: "호스트 네트워크 상태".to_string(),
-            detail: "서비스에 연결되지 않아 네트워크 상태를 읽을 수 없습니다.".to_string(),
+            detail: "서비스에 연결되지 않아 네트워크 상태를 읽을 수 없습니다. 인터넷이 막혀 있다면 관리자 명령 창에서 `blackwall-svc --unisolate` 실행.".to_string(),
             badge: Badge::new("확인 불가", Tone::Warn),
         }
     } else if state.host_isolated() {

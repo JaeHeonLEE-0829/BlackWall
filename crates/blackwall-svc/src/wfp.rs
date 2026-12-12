@@ -308,6 +308,31 @@ pub const fn available() -> bool {
     cfg!(windows)
 }
 
+/// Removes **every** WFP filter BlackWall owns, whoever installed it.
+///
+/// This is the emergency escape hatch (`blackwall-svc --unisolate`): it opens a *static*
+/// engine session so it can see and delete objects created by another session (a wedged
+/// service, a console copy from an older build), enumerates every filter in the system,
+/// keeps the ones whose `subLayerKey` is BlackWall's, deletes them, then deletes the
+/// sub-layer itself so nothing of ours is left to explain later.
+///
+/// Enumeration rather than remembered ids on purpose: the ids a running service holds in
+/// memory die with it, and the whole point is to clean up after a process that is gone or
+/// stuck.
+#[cfg(windows)]
+pub fn purge_blackwall_filters(dry_run: bool) -> Result<crate::isolation::PurgeOutcome, OsError> {
+    imp::purge(dry_run)
+}
+
+/// Host isolation is a Windows feature; elsewhere there is never anything to remove.
+#[cfg(not(windows))]
+pub fn purge_blackwall_filters(dry_run: bool) -> Result<crate::isolation::PurgeOutcome, OsError> {
+    Ok(crate::isolation::PurgeOutcome {
+        dry_run,
+        ..Default::default()
+    })
+}
+
 #[cfg(windows)]
 mod imp {
     use std::path::Path;
@@ -316,16 +341,18 @@ mod imp {
     use windows::core::{GUID, PCWSTR, PWSTR};
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
-        FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterDeleteById0, FwpmFreeMemory0,
-        FwpmGetAppIdFromFileName0, FwpmSubLayerAdd0, FWPM_ACTION0, FWPM_CONDITION_ALE_APP_ID,
-        FWPM_CONDITION_FLAGS, FWPM_CONDITION_IP_LOCAL_PORT, FWPM_CONDITION_IP_PROTOCOL,
-        FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0, FWPM_FILTER0, FWPM_FILTER_CONDITION0,
+        FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterCreateEnumHandle0,
+        FwpmFilterDeleteById0, FwpmFilterDestroyEnumHandle0, FwpmFilterEnum0, FwpmFreeMemory0,
+        FwpmGetAppIdFromFileName0, FwpmSubLayerAdd0, FwpmSubLayerDeleteByKey0,
+        FwpmSubLayerGetByKey0, FWPM_ACTION0, FWPM_CONDITION_ALE_APP_ID, FWPM_CONDITION_FLAGS,
+        FWPM_CONDITION_IP_LOCAL_PORT, FWPM_CONDITION_IP_PROTOCOL, FWPM_CONDITION_IP_REMOTE_PORT,
+        FWPM_DISPLAY_DATA0, FWPM_FILTER0, FWPM_FILTER_CONDITION0, FWPM_FILTER_ENUM_TEMPLATE0,
         FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6,
         FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, FWPM_SESSION0,
         FWPM_SESSION_FLAG_DYNAMIC, FWPM_SUBLAYER0, FWP_ACTION_BLOCK, FWP_ACTION_PERMIT,
         FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE, FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0,
-        FWP_MATCH_EQUAL, FWP_MATCH_FLAGS_ALL_SET, FWP_UINT16, FWP_UINT32, FWP_UINT64, FWP_UINT8,
-        FWP_VALUE0, FWP_VALUE0_0,
+        FWP_FILTER_ENUM_TYPE, FWP_MATCH_EQUAL, FWP_MATCH_FLAGS_ALL_SET, FWP_UINT16, FWP_UINT32,
+        FWP_UINT64, FWP_UINT8, FWP_VALUE0, FWP_VALUE0_0,
     };
 
     use super::{
@@ -339,6 +366,18 @@ mod imp {
     const RPC_C_AUTHN_WINNT: u32 = 10;
     /// `FWP_E_ALREADY_EXISTS`
     const FWP_E_ALREADY_EXISTS: u32 = 0x8032_0009;
+    /// `FWP_E_FILTER_NOT_FOUND`
+    const FWP_E_FILTER_NOT_FOUND: u32 = 0x8032_0003;
+    /// `FWP_E_SUBLAYER_NOT_FOUND`
+    const FWP_E_SUBLAYER_NOT_FOUND: u32 = 0x8032_0007;
+    /// `FWP_E_IN_USE`
+    const FWP_E_IN_USE: u32 = 0x8032_004a;
+    /// `FWP_FILTER_ENUM_FULL` (the C enum's first value) as windows-rs names it.
+    const FWP_FILTER_ENUM_FULL: FWP_FILTER_ENUM_TYPE = FWP_FILTER_ENUM_TYPE(0);
+    /// `FWP_FILTER_ENUM_FLAG_INCLUDE_DISABLED`: also find filters someone disabled by hand.
+    const FWP_FILTER_ENUM_FLAG_INCLUDE_DISABLED: u32 = 0x0000_0010;
+    /// How many filters one `FwpmFilterEnum0` round returns.
+    const ENUM_BATCH: u32 = 128;
 
     struct Engine {
         handle: HANDLE,
@@ -401,6 +440,9 @@ mod imp {
             }
 
             let handle = self.ensure_engine()?;
+            // An external `--unisolate` deletes the sub-layer; re-adding it is idempotent
+            // (FWP\_E\_ALREADY\_EXISTS is tolerated) and keeps a later block working.
+            add_sublayer(handle)?;
             let specs = process_block_specs(image);
 
             let mut filter_ids = Vec::with_capacity(specs.len());
@@ -453,6 +495,7 @@ mod imp {
                 return Ok(());
             }
             let handle = self.ensure_engine()?;
+            add_sublayer(handle)?;
 
             for spec in &host_isolation_specs() {
                 match add_spec(handle, spec) {
@@ -506,8 +549,17 @@ mod imp {
     }
 
     fn open_engine() -> Result<Engine, OsError> {
+        open_engine_with(FWPM_SESSION_FLAG_DYNAMIC)
+    }
+
+    /// Opens the WFP engine with explicit session flags.
+    ///
+    /// `FWPM_SESSION_FLAG_DYNAMIC` ties every object to this process (the normal case).
+    /// `0` opens a static session, which is what the emergency cleanup needs: it must be
+    /// able to see and delete objects that belong to somebody else's session.
+    fn open_engine_with(flags: u32) -> Result<Engine, OsError> {
         let session = FWPM_SESSION0 {
-            flags: FWPM_SESSION_FLAG_DYNAMIC,
+            flags,
             ..Default::default()
         };
 
@@ -553,6 +605,164 @@ mod imp {
             return Err(OsError::new("FwpmSubLayerAdd0", format!("{status:#x}")));
         }
         Ok(())
+    }
+
+    /// Deletes every filter in BlackWall's sub-layer and then the sub-layer itself.
+    ///
+    /// Runs in a static session so it also sees filters owned by another process. Each
+    /// deletion is attempted independently: one object that refuses to go must not stop the
+    /// rest, because the user's internet access is the thing being restored.
+    pub fn purge(dry_run: bool) -> Result<crate::isolation::PurgeOutcome, OsError> {
+        use std::ffi::c_void;
+
+        let engine = open_engine_with(0)?;
+        let mut outcome = crate::isolation::PurgeOutcome {
+            dry_run,
+            ..Default::default()
+        };
+
+        // 1. Every filter of ours, enumerated layer by layer.
+        //
+        //    A template with a null layer key is meant to mean "all layers", but that
+        //    behaviour is not documented as guaranteed, so the four layers this build installs
+        //    filters at are enumerated explicitly. Ids are deduplicated in case a filter is
+        //    reported under more than one layer.
+        for layer in FilterLayer::ALL {
+            let mut ids = collect_filter_ids(engine.handle, layer)?;
+            for id in ids.drain(..) {
+                if !outcome.filter_ids.contains(&id) {
+                    outcome.filter_ids.push(id);
+                }
+            }
+        }
+
+        // 2. The sub-layer, before deleting its filters (so "present" is reported even when
+        //    the filter list is empty).
+        let mut sublayer: *mut FWPM_SUBLAYER0 = std::ptr::null_mut();
+        // SAFETY: a static engine handle, our key and an out-parameter.
+        let present = unsafe { FwpmSubLayerGetByKey0(engine.handle, &SUBLAYER_KEY, &mut sublayer) };
+        outcome.sublayer_present = present == 0;
+        if !sublayer.is_null() {
+            let mut raw = sublayer.cast::<c_void>();
+            // SAFETY: the structure was allocated by WFP for us.
+            unsafe {
+                FwpmFreeMemory0(&mut raw);
+            }
+        } else if present != 0 && present != FWP_E_SUBLAYER_NOT_FOUND {
+            outcome
+                .failures
+                .push(format!("sub-layer lookup failed: {present:#x}"));
+        }
+
+        if dry_run {
+            return Ok(outcome);
+        }
+
+        // 3. Delete the filters.
+        for id in outcome.filter_ids.clone() {
+            // SAFETY: the id came from a filter WFP listed in this session.
+            let status = unsafe { FwpmFilterDeleteById0(engine.handle, id) };
+            if status == 0 || status == FWP_E_FILTER_NOT_FOUND {
+                outcome.removed += 1;
+            } else {
+                outcome.failures.push(format!("filter {id}: {status:#x}"));
+            }
+        }
+
+        // 4. Delete the sub-layer. FWP_E_IN_USE means a filter survived step 3 and the
+        //    next attempt (or the reboot) takes it; that is reported, not hidden.
+        if outcome.sublayer_present {
+            // SAFETY: the key is ours and the handle is live.
+            let status = unsafe { FwpmSubLayerDeleteByKey0(engine.handle, &SUBLAYER_KEY) };
+            if status == 0 || status == FWP_E_SUBLAYER_NOT_FOUND {
+                outcome.sublayer_removed = true;
+            } else if status == FWP_E_IN_USE {
+                outcome.failures.push(
+                    "the sub-layer is still in use: a filter above could not be removed"
+                        .to_string(),
+                );
+            } else {
+                outcome
+                    .failures
+                    .push(format!("sub-layer delete failed: {status:#x}"));
+            }
+        }
+
+        Ok(outcome)
+    }
+
+    /// Filter ids in BlackWall's sub-layer at one layer.
+    fn collect_filter_ids(handle: HANDLE, layer: FilterLayer) -> Result<Vec<u64>, OsError> {
+        use std::ffi::c_void;
+
+        let template = FWPM_FILTER_ENUM_TEMPLATE0 {
+            layerKey: layer_key(layer),
+            enumType: FWP_FILTER_ENUM_FULL,
+            flags: FWP_FILTER_ENUM_FLAG_INCLUDE_DISABLED,
+            ..Default::default()
+        };
+        let mut enum_handle = HANDLE::default();
+        // SAFETY: a live engine handle and a fully initialised template; the enumerator is
+        // destroyed on every path out of the loop below.
+        let status =
+            unsafe { FwpmFilterCreateEnumHandle0(handle, Some(&template), &mut enum_handle) };
+        if status != 0 {
+            return Err(OsError::new(
+                "FwpmFilterCreateEnumHandle0",
+                format!("{status:#x} at {} (administrator required)", layer.name()),
+            ));
+        }
+
+        let mut ids = Vec::new();
+        loop {
+            let mut entries: *mut *mut FWPM_FILTER0 = std::ptr::null_mut();
+            let mut returned: u32 = 0;
+            // SAFETY: valid engine/enumer handles and out-parameters WFP fills in.
+            let status = unsafe {
+                FwpmFilterEnum0(handle, enum_handle, ENUM_BATCH, &mut entries, &mut returned)
+            };
+            if status != 0 {
+                // SAFETY: the enumerator came from FwpmFilterCreateEnumHandle0; it is
+                // destroyed here, exactly once.
+                unsafe {
+                    let _ = FwpmFilterDestroyEnumHandle0(handle, enum_handle);
+                }
+                return Err(OsError::new(
+                    "FwpmFilterEnum0",
+                    format!("{status:#x} at {}", layer.name()),
+                ));
+            }
+            if returned == 0 {
+                break;
+            }
+            if !entries.is_null() {
+                for index in 0..returned as usize {
+                    // SAFETY: WFP returned `returned` pointers, each valid for this round.
+                    let filter = unsafe { *entries.add(index) };
+                    if filter.is_null() {
+                        continue;
+                    }
+                    // SAFETY: `filter` is a live FWPM_FILTER0 owned by WFP for this round.
+                    if unsafe { (*filter).subLayerKey } == SUBLAYER_KEY {
+                        // SAFETY: same as above.
+                        ids.push(unsafe { (*filter).filterId });
+                    }
+                }
+                let mut raw = entries.cast::<c_void>();
+                // SAFETY: the array was allocated by WFP and is freed exactly once.
+                unsafe {
+                    FwpmFreeMemory0(&mut raw);
+                }
+            }
+            if returned < ENUM_BATCH {
+                break;
+            }
+        }
+        // SAFETY: destroying the enumerator once, after the last round.
+        unsafe {
+            let _ = FwpmFilterDestroyEnumHandle0(handle, enum_handle);
+        }
+        Ok(ids)
     }
 
     fn layer_key(layer: FilterLayer) -> GUID {

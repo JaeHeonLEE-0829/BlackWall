@@ -120,6 +120,47 @@ impl ServiceConfig {
     pub fn quarantine(&self) -> &Path {
         &self.quarantine_root
     }
+
+    /// Configuration for a one-shot maintenance run (`--prune-only`, `--unisolate`, `--doctor`).
+    ///
+    /// These modes do not protect a folder, so they must not require `--watch-dir`; every
+    /// path is taken from the options with the same defaults the service would use, which is
+    /// what makes "--prune-only" point at the real data directory when the user runs it
+    /// without arguments.
+    pub fn for_maintenance(options: &CliOptions) -> Self {
+        let quarantine_root = quarantine_root_from(options);
+        Self {
+            watch_dirs: options.watch_dirs.clone(),
+            watchdog_dir: default_watchdog_dir(&quarantine_root),
+            quarantine_root,
+            allowlist_path: options
+                .allowlist_file
+                .clone()
+                .unwrap_or_else(default_allowlist_path),
+            intel_dir: options.intel_dir.clone().unwrap_or_else(default_intel_dir),
+            watchdog: false,
+            watchdog_count: 1,
+            watchdog_report_dir: options.watchdog_report_dir.clone(),
+            etw: options.etw,
+            flt: options.flt,
+            scan_process_starts: options.scan_process_starts,
+            decoy: false,
+            decoy_id: 1,
+            deploy_canaries: false,
+            max_seconds: None,
+            tick_ms: options.tick_ms.max(1),
+            max_dump_bytes: options.max_dump_mb.saturating_mul(1024 * 1024),
+            verbose: options.verbose,
+        }
+    }
+}
+
+/// Quarantine root for `options`: the explicit folder, or the installed one.
+pub fn quarantine_root_from(options: &CliOptions) -> PathBuf {
+    options
+        .quarantine_dir
+        .clone()
+        .unwrap_or_else(default_quarantine_root)
 }
 
 /// `%ProgramData%\BlackWall\watchdogs` on Windows, a temp directory elsewhere.
@@ -279,6 +320,24 @@ mod tests {
         assert_eq!(config.tick_ms, 10);
         assert!(!config.deploy_canaries);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn maintenance_mode_needs_no_watch_directory() {
+        let options = CliOptions {
+            prune_only: true,
+            quarantine_dir: Some(PathBuf::from("/tmp/bwq")),
+            ..CliOptions::default()
+        };
+        let config = ServiceConfig::for_maintenance(&options);
+        assert!(config.watch_dirs.is_empty());
+        assert_eq!(config.quarantine_root, PathBuf::from("/tmp/bwq"));
+        assert_eq!(
+            config.watchdog_dir,
+            PathBuf::from("/tmp/bwq").join(WATCHDOG_SUBDIR)
+        );
+        assert!(!config.watchdog, "a maintenance run keeps no decoys");
+        assert_eq!(quarantine_root_from(&options), PathBuf::from("/tmp/bwq"));
     }
 
     #[test]

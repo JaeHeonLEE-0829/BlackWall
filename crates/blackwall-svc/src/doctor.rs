@@ -12,6 +12,9 @@
 //! | `font` | is a Korean font available for the dashboard? |
 //! | `data-dir` | is `%ProgramData%\BlackWall` writable, and are the decoys intact? |
 //! | `driver-staging` | is a signed `blackwall_flt.sys` staged in Program Files? |
+//! | `isolation-state` | did a previous run leave the host isolated? |
+//! | `retention` | are the logs and the quarantine within their long-run budget? |
+//! | `startup-lock` | does another BlackWall service hold this data folder? |
 //!
 //! Two design rules make this honest:
 //!
@@ -152,6 +155,10 @@ pub struct DoctorEnv {
     pub driver_dir: PathBuf,
     /// Directories the service protects (and where the decoys live).
     pub watch_dirs: Vec<PathBuf>,
+    /// Quarantine root (`%ProgramData%\BlackWall\Quarantine`).
+    pub quarantine_root: PathBuf,
+    /// The service log, when one is configured.
+    pub log_file: Option<PathBuf>,
     /// Repair corrupt files (rename them aside and re-initialise).
     pub repair: bool,
 }
@@ -191,6 +198,8 @@ impl DoctorEnv {
             fonts_dir: fonts_dir(),
             driver_dir: program_files_blackwall(),
             watch_dirs,
+            quarantine_root: quilt,
+            log_file: options.log_file.clone(),
             repair: !options.no_repair,
         }
     }
@@ -258,7 +267,7 @@ fn stamp() -> String {
     format!("{}", now_ms())
 }
 
-/// Runs all seven checks.
+/// Runs all ten checks.
 pub fn check_all(env: &DoctorEnv) -> DoctorReport {
     let checks = vec![
         check_kernel_port(env),
@@ -268,6 +277,9 @@ pub fn check_all(env: &DoctorEnv) -> DoctorReport {
         check_font(env),
         check_data_dir(env),
         check_driver_staging(env),
+        check_isolation_state(env),
+        check_retention(env),
+        check_startup_lock(env),
     ];
     let passed = checks
         .iter()
@@ -763,6 +775,139 @@ fn check_driver_staging(env: &DoctorEnv) -> CheckResult {
     }
 }
 
+/// 8. Host isolation left behind by a previous run.
+///
+/// The WFP filters live in a dynamic session and die with the process, so this check cannot
+/// look at them (that needs the WFP engine and elevation). What it *can* read is the marker:
+/// a marker that exists means the previous run died while isolated, which the next start
+/// cleans up and which the user should know about — being cut off from the internet with no
+/// explanation is the worst possible surprise for a security tool.
+fn check_isolation_state(env: &DoctorEnv) -> CheckResult {
+    let marker = crate::isolation::IsolationMarker::new(&env.quarantine_root);
+    match marker.read() {
+        crate::isolation::MarkerRead::Missing => CheckResult::pass(
+            "isolation-state",
+            "host isolation state",
+            format!("no isolation recorded at {}", marker.path().display()),
+        ),
+        crate::isolation::MarkerRead::Active(state) => CheckResult::warn(
+            "isolation-state",
+            "host isolation state",
+            format!(
+                "a previous run (pid {}) isolated the host {} s ago: {}. The next start removes any leftover filters",
+                state.service_pid,
+                state.age_ms(now_ms()) / 1000,
+                state.reason
+            ),
+        )
+        .with_remediation(
+            "run `blackwall-svc --unisolate` from an elevated prompt now, or reboot (the filters are session-scoped)",
+        ),
+        crate::isolation::MarkerRead::Damaged { detail } => CheckResult::warn(
+            "isolation-state",
+            "host isolation state",
+            format!("the isolation marker at {} is unreadable: {detail}", marker.path().display()),
+        )
+        .with_remediation("run `blackwall-svc --unisolate` to clear any leftover filter and the marker"),
+    }
+}
+
+/// 9. Long-run budget: logs, incident folders and free space.
+fn check_retention(env: &DoctorEnv) -> CheckResult {
+    use crate::hygiene;
+
+    let config = crate::config::ServiceConfig::for_maintenance(&CliOptions {
+        quarantine_dir: Some(env.quarantine_root.clone()),
+        intel_dir: env.intel_db.parent().map(Path::to_path_buf),
+        allowlist_file: Some(env.allowlist_file.clone()),
+        log_file: env.log_file.clone(),
+        ..CliOptions::default()
+    });
+    let policy = hygiene::policy();
+    let quota = hygiene::quota_summary(&config, env.log_file.as_deref());
+
+    if quota.disk_low(&policy) {
+        return CheckResult::warn(
+            "retention",
+            "long-run storage",
+            format!("the volume is nearly full: {}", quota.describe(&policy)),
+        )
+        .with_remediation(
+            "free disk space (or emptier quarantine folders) so the next incident can still write its dump",
+        );
+    }
+    if quota.over_quota(&policy) {
+        return CheckResult::warn(
+            "retention",
+            "long-run storage",
+            format!(
+                "the quarantine is over its budget and will be pruned oldest-first: {}",
+                quota.describe(&policy)
+            ),
+        )
+        .with_action(
+            "the service prunes on start-up and every 6 hours; `--prune-only` does it now",
+        );
+    }
+    CheckResult::pass(
+        "retention",
+        "long-run storage",
+        format!("within budget: {}", quota.describe(&policy)),
+    )
+}
+
+/// 10. Is another BlackWall service protecting this data folder right now?
+fn check_startup_lock(env: &DoctorEnv) -> CheckResult {
+    use blackwall_core::singleton::{self, InstanceRecord};
+
+    let config = crate::config::ServiceConfig::for_maintenance(&CliOptions {
+        quarantine_dir: Some(env.quarantine_root.clone()),
+        ..CliOptions::default()
+    });
+    let path = crate::instance::lock_path(&config);
+    if !path.is_file() {
+        return CheckResult::pass(
+            "startup-lock",
+            "service instance lock",
+            format!("no service holds this data folder ({})", path.display()),
+        );
+    }
+    let text = match blackwall_core::robust::read_artifact_text(&path) {
+        Ok(text) => text,
+        Err(err) => {
+            return CheckResult::warn(
+                "startup-lock",
+                "service instance lock",
+                format!("the lock at {} cannot be read: {err}", path.display()),
+            )
+            .with_remediation("a stale lock is reclaimed automatically at the next start")
+        }
+    };
+    match InstanceRecord::parse(&text.text) {
+        Ok(record) => match crate::instance::process_image(record.pid) {
+            Some(image) if singleton::same_image(&image, &record.image) => CheckResult::pass(
+                "startup-lock",
+                "service instance lock",
+                format!("pid {} holds this data folder ({image})", record.pid),
+            ),
+            _ => CheckResult::warn(
+                "startup-lock",
+                "service instance lock",
+                format!(
+                    "the lock names pid {}, which is no longer running: it is reclaimed at the next start",
+                    record.pid
+                ),
+            ),
+        },
+        Err(reason) => CheckResult::warn(
+            "startup-lock",
+            "service instance lock",
+            format!("the lock at {} is unreadable ({reason})", path.display()),
+        )
+        .with_remediation("unreadable locks are reclaimed automatically at the next start"),
+    }
+}
+
 /// Runs the doctor, prints the report and returns the process exit code.
 pub fn run(options: &CliOptions) -> u8 {
     let env = DoctorEnv::from_cli(options);
@@ -868,6 +1013,8 @@ mod tests {
             fonts_dir: fonts,
             driver_dir: dir.join("driver"),
             watch_dirs: vec![watch],
+            quarantine_root: data.join("Quarantine"),
+            log_file: None,
             repair: true,
         }
     }
@@ -886,7 +1033,7 @@ mod tests {
         let report = check_all(&env);
 
         assert_eq!(report.schema_version, DOCTOR_SCHEMA_VERSION);
-        assert_eq!(report.checks.len(), 7);
+        assert_eq!(report.checks.len(), 10);
         assert!(!report.has_failures(), "{:?}", report.checks);
         assert_eq!(find(&report, "font").status, CheckStatus::Pass);
         assert_eq!(find(&report, "data-dir").status, CheckStatus::Pass);
@@ -898,6 +1045,9 @@ mod tests {
             "missing db"
         );
         assert_eq!(find(&report, "driver-staging").status, CheckStatus::Warn);
+        assert_eq!(find(&report, "isolation-state").status, CheckStatus::Pass);
+        assert_eq!(find(&report, "retention").status, CheckStatus::Pass);
+        assert_eq!(find(&report, "startup-lock").status, CheckStatus::Pass);
         assert_eq!(report.overall, CheckStatus::Warn);
         assert_eq!(failure_count(&report), 0);
 
@@ -1065,7 +1215,9 @@ mod tests {
             decoy_registry: blocker.join("registry.json"),
             fonts_dir: blocker.clone(),
             driver_dir: blocker.clone(),
-            watch_dirs: vec![blocker],
+            watch_dirs: vec![blocker.clone()],
+            quarantine_root: blocker.clone(),
+            log_file: None,
             repair: true,
         };
         let report = check_all(&env);
@@ -1135,7 +1287,7 @@ mod tests {
         let json = serde_json::to_value(&report).expect("json");
         assert_eq!(json["schema_version"], DOCTOR_SCHEMA_VERSION);
         assert_eq!(json["overall"], "WARN");
-        assert_eq!(json["checks"].as_array().map(Vec::len), Some(7));
+        assert_eq!(json["checks"].as_array().map(Vec::len), Some(10));
         let ids: Vec<&str> = json["checks"]
             .as_array()
             .expect("array")
@@ -1151,12 +1303,82 @@ mod tests {
                 "config-json",
                 "font",
                 "data-dir",
-                "driver-staging"
+                "driver-staging",
+                "isolation-state",
+                "retention",
+                "startup-lock"
             ]
         );
         assert_eq!(json["checks"][0]["status"], "WARN");
         assert!(json["passed"].as_u64().unwrap_or(0) > 0);
 
+        std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
+    }
+
+    #[test]
+    fn a_leftover_isolation_marker_is_a_warning_with_the_escape_hatch() {
+        let env = healthy_env("isolation");
+        let marker = crate::isolation::IsolationMarker::new(&env.quarantine_root);
+        marker
+            .write(&crate::isolation::IsolationState::engaged(
+                "tray_button",
+                "tray",
+                12,
+                now_ms(),
+            ))
+            .expect("marker");
+
+        let report = check_all(&env);
+        let check = find(&report, "isolation-state");
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert!(check.detail.contains("tray_button"), "{check:?}");
+        assert!(check
+            .remediation
+            .as_deref()
+            .unwrap_or_default()
+            .contains("--unisolate"));
+        assert!(!report.has_failures(), "a leftover filter is never a FAIL");
+        std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
+    }
+
+    #[test]
+    fn a_stale_startup_lock_is_reported_but_not_a_failure() {
+        use blackwall_core::singleton::InstanceRecord;
+
+        let env = healthy_env("lock");
+        let config = crate::config::ServiceConfig::for_maintenance(&CliOptions {
+            quarantine_dir: Some(env.quarantine_root.clone()),
+            ..CliOptions::default()
+        });
+        let path = crate::instance::lock_path(&config);
+        std::fs::create_dir_all(path.parent().expect("state")).expect("state");
+        let record = InstanceRecord::new(4_294_967_000, "blackwall-svc.exe", now_ms());
+        std::fs::write(&path, record.to_json()).expect("lock");
+
+        let report = check_all(&env);
+        let check = find(&report, "startup-lock");
+        assert_eq!(check.status, CheckStatus::Warn, "{check:?}");
+        assert!(check.detail.contains("reclaimed"), "{check:?}");
+        assert!(!report.has_failures());
+        std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
+    }
+
+    #[test]
+    fn an_over_budget_quarantine_is_reported_with_the_prune_hint() {
+        let env = healthy_env("retention");
+        for i in 0..70 {
+            let dir = env.quarantine_root.join(format!("1700000{:06}-1", i));
+            std::fs::create_dir_all(&dir).expect("incident");
+        }
+        let report = check_all(&env);
+        let check = find(&report, "retention");
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert!(check.detail.contains("budget"), "{check:?}");
+        assert!(check
+            .action
+            .as_deref()
+            .unwrap_or_default()
+            .contains("--prune-only"));
         std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
     }
 
