@@ -105,6 +105,10 @@
 | [KH-084](#kh-084-폭주는-큐에서-막고-상태는-ttl과-상한으로-막는다--10000-이벤트에도-메모리는-평평하다) | 폭주는 큐에서 막고 상태는 TTL과 상한으로 막는다 — 10,000 이벤트에도 메모리는 평평하다 | `crates/blackwall-svc/src/{watcher,runtime}.rs`, `crates/blackwall-core/src/scorer.rs` | `#performance` `#security` `#rust` | 2026-12-13 |
 | [KH-085](#kh-085-재연결은-공짜지만-다시-붙었다는-말은-공짜가-아니다--전이를-측정하고-지난-세션의-기억을-버려라) | 재연결은 공짜지만 "다시 붙었다"는 말은 공짜가 아니다 — 전이를 측정하고 지난 세션의 기억을 버려라 | `crates/blackwall-tray/src/reconnect.rs`, `notify.rs`, `tray_win.rs` | `#ui` `#rust` `#windows-api` | 2026-12-13 |
 | [KH-086](#kh-086-msi는-실패-조치를-3개까지만-쓴다--서비스가-매-기동마다-5단계-사다리를-스스로-재적용한다) | MSI는 실패 조치를 3개까지만 쓴다 — 서비스가 매 기동마다 5단계 사다리를 스스로 재적용한다 | `crates/blackwall-svc/src/scm_hardening.rs`, `installer/BlackWall.wxs` | `#windows-api` `#tooling` `#security` | 2026-12-13 |
+| [KH-087](#kh-087-링크는-네-가지-모양이다--is_symlink만-보면-정션에서-무한-재귀한다) | 링크는 네 가지 모양이다 — `is_symlink()`만 보면 정션에서 무한 재귀한다 | `crates/blackwall-core/src/links.rs`, `recover.rs`, `retention.rs`, `crates/blackwall-svc/src/canary_deploy.rs`, `decoy_guard.rs` | `#windows-api` `#security` `#rust` | 2026-12-13 |
+| [KH-088](#kh-088-읽지-못한-것은-다시-쓰지-않는다--삭제치유cli가-공유하는-한-가지-규칙) | 읽지 못한 것은 다시 쓰지 않는다 — 삭제·치유·CLI가 공유하는 한 가지 규칙 | `crates/blackwall-svc/src/allowlist.rs`, `canary_deploy.rs`, `crates/blackwall-core/src/retention.rs` | `#security` `#rust` `#tooling` | 2026-12-13 |
+| [KH-089](#kh-089-scm을-읽어라--적용했다와-그대로다-사이에는-query_서비스_config2w가-있다) | SCM을 읽어라 — "적용했다"와 "그대로다" 사이에는 `QueryServiceConfig2W`가 있다 | `crates/blackwall-svc/src/scm_hardening.rs`, `doctor.rs` | `#windows-api` `#security` `#rust` | 2026-12-13 |
+| [KH-090](#kh-090-자의진단의-fail은-지금-보호가-안-될-때만-쓴다--드리프트는-warn--fixed다) | 자가진단의 FAIL은 "지금 보호가 안 될 때"만 쓴다 — 드리프트는 WARN + FIXED다 | `crates/blackwall-svc/src/doctor.rs` | `#tooling` `#rust` `#security` | 2026-12-13 |
 
 ---
 
@@ -1283,3 +1287,72 @@
   - `blackwall-svc --service-hardening`(+`--verify`)이 계획과 `sc.exe failure …` 명령줄을 그대로 출력한다. 서비스가 없는 호스트(CI 러너·Linux)는 `status=not_installed`/`windows_only`로 **정직하게** 답하고, 그래서 스모크가 "applied라고 거짓말하지 않음"을 단언할 수 있다.
   - `windows` 0.58 주의: 구조체 이름은 `SERVICE_FAILURE_ACTIONSW`이고 `lpRebootMsg`/`lpCommand`는 `PCWSTR`이 아니라 **`PWSTR`**(null은 `PWSTR::null()`), `TRUE`는 `Win32::Foundation`에 있다. `Win32_System_Services` 피처가 필요하다.
 - **재발 방지 주의사항**: 설치 프로그램에 쓴 "재시작 정책"은 **설치 시점의 설정**일 뿐 보장이 아니다. 서비스가 살아있는 동안 스스로 재적용하고, 그 사실을 헤드리스 명령으로 증명할 수 있어야 "죽으면 다시 살아난다"고 말할 수 있다.
+
+
+### [KH-087] 링크는 네 가지 모양이다 — `is_symlink()`만 보면 정션에서 무한 재귀한다
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `crates/blackwall-core/src/links.rs`, `recover.rs`, `retention.rs`, `crates/blackwall-svc/src/canary_deploy.rs`, `decoy_guard.rs`
+- **태그**: `#windows-api` `#security` `#rust`
+- **상황 / 증상**: 복구 스캔·보존 정리·디코이 치유는 모두 "사용자의 폴더"를 재귀적으로 걷는다. 그 폴더 안의 링크 한 줄(`mklink /J loop .`)이면 끝나지 않는 순회가 되고, `mklink /J door D:\` 한 줄이면 읽지 말아야 할 파일을 읽고(그리고 보존 정리는 **삭제**) 다른 디스크로 나간다. 기존 코드는 `DirEntry::file_type().is_symlink()`로 막고 있었고, Linux 테스트는 전부 통과했다.
+- **원인 / 확인한 사실** (Windows의 같은 개념, 다른 두 이름):
+
+  | 항목 | `file_type().is_symlink()` | `FILE_ATTRIBUTE_REPARSE_POINT` |
+  | :--- | :---: | :---: |
+  | 심볼릭 링크(파일/디렉터리, `mklink`) | **true** | true |
+  | 정션(`mklink /J`) | **false** | true |
+  | 볼륨 탑재 지점 | **false** | true |
+  | OneDrive 자리표시자 / dedup 파일 | false | true |
+
+  즉 정션은 `is_dir() == true`로 보고되어 **평범한 폴더처럼 걸어 들어간다**. 게다가 `std::fs::metadata()`(링크를 따라감)로 크기를 재던 `directory_size`는 정션 대상 디스크 전체를 합산했고, `remove_dir_all` 계획에도 정션이 후보로 올라올 수 있었다.
+- **검증된 해결책**:
+  - `blackwall_core::links`: `link_at(path) -> io::Result<Option<LinkKind>>`(심볼릭 vs 리파스 포인트), `link_kind_of(&Metadata)`(반드시 `symlink_metadata`/`DirEntry::file_type`처럼 **따라가지 않은** 메타데이터), `is_link`, 그리고 경고 문장 생성기 두 개(순회용·쓰기 차단용).
+  - 순회: 디렉터리로 내려가기 **전에** `link_at`을 묻고, 링크면 `skipped_links`를 세고 `"<path>: a reparse point (junction or mount point) is not followed"`를 warnings에 남긴다. 숫자를 세는 이유는 "폴더를 봤다"와 "폴더 밖으로 나가지 않았다"가 다른 주장이기 때문이다(`RecoveryScan.skipped_links`, `--recover --json`).
+  - 보존: `Entry::read`가 링크를 `ErrorKind::InvalidInput`으로 **거부**하고, `apply()`가 계획에 링크가 들어 있어도 지우지 않고 오류로 보고하며, `directory_size`는 링크를 0바이트로 보고 들어가지 않는다.
+  - 디코이: `symlink_metadata`로 먼저 보고 링크면 `withheld + reason=decoy_path_is_link`, 쓰기는 `OpenOptions::create_new(true)`(=CREATE_NEW) — 검사와 쓰기 사이에 링크가 생겨도 **따라 쓰지 않고 `AlreadyExists`로 실패**한다(TOCTOU 봉합).
+  - 테스트는 `#[cfg(unix)]` 심볼릭 링크로 같은 세 가지(밖으로 나가기·자기 루프·끊긴 링크)를 고정하고, Windows 정션은 CI 스모크가 `New-Item -ItemType Junction`으로 실제로 만들어 검증한다(정션 생성에는 권한이 필요 없다).
+- **재발 방지 주의사항**: 크로스 플랫폼 코드에서 "링크"를 `is_symlink()` 하나로 판단하지 마십시오. 그리고 **쓰기 경로**에도 같은 검사가 필요합니다 — 순회에서 건너뛰는 것만으로는 디코이 이름을 링크로 바꿔치기해 폴더 밖 파일을 덮어쓰는 공격을 막지 못합니다.
+
+### [KH-088] 읽지 못한 것은 다시 쓰지 않는다 — 삭제·치유·CLI가 공유하는 한 가지 규칙
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/allowlist.rs`, `canary_deploy.rs`, `crates/blackwall-core/src/retention.rs`
+- **태그**: `#security` `#rust` `#tooling`
+- **상황 / 증상**: 세 가지 요구가 같은 함정을 향하고 있었다. ① `allowlist.json`에서 항목 하나를 지워 달라는 CLI(`--allowlist-remove`), ② 디코이를 다시 놓는 치유, ③ 깨진 `allowlist.json`을 읽는 서비스. ①에서 손상된 파일을 "읽고" 정리된 항목만 다시 쓰면 **사용자가 남긴 모든 결정이 조용히 사라진다**(사용자는 그 프로그램들을 다시 허용해야 하고, 그 사이 예약 백업이 두 번 동결된다). ②에서 디코이 경로에 링크가 있으면 `fs::write`가 링크를 따라가 **보호 폴더 밖**에 파일을 만든다.
+- **원인 / 확인한 사실**:
+  - `robust::read_artifact_text`는 BOM/UTF-16을 읽고 *고쳐서* 넘겨준다(이건 사용자의 파일이므로 옳다). 그러나 **파싱 자체가 실패한 파일**은 "빈 목록"과 구분되어야 한다.
+  - `fs::write`는 경로가 링크면 따라간다. `path.exists()`는 링크를 따라가므로 검사로 쓸 수 없고, 검사와 쓰기 사이에도 시간 틈이 있다.
+- **검증된 해결책**:
+  - `allowlist::remove_from_file(path, image)`: 읽기 실패/파싱 실패는 **에러**로 돌려주고 파일을 그대로 둔다(호출자는 exit 2). 항목이 없으면 아무것도 쓰지 않는다(바이트 단위로 동일). 있을 때만 `write_file`(같은 폴더 `<name>.json.tmp` → rename)로 원자 교체. 비교는 탐지 경로와 같은 정규화(대소문자·양쪽 구분자·`\\?\`).
+  - `canary_deploy::write_new`: `create_new(true)`로 열고 실패하면 `AlreadyExists`→`existing`, 그 외 에러는 보고. 링크는 `symlink_metadata`로 먼저 걸러 `"…: a symbolic link is where a decoy belongs, so nothing was written through it"`.
+  - `retention::Entry::read`: `symlink_metadata` 사용 + 링크 거부. `apply()`도 삭제 직전에 한 번 더 확인한다(계획이 손으로 만들어진 경우 대비).
+- **재발 방지 주의사항**: "손상된 파일은 비어 있는 파일과 같다"는 가정을 **쓰기 경로**에 가져가지 마십시오. 읽기에서는 관대하게(BOM/UTF-16), 쓰기에서는 엄격하게(파싱 성공한 것만)가 규칙입니다. 그리고 `exists()` + `write()` 조합은 검사가 아니라 희망입니다.
+
+### [KH-089] SCM을 읽어라 — "적용했다"와 "그대로다" 사이에는 `QueryServiceConfig2W`가 있다
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/scm_hardening.rs`, `doctor.rs`
+- **태그**: `#windows-api` `#security` `#rust`
+- **상황 / 증상**: 웨이브 6은 재시작 사다리를 매 기동마다 재적용했지만 **읽어오지는** 못했다(`observe()`가 항상 `None`). 그래서 `--doctor`는 "SCM이 지금 무엇을 갖고 있는지"를 말할 수 없었고, 관리자가 `sc failure`로 되돌렸거나 그룹 정책이 덮었을 때 사용자는 알 수 없었다. `--service-hardening --verify`도 모든 호스트에서 `status=unavailable`이었다.
+- **원인 / 확인한 사실**:
+  - `QueryServiceConfig2W(hservice, SERVICE_CONFIG_FAILURE_ACTIONS, lpBuffer, cbBufSize, &needed)`: 버퍼가 작으면 `ERROR_INSUFFICIENT_BUFFER`와 함께 **필요한 크기**를 돌려준다(조치가 0개여도 구조체 크기만큼은 필요하다). 두 번째 호출에서 같은 버퍼에 `SERVICE_FAILURE_ACTIONSW`가 채워지고 `lpsaActions`는 **그 버퍼 안**을 가리킨다.
+  - `Delay`는 **밀리초**이고 우리 계획은 초 단위다 → 초로 나눠 비교해야 같은 사다리인지 알 수 있다.
+  - 비정상 종료 플래그는 별도 레벨 `SERVICE_CONFIG_FAILURE_ACTIONS_FLAG`(`SERVICE_FAILURE_ACTIONS_FLAG` 하나)다.
+  - 서비스 없음은 `ERROR_SERVICE_DOES_NOT_EXIST`(1060)이고, `windows::core::Error::code()`는 `HRESULT_FROM_WIN32` 형태이므로 **하위 16비트로 비교**해야 한다(`code & 0xFFFF == 1060`). 접근 거부와 구분하지 않으면 "설치가 깨졌다"가 "설치 안 됨"으로 보인다.
+- **검증된 해결책**:
+  - `ObservedPlan { ladder: Vec<(FailureAction, u32)>, reset_period_secs, fail_on_nonzero_exit }` — **개수만 비교하면 안 된다**. "5번 재시작"은 1초 간격 5번도 만족하므로, 지연까지 비교해야 "사다리를 지켰다"고 말할 수 있다(`difference()`가 `actions 5/5 (restart/1s,… instead of restart/5s,…)`처럼 이름을 댄다).
+  - 버퍼는 `Vec<u64>`로 잡아 8바이트 정렬을 보장하고 `&mut [u8]`로 넘긴다(`Vec<u8>`은 정렬이 1이라 `SERVICE_FAILURE_ACTIONSW` 캐스팅이 UB). `cActions`는 64개 상한으로 자른다.
+  - `query() -> RecoveryQuery { WindowsOnly, NotInstalled, Unreadable(String), Configured(ObservedPlan) }` — 네 가지 답을 네 문장으로. `--service-hardening --verify`, `--doctor`가 같은 함수를 쓴다.
+- **재발 방지 주의사항**: 설정을 "썼다"는 로그는 설정이 "그대로 있다"는 뜻이 아닙니다. 쓰기 API가 있으면 읽기 API도 구현해 **같은 실행 안에서 재측정**해야 하고, 비교는 값(지연·플래그)까지 해야 합니다.
+
+### [KH-090] 자가진단의 FAIL은 "지금 보호가 안 될 때"만 쓴다 — 드리프트는 WARN + FIXED다
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/doctor.rs`
+- **태그**: `#tooling` `#rust` `#security`
+- **상황 / 증상**: 웨이브 5~7에서 검사가 11개 → 12개로 늘면서 "무엇을 FAIL로 부를 것인가"가 반복해서 문제가 됐다. 재시작 사다리가 `sc failure`로 약해진 상태는 **지금 보호는 정상**이고 **네 번째 크래시 이후**가 위험하다. 이걸 FAIL로 만들면 `--doctor`가 exit 1이 되어, 건강한 설치에서도 붉은 화면이 뜬다.
+- **검증된 해결책**:
+  - 규칙을 한 줄로 고정: **FAIL = 보호가 지금 작동하지 않는다**(손상된 룰 번들, 쓸 수 없는 데이터 폴더). 설정 드리프트·선택 기능 부재·읽을 수 없는 외부 상태는 **WARN**이다.
+  - 드리프트는 WARN + `remediation`(직접 칠 명령: `blackwall-svc --service-hardening` 또는 `sc.exe failure …`), 수리했으면 `fixed=true` + `action`("re-applied … (was actions 3/5 …)"). 수리는 `env.repair && env.elevated`일 때만 시도하고, **쓰기 후 다시 읽어** 결과를 보고한다(수용되었지만 여전히 다르면 `fixed=false` + "still reads differently").
+  - 검사는 `check_all_with(env, &dyn RecoveryBackend)`로 주입 가능하게 만들어, Windows에만 있는 5가지 분기(미설치·읽기 실패·일치·드리프트·수리 실패)를 Linux에서 가짜 SCM으로 전부 테스트한다. 실제 백엔드는 `PlatformRecovery` 하나뿐이다.
+- **재발 방지 주의사항**: 새 검사를 추가할 때 ① 이 실패가 **지금** 보호를 멈추는가 ② 사용자가 **한 줄로** 고칠 수 있는가 ③ **고칠 수 있는데 고쳤는가**(fixed)를 먼저 정하십시오. 붉은색은 비상용이고, 비상이 아닌 붉은색은 곧 무시됩니다.

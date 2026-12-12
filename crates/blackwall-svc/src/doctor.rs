@@ -1869,14 +1869,16 @@ mod tests {
             CheckStatus::Pass,
             "a fresh install has no bundle, which is the shipped state"
         );
-        // Wave 7: the twelfth check. On a host without an SCM it says so instead of guessing.
+        // Wave 7: the twelfth check. It never claims a configuration nobody holds — on Linux
+        // it says `windows_only`, and on a Windows host without the service `not_installed`.
+        // Both are the same warning with a different reason, so the test accepts either: this
+        // synthetic environment has no SCM on one platform and no BlackWall service on the
+        // other (KH-050's lesson, caught by the Windows runner).
         assert_eq!(find(&report, "service-recovery").status, CheckStatus::Warn);
+        let recovery_detail = &find(&report, "service-recovery").detail;
         assert!(
-            find(&report, "service-recovery")
-                .detail
-                .contains("windows_only"),
-            "{:?}",
-            find(&report, "service-recovery")
+            recovery_detail.contains("windows_only") || recovery_detail.contains("not_installed"),
+            "{recovery_detail}"
         );
         assert_eq!(report.overall, CheckStatus::Warn);
         assert_eq!(failure_count(&report), 0);
