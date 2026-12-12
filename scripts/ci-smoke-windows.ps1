@@ -1953,6 +1953,41 @@ try {
     $verifyHonest = $verifyRun.Output.Contains("status=unavailable") -or $verifyRun.Output.Contains("status=verified") -or $verifyRun.Output.Contains("status=mismatch")
     Assert-True -Condition $verifyHonest -Message "reading the configuration back is honest when the SCM cannot answer" | Out-Null
 
+    # 10d-octies. Hardening wave 6: an allowlisted path is bound to the binary the user
+    #              cleared. One binary in a temp folder is recorded with its SHA-256, checked
+    #              (verified, bypass), then replaced by different bytes and checked again —
+    #              the bypass must be gone, because otherwise a dropper that writes over the
+    #              user's approved program inherits that trust.
+    $allowSwapDir = Join-Path $env:TEMP ("BlackWallAllowSwap_" + $stamp)
+    New-Item -ItemType Directory -Path $allowSwapDir -Force | Out-Null
+    $allowSwapExe = Join-Path $allowSwapDir "trusted-agent.exe"
+    Copy-Item -LiteralPath $simExe -Destination $allowSwapExe -Force
+    $allowSwapHash = (Get-FileHash -LiteralPath $allowSwapExe -Algorithm SHA256).Hash.ToLower()
+    $allowSwapList = Join-Path $allowSwapDir "allowlist.json"
+    $allowSwapDocument = @{
+        version = 1
+        entries = @(@{ image_path = $allowSwapExe; sha256 = $allowSwapHash; added_at_ms = 1 })
+    } | ConvertTo-Json -Depth 4
+    Set-Content -LiteralPath $allowSwapList -Value $allowSwapDocument -Encoding UTF8
+    $allowBefore = Invoke-Svc -SvcArgs @("--allowlist-check", $allowSwapExe, "--allowlist-file", $allowSwapList) -Label "allowlist-check-same"
+    Write-Summary ("[smoke] allowlist check (same binary): " + ($allowBefore.Output -replace "`r?`n", " | "))
+    Assert-True -Condition ($allowBefore.Output.Contains("status=allowlisted_verified")) -Message "an unchanged allowlisted binary verifies against its digest" | Out-Null
+    Assert-True -Condition ($allowBefore.Output.Contains("bypass=true")) -Message "an unchanged allowlisted binary keeps the user's bypass" | Out-Null
+    Set-Content -LiteralPath $allowSwapExe -Value "MZ a different binary, same path" -Encoding ASCII
+    $allowAfter = Invoke-Svc -SvcArgs @("--allowlist-check", $allowSwapExe, "--allowlist-file", $allowSwapList) -Label "allowlist-check-swapped"
+    Write-Summary ("[smoke] allowlist check (swapped binary): " + ($allowAfter.Output -replace "`r?`n", " | "))
+    Assert-True -Condition ($allowAfter.Output.Contains("status=allowlist_hash_mismatch")) -Message "a different binary at an allowlisted path is a hash mismatch" | Out-Null
+    Assert-True -Condition ($allowAfter.Output.Contains("bypass=false")) -Message "a swapped binary does not inherit the user's allowlist decision" | Out-Null
+    $allowAfterJson = Invoke-Svc -SvcArgs @("--allowlist-check", $allowSwapExe, "--allowlist-file", $allowSwapList, "--json") -Label "allowlist-check-json"
+    $allowDocument = ConvertFrom-JsonDocument -Text $allowAfterJson.Output
+    Assert-True -Condition ($null -ne $allowDocument) -Message "--allowlist-check --json prints a document" | Out-Null
+    if ($null -ne $allowDocument) {
+        $allowBypass = Get-JsonField -Document $allowDocument -Name "bypass"
+        $allowStatus = [string](Get-JsonField -Document $allowDocument -Name "status")
+        Assert-True -Condition ($allowBypass -eq $false) -Message ("the JSON verdict keeps the bypass off (got " + $allowBypass + ")") | Out-Null
+        Assert-True -Condition ($allowStatus -eq "allowlist_hash_mismatch") -Message ("the JSON status names the mismatch (got " + $allowStatus + ")") | Out-Null
+    }
+
     # 11. Attribution method used by the watcher, for the record.
     if (Test-Path $svcLog) {
         $svcText = Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue

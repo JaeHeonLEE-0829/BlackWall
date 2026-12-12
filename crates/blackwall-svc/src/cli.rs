@@ -92,6 +92,13 @@ pub struct CliOptions {
     /// Report whether a process image would be excluded from freezing, then exit
     /// (`--exclusion-check <IMAGE>`).
     pub exclusion_check: Option<PathBuf>,
+    /// Report what the allowlist says about one image, then exit
+    /// (`--allowlist-check <IMAGE>`, with `--allowlist-file`).
+    ///
+    /// The same `AllowlistStore::check` the detection fast path uses, printed: a CI job can
+    /// prove that a swapped binary at an allowlisted path loses the user's bypass without
+    /// needing a running service and a real canary attack (hardening wave 6).
+    pub allowlist_check: Option<PathBuf>,
     /// Apply the SCM recovery contract to the installed service and report it, then exit
     /// (`--service-hardening`, `--verify` to read it back).
     pub service_hardening: bool,
@@ -179,6 +186,7 @@ impl Default for CliOptions {
             intel_rules_check: None,
             decoy_heal_check: None,
             exclusion_check: None,
+            allowlist_check: None,
             service_hardening: false,
             service_hardening_verify: false,
             json: false,
@@ -260,6 +268,8 @@ OPTIONS:
     --no-repair              With --doctor: report corrupt files but repair nothing.
     --decoy-heal-check DIR   Re-create the decoys missing from DIR (as the service does every 5 s).
     --exclusion-check IMAGE  Would this process image be excluded from freezing? (OS/AV/sync/self)
+    --allowlist-check IMAGE  What does the allowlist (--allowlist-file) say about IMAGE?
+                             (verified / no digest / hash mismatch / unverified / not listed)
     --service-hardening      Apply the SCM failure-action ladder (5 restarts, non-zero exit counts
                              as a failure) to the installed service and report it.
     --verify                 With --service-hardening: read the SCM configuration back.
@@ -391,6 +401,10 @@ where
             }
             "--exclusion-check" => {
                 options.exclusion_check =
+                    Some(PathBuf::from(take_value(&flag, inline, &mut iter)?));
+            }
+            "--allowlist-check" => {
+                options.allowlist_check =
                     Some(PathBuf::from(take_value(&flag, inline, &mut iter)?));
             }
             "--service-hardening" => options.service_hardening = true,
@@ -561,6 +575,28 @@ mod tests {
             Some(PathBuf::from("C:\\Temp\\bwq\\allowlist.json"))
         );
         assert_eq!(CliOptions::default().allowlist_file, None);
+    }
+
+    #[test]
+    fn the_allowlist_check_reports_on_one_image() {
+        let options = parse_args(&[
+            "--allowlist-check",
+            "C:\\Tools\\agent.exe",
+            "--allowlist-file",
+            "C:\\Temp\\bwq\\allowlist.json",
+            "--json",
+        ])
+        .expect("parse");
+        assert_eq!(
+            options.allowlist_check,
+            Some(PathBuf::from("C:\\Tools\\agent.exe"))
+        );
+        assert_eq!(
+            options.allowlist_file,
+            Some(PathBuf::from("C:\\Temp\\bwq\\allowlist.json"))
+        );
+        assert!(options.json);
+        assert_eq!(CliOptions::default().allowlist_check, None);
     }
 
     #[test]

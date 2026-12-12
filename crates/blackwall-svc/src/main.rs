@@ -177,6 +177,49 @@ fn exclusion_check(image: &Path, json_output: bool) -> u8 {
     0
 }
 
+/// `--allowlist-check <IMAGE>`: what the allowlist says about one image.
+///
+/// The verdict the detection fast path uses, printed without a running service. A path that
+/// was allowlisted for one binary must not vouch for another one at the same path
+/// ([`AllowlistMatch::HashMismatch`]), and this is how CI can prove it on a real NTFS volume
+/// (hardening wave 6).
+fn allowlist_check(image: &Path, list_file: &Path, json_output: bool) -> u8 {
+    let store = AllowlistStore::load(Some(list_file.to_path_buf()));
+    let verdict = store.check(image);
+    let listed = store.contains(image);
+    let (expected, actual) = match &verdict {
+        crate::allowlist::AllowlistMatch::HashMismatch { expected, actual } => {
+            (expected.clone(), actual.clone())
+        }
+        crate::allowlist::AllowlistMatch::Verified { sha256 } => (sha256.clone(), sha256.clone()),
+        _ => ("-".to_string(), "-".to_string()),
+    };
+    if json_output {
+        let document = serde_json::json!({
+            "image": image.display().to_string(),
+            "allowlist_file": list_file.display().to_string(),
+            "listed": listed,
+            "status": verdict.label(),
+            "bypass": verdict.bypasses(),
+            "expected_sha256": expected,
+            "actual_sha256": actual,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&document).unwrap_or_default()
+        );
+    } else {
+        println!("image={}", image.display());
+        println!("allowlist_file={}", list_file.display());
+        println!("listed={listed}");
+        println!("status={}", verdict.label());
+        println!("bypass={}", verdict.bypasses());
+        println!("expected_sha256={expected}");
+        println!("actual_sha256={actual}");
+    }
+    0
+}
+
 /// `--service-hardening`: apply (or read back) the SCM recovery contract.
 ///
 /// The plan is printed either way, so a host without the service (a CI runner, a Linux build,
@@ -292,6 +335,16 @@ fn main() -> ExitCode {
     // printed, so the table can be checked on a real Windows install without writing a decoy.
     if let Some(image) = options.exclusion_check.clone() {
         return ExitCode::from(exclusion_check(&image, options.json));
+    }
+
+    // One-shot: what the allowlist says about one image (the same verdict the fast path
+    // uses). CI drives this to prove that a swapped binary loses the user's bypass.
+    if let Some(image) = options.allowlist_check.clone() {
+        let list_file = options
+            .allowlist_file
+            .clone()
+            .unwrap_or_else(config::default_allowlist_path);
+        return ExitCode::from(allowlist_check(&image, &list_file, options.json));
     }
 
     // One-shot: what BlackWall asks the SCM to do after a failure (and, on Windows, applying
