@@ -8,12 +8,12 @@
 
 | 항목 | 현재 값 |
 | :--- | :--- |
-| **현재 Phase** | Phase 1 완료(Milestone 1~3) → Phase 2 완료(Milestone 1~3) → **Phase 3 진행 중**: **Milestone 1**(커널 미니필터 + `ObRegisterCallbacks` 프로세스 보호 + 통신 포트) 완료, **Milestone 2**(스레드 핸들 보호 + 테스트 서명 + MSI 드라이버 스테이징) 완료, **Milestone 3**(추출 키 복구 어시스턴트 + `--doctor` 7항목 자가진단·자기치유 + WinHTTP 실제 TLS·재시도·오프라인 폴백) 완료, **Phase 3 후속 — 3탭 대시보드 UI 개편**(승인 목업 반영: 보호 상태·위협 대응 / 추출 키 복구 위저드 / 자가진단, `--print-dashboard`·`--print-recover`·`--print-doctor`로 CI 검증) 완료 — 커널 실기 로드/차단 검증만 `[PENDING_WINDOWS_HOST_VERIFY]` |
+| **현재 Phase** | Phase 1 완료(Milestone 1~3) → Phase 2 완료(Milestone 1~3) → **Phase 3 진행 중**: **Milestone 1**(커널 미니필터 + `ObRegisterCallbacks` 프로세스 보호 + 통신 포트) 완료, **Milestone 2**(스레드 핸들 보호 + 테스트 서명 + MSI 드라이버 스테이징) 완료, **Milestone 3**(추출 키 복구 어시스턴트 + `--doctor` 7항목 자가진단·자기치유 + WinHTTP 실제 TLS·재시도·오프라인 폴백) 완료, **Phase 3 후속 — 3탭 대시보드 UI 개편** 완료, **하드닝 Wave 1**(설치·기동·복구·장애 복원력: 손상 아티팩트 방어 + 파일 단위 실패 격리 + 파이프 오류 분류·비차단 UI + 복구 위저드 대상 폴더 자동 탐색) 완료 — 커널 실기 로드/차단 검증만 `[PENDING_WINDOWS_HOST_VERIFY]` |
 | **에이전트 상태** | `ACTIVE` (가능한 상태: `ACTIVE` / `WAITING_QUOTA_RESET` / `BLOCKED`) |
-| **마지막 완료 커밋** | `03e7e8d` (문서, Run [48968854124](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48968854124) 두 잡 PASS — Linux 1분 17초 / Windows 9분 37초) / 기능 `1b9e499` (Run [48967317777](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48967317777) **두 잡 PASS**, Linux 1분 12초 / Windows 14분 38초) — 3탭 대시보드 UI 개편. 기능 `49c9ac1` · 보완 `33d3e09`(버튼 라벨·stale 미리보기) · `a9beae6`(스모크 HasExited) · `ee1d097`(KH-051~053 + 미리보기 3장) · `1b9e499`(`--out` + 스모크 리다이렉션 제거). 스모크에서 `--print-dashboard`(탭·배너·4카드·타임라인), `--print-recover`(verified=4, 키 `426c…6963`), `--print-doctor`(7검사), `--recover-only`(1건만 기록) 전부 PASS, MSI **4,304,896B**
-| **현재 진행 중 작업** | 없음 (작업 트리 `CLEAN`) |
-| **다음 예정 작업** | ① 대시보드 UI 개편(사용자가 확정한 디자인 반영 — `--doctor --json`/`--recover --json`이 그 화면의 데이터源) ② 추출 키 복구를 대시보드에서 실행하는 버튼(현재는 CLI 전용) ③ 압데이트 피드 활성화: 릴리스 서버 URL·Ed25519 공개키·룰 번들 발행이 정해져야 `Updater` 호출 지점을 만들 수 있다(현재 `Updater`는 전송 계층만 실제) ④ VM 실기: `testsigning` 드라이버 로드·`taskkill` 차단·스레드 suspend 거부·Driver Verifier 24시간 ⑤ EV/Attestation 인증서로 실제 MS 서명 제출(수동 릴리스) ⑥ 유휴 RAM 실측·클린 VM 1클릭 설치(`[PENDING_WINDOWS_HOST_VERIFY]`) |
-| **마지막 업데이트 (KST)** | `2026-12-12 20:15 KST` |
+| **마지막 완료 커밋** | `d922c72` (Run [48981149709](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48981149709) **두 잡 PASS** — Linux 52초 / Windows 7분 21초) — 하드닝 Wave 1 (스모크: BOM 키파일 verified=1, 0바이트 키파일 exit 3, 절단 키파일 salvage=True verified=1, 잠긴 파일 포함 배치 written=1 failed=1, 한글 이름 복구 일치, MSI 4,317,184B). 기능 `01e5883` (Run 48980352318, 스모크 1건 실패 — 제품이 아니라 스모크의 `-Path` 와일드카드 버그) · 수정 `d922c72` |
+| **현재 진행 중 작업** | 없음 (작업 트리 `CLEAN`) — 하드닝 Wave 1 완료, Wave 2 대기 |
+| **다음 예정 작업** | **하드닝 Wave 2 — 기동·설치·장기 운용**: ① 서비스 기동 실패 시나리오(포트 점유·데이터 폴더 권한·드라이버 미로드·레지스트리 손상) 자동 진단과 1줄 복구 ② MSI 설치/업그레이드/제거 실패 롤백 검증(설치 중 파일 잠김·재부팅 필요 상태) ③ 장기 운용: 로그 무한 증가·quarantine 폴더 폭증·allowlist 무결성에 대한 상한과 자동 정리 정책 ④ 덤프 크기/키 후보 상한 하에서의 복구 위저드 대용량 폴더 UX(진행률·부분 결과 저장) ⑤ Wave 1의 `robust`를 `allowlist.json`·`registry.json`·`intel.db` 읽기 경로로 확대 ⑥ VM 실기: `testsigning` 드라이버 로드·`taskkill` 차단·Driver Verifier 24시간(`[PENDING_WINDOWS_HOST_VERIFY]`) ⑦ 유휴 RAM 실측·클린 VM 1클릭 설치(`[PENDING_WINDOWS_HOST_VERIFY]`) |
+| **마지막 업데이트 (KST)** | `2026-12-12 22:49 KST` |
 
 ### 환경 및 검증 경계 (2026-12-11, 사용자와 합의된 전제)
 
@@ -208,15 +208,51 @@
 | **도달 한도 유형** | `-` (`Daily` / `Weekly` / `Both`) |
 | **추정 사용률 (%)** | `-` |
 | **다음 초기화 예정 시각 (KST)** | `-` |
-| **안정 커밋 해시 (`main`)** | `1a5e8f5` (Phase 3 Milestone 3 — Run 48946632977 두 잡 PASS, 복구 4건 바이트 일치·doctor 7검사·TLS 오프라인 폴백·드라이버 21,504B 서명·MSI 4,243,456B) |
+| **안정 커밋 해시 (`main`)** | `d922c72` (하드닝 Wave 1 — Run 48981149709 두 잡 PASS, BOM/0바이트/절단 키파일·잠긴 파일 포함 배치·한글 이름 복구·MSI 4,317,184B) |
 | **작업 트리 청결 여부** | `CLEAN` |
-| **재개 시 첫 번째 실행 지시** | `1) AGENTS.md, docs/PROGRESS.md, docs/KNOWHOW.md(KH-037~054) 읽기 -> 2) Tier 1(fmt/clippy/test host+msvc, CC/AR/링커=.toolchain/bin, CC_x86_64_pc_windows_msvc=/bin/false) 재실행 -> 3) 대시보드 복구 위저드 문서 폴더 배선 또는 VM 실기 검증(testsigning 드라이버 로드·taskkill 차단) 착수` |
+| **재개 시 첫 번째 실행 지시** | `1) AGENTS.md, docs/PROGRESS.md, docs/KNOWHOW.md(KH-037~059) 읽기 -> 2) Tier 1(fmt/clippy/test host+msvc, CC/AR/링커=.toolchain/bin, CC_x86_64_pc_windows_msvc=/bin/false) 재실행 -> 3) 하드닝 Wave 2 착수(서비스 기동 실패 진단·MSI 롤백·장기 운용 상한) 또는 VM 실기 검증(testsigning 드라이버 로드·taskkill 차단)` |
 
 ---
 
 ## 3. 누적 커밋 및 UI·실검증 보고 아카이브
 
 > 기능 구현 → 코드검증 → 실검증 완료 시마다 아래 형식으로 최상단에 최신 커밋 보고를 누적 기록하십시오. UI 스크린샷은 반드시 `docs/reports/screenshots/YYYYMMDD_<slug>.png`에 저장·커밋한 뒤 상대 경로로 첨부합니다.
+
+### [2026-12-12 22:49 KST] `01e5883`(+`d922c72`) — 하드닝 Wave 1: 극한 예외·오류 방어 (설치·기동·복구·장애 복원력)
+
+- **Phase / 마일스톤**: Phase 3 후속 — 사용자 지시("아직 제 컴퓨터에서 시험할 때가 아니니 … 온갖 상황과 오류에 대비해서 대책을 만들고 시험하고 업데이트해주세요")에 따른 **하드닝 Wave 1**. 이번 Wave의 질문은 "기능이 있나"가 아니라 **"PC·파일·서비스가 우리가 원하는 상태가 아닐 때 무너지지 않나"** 였다.
+- **주요 변경점**:
+  - `crates/blackwall-core/src/robust.rs` (신규, 11 tests): 사건 아티팩트를 **"수리 + 보고"** 로 읽는다. 0바이트도 텍스트(사유 기록), UTF-8/UTF-16LE/BE BOM은 디코드 또는 제거, 잘못된 UTF-8은 U+FFFD 대체, 끝의 NUL 패딩 제거, `parse_json`은 serde의 line/column을 **바이트 오프셋 + 앞뒤 스니펫**으로 바꿔 "어디서 끊겼는지"를 말한다. `salvage_hex_values`는 파싱 불가한 `key_candidates.json`에서 `"key_hex":"…"`(32/48/64 hex)를 건져낸다 — 건진 값은 어디까지나 후보이고 `BWLK` 다이제스트가 일치해야 복구로 인정된다(안전 경계 유지). `describe_io_error`는 Win32 32/33(공유 위반)·112(디스크 가득)·206(경로 길이)·access denied를 **조치 문장**으로 바꾼다. `long_path`/`is_read_only`/`clear_read_only` 헬퍼 포함.
+  - `crates/blackwall-core/src/recover.rs` (+11 tests): `load_candidates`가 손상 시 Err를 내지 않고 **경고 + 가능한 만큼 로드**한다(0바이트→경고, BOM→복구, 절단→salvage, 새 `schema_version`→best-effort). `scan_directory`는 읽을 수 없는 파일을 **`error`가 붙은 행으로 유지**(목록에서 사라지지 않음). `apply_scan`은 ① `error` 행을 `failed`로 집계하고 다음 파일로 계속 ② 쓰기/되읽기/백업 실패를 **원본 경로 키**로 기록 ③ 이미 같은 평문이 있으면 `.recovered` 사본을 만들지 않고 건너뜀 ④ `--overwrite`에서만 읽기 전용 속성을 1회 해제하고 note 기록 ⑤ 임시 파일명을 **이름 해시**로(255자 컴포넌트 한도), ⑥ Windows 240자↑ 경로에 `\\?\` 접두.
+  - `crates/blackwall-svc/src/recover_cli.rs` (+6 tests): JSON 문서에 `failed` 카운트와 파일별 `error`(status `ERROR`) 추가, 사람용 보고에 `ERROR` 줄과 "나머지는 계속 처리했다" 요약, 스캔 폴더가 없으면 `--recover-scan` 안내.
+  - `crates/blackwall-tray/src/pipe_client.rs` (+3 tests): `TransportError::AccessDenied` 분리(`ERROR_ACCESS_DENIED`/HRESULT 0x80070005 → **재시도 없음**), 모든 오류에 한국어 `remediation()`, 읽기 전용 `status_with_retry`(backoff 80→160→320→640ms), **액션은 재시도 금지**(이중 실행 방지).
+  - `crates/blackwall-tray/src/dashboard.rs`: 상태 조회를 `StatusJob`(워커 스레드)으로 옮겨 **서비스가 내려가 있어도 창이 얼지 않는다**(기존: 12연결×3읽기×125ms ≈ 1초 프레임 정지). `--print-dashboard`는 서비스가 없으면 **오프라인 뷰**(amber shield, `connected=false`, `service_error=`)를 출력하고 exit 3을 유지한다.
+  - `crates/blackwall-tray/src/dashboard/run.rs` (+1 test): `--recover`/`--doctor` 자식에 **데드라인**(기본 600초, `BLACKWALL_SVC_TIMEOUT_SECS`)과 stdout/stderr 동시 배수 스레드, 초과 시 kill + `timed_out` 사유.
+  - `crates/blackwall-tray/src/dashboard/hint.rs` (신규, 9 tests) + `recover.rs` (+2 tests): 복구 위저드가 **대상 폴더를 스스로 채운다** — ① `incident.json` `scan_roots`/`watch_dir`(기록된 사실) ② `BLACKWALL_RECOVER_SCAN` ③ 실제로 `*.locked`가 있는 사용자 폴더(문서→OneDrive 문서→바탕 화면→`%HOMEDRIVE%%HOMEPATH%`) ④ 증거가 없으면 "추정"으로 표시. 사용자가 고치면 `scan_auto=false`로 **다시 덮어쓰지 않는다**. 실패 행은 `복구 실패` 배지.
+  - `crates/blackwall-tray/src/dashboard/incident.rs` (+2 tests): `incident.json`도 `robust`로 읽어 BOM·절단을 사유와 함께 처리.
+  - `scripts/ci-smoke-windows.ps1` (10b-ter 신규): 실제 시뮬레이터 twin과 실제 키로 **BOM 키파일·0바이트 키파일·절단 키파일·FileShare.None으로 잠근 파일·한글/공백/대괄호/# 이름**을 Windows 실기에서 검증.
+- **코드 검증 결과 (Tier 1, Linux 로컬)**:
+  - `cargo fmt --all -- --check`: PASS
+  - `cargo clippy --workspace --all-targets -- -D warnings`: PASS
+  - `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings`: PASS (`CC_x86_64_pc_windows_msvc=/bin/false`)
+  - `cargo check --workspace --target x86_64-pc-windows-msvc`: PASS
+  - `cargo test --workspace`: PASS — **556 passed, 0 failed** (core 98→**119** + intel 97 + sim 28 + svc 199→**204** + tray 88→**108**), 신규 **46개**
+- **실검증 결과 (Tier 2, `windows-latest`) — Run [48981149709](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/48981149709) (`d922c72`), 두 잡 PASS**:
+  | 스모크 어서션 (Wave 1 신규) | 실측값 |
+  | :--- | :--- |
+  | UTF-8 BOM이 붙은 `key_candidates.json` | PASS — exit 0, `verified=1`, warning에 "BOM" 기록(키가 BOM에 가려지지 않음) |
+  | 0바이트 `key_candidates.json` | PASS — exit **3**(키 없음), JSON 문서 정상 출력, warning "the file is empty (0 bytes)" — 크래시 없음 |
+  | 절단된 `key_candidates.json`(두 번째 후보 중간에서 끊김) | PASS — exit 0, `verified=1`, `salvaged=True` warning — **문서가 깨져도 키를 건져 복구 성공** |
+  | `FileShare.None`으로 다른 프로세스가 잠근 파일이 섞인 배치 | PASS — `written=1 failed=1 files=2`, 잠긴 파일이 `status=ERROR` 행 + 사유 문자열, 나머지는 정상 복구 |
+  | 한글+공백+대괄호+`#` 파일명(`[신고서] 2026 budget (draft) #1.xlsx`) | PASS — 평문이 그 이름 그대로 생성되고 SHA-256 일치 |
+  | 기존 전 항목(카나리·동결·덤프·키 복구·복구 어시스턴트·doctor 7검사·오프라인 피드·ETW·디코이 워치독·3탭 뷰모델·`--recover-only`·IPC 액션) | 전부 PASS, MSI **4,317,184B**(드라이버 스테이징 포함) |
+  - 잡 소요: `linux-cross-check` **52초**, `windows-build-and-test` **7분 21초** (13:42:06Z→13:49:27Z)
+  - **CI 반복 이력(수정 근거)**: `48980352318`(`01e5883`) — linux PASS / windows **FAIL 1건**: 제품이 아니라 스모크가 `Test-Path`/`Get-FileHash -Path`로 대괄호 이름을 조회해 `[신고서]`를 **와일드카드 문자 클래스**로 해석, 실제로 존재하는 복구 파일을 "없음"으로 판정(`written=1`과 모순) → `-LiteralPath`로 수정(`d922c72`) 후 전부 PASS.
+- **UI / 실행 화면 캡처**: 창 실물은 여전히 `[PENDING_WINDOWS_UI_CAPTURE]`(러너에 데스크톱 세션 없음). 대신 이번 Wave의 UI 변경은 **뷰 모델 텍스트 덤프**로 CI에서 검증된다 — `scan_note=`(대상 폴더 출처), `scan_auto=`, `recover … failed=N`, `status=ERROR badge=복구 실패`, `connected=false`+`service_error=`(오프라인 대시보드).
+- **`[PENDING_WINDOWS_HOST_VERIFY]` 항목(기존 + 이번 Wave)**:
+  1. 서비스 정지 상태에서 대시보드 창이 **실제로 부드럽게** 그려지는지(워커 스레드 전환의 체감 확인) 2. 서비스 DACL을 표준 사용자에게 거부하도록 조인 뒤 트레이가 `AccessDenied` 문구를 실제로 보여주는지 3. 잠긴 파일을 워드/엑셀로 실제로 열어 둔 상태의 `--recover` 4. 읽기 전용 속성이 붙은 파일에 `--overwrite` 5. 260자 근처 경로 6. 나머지는 기존 항목(드라이버 로드·taskkill 차단·유휴 RAM·1클릭 설치)
+- **신규 등록 노하우**: `KH-055`(손상 아티팩트는 수리+보고), `KH-056`(복구 배치는 파일 단위로 실패), `KH-057`(파이프 AccessDenied는 재시도 금지·읽기만 backoff), `KH-058`(대상 폴더는 증거로 채운다), `KH-059`(이 컨테이너의 pwsh는 `/etc/passwd` 부재로 시작 불가 — AST 검증은 CI)
+- **Wave 2 제안**: ① 서비스 **기동 실패** 시나리오(포트 점유·데이터 폴더 권한·드라이버 미로드·레지스트리 손상) 자동 진단과 1줄 복구 ② MSI **설치/업그레이드/제거 실패 롤백**(설치 중 파일 잠김·재부팅 필요 상태) ③ 장기 운용 상한(로그·quarantine 폭증·allowlist 무결성, 자동 정리 정책) ④ 대용량 폴더 복구 UX(진행률·부분 결과 저장·재개) ⑤ `robust`를 `allowlist.json`/`registry.json`/`intel.db` 읽기 경로로 확대 ⑥ VM 실기 검증(`[PENDING_WINDOWS_HOST_VERIFY]`).
 
 ### [2026-12-12 20:15 KST] `49c9ac1`(+`33d3e09`/`a9beae6`/`ee1d097`/`1b9e499`) — 대시보드 3탭 UI 개편: 보호 상태 · 추출 키 복구 위저드 · 자가진단
 
