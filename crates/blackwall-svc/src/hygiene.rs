@@ -201,8 +201,59 @@ pub fn run_with(
     logger: &Logger,
     policy: &RetentionPolicy,
 ) -> ApplyReport {
+    run_with_cancel(
+        config,
+        log_file,
+        active_incident,
+        now_ms,
+        logger,
+        policy,
+        &|| false,
+    )
+}
+
+/// The same pass, **interruptible** (hardening wave 15).
+///
+/// The service performs this pass inside its detection loop, and a `sc stop` that arrives in the
+/// middle of it must not wait for a quarantine folder with ten thousand incidents. `cancel` is
+/// consulted between folders and between phases; whatever was already removed stays removed and
+/// the report says the pass was cut short.
+pub fn run_interruptible(
+    config: &ServiceConfig,
+    log_file: Option<&Path>,
+    active_incident: Option<&Path>,
+    now_ms: u64,
+    logger: &Logger,
+    cancel: &dyn Fn() -> bool,
+) -> ApplyReport {
+    run_with_cancel(
+        config,
+        log_file,
+        active_incident,
+        now_ms,
+        logger,
+        &policy(),
+        cancel,
+    )
+}
+
+/// [`run_with`] with a cancellation check.
+pub fn run_with_cancel(
+    config: &ServiceConfig,
+    log_file: Option<&Path>,
+    active_incident: Option<&Path>,
+    now_ms: u64,
+    logger: &Logger,
+    policy: &RetentionPolicy,
+    cancel: &dyn Fn() -> bool,
+) -> ApplyReport {
     let policy = policy.clone();
     let mut report = ApplyReport::default();
+    // A stop that is already in flight must not begin a cleanup at all.
+    if cancel() {
+        report.interrupted = true;
+        return report;
+    }
 
     if let Some(log_file) = log_file {
         match retention::rotate_log(log_file, policy.log_max_bytes, policy.log_keep) {
@@ -229,7 +280,17 @@ pub fn run_with(
 
     let incidents = incident_entries(config);
     let plan: PrunePlan = retention::plan_incidents(&incidents, now_ms, &policy, active_incident);
-    let applied = retention::apply(&plan);
+    let applied = retention::apply_cancellable(&plan, cancel);
+    if applied.interrupted {
+        logger.info(
+            "retention_stopped",
+            &[
+                ("phase", "incidents".to_string()),
+                ("removed", applied.removed.to_string()),
+                ("reason", "shutdown".to_string()),
+            ],
+        );
+    }
     if applied.removed > 0 || !applied.errors.is_empty() {
         logger.info(
             "retention_incidents",
@@ -246,7 +307,17 @@ pub fn run_with(
 
     let backups = backup_entries(config);
     let backup_plan = retention::plan_backups(&backups, now_ms, &policy);
-    let applied = retention::apply(&backup_plan);
+    let applied = retention::apply_cancellable(&backup_plan, cancel);
+    if applied.interrupted {
+        logger.info(
+            "retention_stopped",
+            &[
+                ("phase", "backups".to_string()),
+                ("removed", applied.removed.to_string()),
+                ("reason", "shutdown".to_string()),
+            ],
+        );
+    }
     if applied.removed > 0 || !applied.errors.is_empty() {
         logger.info(
             "retention_backups",
@@ -366,6 +437,89 @@ mod tests {
             ..CliOptions::default()
         };
         (ServiceConfig::from_cli(&options).expect("config"), root)
+    }
+
+    #[test]
+    fn a_cleanup_that_is_cancelled_removes_nothing_and_reports_it() {
+        // Hardening wave 15: the pass runs inside the detection loop, so the SCM's stop flag has
+        // to be able to end it. A cancel that is already set must not delete a single folder —
+        // the point is the next pass, after the restart, doing the work.
+        let (config, root) = config("cancel");
+        let quarantine = &config.quarantine_root;
+        let first = quarantine.join("1700000000000-7");
+        let second = quarantine.join("1700000000001-8");
+        for folder in [&first, &second] {
+            std::fs::create_dir_all(folder).expect("incident");
+            std::fs::write(folder.join("incident.json"), b"{ }").expect("file");
+        }
+
+        // A policy that wants both folders gone regardless of age, so the test proves the
+        // cancellation rather than the age rule.
+        let policy = RetentionPolicy {
+            incident_min_keep: 0,
+            incident_max_dirs: 0,
+            incident_max_age_days: u64::MAX,
+            backup_keep: 0,
+            backup_max_age_days: u64::MAX,
+            grace_ms: 0,
+            ..retention_policy()
+        };
+        let logger = Logger::stdout(false);
+
+        let report = run_with_cancel(
+            &config,
+            None,
+            None,
+            retention::now_ms(),
+            &logger,
+            &policy,
+            &|| true,
+        );
+        assert!(report.interrupted, "{report:?}");
+        assert_eq!(report.removed, 0);
+        assert!(
+            first.exists(),
+            "a cancelled pass must not remove an incident"
+        );
+        assert!(second.exists());
+
+        // Cancelled after the first folder: exactly one removal, and the report says it stopped.
+        // The counter counts *calls*: the pass asks once before it starts and once per folder, so
+        // the second answer is the one that lands after the first removal.
+        let seen = std::sync::atomic::AtomicUsize::new(0);
+        let report = run_with_cancel(
+            &config,
+            None,
+            None,
+            retention::now_ms(),
+            &logger,
+            &policy,
+            &|| seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 2,
+        );
+        assert!(report.interrupted, "{report:?}");
+        assert_eq!(report.removed, 1, "{report:?}");
+        assert!(
+            !first.exists() ^ !second.exists(),
+            "one folder stays for the next pass"
+        );
+
+        // Without a cancel the same policy removes the rest: the cancel is what stopped it.
+        let report = run_with_cancel(
+            &config,
+            None,
+            None,
+            retention::now_ms(),
+            &logger,
+            &policy,
+            &|| false,
+        );
+        assert!(!report.interrupted);
+        assert!(!first.exists() && !second.exists(), "{report:?}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    fn retention_policy() -> RetentionPolicy {
+        policy()
     }
 
     #[test]

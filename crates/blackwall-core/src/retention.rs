@@ -335,6 +335,12 @@ pub struct ApplyReport {
     pub bytes_freed: u64,
     /// `(path, reason)` for every removal that failed.
     pub errors: Vec<String>,
+    /// `true` when the caller asked the pass to stop and entries were left in place.
+    ///
+    /// Set only by [`apply_cancellable`]: a pass that was cut short because the service is
+    /// stopping must say so, or "removed 12" reads as "there was nothing else to remove" and the
+    /// next pass looks like it did no work.
+    pub interrupted: bool,
 }
 
 impl ApplyReport {
@@ -343,6 +349,7 @@ impl ApplyReport {
         self.removed += other.removed;
         self.bytes_freed = self.bytes_freed.saturating_add(other.bytes_freed);
         self.errors.extend(other.errors);
+        self.interrupted |= other.interrupted;
     }
 
     /// Short `key=value` summary for the service log.
@@ -358,8 +365,22 @@ impl ApplyReport {
 
 /// Removes everything the plan names. A failure on one entry never stops the rest.
 pub fn apply(plan: &PrunePlan) -> ApplyReport {
+    apply_cancellable(plan, &|| false)
+}
+
+/// [`apply`] that stops between entries when `cancel` says so.
+///
+/// The service runs this pass inside its detection loop (every six hours) and the SCM does not
+/// wait for a cleanup: a `sc stop` that arrives while a year of quarantine is being emptied must
+/// end the pass where it is, not after the last folder. Nothing already removed comes back, and
+/// the report says the pass was cut short ([`ApplyReport::interrupted`]).
+pub fn apply_cancellable(plan: &PrunePlan, cancel: &dyn Fn() -> bool) -> ApplyReport {
     let mut report = ApplyReport::default();
     for item in &plan.removals {
+        if cancel() {
+            report.interrupted = true;
+            break;
+        }
         // A plan built by an older binary (or edited by hand) could name a link; removing
         // through it is the one mistake this pass must not make.
         if let Ok(Some(kind)) = crate::links::link_at(&item.path) {
@@ -829,6 +850,59 @@ mod tests {
         assert_eq!(report.removed, 2, "a missing folder is not a failure");
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert!(!old.exists());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_pass_that_is_cancelled_stops_between_entries_and_says_so() {
+        // Hardening wave 15: `sc stop` during a six-hourly cleanup. Two of three folders must
+        // survive, the report must not claim a finished pass, and nothing already removed may
+        // come back.
+        let root =
+            std::env::temp_dir().join(format!("bw_cancel_{}_{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&root).expect("dir");
+        let mut removals = Vec::new();
+        for index in 1..=3 {
+            let folder = root.join(format!("inc_{index}"));
+            std::fs::create_dir_all(&folder).expect("folder");
+            std::fs::write(folder.join("incident.json"), b"{}").expect("file");
+            removals.push(PruneItem {
+                path: folder,
+                reason: "age",
+                bytes: 2,
+                is_dir: true,
+            });
+        }
+        let plan = PrunePlan {
+            removals: removals.clone(),
+            kept: 0,
+            bytes_freed: 6,
+        };
+
+        // Cancel after the first folder was removed.
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let report = apply_cancellable(&plan, &|| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 1
+        });
+        assert!(report.interrupted, "the report must say it was cut short");
+        assert_eq!(report.removed, 1);
+        assert!(!removals[0].path.exists(), "the first folder is gone");
+        assert!(
+            removals[1].path.exists(),
+            "the rest is left for the next pass"
+        );
+        assert!(removals[2].path.exists());
+
+        // A pass cancelled before it starts touches nothing at all.
+        let untouched = apply_cancellable(&plan, &|| true);
+        assert!(untouched.interrupted);
+        assert_eq!(untouched.removed, 0);
+        assert!(removals[1].path.exists());
+
+        // And `apply` (no cancellation) is exactly the old behaviour.
+        let finished = apply(&plan);
+        assert!(!finished.interrupted);
+        assert_eq!(finished.removed, 3, "the missing one counts as removed");
         std::fs::remove_dir_all(&root).ok();
     }
 

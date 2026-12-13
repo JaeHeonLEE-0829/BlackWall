@@ -28,11 +28,23 @@
 
 use std::fmt;
 use std::time::Duration;
-
 /// Upper bound for a plain stop. The SCM's default `WaitToKillServiceTimeout` is 5 s, but a
 /// service may keep reporting `STOP_PENDING` with advancing checkpoints, which resets that
 /// timer — the budget here is about *our* patience, not the SCM's.
 pub const STOP_BUDGET: Duration = Duration::from_secs(20);
+/// How long the SCM thread waits for the worker **after** that budget ran out before it reports
+/// `SERVICE_STOPPED` anyway (hardening wave 15).
+///
+/// `JoinHandle::join` has no deadline, and the service used to call it unconditionally after the
+/// budget loop: a worker stuck in one uninterruptible call kept the service in `STOP_PENDING` for
+/// ever, which is exactly the picture the SCM resolves by killing the process. Waiting is bounded
+/// now, and the fact that it ran out is reported instead of hidden.
+pub const WORKER_JOIN_GRACE: Duration = Duration::from_millis(1_500);
+/// How often that bounded wait looks at the worker.
+pub const WORKER_JOIN_POLL: Duration = Duration::from_millis(25);
+/// Exit code reported when the flush ran out of time (documented for `--console` users, the
+/// event log and the smoke test).
+pub const EXIT_FLUSH_OVER_BUDGET: u32 = 4;
 /// A machine shutdown gives a service more room than `sc stop`.
 pub const SHUTDOWN_BUDGET: Duration = Duration::from_secs(30);
 /// Preshutdown is the only control that comes with its own generous window (180 s by default),
@@ -103,6 +115,31 @@ impl StopReason {
 impl fmt::Display for StopReason {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.name())
+    }
+}
+
+/// Waits, **bounded**, for a worker to finish.
+///
+/// This exists because `JoinHandle::join` cannot be given a deadline and the SCM cannot be left
+/// waiting: the caller polls its own "is it finished" answer (the SCM entry point uses
+/// `JoinHandle::is_finished`) and decides what to report when the time is up. The clock is the
+/// real one here — the wait is about the process's life, not about a simulated schedule — so a
+/// test asserts both ends: a worker that finishes is noticed promptly, and one that does not is
+/// given up on inside the budget.
+pub fn wait_for_finish(
+    mut finished: impl FnMut() -> bool,
+    budget: Duration,
+    poll: Duration,
+) -> bool {
+    let started = std::time::Instant::now();
+    loop {
+        if finished() {
+            return true;
+        }
+        if started.elapsed() >= budget {
+            return false;
+        }
+        std::thread::sleep(poll.min(budget));
     }
 }
 
@@ -383,5 +420,45 @@ mod tests {
         let preshutdown = ShutdownMonitor::begin(StopReason::Preshutdown, 0);
         assert!(!preshutdown.over_budget(budget), "preshutdown gets longer");
         assert!(preshutdown.over_budget(PRESHUTDOWN_BUDGET.as_millis() as u64));
+    }
+
+    #[test]
+    fn a_worker_that_finishes_is_noticed_within_one_poll() {
+        let looks = std::sync::atomic::AtomicUsize::new(0);
+        let finished = wait_for_finish(
+            || looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 2,
+            Duration::from_secs(5),
+            Duration::from_millis(1),
+        );
+        assert!(finished);
+        assert_eq!(looks.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn a_worker_that_never_finishes_is_given_up_on_inside_the_budget() {
+        // The case that used to hang the service for ever: `join()` after the budget ran out.
+        let started = std::time::Instant::now();
+        let finished = wait_for_finish(
+            || false,
+            Duration::from_millis(150),
+            Duration::from_millis(5),
+        );
+        assert!(!finished);
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_millis(150) && waited < Duration::from_secs(2),
+            "the wait must end at its budget: {waited:?}"
+        );
+    }
+
+    #[test]
+    fn the_join_grace_is_shorter_than_every_flush_budget() {
+        // The grace is what runs *after* the budget: it must not be able to turn a bounded stop
+        // into an unbounded one.
+        assert!(WORKER_JOIN_GRACE < STOP_BUDGET);
+        assert!(WORKER_JOIN_GRACE < SHUTDOWN_BUDGET);
+        assert!(WORKER_JOIN_GRACE < PRESHUTDOWN_BUDGET);
+        assert!(WORKER_JOIN_POLL < WORKER_JOIN_GRACE);
+        assert_ne!(EXIT_FLUSH_OVER_BUDGET, 0, "a clean stop stays exit 0");
     }
 }

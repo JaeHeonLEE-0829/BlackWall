@@ -590,16 +590,59 @@ fn check_etw(env: &DoctorEnv) -> CheckResult {
     }
 }
 
-/// 3. `intel.db` integrity, schema version and concurrency.
+/// 3. `intel.db` integrity, schema version and concurrency — **as the service is running it**.
 ///
-/// Five outcomes need five different answers, and conflating them is how a security tool
-/// destroys data: a *busy* database (the service or a feed sync is writing) must never be
-/// called corrupt, and a database from a *newer* build must never be migrated backwards.
+/// Two questions, one check, because to the user they are one answer:
+///
+/// * is the file on disk sound? ([`check_intel_db_file`], five outcomes for five responses)
+/// * and is the service that is running right now actually using it? The service leaves
+///   `intel_degraded.json` beside the database while it protects without its store (hardening
+///   wave 15); a PASS on a file that the service could not open would be a lie about protection.
 fn check_intel_db(env: &DoctorEnv) -> CheckResult {
+    let base = check_intel_db_file(env);
+    let intel_dir = env
+        .intel_db
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    match crate::intel::read_degraded_marker(&intel_dir) {
+        Some(degraded) => with_degraded_note(base, &degraded),
+        None => base,
+    }
+}
+
+/// Adds what the running service cannot do to whatever the file check answered.
+///
+/// The status never goes *down* from a FAIL, and a sound file becomes a WARN rather than a
+/// PASS: "your IOC lookups are off until you restart" is exactly the kind of thing a user has
+/// to be told, and the doctor is where they look (KH-090).
+fn with_degraded_note(base: CheckResult, degraded: &crate::intel::Degraded) -> CheckResult {
+    let mut annotated = base;
+    if annotated.status == CheckStatus::Pass {
+        annotated.status = CheckStatus::Warn;
+    }
+    annotated.detail = format!(
+        "{} — the running service is in degraded intel mode ({}): behavioural, canary, ETW and \
+         kernel protection are still on, IOC lookups and rule scans of suspicious files are not",
+        annotated.detail,
+        degraded.summary()
+    );
+    if annotated.remediation.is_none() {
+        annotated.remediation = Some(
+            "repair the file with `blackwall-svc --doctor --fix`, then restart the service \
+             (`sc stop BlackWall` and `sc start BlackWall`) — the marker is removed by the next \
+             healthy start"
+                .to_string(),
+        );
+    }
+    annotated
+}
+
+/// 3a. The database file itself.
+fn check_intel_db_file(env: &DoctorEnv) -> CheckResult {
     use blackwall_intel::db::{
         quarantine_and_rebuild, quick_check, rebuild_schema, DbHealth, BUSY_TIMEOUT_MS,
     };
-
     const ID: &str = "intel-db";
     const TITLE: &str = "threat-intel database";
 
@@ -2183,6 +2226,81 @@ mod tests {
             .contains("--no-repair"));
         assert!(std::fs::read(&env.intel_db).expect("read") == b"garbage");
 
+        std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
+    }
+
+    #[test]
+    fn a_running_service_in_degraded_intel_mode_is_reported_even_when_the_file_is_sound() {
+        // Hardening wave 15: the file can be perfectly healthy *now* and the running service still
+        // be protecting without it (it started while the file was broken, or a lookup failed).
+        // A PASS there would be a lie about protection.
+        let env = healthy_env("intel-degraded");
+        let intel_dir = env.intel_db.parent().expect("parent").to_path_buf();
+        std::fs::create_dir_all(&intel_dir).expect("intel dir");
+        let fresh = blackwall_intel::db::ThreatDb::open(&env.intel_db).expect("healthy db");
+        drop(fresh);
+
+        // Without a marker the sound file is a PASS.
+        let before = check_all(&env);
+        assert_eq!(find(&before, "intel-db").status, CheckStatus::Pass);
+
+        let degraded = crate::intel::Degraded {
+            reason: crate::intel::DegradeReason::Corrupt,
+            detail: "sqlite: file is not a database".to_string(),
+            since_ms: 1_700_000_000_000,
+            source: "open".to_string(),
+        };
+        std::fs::write(
+            crate::intel::degraded_marker_path(&intel_dir),
+            degraded.to_json(),
+        )
+        .expect("marker");
+
+        let report = check_all(&env);
+        let check = find(&report, "intel-db");
+        assert_eq!(check.status, CheckStatus::Warn, "{check:?}");
+        assert!(
+            check.detail.contains("degraded intel mode"),
+            "{}",
+            check.detail
+        );
+        assert!(check.detail.contains("reason=corrupt"), "{}", check.detail);
+        assert!(
+            check
+                .remediation
+                .as_deref()
+                .unwrap_or("")
+                .contains("--doctor --fix"),
+            "the user is told how to leave the state: {check:?}"
+        );
+        assert!(
+            !check.fixed,
+            "nothing was repaired: the service has to restart"
+        );
+
+        std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
+    }
+
+    #[test]
+    fn an_unreadable_degraded_marker_changes_nothing_about_a_sound_database() {
+        let env = healthy_env("intel-marker-garbage");
+        let intel_dir = env.intel_db.parent().expect("parent").to_path_buf();
+        std::fs::create_dir_all(&intel_dir).expect("intel dir");
+        let fresh = blackwall_intel::db::ThreatDb::open(&env.intel_db).expect("healthy db");
+        drop(fresh);
+        std::fs::write(
+            crate::intel::degraded_marker_path(&intel_dir),
+            b"{ not json",
+        )
+        .expect("marker");
+
+        let report = check_all(&env);
+        let check = find(&report, "intel-db");
+        assert_eq!(
+            check.status,
+            CheckStatus::Pass,
+            "a marker nobody can read is not evidence of a state: {check:?}"
+        );
         std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
     }
 

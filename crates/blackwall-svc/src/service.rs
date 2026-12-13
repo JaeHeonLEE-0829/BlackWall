@@ -152,6 +152,33 @@ fn run_service() -> windows_service::Result<()> {
         }
     }
 
+    // A budget that ran out must end the wait, not be followed by an unbounded `join`
+    // (hardening wave 15). The worker gets one short grace, then the SCM is told the truth: a
+    // `SERVICE_STOPPED` with a distinct exit code, and the process exits so the remaining thread
+    // cannot hold a stopping service in `STOP_PENDING` for ever — which is the picture the SCM
+    // resolves by killing the process anyway, only without the log line that explains it.
+    let joined = crate::shutdown::wait_for_finish(
+        || worker.is_finished(),
+        crate::shutdown::WORKER_JOIN_GRACE,
+        crate::shutdown::WORKER_JOIN_POLL,
+    );
+    if !joined {
+        let summary = monitor
+            .lock()
+            .map(|guard| guard.report())
+            .unwrap_or_else(|_| "reason=- steps=0/7 complete=false".to_string());
+        eprintln!(
+            "[svc] shutdown_join_timeout reason={} flush={}",
+            reason, summary
+        );
+        let _ = status_handle.set_service_status(service_status(
+            ServiceState::Stopped,
+            crate::shutdown::EXIT_FLUSH_OVER_BUDGET,
+            0,
+        ));
+        std::process::exit(crate::shutdown::EXIT_FLUSH_OVER_BUDGET as i32);
+    }
+
     let exit_code = worker.join().unwrap_or(1) as u32;
     let _ = status_handle.set_service_status(service_status(ServiceState::Stopped, exit_code, 0));
     Ok(())

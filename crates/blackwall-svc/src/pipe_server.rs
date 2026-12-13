@@ -74,8 +74,48 @@ const IPC_REPLY_POLL_MS: u64 = 10;
 pub const IPC_IDLE_TIMEOUT_MS: u64 = 2_000;
 /// How long one **started** frame may take to arrive (a slow writer cannot hold forever).
 pub const IPC_FRAME_TIMEOUT_MS: u64 = 4_000;
+/// Slots kept free as headroom for the tray (hardening wave 15).
+///
+/// Eight workers is enough that the tray, a second tray instance and a few stale connections
+/// never queue behind each other — but **eight silent peers are enough to occupy all eight**,
+/// and the tray's `--status` / `[오탐: 재개]` then waits for whichever stranger's idle budget runs
+/// out first. Two slots of headroom is the rule that keeps a control request from ever having to
+/// wait behind a silent connection: once six of eight are in use, every silent client's budget
+/// collapses to [`IPC_IDLE_TIMEOUT_PRESSURE_MS`].
+pub const IPC_HEADROOM_RESERVE: usize = 2;
+/// The pre-first-byte silence budget **under pressure** (active >= [`idle_budget_for`]'s
+/// threshold).
+///
+/// A real client writes its frame immediately after `CreateFileW`; 300 ms is an order of
+/// magnitude more than that needs even on a loaded runner, and short enough that a flood of
+/// silent peers loses its grip on the pool in a fraction of a second. The point is not to be
+/// generous — it is that an unelevated stranger must never be able to make the user's own
+/// `[오탐: 재개]` wait.
+pub const IPC_IDLE_TIMEOUT_PRESSURE_MS: u64 = 300;
 /// How often the receive loop looks for bytes (and at the clock).
 const IPC_POLL_MS: u64 = 10;
+
+/// How long a client may stay silent before its instance is dropped, given how full the pool is.
+///
+/// This is the anti-starvation rule of hardening wave 15 as one testable function: with
+/// [`IPC_HEADROOM_RESERVE`] slots still free, a silent client gets the full
+/// [`IPC_IDLE_TIMEOUT_MS`] (a slow machine, a paused debugger, a client that starts writing
+/// late — all legitimate); once the pool is within its reserve, the budget collapses to
+/// [`IPC_IDLE_TIMEOUT_PRESSURE_MS`], so **no silent client can make a control request wait for
+/// the full idle budget**. It is consulted on every tick of every connection, not only when the
+/// connection opened: a peer that connected while the pool was empty must also lose its grip
+/// when seven others arrive behind it.
+pub fn idle_budget_for(active: usize, limit: usize) -> u64 {
+    let limit = limit.max(1);
+    // Never reserve the whole pool: a one-slot pool is always "under pressure".
+    let reserve = IPC_HEADROOM_RESERVE.min(limit.saturating_sub(1));
+    let threshold = limit.saturating_sub(reserve).max(1);
+    if active >= threshold {
+        IPC_IDLE_TIMEOUT_PRESSURE_MS.min(IPC_IDLE_TIMEOUT_MS)
+    } else {
+        IPC_IDLE_TIMEOUT_MS
+    }
+}
 
 /// A request decoded from one frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,12 +198,28 @@ impl ReceiveWatch {
 
     /// Feeds one tick: `has_bytes` is whether anything has arrived yet.
     pub fn tick(&mut self, now: std::time::Instant, has_bytes: bool) -> ReceiveAction {
+        let idle = self.idle;
+        self.tick_with(now, has_bytes, idle)
+    }
+
+    /// Feeds one tick with the silence budget the caller decided for **this** moment.
+    ///
+    /// Hardening wave 15: the budget is no longer fixed when the connection opens. The worker
+    /// asks [`idle_budget_for`] how full the pool is on every tick, so a peer that connected
+    /// into an empty pool loses its 2 s grip the moment the pool fills up — which is the only
+    /// way a flood can be stopped from holding the tray's own request behind it.
+    pub fn tick_with(
+        &mut self,
+        now: std::time::Instant,
+        has_bytes: bool,
+        idle: std::time::Duration,
+    ) -> ReceiveAction {
         if has_bytes && self.first_byte_at.is_none() {
             self.first_byte_at = Some(now);
         }
         match self.first_byte_at {
             None => {
-                if now.duration_since(self.opened_at) >= self.idle {
+                if now.duration_since(self.opened_at) >= idle {
                     ReceiveAction::TimedOut
                 } else {
                     ReceiveAction::Continue
@@ -352,6 +408,10 @@ pub fn wait_for_client_close(
 
 /// The serving threads' shared budget: how many connections are being served right now.
 ///
+/// It is also where the anti-starvation rule reads its inputs from (hardening wave 15): the
+/// silence budget a worker applies to its client is [`Connections::idle_budget_ms`], which is
+/// [`idle_budget_for(active, limit)`] — the same numbers the unit tests pin down.
+///
 /// The pool itself is the limit (there are [`IPC_MAX_CONCURRENT`] workers, and the pipe refuses
 /// a ninth instance), so this counter is the *same rule stated where it can be tested* — and it
 /// is what a worker consults before serving, so raising the thread count later cannot quietly
@@ -362,6 +422,8 @@ pub struct Connections {
     active: std::sync::atomic::AtomicUsize,
     peak: std::sync::atomic::AtomicUsize,
     refused: std::sync::atomic::AtomicU64,
+    evicted: std::sync::atomic::AtomicU64,
+    evicted_under_pressure: std::sync::atomic::AtomicU64,
 }
 
 impl Connections {
@@ -373,7 +435,45 @@ impl Connections {
             active: std::sync::atomic::AtomicUsize::new(0),
             peak: std::sync::atomic::AtomicUsize::new(0),
             refused: std::sync::atomic::AtomicU64::new(0),
+            evicted: std::sync::atomic::AtomicU64::new(0),
+            evicted_under_pressure: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// The first `active` value at which the pool is treated as under pressure.
+    pub fn pressure_threshold(&self) -> usize {
+        let reserve = IPC_HEADROOM_RESERVE.min(self.limit.saturating_sub(1));
+        self.limit.saturating_sub(reserve).max(1)
+    }
+
+    /// The silence budget a worker should apply to its client right now.
+    pub fn idle_budget_ms(&self) -> u64 {
+        idle_budget_for(self.active(), self.limit)
+    }
+
+    /// `true` when the pool is within its reserve (the tray has nowhere to go).
+    pub fn under_pressure(&self) -> bool {
+        self.active() >= self.pressure_threshold()
+    }
+
+    /// Records one silent connection dropped on its idle deadline.
+    pub fn record_eviction(&self, under_pressure: bool) {
+        use std::sync::atomic::Ordering;
+        self.evicted.fetch_add(1, Ordering::SeqCst);
+        if under_pressure {
+            self.evicted_under_pressure.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Silent connections dropped since start.
+    pub fn evicted(&self) -> u64 {
+        self.evicted.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// How many of those were dropped because of the pressure budget.
+    pub fn evicted_under_pressure(&self) -> u64 {
+        self.evicted_under_pressure
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The documented cap.
@@ -670,7 +770,12 @@ mod imp {
                 );
             }
 
-            serve_client(listening.0, dispatcher.as_ref(), &logger);
+            serve_client(
+                listening.0,
+                dispatcher.as_ref(),
+                &logger,
+                connections.as_ref(),
+            );
 
             // SAFETY: disconnects this instance before the guard closes it.
             unsafe {
@@ -752,12 +857,17 @@ mod imp {
         false
     }
 
-    fn serve_client(handle: HANDLE, dispatcher: &dyn ActionDispatcher, logger: &Arc<Logger>) {
+    fn serve_client(
+        handle: HANDLE,
+        dispatcher: &dyn ActionDispatcher,
+        logger: &Arc<Logger>,
+        connections: &super::Connections,
+    ) {
         // The client's own token decides whether a control action may run. This is read
         // per request: an unelevated tray cannot gain rights by reusing a connection.
         let privilege = authz::privilege(handle);
 
-        let outcome = receive_request(handle, logger);
+        let outcome = receive_request(handle, logger, connections);
         let frame = match outcome {
             Received::Request(request) => {
                 reply_for_request(request, dispatcher, privilege, now_ms())
@@ -878,10 +988,17 @@ mod imp {
     /// budget ([`super::IPC_MAX_REQUEST_BYTES`]) sits under the protocol cap as well: eight
     /// connections may exist at once since wave 14, and eight times 64 KiB is the most a flood
     /// of half-written requests can make the service hold.
-    fn receive_request(handle: HANDLE, logger: &Arc<Logger>) -> Received {
+    fn receive_request(
+        handle: HANDLE,
+        logger: &Arc<Logger>,
+        connections: &super::Connections,
+    ) -> Received {
         let mut reader = blackwall_core::ipc::FrameReader::new();
         let mut watch = super::ReceiveWatch::new(std::time::Instant::now());
         let mut chunk = vec![0u8; super::IPC_READ_CHUNK_BYTES];
+        // The budget this connection is currently being held to. Logged when it shrinks, so a
+        // flood leaves an explained trail instead of a mystery (hardening wave 15).
+        let mut applied_budget_ms = super::IPC_IDLE_TIMEOUT_MS;
 
         loop {
             match reader.try_decode() {
@@ -905,12 +1022,53 @@ mod imp {
                 Err(err) => return Received::Malformed(err.to_string()),
             }
 
-            if watch.tick(std::time::Instant::now(), reader.buffered() > 0)
-                == super::ReceiveAction::TimedOut
+            // Anti-starvation (wave 15): the silence budget is decided per tick from how full
+            // the pool is, not once when the client connected.
+            let budget_ms = connections.idle_budget_ms();
+            if budget_ms != applied_budget_ms {
+                applied_budget_ms = budget_ms;
+                logger.info(
+                    "ipc_idle_budget",
+                    &[
+                        ("budget_ms", budget_ms.to_string()),
+                        ("base_ms", super::IPC_IDLE_TIMEOUT_MS.to_string()),
+                        ("active", connections.active().to_string()),
+                        ("limit", connections.limit().to_string()),
+                    ],
+                );
+            }
+
+            if watch.tick_with(
+                std::time::Instant::now(),
+                reader.buffered() > 0,
+                std::time::Duration::from_millis(budget_ms),
+            ) == super::ReceiveAction::TimedOut
             {
+                let under_pressure = connections.under_pressure();
+                if reader.buffered() == 0 {
+                    // A client that connected and said nothing: the cheapest way to occupy a
+                    // worker, and therefore the one this budget exists for.
+                    connections.record_eviction(under_pressure);
+                    logger.warn(
+                        "ipc_silent_evicted",
+                        &[
+                            ("budget_ms", budget_ms.to_string()),
+                            ("pressure", under_pressure.to_string()),
+                            ("active", connections.active().to_string()),
+                            ("evicted", connections.evicted().to_string()),
+                            (
+                                "evicted_under_pressure",
+                                connections.evicted_under_pressure().to_string(),
+                            ),
+                        ],
+                    );
+                }
                 logger.warn(
                     "ipc_client_timeout",
-                    &[("buffered", reader.buffered().to_string())],
+                    &[
+                        ("buffered", reader.buffered().to_string()),
+                        ("budget_ms", budget_ms.to_string()),
+                    ],
                 );
                 return Received::Rejected(format!(
                     "the client sent {} of a frame and stopped",
@@ -1493,6 +1651,157 @@ mod tests {
             (1..=8u32)
                 .map(|pid| (Some(pid), u64::from(pid)))
                 .collect::<Vec<_>>()
+        );
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Hardening wave 15: an occupied pool must not starve the tray's control requests
+    // -----------------------------------------------------------------------------------
+
+    #[test]
+    fn the_silence_budget_collapses_once_the_pool_is_within_its_reserve() {
+        // Full budget while there is headroom: a slow machine, a paused debugger or a client
+        // that writes late are all legitimate.
+        for active in 0..6 {
+            assert_eq!(
+                idle_budget_for(active, IPC_MAX_CONCURRENT),
+                IPC_IDLE_TIMEOUT_MS,
+                "{active} of {IPC_MAX_CONCURRENT} in use still leaves room for the tray"
+            );
+        }
+        // Six of eight is the line: from here on a stranger's silence costs 300 ms, not 2 s.
+        for active in 6..=IPC_MAX_CONCURRENT {
+            assert_eq!(
+                idle_budget_for(active, IPC_MAX_CONCURRENT),
+                IPC_IDLE_TIMEOUT_PRESSURE_MS,
+                "{active} of {IPC_MAX_CONCURRENT} in use is pressure"
+            );
+        }
+        const {
+            assert!(IPC_IDLE_TIMEOUT_PRESSURE_MS < IPC_IDLE_TIMEOUT_MS);
+        }
+    }
+
+    #[test]
+    fn the_pressure_rule_is_six_of_eight_and_scales_down_safely() {
+        assert_eq!(idle_budget_for(0, IPC_MAX_CONCURRENT), IPC_IDLE_TIMEOUT_MS);
+        let connections = Connections::new(IPC_MAX_CONCURRENT);
+        assert_eq!(connections.pressure_threshold(), 6);
+        assert!(
+            !connections.under_pressure(),
+            "an idle pool is not pressure"
+        );
+
+        // A tiny pool (tests, a future smaller build) must not reserve a slot it does not have:
+        // the reserve is capped at `limit - 1`, so an empty pool always gets the full budget and
+        // a one-slot pool is "under pressure" as soon as its only slot is in use.
+        assert_eq!(idle_budget_for(0, 1), IPC_IDLE_TIMEOUT_MS);
+        assert_eq!(idle_budget_for(1, 1), IPC_IDLE_TIMEOUT_PRESSURE_MS);
+        assert_eq!(idle_budget_for(0, 2), IPC_IDLE_TIMEOUT_MS);
+        assert_eq!(idle_budget_for(1, 2), IPC_IDLE_TIMEOUT_PRESSURE_MS);
+        assert_eq!(
+            idle_budget_for(0, 0),
+            IPC_IDLE_TIMEOUT_MS,
+            "zero is read as one"
+        );
+    }
+
+    #[test]
+    fn a_peer_that_connected_into_an_empty_pool_loses_its_grip_when_the_pool_fills() {
+        // The case a fixed budget at connect time cannot cover: the stranger arrived first and
+        // the flood came after it. The watcher must obey the budget of *this* tick.
+        let t0 = std::time::Instant::now();
+        let mut watch = ReceiveWatch::with_budgets(
+            t0,
+            std::time::Duration::from_millis(IPC_IDLE_TIMEOUT_MS),
+            std::time::Duration::from_millis(IPC_FRAME_TIMEOUT_MS),
+        );
+        let base = std::time::Duration::from_millis(idle_budget_for(0, IPC_MAX_CONCURRENT));
+        assert_eq!(watch.tick_with(t0, false, base), ReceiveAction::Continue);
+        assert_eq!(
+            watch.tick_with(t0 + std::time::Duration::from_millis(200), false, base),
+            ReceiveAction::Continue
+        );
+
+        let pressure = std::time::Duration::from_millis(idle_budget_for(7, IPC_MAX_CONCURRENT));
+        assert_eq!(
+            watch.tick_with(t0 + std::time::Duration::from_millis(250), false, pressure),
+            ReceiveAction::Continue,
+            "300 ms has not passed yet"
+        );
+        assert_eq!(
+            watch.tick_with(t0 + std::time::Duration::from_millis(300), false, pressure),
+            ReceiveAction::TimedOut,
+            "under pressure a silent peer is dropped in a third of a second"
+        );
+    }
+
+    #[test]
+    fn a_frame_that_already_started_keeps_the_longer_budget_under_pressure() {
+        // Pressure must not cut a legitimate half-sent request short: the 4 s frame budget is
+        // the client's, not the pool's.
+        let t0 = std::time::Instant::now();
+        let mut watch = ReceiveWatch::with_budgets(
+            t0,
+            std::time::Duration::from_millis(IPC_IDLE_TIMEOUT_MS),
+            std::time::Duration::from_millis(IPC_FRAME_TIMEOUT_MS),
+        );
+        let pressure = std::time::Duration::from_millis(IPC_IDLE_TIMEOUT_PRESSURE_MS);
+        let first = t0 + std::time::Duration::from_millis(20);
+        assert_eq!(
+            watch.tick_with(first, true, pressure),
+            ReceiveAction::Continue
+        );
+        assert_eq!(
+            watch.tick_with(
+                first + std::time::Duration::from_millis(1_000),
+                true,
+                pressure
+            ),
+            ReceiveAction::Continue,
+            "a started frame is not a silent peer"
+        );
+        assert_eq!(
+            watch.tick_with(
+                first + std::time::Duration::from_millis(IPC_FRAME_TIMEOUT_MS),
+                true,
+                pressure
+            ),
+            ReceiveAction::TimedOut
+        );
+    }
+
+    #[test]
+    fn silent_evictions_are_counted_and_split_by_pressure() {
+        let connections = Connections::new(IPC_MAX_CONCURRENT);
+        assert_eq!(connections.evicted(), 0);
+        connections.record_eviction(true);
+        connections.record_eviction(true);
+        connections.record_eviction(false);
+        assert_eq!(connections.evicted(), 3);
+        assert_eq!(
+            connections.evicted_under_pressure(),
+            2,
+            "the operator needs to tell a flood apart from one slow client"
+        );
+    }
+
+    #[test]
+    fn an_occupied_pool_reports_pressure_from_the_slots_actually_in_use() {
+        let connections = Connections::new(IPC_MAX_CONCURRENT);
+        let mut slots = Vec::new();
+        for _ in 0..5 {
+            slots.push(connections.try_enter().expect("slot"));
+        }
+        assert!(!connections.under_pressure());
+        assert_eq!(connections.idle_budget_ms(), IPC_IDLE_TIMEOUT_MS);
+        slots.push(connections.try_enter().expect("slot"));
+        assert!(connections.under_pressure(), "six of eight is the line");
+        assert_eq!(connections.idle_budget_ms(), IPC_IDLE_TIMEOUT_PRESSURE_MS);
+        drop(slots.pop());
+        assert!(
+            !connections.under_pressure(),
+            "pressure follows the live count, not a past peak"
         );
     }
 }

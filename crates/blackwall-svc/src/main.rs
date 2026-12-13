@@ -633,9 +633,16 @@ fn run_feed_sync_only(options: &CliOptions) -> u8 {
         .clone()
         .unwrap_or_else(config::default_intel_dir);
     let now = (now_ms() / 1_000) as i64;
-    let service = IntelService::open(intel_dir.clone(), now);
-    if let Some(detail) = service.open_error() {
-        eprintln!("[sync] intel_db_fallback detail={detail}");
+    let service = IntelService::open_logged(
+        intel_dir.clone(),
+        now,
+        now_ms(),
+        Arc::new(Logger::stdout(options.verbose)),
+    );
+    if let Some(degraded) = service.degraded() {
+        // The CLI path uses the same words the service log does, so a support bundle reads as one
+        // story: the store is off, everything else is on.
+        eprintln!("[sync] intel_degraded {}", degraded.summary());
     }
     let outcome = service.sync_tier1_over_tls(
         options.feed_sync_url.as_deref(),
@@ -951,15 +958,17 @@ pub(crate) fn run_service_loop(
     runtime.set_allowlist(allowlist.clone());
 
     // 3b. Threat intelligence: Bloom filter in front of the SQLite IOC store, plus the
-    //     compiled `yara-x` rule bundle. A database that cannot be opened degrades to an
-    //     in-memory store instead of losing the detection path (KH-024).
-    let intel = Arc::new(IntelService::open(
+    //     compiled `yara-x` rule bundle. A damaged or unreadable database is repaired (a
+    //     corrupt file is moved aside, never deleted) or — if it cannot be — the run continues
+    //     in **degraded intel mode**: behavioural, canary, ETW, decoy and kernel protection
+    //     keep running, the state is logged as `intel_degraded`, and a marker file tells
+    //     `--doctor` and the Overview what is off (hardening wave 15).
+    let intel = Arc::new(IntelService::open_logged(
         config.intel_dir.clone(),
         (now_ms() / 1_000) as i64,
+        now_ms(),
+        logger.clone(),
     ));
-    if let Some(detail) = intel.open_error() {
-        logger.warn("intel_db_fallback", &[("detail", detail.to_string())]);
-    }
 
     // 3c. Optional Tier 1 feed sync over the real TLS transport (WinHTTP/Schannel on
     //     Windows). A failure is a warning, never a start-up failure: the local IOC set is
@@ -1146,6 +1155,13 @@ pub(crate) fn run_service_loop(
             ("intel_rules", intel.rule_count().to_string()),
             ("intel_rules_state", intel.rules_state().summary()),
             ("intel_memory_only", intel.is_memory_only().to_string()),
+            (
+                "intel_degraded",
+                intel
+                    .degraded()
+                    .map(|degraded| degraded.summary())
+                    .unwrap_or_else(|| "false".to_string()),
+            ),
             ("flt_port", flt_bridge.is_some().to_string()),
             ("version", env!("CARGO_PKG_VERSION").to_string()),
             (
@@ -1359,7 +1375,16 @@ pub(crate) fn run_service_loop(
         // quarantine that fills over months.
         if last_retention.elapsed() >= Duration::from_secs(6 * 60 * 60) {
             last_retention = Instant::now();
-            let report = hygiene::run(&config, log_file.as_deref(), None, now_ms(), &logger);
+            // Interruptible: a `sc stop` that arrives during a year of quarantine must end the
+            // pass where it is, not after the last folder (hardening wave 15).
+            let report = hygiene::run_interruptible(
+                &config,
+                log_file.as_deref(),
+                None,
+                now_ms(),
+                &logger,
+                &|| stop.load(Ordering::SeqCst),
+            );
             if report.removed > 0 {
                 logger.info(
                     "retention",

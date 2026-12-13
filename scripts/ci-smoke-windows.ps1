@@ -2377,6 +2377,67 @@ try {
     Assert-True -Condition ($peakActive -ge 2) -Message ("at least two connections were served at once (peak " + $peakActive + ")") | Out-Null
     Assert-True -Condition ($peakActive -le $peakLimit) -Message ("the peak never exceeded the pool (" + $peakActive + " of " + $peakLimit + ")") | Out-Null
 
+    # 10c-C. Hardening wave 15: the *whole* pool occupied, and the tray still answered.
+    #
+    #        Wave 14 gave the service eight workers, which made six silent peers harmless (two
+    #        slots were still free). Eight is the whole pool, and an unelevated stranger can open
+    #        eight: without a rule, `--status` and a resume decision would wait for somebody
+    #        else's two-second idle budget. The service now collapses every silent client's
+    #        budget to 300 ms once six of the eight slots are in use, so a full pool is cleared in
+    #        a third of a second and the control request lands behind nobody. The two log lines
+    #        are the second proof: `ipc_idle_budget` is the rule firing, `ipc_silent_evicted`
+    #        with `pressure=true` is the silent peers actually losing their grip.
+    $fullPeers = @()
+    try {
+        foreach ($peerIndex in 1..8) {
+            $peer = New-Object System.IO.Pipes.NamedPipeClientStream(".", "BlackWallIPC", [System.IO.Pipes.PipeDirection]::InOut)
+            $peer.Connect(4000)
+            $fullPeers += $peer
+        }
+        Write-Summary ("[smoke] holding all " + $fullPeers.Count + " pipe instances open with silent peers")
+        $saturatedProbe = Invoke-Tray -TrayArgs @("--status-latency", "--repeat", "3")
+        Write-Summary ("[smoke] latency with the pool saturated: exit=" + $saturatedProbe.ExitCode + " | " + $saturatedProbe.Output.Trim())
+        Assert-True -Condition ($saturatedProbe.ExitCode -eq 0) -Message ("--status answers while every pipe instance is held by a silent peer (got " + $saturatedProbe.ExitCode + ", " + $saturatedProbe.Output.Trim() + ")") | Out-Null
+        $saturatedMax = [regex]::Match($saturatedProbe.Output, 'max_ms=(\d+)')
+        Assert-True -Condition ($saturatedMax.Success) -Message "the saturated probe reported a read time" | Out-Null
+        if ($saturatedMax.Success) {
+            $saturatedMs = [int]$saturatedMax.Groups[1].Value
+            Write-Summary ("[smoke] latency with the pool saturated: worst read = " + $saturatedMs + " ms")
+            # 300 ms pressure budget + a reconnect, not the 2000 ms idle budget a serialised
+            # service would have made the tray wait.
+            Assert-True -Condition ($saturatedMs -lt 1500) -Message ("a fully occupied pool answers --status in " + $saturatedMs + " ms (the idle budget alone is 2000 ms)") | Out-Null
+        }
+    } finally {
+        foreach ($peer in $fullPeers) { try { $peer.Dispose() } catch { } }
+        Start-Sleep -Milliseconds 300
+    }
+    $ipcLog = ""
+    if (Test-Path $svcLog) { $ipcLog = Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue }
+    if ($null -eq $ipcLog) { $ipcLog = "" }
+    $budgetLines = [regex]::Matches($ipcLog, 'ipc_idle_budget" budget_ms=(\d+) base_ms=(\d+) active=(\d+) limit=(\d+)')
+    $pressureBudget = 0
+    $pressureActive = 0
+    foreach ($budgetLine in $budgetLines) {
+        $budget = [int]$budgetLine.Groups[1].Value
+        $base = [int]$budgetLine.Groups[2].Value
+        $active = [int]$budgetLine.Groups[3].Value
+        Assert-True -Condition ($budget -lt $base) -Message ("a shrunk budget is smaller than the base one (" + $budget + " of " + $base + ")") | Out-Null
+        if ($active -gt $pressureActive) { $pressureActive = $active; $pressureBudget = $budget }
+    }
+    Write-Summary ("[smoke] pressure budget: lines=" + $budgetLines.Count + " worst_active=" + $pressureActive + " budget_ms=" + $pressureBudget)
+    Assert-True -Condition ($budgetLines.Count -ge 1) -Message "the service logged the collapsed silence budget under pressure (ipc_idle_budget)" | Out-Null
+    Assert-True -Condition ($pressureBudget -eq 300) -Message ("the pressure budget is the documented 300 ms (log says " + $pressureBudget + ")") | Out-Null
+    Assert-True -Condition ($pressureActive -ge 6) -Message ("the rule fires at six of eight in use (log says " + $pressureActive + ")") | Out-Null
+    Assert-True -Condition ($ipcLog.Contains("ipc_silent_evicted")) -Message "the silent peers were dropped and the drop was logged (ipc_silent_evicted)" | Out-Null
+    Assert-True -Condition ($ipcLog.Contains('ipc_silent_evicted" budget_ms=300 pressure=true')) -Message "at least one silent peer was dropped by the pressure budget, not the base one" | Out-Null
+    $evictedUnderPressure = 0
+    foreach ($evictedLine in [regex]::Matches($ipcLog, 'evicted_under_pressure=(\d+)')) {
+        $count = [int]$evictedLine.Groups[1].Value
+        if ($count -gt $evictedUnderPressure) { $evictedUnderPressure = $count }
+    }
+    Write-Summary ("[smoke] silent peers evicted under pressure: " + $evictedUnderPressure)
+    Assert-True -Condition ($evictedUnderPressure -ge 1) -Message ("the eviction counter rose under pressure (" + $evictedUnderPressure + ")") | Out-Null
+
     # 10c-1. Crash history (hardening wave 11). A service that dies and is restarted by the
     #           SCM looks exactly like a working one from the notification area, and a service
     #           that dies before it opens its log leaves no trace at all. Three facts are
@@ -2712,6 +2773,122 @@ try {
             Assert-True -Condition ($intelHealStatus -eq "PASS") -Message ("the rebuilt database passes quick_check (got " + $intelHealStatus + ")") | Out-Null
         }
     }
+
+    # 10d-bis2. Hardening wave 15: the *service* on a damaged intel database.
+    #
+    #           The doctor can repair the file; the service is what protects the host, and the two
+    #           things that must never happen are a crash loop and a silent loss of the detection
+    #           path. Proven on real runs with a deliberately damaged database:
+    #             (a) a garbage file is moved aside, rebuilt, and the run stays healthy;
+    #             (b) a database that cannot be created at all (a directory in its place) leaves
+    #                 the service running in degraded intel mode: `intel_degraded` in the log, a
+    #                 marker the doctor reads, behavioural protection still armed, clean exit;
+    #             (c) a second start against the same blocked path also exits 0 - not a loop.
+    $degradedRoot = Join-Path $env:TEMP ("BlackWallIntelDegraded_CI_" + $stamp)
+    $degradedIntel = Join-Path $degradedRoot "intel"
+    $degradedQuarantine = Join-Path $degradedRoot "Quarantine"
+    $degradedWatch = Join-Path $degradedRoot "Protected"
+    $degradedLog = Join-Path $degradedRoot "svc-degraded.log"
+    $degradedDb = Join-Path $degradedIntel "blackwall_intel.db"
+    $degradedMarker = Join-Path $degradedIntel "intel_degraded.json"
+    New-Item -ItemType Directory -Path $degradedIntel -Force | Out-Null
+    New-Item -ItemType Directory -Path $degradedQuarantine -Force | Out-Null
+    New-Item -ItemType Directory -Path $degradedWatch -Force | Out-Null
+    $degradedArgs = @(
+        "--console",
+        "--watch-dir", $degradedWatch,
+        "--no-canary", "--no-watchdog", "--no-etw", "--no-flt",
+        "--intel-dir", $degradedIntel,
+        "--quarantine-dir", $degradedQuarantine,
+        "--allowlist-file", (Join-Path $degradedRoot "allowlist.json"),
+        "--max-seconds", "3",
+        "--log-file", $degradedLog
+    )
+
+    # (a) Garbage bytes where the database should be: rebuilt, kept, and the run is healthy.
+    Set-Content -Path $degradedDb -Value "this is definitely not sqlite" -Encoding ascii
+    $degradedRunA = Invoke-Svc -SvcArgs $degradedArgs -Label "svc-intel-corrupt" -TimeoutMs 40000
+    Write-Summary ("[smoke] service on a corrupt intel.db: exit=" + $degradedRunA.ExitCode)
+    Assert-True -Condition ($degradedRunA.ExitCode -eq 0) -Message ("a corrupt database does not stop the service (exit " + $degradedRunA.ExitCode + ")") | Out-Null
+    $degradedLogText = ""
+    if (Test-Path $degradedLog) { $degradedLogText = Get-Content -Path $degradedLog -Raw -ErrorAction SilentlyContinue }
+    if ($null -eq $degradedLogText) { $degradedLogText = "" }
+    if (-not $degradedLogText.Contains("intel_db_recovered")) {
+        Write-Summary ("[smoke] degraded log tail: " + $degradedLogText.Substring([Math]::Max(0, $degradedLogText.Length - 1200)))
+    }
+    Assert-True -Condition ($degradedLogText.Contains("intel_db_recovered")) -Message "the service rebuilt the corrupt database at start-up (intel_db_recovered)" | Out-Null
+    Assert-True -Condition ($degradedLogText.Contains('msg="ready"')) -Message "the run still reported ready" | Out-Null
+    Assert-True -Condition (-not $degradedLogText.Contains('msg="intel_degraded"')) -Message "a rebuilt database is not a degraded mode" | Out-Null
+    $degradedBackups = @(Get-ChildItem -Path $degradedIntel -Filter "blackwall_intel.db.corrupt-*" -ErrorAction SilentlyContinue)
+    Assert-True -Condition ($degradedBackups.Count -ge 1) -Message ("the damaged bytes were kept beside the new database (" + $degradedBackups.Count + ")") | Out-Null
+
+    # (b) A directory where the database file must be: no repair can win, so the run must be
+    #     degraded rather than bad. This is the path that used to be a silent in-memory fallback.
+    Remove-Item -Path $degradedDb -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Path $degradedDb -Force | Out-Null
+    Remove-Item -Path $degradedMarker -Force -ErrorAction SilentlyContinue
+    if (Test-Path $degradedLog) { Remove-Item -Path $degradedLog -Force -ErrorAction SilentlyContinue }
+    $degradedRunB = Invoke-Svc -SvcArgs $degradedArgs -Label "svc-intel-degraded" -TimeoutMs 40000
+    Write-Summary ("[smoke] service on an unusable intel.db path: exit=" + $degradedRunB.ExitCode)
+    Assert-True -Condition ($degradedRunB.ExitCode -eq 0) -Message ("an unusable database path does not stop the service (exit " + $degradedRunB.ExitCode + ")") | Out-Null
+    $degradedLogText = ""
+    if (Test-Path $degradedLog) { $degradedLogText = Get-Content -Path $degradedLog -Raw -ErrorAction SilentlyContinue }
+    if ($null -eq $degradedLogText) { $degradedLogText = "" }
+    if (-not $degradedLogText.Contains("intel_degraded")) {
+        Write-Summary ("[smoke] degraded log tail: " + $degradedLogText.Substring([Math]::Max(0, $degradedLogText.Length - 1200)))
+    }
+    Assert-True -Condition ($degradedLogText.Contains('msg="intel_degraded"')) -Message "the service named the degradation in its log (intel_degraded)" | Out-Null
+    Assert-True -Condition ($degradedLogText.Contains("still_on=")) -Message "the log says what is still protecting the host" | Out-Null
+    # The classifier's word for "a directory where the file must be" is unwritable, but the OS
+    # error underneath it is not ours to pin down across runner images: what must hold is that the
+    # reason is one of the documented names and that the doctor repeats it.
+    $degradedReasonMatch = [regex]::Match($degradedLogText, 'reason=([a-z_]+) source=open')
+    Assert-True -Condition ($degradedReasonMatch.Success) -Message "the degradation names a reason and where it came from" | Out-Null
+    $degradedReason = "unknown"
+    if ($degradedReasonMatch.Success) { $degradedReason = $degradedReasonMatch.Groups[1].Value }
+    Write-Summary ("[smoke] degraded reason: " + $degradedReason)
+    Assert-True -Condition (@("unwritable", "permission", "corrupt", "unknown") -contains $degradedReason) -Message ("the reason is one of the documented names (got " + $degradedReason + ")") | Out-Null
+    Assert-True -Condition ($degradedLogText.Contains('msg="ready"')) -Message "the degraded run still reported ready" | Out-Null
+    Assert-True -Condition ($degradedLogText.Contains('msg="shutdown"')) -Message "the degraded run exited through the normal flush" | Out-Null
+    Assert-True -Condition (Test-Path $degradedMarker) -Message ("the service left the marker the doctor reads: " + $degradedMarker) | Out-Null
+
+    # The doctor reads that marker and refuses to call protection PASS while the service runs
+    # without its IOC store.
+    $degradedDoctorRun = Invoke-Svc -SvcArgs @(
+        "--doctor", "--json",
+        "--intel-dir", $degradedIntel,
+        "--quarantine-dir", $degradedQuarantine,
+        "--allowlist-file", (Join-Path $degradedRoot "allowlist.json")
+    ) -Label "doctor-intel-degraded"
+    $degradedDoctor = ConvertFrom-JsonDocument -Text $degradedDoctorRun.Stdout
+    Assert-True -Condition ($null -ne $degradedDoctor) -Message "the doctor produced a document beside a degraded service" | Out-Null
+    $degradedStatus = ""
+    $degradedDetail = ""
+    if ($null -ne $degradedDoctor) {
+        foreach ($intelCheck in @(Get-JsonField -Document $degradedDoctor -Name "checks")) {
+            if ([string](Get-JsonField -Document $intelCheck -Name "id") -eq "intel-db") {
+                $degradedStatus = [string](Get-JsonField -Document $intelCheck -Name "status")
+                $degradedDetail = [string](Get-JsonField -Document $intelCheck -Name "detail")
+            }
+        }
+    }
+    Write-Summary ("[smoke] doctor beside a degraded service: intel-db=" + $degradedStatus + " | " + $degradedDetail)
+    Assert-True -Condition ($degradedStatus -ne "PASS") -Message ("the doctor does not call a degraded service PASS (got " + $degradedStatus + ")") | Out-Null
+    Assert-True -Condition ($degradedDetail.Contains("degraded intel mode")) -Message ("the doctor explains the degraded mode: " + $degradedDetail) | Out-Null
+    Assert-True -Condition ($degradedDetail.Contains("reason=" + $degradedReason)) -Message ("the doctor carries the same reason the service logged: " + $degradedDetail) | Out-Null
+
+    # (c) The second start against the same blocked path: same clean exit, no crash loop.
+    if (Test-Path $degradedLog) { Remove-Item -Path $degradedLog -Force -ErrorAction SilentlyContinue }
+    $degradedRunC = Invoke-Svc -SvcArgs $degradedArgs -Label "svc-intel-degraded-again" -TimeoutMs 40000
+    Write-Summary ("[smoke] second start on the blocked path: exit=" + $degradedRunC.ExitCode)
+    Assert-True -Condition ($degradedRunC.ExitCode -eq 0) -Message ("a repeated degraded start exits 0 as well (exit " + $degradedRunC.ExitCode + ")") | Out-Null
+    $degradedLogText = ""
+    if (Test-Path $degradedLog) { $degradedLogText = Get-Content -Path $degradedLog -Raw -ErrorAction SilentlyContinue }
+    if ($null -eq $degradedLogText) { $degradedLogText = "" }
+    Assert-True -Condition ($degradedLogText.Contains('msg="shutdown"')) -Message "the repeated degraded run also flushed and exited" | Out-Null
+    Assert-True -Condition ($degradedLogText.Contains('msg="intel_degraded"')) -Message "the repeated run is degraded for the same reason, not a new one" | Out-Null
+    Assert-True -Condition ($degradedLogText.Contains("reason=" + $degradedReason)) -Message "the repeated degradation carries the same reason" | Out-Null
+    Remove-Item -Path $degradedDb -Recurse -Force -ErrorAction SilentlyContinue
 
     # 10d-ter. Hardening wave 4: the installed rule bundle at start-up.
     #
@@ -3314,6 +3491,17 @@ try {
         Assert-True -Condition ($defaultLogText.Contains('msg="log_target"')) -Message "the first line names the log file, so an operator can find it" | Out-Null
         Assert-True -Condition ($defaultLogText.Contains('msg="ready"')) -Message "the default log carries the lifecycle lines the smoke greps elsewhere" | Out-Null
         Assert-True -Condition ($defaultLogText.Contains('msg="shutdown"')) -Message "the default log is flushed on a clean stop" | Out-Null
+        # Hardening wave 15: every published flush step ran in order, and the run says so. A stop
+        # that runs out of time reports `complete=false` plus the steps it did not reach, so this
+        # one line is the difference between "it stopped" and "it stopped *having done the work*".
+        $flushLine = [regex]::Match($defaultLogText, 'msg="shutdown".*flush="reason=([a-z_]+) steps=(\d+)/(\d+) complete=(true|false)')
+        Assert-True -Condition ($flushLine.Success) -Message "the shutdown line carries the flush summary" | Out-Null
+        if ($flushLine.Success) {
+            Write-Summary ("[smoke] shutdown flush: reason=" + $flushLine.Groups[1].Value + " steps=" + $flushLine.Groups[2].Value + "/" + $flushLine.Groups[3].Value + " complete=" + $flushLine.Groups[4].Value)
+            Assert-True -Condition ($flushLine.Groups[4].Value -eq "true") -Message ("a run that ends by itself flushes every published step (complete=" + $flushLine.Groups[4].Value + ")") | Out-Null
+            Assert-True -Condition ($flushLine.Groups[2].Value -eq $flushLine.Groups[3].Value) -Message ("the steps are counted against the published list (" + $flushLine.Groups[2].Value + " of " + $flushLine.Groups[3].Value + ")") | Out-Null
+        }
+        Assert-True -Condition (-not $defaultLogText.Contains("shutdown_join_timeout")) -Message "the worker finished inside the shutdown budget (no shutdown_join_timeout)" | Out-Null
     }
 
     # The bundle finds that log with no --log-file of its own (the installed case).

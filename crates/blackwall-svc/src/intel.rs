@@ -16,6 +16,7 @@
 //! the log.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -24,14 +25,205 @@ use blackwall_intel::{Answer, IntelError, IntelScanner, ScanDepth, ScannerStats}
 
 /// Directory name below `%ProgramData%\BlackWall\` that holds the intel database.
 pub const INTEL_SUBDIR: &str = "intel";
+/// Marker the running service leaves while its persistent IOC store is unusable.
+///
+/// The service and the tray are different processes and, in the built-in service install, the
+/// tray is not even the same user: "your service is running with an in-memory IOC store" has to
+/// travel through a file both of them can read. `--doctor` reads this marker, and the Overview
+/// panel is the doctor's own output, so one small file is enough to surface the state where the
+/// user looks for it.
+pub const DEGRADED_MARKER: &str = "intel_degraded.json";
 
 /// The intel gate owned by the service.
 pub struct IntelService {
-    scanner: Mutex<IntelScanner>,
+    scanner: Mutex<Option<IntelScanner>>,
     data_dir: PathBuf,
     open_error: Option<String>,
     memory_only: bool,
+    degraded: Option<Degraded>,
     rules: RulesState,
+    errors: AtomicU64,
+    streak: AtomicU64,
+    logger: Option<std::sync::Arc<crate::logging::Logger>>,
+}
+
+/// Why the persistent IOC store could not be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DegradeReason {
+    /// The file is not a SQLite database any more (truncated header, garbage bytes, a
+    /// `quick_check` that failed).
+    Corrupt,
+    /// Another BlackWall process holds the write lock.
+    Busy,
+    /// The file exists but this process may not read or write it.
+    Permission,
+    /// Written by a newer build: migrating it backwards would corrupt it.
+    SchemaTooNew,
+    /// The path cannot be used at all (a directory where the file should be, a missing
+    /// volume, a read-only container).
+    Unwritable,
+    /// Even the in-memory store could not be created (out of memory, SQLite unusable).
+    Unavailable,
+    /// A lookup failed while the store was open (I/O error, a table dropped under us).
+    Query,
+    /// None of the above, and the message is kept in the marker.
+    Unknown,
+}
+
+impl DegradeReason {
+    /// One word for the log line, the marker and `--doctor`.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Corrupt => "corrupt",
+            Self::Busy => "busy",
+            Self::Permission => "permission",
+            Self::SchemaTooNew => "schema_too_new",
+            Self::Unwritable => "unwritable",
+            Self::Unavailable => "unavailable",
+            Self::Query => "query",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// `true` when moving the file aside and rebuilding is the right repair.
+    pub const fn is_corrupt_file(self) -> bool {
+        matches!(self, Self::Corrupt)
+    }
+}
+
+/// Classifies an open failure from its message.
+///
+/// Pure (and therefore tested on Linux): the classification decides whether the service
+/// **quarantines and rebuilds** (a file that is not a database any more is a rebuildable
+/// cache), **waits** (a lock is somebody else's work in progress), or simply reports (a schema
+/// from a newer build must never be rewritten).
+pub fn classify_intel_failure(message: &str) -> DegradeReason {
+    let text = message.to_ascii_lowercase();
+    if text.contains("written by a newer blackwall") || text.contains("database schema is") {
+        return DegradeReason::SchemaTooNew;
+    }
+    if text.contains("not a database")
+        || text.contains("malformed")
+        || text.contains("file is encrypted")
+        || text.contains("file is not a database")
+    {
+        return DegradeReason::Corrupt;
+    }
+    if text.contains("locked") || text.contains("busy") {
+        return DegradeReason::Busy;
+    }
+    if text.contains("access is denied")
+        || text.contains("permission denied")
+        || text.contains("readonly")
+        || text.contains("read-only")
+        || text.contains("os error 5")
+        || text.contains("os error 13")
+    {
+        return DegradeReason::Permission;
+    }
+    if text.contains("unable to open")
+        || text.contains("cannot open")
+        || text.contains("not a directory")
+        || text.contains("os error 2")
+        || text.contains("os error 20")
+        || text.contains("no such file")
+    {
+        return DegradeReason::Unwritable;
+    }
+    DegradeReason::Unknown
+}
+
+/// The state the service records while it protects without its persistent IOC store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Degraded {
+    /// What went wrong.
+    pub reason: DegradeReason,
+    /// The message behind it (never contains a secret: these are SQLite and OS errors).
+    pub detail: String,
+    /// When the service entered the state, Unix epoch milliseconds.
+    pub since_ms: u64,
+    /// `open` (the store never opened) or `runtime` (a lookup failed while it was open).
+    pub source: String,
+}
+
+impl Degraded {
+    /// `reason=corrupt source=open since_ms=… detail=…`
+    pub fn summary(&self) -> String {
+        format!(
+            "reason={} source={} since_ms={} detail={}",
+            self.reason.name(),
+            self.source,
+            self.since_ms,
+            self.detail
+        )
+    }
+
+    /// The body of the marker file.
+    pub fn to_json(&self) -> String {
+        serde_json::json!({
+            "version": 1,
+            "reason": self.reason.name(),
+            "detail": self.detail,
+            "since_ms": self.since_ms,
+            "source": self.source,
+            "pid": std::process::id(),
+        })
+        .to_string()
+    }
+
+    /// Parses a marker written by [`Degraded::to_json`].
+    ///
+    /// A marker from a future version, or one that is not JSON at all, is `None`: the doctor
+    /// reports "unreadable marker" rather than inventing a state.
+    pub fn from_json(text: &str) -> Option<Self> {
+        let value: serde_json::Value = serde_json::from_str(text).ok()?;
+        if value.get("version").and_then(|v| v.as_u64()) != Some(1) {
+            return None;
+        }
+        let reason = match value.get("reason").and_then(|v| v.as_str())? {
+            "corrupt" => DegradeReason::Corrupt,
+            "busy" => DegradeReason::Busy,
+            "permission" => DegradeReason::Permission,
+            "schema_too_new" => DegradeReason::SchemaTooNew,
+            "unwritable" => DegradeReason::Unwritable,
+            "unavailable" => DegradeReason::Unavailable,
+            "query" => DegradeReason::Query,
+            _ => DegradeReason::Unknown,
+        };
+        Some(Self {
+            reason,
+            detail: value
+                .get("detail")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            since_ms: value.get("since_ms").and_then(|v| v.as_u64()).unwrap_or(0),
+            source: value
+                .get("source")
+                .and_then(|v| v.as_str())
+                .unwrap_or("open")
+                .to_string(),
+        })
+    }
+}
+
+/// `<intel_dir>/intel_degraded.json`.
+pub fn degraded_marker_path(intel_dir: &Path) -> PathBuf {
+    intel_dir.join(DEGRADED_MARKER)
+}
+
+/// Reads the marker a running service left behind, if any.
+pub fn read_degraded_marker(intel_dir: &Path) -> Option<Degraded> {
+    let text = std::fs::read_to_string(degraded_marker_path(intel_dir)).ok()?;
+    Degraded::from_json(&text)
+}
+
+/// Current wall-clock milliseconds (the marker's clock).
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// What the installed rule bundle looked like at start-up.
@@ -74,55 +266,104 @@ impl IntelService {
     /// The fallback is deliberate: a detection engine that cannot look up IOCs still
     /// protects the host through canaries and entropy, while a service that refuses to start
     /// protects nothing (KH-003).
+    ///
+    /// Hardening wave 15 added three things this path needs to survive a damaged file on a
+    /// user's real PC: a **retry** when the database is merely locked (another BlackWall
+    /// process is writing), a **quarantine and rebuild** when the file is not a database any more
+    /// — the corrupt bytes are kept, never deleted — and a **marker** (`intel_degraded.json`)
+    /// when neither works, so `--doctor` and the Overview can say the service is protecting
+    /// without its IOC store. Nothing on this path panics, and nothing on it can make the service
+    /// exit: a defence tool that stops defending because a cache file is broken is the outage it
+    /// was installed to prevent.
     pub fn open(data_dir: PathBuf, now: i64) -> Self {
-        let db_path = data_dir.join(DB_FILE_NAME);
+        Self::open_with(data_dir, now, now_ms(), None)
+    }
+
+    /// [`IntelService::open`] that also writes the degradation to the service log.
+    pub fn open_logged(
+        data_dir: PathBuf,
+        now: i64,
+        now_ms: u64,
+        logger: std::sync::Arc<crate::logging::Logger>,
+    ) -> Self {
+        Self::open_with(data_dir, now, now_ms, Some(logger))
+    }
+
+    fn open_with(
+        data_dir: PathBuf,
+        now: i64,
+        now_ms: u64,
+        logger: Option<std::sync::Arc<crate::logging::Logger>>,
+    ) -> Self {
+        let log = logger.as_deref();
         // The installed rule bundle is loaded the same way a start-up loads it: verified,
         // compiled from disk, and — if it will not load — replaced by the last known good
         // copy instead of silently leaving the host with no behavioural rules (KH-076).
         let (bundle, rules) = load_bundle(&data_dir);
-        match IntelScanner::open(&db_path, now) {
+        let db_path = data_dir.join(DB_FILE_NAME);
+
+        let opened = open_store(&db_path, now, log);
+        let (scanner, failure) = match opened {
             Ok(scanner) => {
-                let scanner = match bundle {
-                    Some(engine) => scanner.with_yara(engine),
-                    None => scanner,
+                // A healthy store means the last run's marker is stale: remove it, or the doctor
+                // keeps reporting a degradation that ended.
+                clear_marker(&data_dir, log);
+                (Some(scanner), None)
+            }
+            Err(failure) => {
+                // The persistent store is gone; the detection path must not be. The in-memory
+                // store keeps the Bloom filter, the yara rules and the incident table alive
+                // until the next start (or until the user repairs the file).
+                let scanner = open_in_memory_resilient(now, now_ms);
+                let reason = if scanner.is_some() {
+                    failure.reason
+                } else {
+                    DegradeReason::Unavailable
                 };
-                Self {
-                    scanner: Mutex::new(scanner),
-                    data_dir,
-                    open_error: None,
-                    memory_only: false,
-                    rules,
-                }
+                let degraded = Degraded {
+                    reason,
+                    detail: failure.detail.clone(),
+                    since_ms: now_ms,
+                    source: "open".to_string(),
+                };
+                write_marker(&data_dir, &degraded, log);
+                (scanner, Some(degraded))
             }
-            Err(error) => {
-                let message = error.to_string();
-                // A failure to open the in-memory store too would be a programming error;
-                // constructing it must not panic in a running service, so keep the message.
-                let scanner = IntelScanner::open_in_memory(now).unwrap_or_else(|_| {
-                    IntelScanner::open_in_memory(0).expect("in-memory intel store")
-                });
-                Self {
-                    scanner: Mutex::new(scanner),
-                    data_dir,
-                    open_error: Some(message),
-                    memory_only: true,
-                    rules,
-                }
-            }
+        };
+
+        let scanner = match (scanner, bundle) {
+            (Some(scanner), Some(engine)) => Some(scanner.with_yara(engine)),
+            (scanner, _) => scanner,
+        };
+
+        Self {
+            scanner: Mutex::new(scanner),
+            data_dir,
+            open_error: failure.as_ref().map(|degraded| degraded.detail.clone()),
+            memory_only: failure.is_some(),
+            degraded: failure,
+            rules,
+            errors: AtomicU64::new(0),
+            streak: AtomicU64::new(0),
+            logger,
         }
     }
 
     /// In-memory service (tests, `--console` runs without a data directory).
     pub fn in_memory(now: i64) -> Self {
         Self {
-            scanner: Mutex::new(IntelScanner::open_in_memory(now).expect("in-memory intel store")),
+            scanner: Mutex::new(IntelScanner::open_in_memory(now).ok()),
             data_dir: PathBuf::new(),
             open_error: None,
             memory_only: true,
+            degraded: None,
             rules: RulesState {
                 source: "builtin".to_string(),
                 ..RulesState::default()
             },
+            errors: AtomicU64::new(0),
+            streak: AtomicU64::new(0),
+            logger: None,
         }
     }
 
@@ -146,22 +387,117 @@ impl IntelService {
         self.open_error.as_deref()
     }
 
+    /// The degradation the service is running under, if any.
+    pub fn degraded(&self) -> Option<&Degraded> {
+        self.degraded.as_ref()
+    }
+
+    /// `true` when protection runs without the persistent IOC store.
+    pub fn is_degraded(&self) -> bool {
+        self.degraded.is_some() || self.scanner.lock().map(|s| s.is_none()).unwrap_or(true)
+    }
+
+    /// How many lookups have failed since start (a saturated counter, not a rate).
+    pub fn db_errors(&self) -> u64 {
+        self.errors.load(Ordering::SeqCst)
+    }
+
+    /// Consecutive lookup failures; reset by any success.
+    pub fn db_error_streak(&self) -> u64 {
+        self.streak.load(Ordering::SeqCst)
+    }
+
+    /// Counts one successful lookup (resets the streak).
+    fn note_success(&self) {
+        self.streak.store(0, Ordering::SeqCst);
+    }
+
+    /// Counts one failed lookup and reports it without flooding the log.
+    ///
+    /// A damaged store during a burst would otherwise write one warning per event — the log is
+    /// the one place the user looks afterwards, so it must stay readable: the first failure, the
+    /// third (where the run is declared degraded), and then every hundredth.
+    fn note_failure(&self, error: &IntelError) {
+        let total = self.errors.fetch_add(1, Ordering::SeqCst) + 1;
+        let streak = self.streak.fetch_add(1, Ordering::SeqCst) + 1;
+        let reason = match error {
+            IntelError::SchemaTooNew { .. } => DegradeReason::SchemaTooNew,
+            other => classify_intel_failure(&other.to_string()),
+        };
+        let report = match (streak, total) {
+            (3, _) => true,
+            (_, 1) => true,
+            _ => total.is_multiple_of(100),
+        };
+        if !report {
+            return;
+        }
+        if let Some(logger) = &self.logger {
+            logger.warn(
+                "intel_db_error",
+                &[
+                    ("reason", reason.name().to_string()),
+                    ("streak", streak.to_string()),
+                    ("total", total.to_string()),
+                    ("detail", error.to_string()),
+                    (
+                        "impact",
+                        "behavioural, canary and kernel protection keep running; IOC lookups and yara rules for this file were skipped, never read as clean"
+                            .to_string(),
+                    ),
+                ],
+            );
+        }
+    }
+
+    /// The error every method returns when there is no store at all.
+    ///
+    /// Counted like any other lookup failure: a run that keeps asking a store that is not there
+    /// must show up as a rate in the log, not as one line per event.
+    fn unavailable_error(&self) -> IntelError {
+        let error = match &self.degraded {
+            Some(degraded) => IntelError::Db(format!(
+                "the intel store is unavailable (degraded: {}): {}",
+                degraded.reason.name(),
+                degraded.detail
+            )),
+            None => IntelError::Db("the intel store is unavailable".to_string()),
+        };
+        self.note_failure(&error);
+        error
+    }
+
     /// Evaluates one executable.
     ///
     /// `Err` is returned to the caller so the runtime can log it and carry on; a lookup
     /// failure must never be translated into "clean".
     pub fn evaluate(&self, image: &Path, depth: ScanDepth, now: i64) -> Result<Answer, IntelError> {
-        let scanner = self.scanner.lock().map_err(|_| {
+        let mut guard = self.scanner.lock().map_err(|_| {
             IntelError::Db("intel scanner mutex poisoned by a panicking worker".to_string())
         })?;
-        scanner.evaluate_path(image, depth, now)
+        let Some(scanner) = guard.as_mut() else {
+            return Err(self.unavailable_error());
+        };
+        match scanner.evaluate_path(image, depth, now) {
+            Ok(answer) => {
+                self.note_success();
+                Ok(answer)
+            }
+            Err(err) => {
+                self.note_failure(&err);
+                Err(err)
+            }
+        }
     }
 
     /// Adds one hash (used by the Tier 1 sync and by tests/CI seeding).
     pub fn insert_hash(&self, ioc: &HashIoc) -> Result<bool, IntelError> {
-        let mut scanner = self.scanner.lock().map_err(|_| {
+        let mut guard = self.scanner.lock().map_err(|_| {
             IntelError::Db("intel scanner mutex poisoned by a panicking worker".to_string())
         })?;
+        let Some(scanner) = guard.as_mut() else {
+            return Err(self.unavailable_error());
+        };
         scanner.insert_hash(ioc)
     }
 
@@ -188,10 +524,18 @@ impl IntelService {
 
     /// Appends a responded detection to the `incidents` table.
     pub fn record_incident(&self, incident: &NewIncident) -> Result<i64, IntelError> {
-        let scanner = self.scanner.lock().map_err(|_| {
+        let guard = self.scanner.lock().map_err(|_| {
             IntelError::Db("intel scanner mutex poisoned by a panicking worker".to_string())
         })?;
-        scanner.index().db().record_incident(incident)
+        let Some(scanner) = guard.as_ref() else {
+            return Err(self.unavailable_error());
+        };
+        let result = scanner.index().db().record_incident(incident);
+        match &result {
+            Ok(_) => self.note_success(),
+            Err(err) => self.note_failure(err),
+        }
+        result
     }
 
     /// Runs one Tier 1 sync and folds the new digests into the Bloom filter.
@@ -204,9 +548,12 @@ impl IntelService {
         client: &blackwall_intel::AbuseChClient<T>,
         now: i64,
     ) -> Result<blackwall_intel::Tier1Report, IntelError> {
-        let mut scanner = self.scanner.lock().map_err(|_| {
+        let mut guard = self.scanner.lock().map_err(|_| {
             IntelError::Db("intel scanner mutex poisoned by a panicking worker".to_string())
         })?;
+        let Some(scanner) = guard.as_mut() else {
+            return Err(self.unavailable_error());
+        };
         let report = client.sync_tier1(scanner.index().db(), now)?;
         if !report.new_hashes.is_empty() {
             scanner.index_mut().rebuild_bloom(now)?;
@@ -268,9 +615,12 @@ impl IntelService {
         &self,
         limit: usize,
     ) -> Result<Vec<blackwall_intel::IncidentRecord>, IntelError> {
-        let scanner = self.scanner.lock().map_err(|_| {
+        let guard = self.scanner.lock().map_err(|_| {
             IntelError::Db("intel scanner mutex poisoned by a panicking worker".to_string())
         })?;
+        let Some(scanner) = guard.as_ref() else {
+            return Err(self.unavailable_error());
+        };
         scanner.index().db().recent_incidents(limit)
     }
 
@@ -278,7 +628,12 @@ impl IntelService {
     pub fn ioc_count(&self) -> usize {
         self.scanner
             .lock()
-            .map(|scanner| scanner.index().len() as usize)
+            .map(|scanner| {
+                scanner
+                    .as_ref()
+                    .map(|s| s.index().len() as usize)
+                    .unwrap_or(0)
+            })
             .unwrap_or(0)
     }
 
@@ -286,7 +641,7 @@ impl IntelService {
     pub fn rule_count(&self) -> usize {
         self.scanner
             .lock()
-            .map(|scanner| scanner.yara().rule_count())
+            .map(|scanner| scanner.as_ref().map(|s| s.yara().rule_count()).unwrap_or(0))
             .unwrap_or(0)
     }
 
@@ -294,7 +649,7 @@ impl IntelService {
     pub fn stats(&self) -> ScannerStats {
         self.scanner
             .lock()
-            .map(|scanner| scanner.stats())
+            .map(|scanner| scanner.as_ref().map(|s| s.stats()).unwrap_or_default())
             .unwrap_or_default()
     }
 
@@ -302,8 +657,182 @@ impl IntelService {
     pub const SCAN_TIMEOUT: Duration = blackwall_intel::yara_engine::DEFAULT_SCAN_TIMEOUT;
 }
 
-/// Loads `<data_dir>/rules` for the scanner, reporting what happened.
+/// Why the persistent store could not be opened, and what was tried.
+#[derive(Debug, Clone)]
+struct OpenFailure {
+    reason: DegradeReason,
+    detail: String,
+}
+
+/// How many times a **locked** database is retried before the run is declared degraded.
 ///
+/// `--doctor` and `--sync-feed-only` write the same file, and `PRAGMA journal_mode = WAL`
+/// needs the write lock for a moment; a service starting while the doctor is repairing is a
+/// normal race, not a broken database.
+const BUSY_RETRIES: usize = 3;
+/// Pause between those retries (each one already waits the 5 s SQLite busy timeout).
+const BUSY_RETRY_SLEEP: Duration = Duration::from_millis(200);
+
+/// Opens the store, retrying a lock and rebuilding a file that is no longer a database.
+///
+/// The order matters and is tested:
+///
+/// 1. try to open,
+/// 2. a **busy** answer is retried (`BUSY_RETRIES`), because waiting is the correct answer,
+/// 3. a **corrupt** answer is confirmed with `PRAGMA quick_check` and then quarantined — the
+///    bad bytes are moved aside, never deleted — and the open is tried once more,
+/// 4. anything else is reported and the caller degrades to memory.
+fn open_store(
+    db_path: &Path,
+    now: i64,
+    logger: Option<&crate::logging::Logger>,
+) -> Result<IntelScanner, OpenFailure> {
+    let mut repaired = false;
+    let mut attempt = 0usize;
+    loop {
+        attempt += 1;
+        match IntelScanner::open(db_path, now) {
+            Ok(scanner) => return Ok(scanner),
+            Err(error) => {
+                let detail = error.to_string();
+                let reason = match &error {
+                    IntelError::SchemaTooNew { .. } => DegradeReason::SchemaTooNew,
+                    other => classify_intel_failure(&other.to_string()),
+                };
+                if reason == DegradeReason::Busy && attempt <= BUSY_RETRIES {
+                    if let Some(logger) = logger {
+                        logger.info(
+                            "intel_db_busy",
+                            &[("attempt", attempt.to_string()), ("detail", detail.clone())],
+                        );
+                    }
+                    std::thread::sleep(BUSY_RETRY_SLEEP);
+                    continue;
+                }
+                if reason.is_corrupt_file() && !repaired {
+                    repaired = true;
+                    match blackwall_intel::db::quarantine_and_rebuild(db_path, &stamp()) {
+                        Ok(backup) => {
+                            if let Some(logger) = logger {
+                                logger.warn(
+                                    "intel_db_recovered",
+                                    &[
+                                        ("detail", detail.clone()),
+                                        (
+                                            "backup",
+                                            backup.display().to_string(),
+                                        ),
+                                        (
+                                            "remediation",
+                                            "the IOC set rebuilds itself on the next feed sync; the damaged file was kept beside the new one"
+                                                .to_string(),
+                                        ),
+                                    ],
+                                );
+                            }
+                            continue;
+                        }
+                        Err(rebuild_error) => {
+                            if let Some(logger) = logger {
+                                logger.warn(
+                                    "intel_db_rebuild_failed",
+                                    &[("detail", rebuild_error.to_string())],
+                                );
+                            }
+                            return Err(OpenFailure {
+                                reason,
+                                detail: format!("{detail}; rebuilding it failed: {rebuild_error}"),
+                            });
+                        }
+                    }
+                }
+                return Err(OpenFailure { reason, detail });
+            }
+        }
+    }
+}
+
+/// In-memory store, tried twice, never a panic.
+///
+/// The old fallback-of-the-fallback used `.expect()`; an allocation failure under memory
+/// pressure would then kill the service — a protection tool dying because it could not make
+/// its cache is worse than one running without it.
+fn open_in_memory_resilient(now: i64, now_ms: u64) -> Option<IntelScanner> {
+    for attempt in 0..2 {
+        if let Ok(scanner) =
+            IntelScanner::open_in_memory(if attempt == 0 { now } else { now_ms as i64 })
+        {
+            return Some(scanner);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    None
+}
+
+/// Writes the degradation marker so `--doctor` and the Overview can see it.
+///
+/// Written atomically (temp file + rename) and best-effort: failing to write the marker must
+/// not stop protection, so the error is only logged.
+fn write_marker(data_dir: &Path, degraded: &Degraded, logger: Option<&crate::logging::Logger>) {
+    if data_dir.as_os_str().is_empty() {
+        return;
+    }
+    if let Some(logger) = logger {
+        logger.warn(
+            "intel_degraded",
+            &[
+                ("state", degraded.summary()),
+                ("intel_off", "sqlite".to_string()),
+                (
+                    "still_on",
+                    "behavioural scoring, canary files, ETW, minifilter and the decoy watchdog"
+                        .to_string(),
+                ),
+                (
+                    "marker",
+                    degraded_marker_path(data_dir).display().to_string(),
+                ),
+            ],
+        );
+    }
+    let path = degraded_marker_path(data_dir);
+    let temporary = path.with_extension("json.tmp");
+    let write = std::fs::create_dir_all(data_dir)
+        .and_then(|()| std::fs::write(&temporary, degraded.to_json()))
+        .and_then(|()| std::fs::rename(&temporary, &path));
+    if let Err(err) = write {
+        let _ = std::fs::remove_file(&temporary);
+        if let Some(logger) = logger {
+            logger.warn(
+                "intel_degraded_marker_failed",
+                &[("detail", err.to_string())],
+            );
+        }
+    }
+}
+
+/// Removes a marker left by an earlier run (the store is healthy again).
+fn clear_marker(data_dir: &Path, logger: Option<&crate::logging::Logger>) {
+    if data_dir.as_os_str().is_empty() {
+        return;
+    }
+    let path = degraded_marker_path(data_dir);
+    if !path.exists() {
+        return;
+    }
+    if std::fs::remove_file(&path).is_ok() {
+        if let Some(logger) = logger {
+            logger.info("intel_recovered", &[("marker", path.display().to_string())]);
+        }
+    }
+}
+
+/// Millisecond stamp used in the quarantine file name (`…db.corrupt-<stamp>`).
+fn stamp() -> String {
+    now_ms().to_string()
+}
+
+/// Loads `<data_dir>/rules` for the scanner, reporting what happened.///
 /// Returns the compiled engine (when the bundle provided one) and the state to log. A
 /// directory that does not exist yet is the normal first-run case and is not a warning the
 /// user must act on — it only says the built-in rules are in use.
@@ -534,6 +1063,261 @@ mod tests {
         assert!(service.open_error().is_some());
         assert_eq!(service.ioc_count(), 0);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Hardening wave 15: a damaged intel.db must not stop the service from protecting
+    // -----------------------------------------------------------------------------------
+
+    #[test]
+    fn open_failures_are_classified_into_the_five_answers_that_need_five_responses() {
+        // Rebuild (the bytes are not a database any more).
+        assert_eq!(
+            classify_intel_failure("sqlite: file is not a database"),
+            DegradeReason::Corrupt
+        );
+        assert_eq!(
+            classify_intel_failure("database disk image is malformed"),
+            DegradeReason::Corrupt
+        );
+        // Wait (somebody else is writing).
+        assert_eq!(
+            classify_intel_failure("sqlite: database is locked"),
+            DegradeReason::Busy
+        );
+        // Never rewrite a newer schema.
+        assert_eq!(
+            classify_intel_failure(
+                "the database schema is 2, but this build supports 1: it was written by a newer BlackWall"
+            ),
+            DegradeReason::SchemaTooNew
+        );
+        // Report the permission as a permission.
+        assert_eq!(
+            classify_intel_failure("io: Access is denied. (os error 5)"),
+            DegradeReason::Permission
+        );
+        assert_eq!(
+            classify_intel_failure("io: Permission denied (os error 13)"),
+            DegradeReason::Permission
+        );
+        // Report an unusable path as one.
+        assert_eq!(
+            classify_intel_failure("io: Not a directory (os error 20)"),
+            DegradeReason::Unwritable
+        );
+        assert_eq!(
+            classify_intel_failure("sqlite: unable to open database file"),
+            DegradeReason::Unwritable
+        );
+        assert_eq!(
+            classify_intel_failure("something nobody predicted"),
+            DegradeReason::Unknown
+        );
+    }
+
+    #[test]
+    fn a_corrupt_database_is_moved_aside_and_rebuilt_instead_of_taken_offline() {
+        let dir = temp_dir("corrupt");
+        let db_path = dir.join(DB_FILE_NAME);
+        // Exactly what a killed write or a bad sector looks like: bytes that are not SQLite.
+        std::fs::write(
+            &db_path,
+            b"this is definitely not sqlite, it is a truncated header",
+        )
+        .expect("write");
+
+        let service = IntelService::open(dir.clone(), 0);
+        assert!(
+            !service.is_memory_only(),
+            "a rebuildable cache is rebuilt, not abandoned: {:?}",
+            service.degraded()
+        );
+        assert!(service.degraded().is_none());
+        assert!(service.open_error().is_none());
+        // The damaged bytes were kept, not deleted, and a fresh WAL database took their place.
+        let entries: Vec<String> = std::fs::read_dir(&dir)
+            .expect("dir")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(
+            entries
+                .iter()
+                .any(|name| name.starts_with("blackwall_intel.db.corrupt-")),
+            "the corrupt file must be kept for analysis: {entries:?}"
+        );
+        assert!(entries.iter().any(|name| name == DB_FILE_NAME));
+        assert!(matches!(
+            blackwall_intel::db::quick_check(&db_path),
+            blackwall_intel::db::DbHealth::Ok
+        ));
+        // And the rebuilt store is usable: the detection path never stopped existing.
+        assert!(service
+            .insert_hash_hex(&"ab".repeat(32), "LockBit", "local", 1)
+            .expect("insert"));
+        assert_eq!(service.ioc_count(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_empty_database_file_is_not_corruption() {
+        // A zero-length file is what a crash between `create` and the first page leaves; SQLite
+        // treats it as a new database, and calling that corrupt would rebuild a healthy store.
+        let dir = temp_dir("empty");
+        std::fs::write(dir.join(DB_FILE_NAME), b"").expect("write");
+        let service = IntelService::open(dir.clone(), 0);
+        assert!(!service.is_memory_only());
+        assert!(service.degraded().is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_database_path_that_cannot_be_used_degrades_with_a_marker_and_never_panics() {
+        // A *directory* where the file should be: the worst case the OS can hand back, and the
+        // one an older build answered with a panic-free-but-silent fallback.
+        let dir = temp_dir("path-is-a-dir");
+        std::fs::create_dir_all(dir.join(DB_FILE_NAME)).expect("dir");
+
+        let service = IntelService::open(dir.clone(), 0);
+        assert!(service.is_memory_only());
+        let degraded = service.degraded().expect("the degradation is named");
+        assert_eq!(degraded.reason, DegradeReason::Unwritable, "{degraded:?}");
+        assert_eq!(degraded.source, "open");
+        assert!(service.is_degraded());
+
+        // The marker is what the doctor and the Overview read (different process, real install:
+        // a different user).
+        let marker = read_degraded_marker(&dir).expect("marker");
+        assert_eq!(marker.reason, DegradeReason::Unwritable);
+        assert!(marker.since_ms > 0);
+
+        // Protection continues: the in-memory store still evaluates and still answers.
+        let image = dir.join("sample.exe");
+        std::fs::write(&image, b"MZ a harmless sample").expect("image");
+        let answer = service
+            .evaluate(&image, blackwall_intel::ScanDepth::Fast, 10)
+            .expect("the detection path survives a dead database");
+        assert!(!answer.verdict.is_match());
+        assert!(
+            service.rule_count() >= 3,
+            "the built-in rules are still loaded"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_healthy_start_removes_the_marker_of_the_run_that_degraded() {
+        let dir = temp_dir("marker-cleared");
+        let degraded = Degraded {
+            reason: DegradeReason::Corrupt,
+            detail: "was corrupt".to_string(),
+            since_ms: 1_700_000_000_000,
+            source: "open".to_string(),
+        };
+        std::fs::write(degraded_marker_path(&dir), degraded.to_json()).expect("marker");
+        assert!(read_degraded_marker(&dir).is_some());
+
+        let service = IntelService::open(dir.clone(), 0);
+        assert!(!service.is_degraded());
+        assert!(
+            read_degraded_marker(&dir).is_none(),
+            "a stale marker would keep telling the user about a degradation that ended"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_marker_round_trips_and_refuses_what_it_cannot_read() {
+        let degraded = Degraded {
+            reason: DegradeReason::SchemaTooNew,
+            detail: "the database schema is 2, but this build supports 1".to_string(),
+            since_ms: 42,
+            source: "runtime".to_string(),
+        };
+        let text = degraded.to_json();
+        assert_eq!(Degraded::from_json(&text), Some(degraded.clone()));
+        assert!(degraded.summary().contains("reason=schema_too_new"));
+        assert!(degraded.summary().contains("source=runtime"));
+
+        assert_eq!(Degraded::from_json("not json at all"), None);
+        assert_eq!(
+            Degraded::from_json(r#"{"version":2,"reason":"corrupt"}"#),
+            None,
+            "a marker from a future build is reported as unreadable, not guessed"
+        );
+        assert_eq!(
+            Degraded::from_json(r#"{"version":1,"reason":"something_new"}"#)
+                .map(|value| value.reason),
+            Some(DegradeReason::Unknown)
+        );
+        // Every reason has a stable name (the log line, the marker and the doctor share it).
+        for (reason, name) in [
+            (DegradeReason::Corrupt, "corrupt"),
+            (DegradeReason::Busy, "busy"),
+            (DegradeReason::Permission, "permission"),
+            (DegradeReason::SchemaTooNew, "schema_too_new"),
+            (DegradeReason::Unwritable, "unwritable"),
+            (DegradeReason::Unavailable, "unavailable"),
+            (DegradeReason::Query, "query"),
+            (DegradeReason::Unknown, "unknown"),
+        ] {
+            assert_eq!(reason.name(), name);
+        }
+    }
+
+    #[test]
+    fn lookup_failures_are_counted_and_a_success_clears_the_streak() {
+        // The one state no filesystem trick can produce reliably: even the in-memory store could
+        // not be created. It is built directly here (same module) so the answer is proven: every
+        // lookup reports an error, none of them is read as "clean", and nothing panics.
+        let unavailable = IntelService {
+            scanner: Mutex::new(None),
+            data_dir: PathBuf::from("/nonexistent"),
+            open_error: Some("out of memory".to_string()),
+            memory_only: true,
+            degraded: Some(Degraded {
+                reason: DegradeReason::Unavailable,
+                detail: "out of memory".to_string(),
+                since_ms: 1,
+                source: "open".to_string(),
+            }),
+            rules: RulesState::default(),
+            errors: AtomicU64::new(0),
+            streak: AtomicU64::new(0),
+            logger: None,
+        };
+        assert!(unavailable.is_degraded());
+
+        let incident = NewIncident {
+            pid: 1,
+            image_path: "C:/x.exe".to_string(),
+            sha256: None,
+            score: 100,
+            action_taken: "FROZEN".to_string(),
+            quarantine_dir: "C:/q".to_string(),
+            created_at: 1,
+        };
+        for _ in 0..3 {
+            let error = unavailable
+                .record_incident(&incident)
+                .expect_err("no store");
+            assert!(
+                error.to_string().contains("degraded: unavailable"),
+                "{error}"
+            );
+        }
+        assert_eq!(unavailable.db_errors(), 3);
+        assert_eq!(unavailable.db_error_streak(), 3);
+        assert_eq!(unavailable.ioc_count(), 0);
+        assert_eq!(unavailable.rule_count(), 0);
+
+        let healthy = IntelService::in_memory(0);
+        healthy
+            .record_incident(&incident)
+            .expect("in-memory record");
+        assert_eq!(healthy.db_error_streak(), 0);
+        assert_eq!(healthy.db_errors(), 0);
     }
 
     // -----------------------------------------------------------------------------------
