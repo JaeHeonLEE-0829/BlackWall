@@ -183,6 +183,24 @@ pub fn run() -> ExitCode {
         // 3. Pump the Win32 message queue (tray-icon's window proc lives here, and so does the
         //    balloon's: `NIN_BALLOONUSERCLICK` is turned into a queued tab by `notify`).
         pump_messages();
+        // The shell restarted (`explorer.exe` crashed, updated, or was killed): every icon in
+        // the session is gone. `tray-icon` re-adds its own, and `notify` repairs the balloon
+        // icon — this is where the shield's picture and tooltip are re-applied so what the
+        // user sees is the current state and not a stale one from before the restart
+        // (hardening wave 10, KH-099).
+        if let Some(restarts) = notify::pump_shell_recovery() {
+            eprintln!(
+                "[tray] shell_restarted restarts={restarts} {}",
+                notify::shell_stats_line()
+            );
+            if let Ok(icon) = build_icon(state.shield()) {
+                let _ = tray.set_icon(Some(icon));
+            }
+            let _ = tray.set_tooltip(Some(state.tooltip()));
+            // The menu ids are per-process and unchanged by a shell restart; only the
+            // visible rows are rebuilt, which the poll above already does.
+            last_poll = Instant::now() - POLL_INTERVAL;
+        }
         // A click on a balloon opens the dashboard on the tab that can act on it. It is done
         // here, after the pump, because a window created inside a window procedure would run
         // a nested message loop and the shield colour would freeze until it closed.

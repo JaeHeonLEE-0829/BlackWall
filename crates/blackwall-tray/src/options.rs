@@ -52,6 +52,13 @@ pub enum Command {
     NotifySelftest,
     /// Print the scripted tray ↔ service reconnection sequence (`--reconnect-selftest`).
     ReconnectSelftest,
+    /// Print the scripted shell-restart (`TaskbarCreated`) recovery sequence
+    /// (`--taskbar-selftest`).
+    ///
+    /// The Windows smoke test cannot restart `explorer.exe` inside a job, so the decision
+    /// table — re-add, fold, deferred, storm, balloon repair — is exercised with fixed
+    /// timestamps and this output is asserted instead (hardening wave 10).
+    TaskbarSelftest,
     /// Report whether a tray already runs in this session and release the probe lock at once.
     InstanceStatus,
     /// Hold the single-instance lock for N milliseconds, then exit (harness only).
@@ -88,6 +95,7 @@ USAGE:
     blackwall-tray --print-notify        Print the balloon notifications this moment would raise
     blackwall-tray --notify-selftest     Print the scripted notification sequence (rate limiting)
     blackwall-tray --reconnect-selftest  Print the scripted service reconnect sequence
+    blackwall-tray --taskbar-selftest    Print the scripted shell-restart recovery sequence
     blackwall-tray --action <NAME> [--pid <N>] [--no-whitelist] [--note <TEXT>]
     blackwall-tray --instance-status     Report whether a tray already runs in this session
     blackwall-tray --instance-hold <MS>  Hold the single-instance lock for MS milliseconds
@@ -138,6 +146,7 @@ where
             "--print-notify" => set_once(&mut command, Command::PrintNotify, &flag)?,
             "--notify-selftest" => set_once(&mut command, Command::NotifySelftest, &flag)?,
             "--reconnect-selftest" => set_once(&mut command, Command::ReconnectSelftest, &flag)?,
+            "--taskbar-selftest" => set_once(&mut command, Command::TaskbarSelftest, &flag)?,
             "--instance-status" => set_once(&mut command, Command::InstanceStatus, &flag)?,
             "--instance-hold" => {
                 let value = take_value(&flag, inline, &mut iter)?;

@@ -224,6 +224,14 @@ pub struct PurgeOutcome {
     pub failures: Vec<String>,
     /// `true` when the purge was a dry run: nothing was changed.
     pub dry_run: bool,
+    /// `true` when the purge stopped because the engine stopped answering.
+    ///
+    /// A wedged WFP engine blocks every call indefinitely. The purge is bounded ([`PURGE_BUDGET_MS`]),
+    /// and when the bound is reached the report says so instead of letting `--unisolate` — the
+    /// command a user runs when they are cut off from the internet — hang.
+    pub budget_exceeded: bool,
+    /// Milliseconds the purge spent talking to the engine.
+    pub elapsed_ms: u64,
 }
 
 impl PurgeOutcome {
@@ -236,6 +244,13 @@ impl PurgeOutcome {
         }
     }
 }
+
+/// How long the emergency clean-up talks to the WFP engine before it stops trying.
+///
+/// Enumerating and deleting a dozen filters takes milliseconds. Twenty seconds is a budget no
+/// healthy engine ever reaches, and short enough that a wedged one does not turn the escape
+/// hatch into another thing the user has to reboot out of.
+pub const PURGE_BUDGET_MS: u64 = 20_000;
 
 /// Something that can remove BlackWall's WFP filters, injected so the escape hatch is
 /// testable on Linux.
@@ -282,6 +297,16 @@ pub struct EscapeReport {
     pub sublayer_removed: bool,
     /// `true` when the marker file was removed.
     pub marker_cleared: bool,
+    /// State of the Base Filtering Engine when the run started (`running`, `stopped`, …).
+    ///
+    /// A stopped engine is why a purge can find nothing while the host is not isolated: no
+    /// filter exists anywhere, and the report must say that instead of "you need to be
+    /// Administrator" (hardening wave 10).
+    pub firewall_engine: String,
+    /// One sentence about that state.
+    pub firewall_detail: String,
+    /// Milliseconds spent talking to the WFP engine (`0` when there was nothing to do).
+    pub elapsed_ms: u64,
     /// `clean` (nothing left), `partial` (something could not be removed),
     /// `failed` (nothing could be attempted), `unsupported` (not Windows).
     pub status: String,
@@ -334,6 +359,10 @@ impl EscapeReport {
             ));
         }
         lines.push(format!(
+            "[unisolate] firewall={} ({})",
+            self.firewall_engine, self.firewall_detail
+        ));
+        lines.push(format!(
             "[unisolate] filters found={} removed={} sublayer={}{}",
             self.filters_found,
             self.filters_removed,
@@ -358,6 +387,9 @@ impl EscapeReport {
             "[unisolate] result={} removed={} marker_cleared={}",
             self.status, self.filters_removed, self.marker_cleared
         ));
+        if self.elapsed_ms > 0 {
+            lines.push(format!("[unisolate] engine_ms={}", self.elapsed_ms));
+        }
         if let Some(hint) = &self.remediation {
             lines.push(format!("[unisolate] hint: {hint}"));
         }
@@ -379,12 +411,47 @@ impl EscapeReport {
 /// are removed second (that is the part that restores the internet), and the marker is
 /// cleared last — a crash in between leaves the marker in place, which makes the next start
 /// purge again instead of assuming the host is clean.
+///
+/// The firewall engine state is not checked here: this entry point is the platform-independent
+/// decision table, and its callers on Windows use [`run_escape_with`] with the real state.
 pub fn run_escape(
     marker: &IsolationMarker,
     purger: &dyn FilterPurger,
     elevated: bool,
     dry_run: bool,
     now_ms: u64,
+) -> EscapeReport {
+    run_escape_with(
+        marker,
+        purger,
+        elevated,
+        dry_run,
+        now_ms,
+        &crate::firewall::FirewallState::NotEvaluated,
+    )
+}
+
+/// [`run_escape`] with the state of the Base Filtering Engine.
+///
+/// Three consequences, all of them things the user has to be told plainly:
+///
+/// * **The engine is stopped.** No filter can be active — not BlackWall's, not Windows
+///   Firewall's — so the host is not isolated *and* not protected. Enumeration is skipped
+///   (it would fail with `FWP_E_SERVICE_NOT_RUNNING` and read as a permission error), the
+///   marker is still cleared, and the report says what to do: start `BFE`.
+/// * **The purge ran out of budget.** The engine stopped answering mid-clean-up. The report is
+///   `partial` with the count that was removed, and the marker is kept so the next start tries
+///   again — the same rule as any other partial cleanup.
+/// * **The state is unknown.** Nothing changes: an unreadable SCM must not be turned into
+///   "your isolation is gone".
+#[allow(clippy::too_many_arguments)]
+pub fn run_escape_with(
+    marker: &IsolationMarker,
+    purger: &dyn FilterPurger,
+    elevated: bool,
+    dry_run: bool,
+    now_ms: u64,
+    firewall: &crate::firewall::FirewallState,
 ) -> EscapeReport {
     let read = marker.read();
     let mut report = EscapeReport {
@@ -404,6 +471,9 @@ pub fn run_escape(
         sublayer_present: false,
         sublayer_removed: false,
         marker_cleared: false,
+        firewall_engine: firewall.name().to_string(),
+        firewall_detail: firewall.describe(),
+        elapsed_ms: 0,
         status: "failed".to_string(),
         steps: Vec::new(),
         errors: Vec::new(),
@@ -419,6 +489,33 @@ pub fn run_escape(
                 .to_string(),
         );
     }
+    report
+        .steps
+        .push(format!("firewall: {}", firewall.describe()));
+
+    // A stopped filtering engine hosts no filters at all: asking it anything is a guaranteed
+    // `FWP_E_SERVICE_NOT_RUNNING`, which used to be reported as "administrator required".
+    // The host is not isolated — but it is also not protected, and that is the sentence.
+    if firewall.nothing_can_be_filtered() {
+        report.status = "clean".to_string();
+        report.remediation = firewall.remediation().map(str::to_string);
+        report.steps.push(
+            "no WFP filter can exist while the engine is not running, so nothing had to be removed"
+                .to_string(),
+        );
+        if !dry_run {
+            match marker.clear() {
+                Ok(cleared) => report.marker_cleared = cleared,
+                Err(err) => {
+                    report.errors.push(format!(
+                        "cannot remove the marker: {}",
+                        robust::describe_io_error(&err)
+                    ));
+                }
+            }
+        }
+        return report;
+    }
 
     if !elevated {
         report.status = "not_elevated".to_string();
@@ -432,13 +529,24 @@ pub fn run_escape(
         return report;
     }
 
+    let budget_exceeded;
     match purger.purge(dry_run) {
         Ok(outcome) => {
+            budget_exceeded = outcome.budget_exceeded;
             report.filters_found = outcome.filter_ids.len();
             report.filters_removed = outcome.removed();
             report.sublayer_present = outcome.sublayer_present;
             report.sublayer_removed = outcome.sublayer_removed;
+            report.elapsed_ms = outcome.elapsed_ms;
             report.errors.extend(outcome.failures.iter().cloned());
+            if outcome.budget_exceeded {
+                report.steps.push(format!(
+                    "the WFP engine stopped answering after {} ms; {}/{} filter(s) were removed before the budget ran out",
+                    outcome.elapsed_ms,
+                    outcome.removed(),
+                    outcome.filter_ids.len()
+                ));
+            }
             if outcome.dry_run {
                 report.steps.push(format!(
                     "dry run: {} BlackWall filter(s) would be removed",
@@ -475,7 +583,7 @@ pub fn run_escape(
         }
     }
 
-    if !dry_run {
+    if !dry_run && !budget_exceeded {
         match marker.clear() {
             Ok(cleared) => report.marker_cleared = cleared,
             Err(err) => {
@@ -488,6 +596,13 @@ pub fn run_escape(
                 );
             }
         }
+    } else if budget_exceeded {
+        // The engine stopped answering: filters may still be installed, so the marker stays
+        // and the next start (or the next `--unisolate`) purges again.
+        report.steps.push(
+            "the marker was left in place: the cleanup did not finish, so the next start retries it"
+                .to_string(),
+        );
     }
 
     // Anything that failed to be removed (or a marker that could not be deleted) leaves the
@@ -501,6 +616,18 @@ pub fn run_escape(
     if report.status == "partial" {
         report.remediation = Some(
             "some filters could not be removed while a BlackWall service holds them: stop it (sc stop BlackWall) and run --unisolate again, or reboot (the filters are session-scoped)"
+                .to_string(),
+        );
+    }
+    // A budget that ran out is a different fact from "a filter refused": the engine itself is
+    // wedged, and no amount of re-running will change that before a reboot.
+    if report
+        .errors
+        .iter()
+        .any(|error| error.contains("stopped answering"))
+    {
+        report.remediation = Some(
+            "the firewall engine is not answering, so a reboot is the reliable way to clear session-scoped filters; if it happens again, check the Base Filtering Engine service and the machine's driver health"
                 .to_string(),
         );
     }
@@ -565,6 +692,8 @@ mod tests {
             sublayer_removed: true,
             failures: Vec::new(),
             dry_run: false,
+            budget_exceeded: false,
+            elapsed_ms: 0,
         }
     }
 
@@ -783,6 +912,8 @@ mod tests {
                     sublayer_removed: false,
                     failures: vec!["filter 7: access denied".to_string()],
                     dry_run: false,
+                    budget_exceeded: false,
+                    elapsed_ms: 0,
                 }),
             },
             true,
@@ -820,6 +951,141 @@ mod tests {
         assert!(json.contains("\"filters_removed\": 12"), "{json}");
         assert!(json.contains("\"status\": \"clean\""), "{json}");
         assert!(json.contains("\"marker_found\": false"), "{json}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+    // -----------------------------------------------------------------------------------
+    // A firewall engine that is not running / not answering (hardening wave 10)
+    // -----------------------------------------------------------------------------------
+
+    /// Records whether the purger was asked to do anything.
+    struct RecordingPurger {
+        calls: std::cell::Cell<usize>,
+        outcome: Result<PurgeOutcome, String>,
+    }
+
+    impl FilterPurger for RecordingPurger {
+        fn purge(&self, dry_run: bool) -> Result<PurgeOutcome, String> {
+            self.calls.set(self.calls.get() + 1);
+            self.outcome.clone().map(|mut outcome| {
+                outcome.dry_run = dry_run;
+                outcome
+            })
+        }
+    }
+
+    #[test]
+    fn a_stopped_filtering_engine_is_reported_as_that_and_never_queried() {
+        // The old behaviour: WFP answered FWP_E_SERVICE_NOT_RUNNING and the report told the
+        // user to run as Administrator — advice that could not help. Now the state is read
+        // first, the engine is not asked anything, and the sentence is the true one.
+        let root = temp_root("bfe-stopped");
+        let marker = IsolationMarker::new(&root);
+        marker
+            .write(&IsolationState::engaged("tray", "tray", 12, 1_000))
+            .expect("write");
+
+        let purger = RecordingPurger {
+            calls: std::cell::Cell::new(0),
+            outcome: Ok(twelve_filters()),
+        };
+        let report = run_escape_with(
+            &marker,
+            &purger,
+            true,
+            false,
+            2_000,
+            &crate::firewall::FirewallState::Stopped {
+                label: "stopped".to_string(),
+            },
+        );
+
+        assert_eq!(purger.calls.get(), 0, "a stopped engine is not asked");
+        assert_eq!(report.status, "clean");
+        assert_eq!(report.firewall_engine, "stopped");
+        assert!(report.marker_cleared, "the stale marker is still cleared");
+        assert!(!marker.exists());
+        assert!(report
+            .remediation
+            .as_deref()
+            .unwrap_or_default()
+            .contains("net start bfe"));
+        let text = report.describe();
+        assert!(text.contains("firewall=stopped"), "{text}");
+        assert!(text.contains("Base Filtering Engine"), "{text}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn an_unknown_engine_state_still_runs_the_cleanup() {
+        // Not knowing whether BFE runs must not turn into "your isolation is gone": the
+        // purge still happens and the report still says what it removed.
+        let root = temp_root("bfe-unknown");
+        let marker = IsolationMarker::new(&root);
+        let purger = RecordingPurger {
+            calls: std::cell::Cell::new(0),
+            outcome: Ok(twelve_filters()),
+        };
+        let report = run_escape_with(
+            &marker,
+            &purger,
+            true,
+            false,
+            2_000,
+            &crate::firewall::FirewallState::Unknown {
+                detail: "the SCM did not answer".to_string(),
+            },
+        );
+        assert_eq!(purger.calls.get(), 1);
+        assert_eq!(report.status, "clean");
+        assert_eq!(report.filters_removed, 12);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_cleanup_that_ran_out_of_budget_keeps_the_marker_and_says_reboot() {
+        let root = temp_root("budget");
+        let marker = IsolationMarker::new(&root);
+        marker
+            .write(&IsolationState::engaged("tray", "tray", 12, 1_000))
+            .expect("write");
+
+        let report = run_escape_with(
+            &marker,
+            &FakePurger {
+                outcome: Ok(PurgeOutcome {
+                    filter_ids: (1..=12).collect(),
+                    removed: 5,
+                    sublayer_present: true,
+                    sublayer_removed: false,
+                    failures: vec![
+                        "the WFP engine stopped answering while deleting filters (5 removed of 12)"
+                            .to_string(),
+                    ],
+                    dry_run: false,
+                    budget_exceeded: true,
+                    elapsed_ms: crate::isolation::PURGE_BUDGET_MS,
+                }),
+            },
+            true,
+            false,
+            2_000,
+            &crate::firewall::FirewallState::Running,
+        );
+
+        assert_eq!(report.status, "partial");
+        assert_eq!(report.filters_removed, 5);
+        assert_eq!(report.elapsed_ms, crate::isolation::PURGE_BUDGET_MS);
+        assert!(
+            marker.exists(),
+            "the marker stays so the next start tries again"
+        );
+        assert!(report
+            .remediation
+            .as_deref()
+            .unwrap_or_default()
+            .contains("reboot"));
+        assert!(!report.is_clean());
+        assert_eq!(report.exit_code(), 1);
         std::fs::remove_dir_all(&root).ok();
     }
 }

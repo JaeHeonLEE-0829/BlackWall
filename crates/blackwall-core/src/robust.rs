@@ -366,6 +366,59 @@ pub fn long_path(path: &Path) -> std::path::PathBuf {
     }
 }
 
+/// Why a bounded operation did not produce an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeadlineError {
+    /// The work did not finish inside the budget.
+    Timeout {
+        /// The budget that was exceeded, in milliseconds.
+        budget_ms: u64,
+    },
+    /// The worker thread could not be started.
+    Unavailable,
+}
+
+impl std::fmt::Display for DeadlineError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DeadlineError::Timeout { budget_ms } => {
+                write!(formatter, "no answer within {budget_ms} ms")
+            }
+            DeadlineError::Unavailable => write!(formatter, "cannot start a worker thread"),
+        }
+    }
+}
+
+/// Runs `work` on a worker thread and gives up after `budget`.
+///
+/// This exists for the one-shot diagnostic paths (`--doctor`'s minifilter probe, a WFP
+/// question) where the thing being asked is a driver or a service that can wedge. A doctor
+/// run that hangs is worse than a doctor run that says "it did not answer": the user is
+/// already trying to find out what is broken, and a stuck console looks like the diagnosis.
+///
+/// The worker is **detached**, not killed — Rust has no safe way to abort a thread that is
+/// inside a syscall, and these callers are processes that exit right after printing. The
+/// important half is that the caller is never the one blocked.
+pub fn with_deadline<T, F>(budget: std::time::Duration, work: F) -> Result<T, DeadlineError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("blackwall-deadline".to_string())
+        .spawn(move || {
+            // The receiver may be gone (the caller timed out); that is not an error here.
+            let _ = sender.send(work());
+        })
+        .map_err(|_| DeadlineError::Unavailable)?;
+    receiver
+        .recv_timeout(budget)
+        .map_err(|_| DeadlineError::Timeout {
+            budget_ms: budget.as_millis() as u64,
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -551,5 +604,34 @@ mod tests {
     fn long_paths_are_left_alone_on_this_platform() {
         let path = std::path::Path::new("/tmp/blackwall/a.docx");
         assert_eq!(long_path(path), path);
+    }
+    #[test]
+    fn a_bounded_call_that_answers_in_time_is_returned() {
+        let value = with_deadline(std::time::Duration::from_secs(2), || 7u8).expect("answer");
+        assert_eq!(value, 7);
+    }
+
+    #[test]
+    fn a_bounded_call_that_never_answers_is_a_timeout_not_a_hang() {
+        let started = std::time::Instant::now();
+        let answer = with_deadline(std::time::Duration::from_millis(120), || {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+        });
+        match answer {
+            Err(DeadlineError::Timeout { budget_ms }) => assert_eq!(budget_ms, 120),
+            other => panic!("expected a timeout, got {other:?}"),
+        }
+        // The caller is back long before the worker finished.
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_deadline_error_says_what_happened() {
+        let text = DeadlineError::Timeout { budget_ms: 3_000 }.to_string();
+        assert!(text.contains("3000 ms"), "{text}");
+        assert_eq!(
+            DeadlineError::Unavailable.to_string(),
+            "cannot start a worker thread"
+        );
     }
 }

@@ -329,6 +329,7 @@ pub fn check_all_with(env: &DoctorEnv, recovery: &dyn RecoveryBackend) -> Doctor
         check_startup_lock(env),
         check_intel_rules(env),
         check_service_recovery(env, recovery),
+        check_firewall_engine(env),
     ];
     let passed = checks
         .iter()
@@ -365,6 +366,63 @@ pub fn check_all_with(env: &DoctorEnv, recovery: &dyn RecoveryBackend) -> Doctor
     }
 }
 
+/// 13. The firewall engine itself (Base Filtering Engine).
+///
+/// The checks above assume WFP works. This one asks whether anything is filtering at all:
+/// with `BFE` stopped, Windows Firewall and BlackWall's host isolation are both inactive, and
+/// the isolation check would otherwise report "no isolation recorded" while the truth is
+/// "no firewall" (hardening wave 10).
+///
+/// `FAIL` only when protection really is off ([`crate::firewall::FirewallState::nothing_can_be_filtered`]),
+/// `WARN` when the state could not be read — the rule KH-090 set for this report.
+fn check_firewall_engine(env: &DoctorEnv) -> CheckResult {
+    use crate::firewall::{self, FirewallState};
+
+    const ID: &str = "firewall-engine";
+    const TITLE: &str = "firewall engine (BFE)";
+    let state = if env.is_windows() {
+        firewall::query()
+    } else {
+        FirewallState::NotEvaluated
+    };
+    match state {
+        FirewallState::Running => CheckResult::pass(
+            ID,
+            TITLE,
+            "the Base Filtering Engine is running: Windows Firewall and BlackWall's WFP isolation are enforced",
+        ),
+        FirewallState::NotEvaluated => CheckResult::warn(
+            ID,
+            TITLE,
+            "not evaluated: the Base Filtering Engine is Windows-only",
+        ),
+        FirewallState::Stopped { ref label } => CheckResult::fail(
+            ID,
+            TITLE,
+            format!(
+                "the Base Filtering Engine is {label}: no firewall filter is being enforced, BlackWall's host isolation included, so the machine is open on the network"
+            ),
+        )
+        .with_remediation(
+            "start it from an elevated prompt: `net start bfe` (and `sc config bfe start= auto` so it comes back after a reboot)",
+        ),
+        FirewallState::NotInstalled => CheckResult::fail(
+            ID,
+            TITLE,
+            "the Base Filtering Engine service is not installed: no firewall filter can be enforced",
+        )
+        .with_remediation("repair the Windows filtering platform (run `sfc /scannow`); BlackWall cannot isolate the host without it"),
+        FirewallState::Unknown { ref detail } => CheckResult::warn(
+            ID,
+            TITLE,
+            format!("the firewall engine state could not be read: {detail}"),
+        )
+        .with_remediation(
+            "run from an elevated prompt; if the SCM is unreachable, `sc query BFE` from a normal prompt says whether the service exists",
+        ),
+    }
+}
+
 /// 1. Kernel minifilter port.
 fn check_kernel_port(env: &DoctorEnv) -> CheckResult {
     let probe = if env.is_windows() {
@@ -398,6 +456,16 @@ fn check_kernel_port(env: &DoctorEnv) -> CheckResult {
         )
         .with_remediation(
             "run the doctor as LocalSystem/Administrator; if it still fails, unload and reload the driver",
+        ),
+        PortProbe::TimedOut { budget_ms } => CheckResult::fail(
+            "kernel-port",
+            "kernel minifilter port",
+            format!(
+                "the driver did not answer within {budget_ms} ms: a loaded filter that is wedged holds every I/O until it is unloaded, so the doctor stopped waiting instead of hanging with it"
+            ),
+        )
+        .with_remediation(
+            "unload the driver (`fltmc unload blackwall_flt`) or reboot; if the machine also hangs on file I/O, that is the same wedge",
         ),
     }
 }
@@ -1108,12 +1176,13 @@ pub(crate) fn check_isolation_state_with(
                     );
             }
 
-            let report = crate::isolation::run_escape(
+            let report = crate::isolation::run_escape_with(
                 marker,
                 purger,
                 env.elevated,
                 false,
                 now_ms(),
+                &crate::firewall::query(),
             );
             match report.status.as_str() {
                 "clean" => CheckResult::warn(
@@ -1849,7 +1918,7 @@ mod tests {
         let report = check_all(&env);
 
         assert_eq!(report.schema_version, DOCTOR_SCHEMA_VERSION);
-        assert_eq!(report.checks.len(), 12);
+        assert_eq!(report.checks.len(), 13);
         assert!(!report.has_failures(), "{:?}", report.checks);
         assert_eq!(find(&report, "font").status, CheckStatus::Pass);
         assert_eq!(find(&report, "data-dir").status, CheckStatus::Pass);
@@ -2126,7 +2195,7 @@ mod tests {
         let json = serde_json::to_value(&report).expect("json");
         assert_eq!(json["schema_version"], DOCTOR_SCHEMA_VERSION);
         assert_eq!(json["overall"], "WARN");
-        assert_eq!(json["checks"].as_array().map(Vec::len), Some(12));
+        assert_eq!(json["checks"].as_array().map(Vec::len), Some(13));
         let ids: Vec<&str> = json["checks"]
             .as_array()
             .expect("array")
@@ -2147,7 +2216,8 @@ mod tests {
                 "retention",
                 "startup-lock",
                 "intel-rules",
-                "service-recovery"
+                "service-recovery",
+                "firewall-engine"
             ]
         );
         assert_eq!(json["checks"][0]["status"], "WARN");
@@ -2307,6 +2377,8 @@ mod tests {
                 sublayer_removed: !dry_run && self.found > 0,
                 failures: Vec::new(),
                 dry_run,
+                budget_exceeded: false,
+                elapsed_ms: 0,
             })
         }
     }
@@ -2983,7 +3055,7 @@ mod tests {
 
         let report = check_all_with(&env, &backend);
 
-        assert_eq!(report.checks.len(), 12);
+        assert_eq!(report.checks.len(), 13);
         let check = find(&report, "service-recovery");
         assert!(check.fixed);
         assert_eq!(report.fixed, 1, "only the recovery check repaired anything");

@@ -563,11 +563,16 @@ fn one_line(text: &str) -> String {
 ///
 /// `Shell_NotifyIconW` identifies an icon by a window handle and a per-window id, so a
 /// process that wants a balloon needs a window of its own — `tray-icon` keeps its handle
-/// private. A message-only window is the smallest thing that satisfies the API: it is never
-/// painted, never in the taskbar, and costs a few hundred bytes.
+/// private. That window is **hidden but top-level**: a message-only window (`HWND_MESSAGE`)
+/// could not be reached by the shell's `TaskbarCreated` broadcast, and then the icon would
+/// never come back after `explorer.exe` restarts (hardening wave 10, [`crate::taskbar`]).
+///
+/// It is never shown: no `WS_VISIBLE`, zero size, tool-window and no-activation styles, so it
+/// appears in no taskbar, no Alt+Tab and no click area.
 #[cfg(windows)]
 mod balloon {
-    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Mutex, OnceLock};
 
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
@@ -578,11 +583,12 @@ mod balloon {
     };
     use windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, HMENU, HWND_MESSAGE,
-        WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, HMENU, WNDCLASSW,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
     };
 
     use super::{Level, Notification, Sink};
+    use crate::taskbar::{Action, ShellRecovery};
 
     /// Id of the notification-only icon inside the hidden window (any non-zero value).
     const BUBBLE_ID: u32 = 0x424C_0001;
@@ -592,9 +598,51 @@ mod balloon {
     /// hear about its own balloon: the value is looked up in the system table, so two versions
     /// of BlackWall, or another application, cannot collide with it.
     const CALLBACK_NAME: &str = "BlackWallBalloonCallback";
+    /// Registered message the shell broadcasts when the taskbar (re)appears.
+    const TASKBAR_CREATED_NAME: &str = "TaskbarCreated";
 
     /// The hidden window and the callback message id it listens for.
     static WINDOW: OnceLock<Option<(isize, u32)>> = OnceLock::new();
+    /// `TaskbarCreated` message id (0 when it could not be registered).
+    static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
+    /// Restarts seen but not yet handled. The window procedure only counts; every shell call
+    /// happens on the caller's thread (see [`pump_shell_recovery`]).
+    static PENDING_RESTARTS: AtomicU32 = AtomicU32::new(0);
+    /// The decision table shared by the window procedure and the repair path.
+    static SHELL: Mutex<ShellRecovery> = Mutex::new(ShellRecovery::new());
+
+    /// Milliseconds since the Unix epoch (the clock the state machine measures with).
+    fn now_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    /// The `TaskbarCreated` message id for this session.
+    fn taskbar_created() -> u32 {
+        *TASKBAR_CREATED.get_or_init(|| {
+            let name = windows::core::HSTRING::from(TASKBAR_CREATED_NAME);
+            // SAFETY: a NUL-terminated registered string; the system returns a message id or 0.
+            unsafe { RegisterWindowMessageW(PCWSTR(name.as_ptr())) }
+        })
+    }
+
+    /// Runs `body` with the shared state, recovering from a poisoned lock.
+    ///
+    /// A panic while holding it would only mean some counters were half updated; refusing to
+    /// put the icon back because of that would turn a bug into a missing security tray icon.
+    fn with_shell<T>(body: impl FnOnce(&mut ShellRecovery) -> T) -> T {
+        let mut guard = SHELL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        body(&mut guard)
+    }
+
+    /// Counters for the tray log (`taskbar restarts=…`).
+    pub fn shell_stats_line() -> String {
+        with_shell(|shell| shell.describe())
+    }
 
     /// The window procedure: routes the balloon's own messages into the notification policy and
     /// passes everything else to the default procedure.
@@ -626,16 +674,25 @@ mod balloon {
             let _ = super::on_balloon_event(event);
             return LRESULT(0);
         }
+        // The shell restarted and broadcast `TaskbarCreated`: every notification-area icon in
+        // the session is gone, this process' included. Only count it here — `NIM_ADD` inside a
+        // window procedure can re-enter this procedure through the shell, and the tray loop is
+        // already pumping every 50 ms ([`pump_shell_recovery`]).
+        let taskbar = taskbar_created();
+        if taskbar != 0 && message == taskbar {
+            PENDING_RESTARTS.fetch_add(1, Ordering::SeqCst);
+            return LRESULT(0);
+        }
         unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
     }
 
-    /// The hidden window, created on first use.
+    /// The hidden top-level window, created on first use.
     fn window() -> Option<HWND> {
         WINDOW
             .get_or_init(|| {
-                // SAFETY: a message-only window with the default window procedure, created on
-                // the caller's thread and never destroyed (the process lifetime is its
-                // lifetime, and the tray's own loop pumps its messages).
+                // SAFETY: a hidden top-level window with our own procedure, created on the
+                // caller's thread and never destroyed (the process lifetime is its lifetime,
+                // and the tray's own loop pumps its messages).
                 unsafe {
                     let module = GetModuleHandleW(None).ok()?;
                     let instance = HINSTANCE(module.0);
@@ -650,15 +707,19 @@ mod balloon {
                         // Already registered by an earlier window in this process is fine.
                     }
                     let created = CreateWindowExW(
-                        WINDOW_EX_STYLE(0),
+                        // Tool window + no activation + never shown: a top-level window that
+                        // the shell's broadcast can reach and that nobody can see. A
+                        // message-only window would be invisible to the broadcast, which is
+                        // what used to lose this icon for good (KH-099).
+                        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                         PCWSTR(class.as_ptr()),
                         PCWSTR(class.as_ptr()),
-                        WINDOW_STYLE(0),
+                        WS_POPUP,
                         0,
                         0,
                         0,
                         0,
-                        HWND_MESSAGE,
+                        None,
                         HMENU::default(),
                         instance,
                         None,
@@ -672,18 +733,7 @@ mod balloon {
                     let callback = RegisterWindowMessageW(PCWSTR(name.as_ptr()));
                     // Register the notification-only icon: hidden in the overflow area, but
                     // still able to show a balloon.
-                    let data = NOTIFYICONDATAW {
-                        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-                        hWnd: created,
-                        uID: BUBBLE_ID,
-                        uFlags: NIF_STATE | NIF_SHOWTIP,
-                        dwState: NIS_HIDDEN,
-                        dwStateMask: NIS_HIDDEN,
-                        uCallbackMessage: callback,
-                        Anonymous: NOTIFYICONDATAW_0 { uVersion: 4 },
-                        ..Default::default()
-                    };
-                    if !Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
+                    if !add_icon(created, callback) {
                         let _ = DestroyWindow(created);
                         return None;
                     }
@@ -692,6 +742,72 @@ mod balloon {
             })
             .map(|(raw, callback)| (HWND(raw as *mut core::ffi::c_void), callback))
             .map(|(hwnd, _)| hwnd)
+    }
+
+    /// Adds the hidden notification icon to the shell's notification area.
+    ///
+    /// Called once when the window is created and again after a shell restart: the icon is
+    /// session state owned by `explorer.exe`, so a new shell knows nothing about it.
+    fn add_icon(hwnd: HWND, callback: u32) -> bool {
+        let data = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: BUBBLE_ID,
+            uFlags: NIF_STATE | NIF_SHOWTIP,
+            dwState: NIS_HIDDEN,
+            dwStateMask: NIS_HIDDEN,
+            uCallbackMessage: callback,
+            Anonymous: NOTIFYICONDATAW_0 { uVersion: 4 },
+            ..Default::default()
+        };
+        // SAFETY: the handle comes from a window this process created and the struct is fully
+        // initialised on the stack.
+        unsafe { Shell_NotifyIconW(NIM_ADD, &data) }.as_bool()
+    }
+
+    /// Handles every shell restart seen so far; returns how many were handled.
+    ///
+    /// The tray loop calls this on each iteration, and [`show`] calls it before a balloon, so
+    /// the icon is back before anything needs it — whether the user is looking at the tray or
+    /// the tray is sitting behind an open dashboard window.
+    pub fn pump_shell_recovery() -> Option<u32> {
+        let pending = PENDING_RESTARTS.swap(0, Ordering::SeqCst);
+        let (hwnd, callback) = match WINDOW.get().and_then(|slot| *slot) {
+            Some((raw, callback)) => (HWND(raw as *mut core::ffi::c_void), callback),
+            // No window yet: the next balloon creates it with its icon already in place.
+            None => return (pending > 0).then_some(pending),
+        };
+        let now = now_ms();
+        let mut handled = false;
+        if pending > 0 {
+            match with_shell(|shell| shell.on_restarts(pending, now)) {
+                Action::ReAdd => {
+                    if add_icon(hwnd, callback) {
+                        handled = true;
+                    } else {
+                        with_shell(ShellRecovery::note_readd_failed);
+                    }
+                }
+                Action::Deferred { .. } => {}
+            }
+        }
+        // A re-add that was folded into the spacing becomes due here, on a later iteration.
+        if !handled && with_shell(|shell| shell.take_deferred(now_ms())) {
+            if add_icon(hwnd, callback) {
+                handled = true;
+            } else {
+                with_shell(ShellRecovery::note_readd_failed);
+            }
+        }
+        (pending > 0 || handled).then_some(pending)
+    }
+
+    /// `NIM_MODIFY` failed: repair the icon once (see [`crate::taskbar`]) and retry.
+    fn repair_icon(hwnd: HWND, callback: u32) -> bool {
+        if !with_shell(|shell| shell.on_balloon_failed(now_ms())) {
+            return false;
+        }
+        add_icon(hwnd, callback)
     }
 
     fn wide_fixed<const N: usize>(text: &str) -> [u16; N] {
@@ -705,6 +821,10 @@ mod balloon {
 
     /// Shows one balloon through the shell notification icon.
     pub fn show(note: &Notification) -> Result<(), String> {
+        // A shell restart that happened between two polls is handled here first: the balloon
+        // is about to need the icon, and `NIM_MODIFY` cannot resurrect one the new shell never
+        // heard of.
+        let _ = pump_shell_recovery();
         let Some(hwnd) = window() else {
             return Err("no notification window (the shell refused the icon)".to_string());
         };
@@ -733,10 +853,16 @@ mod balloon {
         // SAFETY: the handle comes from a window this process created and the struct is
         // fully initialised on the stack.
         if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool() {
-            Ok(())
-        } else {
-            Err("Shell_NotifyIconW(NIM_MODIFY) failed".to_string())
+            return Ok(());
         }
+        // `NIM_MODIFY` says "there is no such icon", which is exactly what a shell restart
+        // leaves behind. Re-add it once and retry; the spacing in [`crate::taskbar`] keeps a
+        // permanently broken shell from turning every poll into an `NIM_ADD`.
+        if repair_icon(hwnd, callback) && unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool()
+        {
+            return Ok(());
+        }
+        Err("Shell_NotifyIconW(NIM_MODIFY) failed".to_string())
     }
 
     /// The balloon sink used by the tray and the dashboard.
@@ -752,6 +878,14 @@ mod balloon {
 
 #[cfg(windows)]
 pub use balloon::BalloonSink;
+
+/// Handles shell restarts seen by the toast window; `None` when there were none.
+///
+/// Exposed for the tray loop, which re-applies the shield's icon and tooltip after a restart
+/// (this process' own icon is `tray-icon`'s, but the picture the user sees must be the current
+/// one, not the one from before `explorer.exe` died).
+#[cfg(windows)]
+pub use balloon::{pump_shell_recovery, shell_stats_line};
 
 /// The sink the dashboard uses for a failed `--doctor` run.
 ///

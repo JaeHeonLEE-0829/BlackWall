@@ -682,7 +682,23 @@ pub enum PortProbe {
     /// The port exists but the call failed for another reason (access denied, a protocol
     /// mismatch).
     Failed(PortError),
+    /// The driver did not answer inside the probe budget.
+    ///
+    /// Its own state because it means something different from `Failed`: a wedged driver (a
+    /// breakpoint in the filter, a driver stuck in its own I/O) is a host problem the user
+    /// has to reboot out of, and the doctor must say so in bounded time instead of waiting
+    /// inside `FilterConnectCommunicationPort` forever (hardening wave 10).
+    TimedOut {
+        /// The budget that was exceeded, in milliseconds.
+        budget_ms: u64,
+    },
 }
+
+/// How long the doctor waits for the minifilter port before calling it wedged.
+///
+/// Three seconds is far longer than a healthy driver needs (milliseconds) and short enough
+/// that `--doctor` stays a command a user waits for.
+pub const PORT_PROBE_BUDGET_MS: u64 = 3_000;
 
 impl PortProbe {
     /// Short state name for logs and JSON.
@@ -692,6 +708,7 @@ impl PortProbe {
             PortProbe::NotLoaded => "not_loaded",
             PortProbe::Unsupported => "unsupported_platform",
             PortProbe::Failed(_) => "failed",
+            PortProbe::TimedOut { .. } => "timed_out",
         }
     }
 }
@@ -701,15 +718,31 @@ impl PortProbe {
 /// This deliberately does **not** send a policy: a diagnostic run must not change how the
 /// driver treats I/O. `FilterConnectCommunicationPort` itself proves both that the filter
 /// is loaded and that the caller passes the port's ACL.
+///
+/// The call runs on a worker thread with [`PORT_PROBE_BUDGET_MS`] to wait for it: a driver
+/// that is loaded but wedged makes the API block, and `--doctor` is the command a user runs
+/// *because* something is wrong — it must not be the thing that hangs.
 pub fn probe_kernel_port() -> PortProbe {
-    match platform::PlatformPort::connect() {
-        Ok(port) => {
-            port.close();
-            PortProbe::Connected
-        }
-        Err(PortError::Unavailable) => PortProbe::NotLoaded,
-        Err(PortError::UnsupportedPlatform) => PortProbe::Unsupported,
-        Err(err) => PortProbe::Failed(err),
+    let probe = blackwall_core::robust::with_deadline(
+        std::time::Duration::from_millis(PORT_PROBE_BUDGET_MS),
+        || match platform::PlatformPort::connect() {
+            Ok(port) => {
+                port.close();
+                PortProbe::Connected
+            }
+            Err(PortError::Unavailable) => PortProbe::NotLoaded,
+            Err(PortError::UnsupportedPlatform) => PortProbe::Unsupported,
+            Err(err) => PortProbe::Failed(err),
+        },
+    );
+    match probe {
+        Ok(state) => state,
+        Err(err) => PortProbe::TimedOut {
+            budget_ms: match err {
+                blackwall_core::robust::DeadlineError::Timeout { budget_ms } => budget_ms,
+                blackwall_core::robust::DeadlineError::Unavailable => 0,
+            },
+        },
     }
 }
 

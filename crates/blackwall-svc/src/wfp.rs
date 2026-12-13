@@ -632,11 +632,17 @@ mod imp {
         // who is cut off from the internet, and a silent two-second pause is indistinguishable
         // from a freeze. It also makes a crash point visible in the service log.
         eprintln!("[unisolate] opening the WFP engine (static session)");
+        let started = std::time::Instant::now();
         let engine = open_engine_with(0)?;
         let mut outcome = crate::isolation::PurgeOutcome {
             dry_run,
             ..Default::default()
         };
+        // One budget for the whole conversation with the engine: a wedged filter driver
+        // blocks each call, and the escape hatch must finish saying "I could not" instead of
+        // hanging with it (hardening wave 10, `isolation::PURGE_BUDGET_MS`).
+        let budget = std::time::Duration::from_millis(crate::isolation::PURGE_BUDGET_MS);
+        let expired = |started: std::time::Instant| started.elapsed() >= budget;
 
         // 1. Every filter of ours, enumerated layer by layer.
         //
@@ -645,6 +651,15 @@ mod imp {
         //    filters at are enumerated explicitly. Ids are deduplicated in case a filter is
         //    reported under more than one layer.
         for layer in FilterLayer::ALL {
+            if expired(started) {
+                outcome.budget_exceeded = true;
+                outcome.failures.push(format!(
+                    "the WFP engine stopped answering after {} ms; {} layer(s) were not examined",
+                    started.elapsed().as_millis(),
+                    FilterLayer::ALL.len()
+                ));
+                break;
+            }
             eprintln!("[unisolate] enumerating {} filters", layer.name());
             let mut ids = collect_filter_ids(engine.handle, layer)?;
             eprintln!(
@@ -687,6 +702,15 @@ mod imp {
             outcome.filter_ids.len()
         );
         for id in outcome.filter_ids.clone() {
+            if expired(started) {
+                outcome.budget_exceeded = true;
+                outcome.failures.push(format!(
+                    "the WFP engine stopped answering while deleting filters ({} removed of {})",
+                    outcome.removed,
+                    outcome.filter_ids.len()
+                ));
+                break;
+            }
             // SAFETY: the id came from a filter WFP listed in this session.
             let status = unsafe { FwpmFilterDeleteById0(engine.handle, id) };
             if status == 0 || status == FWP_E_FILTER_NOT_FOUND {
@@ -716,6 +740,7 @@ mod imp {
             }
         }
 
+        outcome.elapsed_ms = started.elapsed().as_millis() as u64;
         Ok(outcome)
     }
 

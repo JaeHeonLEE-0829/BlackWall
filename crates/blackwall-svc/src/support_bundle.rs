@@ -1275,7 +1275,7 @@ mod tests {
 
         let doctor: serde_json::Value =
             serde_json::from_str(&read_bundle_text(&directory, DOCTOR_FILE)).expect("json");
-        assert_eq!(doctor["checks"].as_array().expect("checks").len(), 12);
+        assert_eq!(doctor["checks"].as_array().expect("checks").len(), 13);
         assert_eq!(doctor["fixed"], 0, "a bundle repairs nothing");
         for check in doctor["checks"].as_array().expect("checks") {
             assert!(check.get("action").is_none(), "{check}");

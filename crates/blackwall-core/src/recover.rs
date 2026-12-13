@@ -41,6 +41,7 @@ use crate::entropy::shannon_entropy;
 use crate::key_scanner::{expand_key_with, AesVariant, SBOX};
 use crate::links;
 use crate::robust;
+use crate::space;
 
 // ---------------------------------------------------------------------------------------
 // AES block cipher (FIPS-197)
@@ -1944,6 +1945,18 @@ pub struct SkippedFile {
 pub struct ApplyReport {
     /// Files written.
     pub recovered: Vec<AppliedFile>,
+    /// The free-space plan this batch was measured against, when a probe was supplied.
+    ///
+    /// Present even when the verdict was [`space::SpaceVerdict::Fits`]: the report then says
+    /// what the batch needed and what the volume had, which is what the wizard shows next to
+    /// the progress bar (hardening wave 10).
+    pub space: Option<space::SpaceForecast>,
+    /// `true` when the batch refused to start (or stopped) because the volume is too full.
+    ///
+    /// Separate from [`Self::stopped`] on purpose: `stopped` means "the user asked", this
+    /// means "the disk said no", and the two deserve different exit codes and different
+    /// sentences in the UI.
+    pub space_blocked: bool,
     /// Files skipped by design (unmatched, or probable without consent).
     pub skipped: Vec<SkippedFile>,
     /// Files that failed while writing.
@@ -2007,10 +2020,16 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         hex_encode(&hasher.finalize())[..16].to_string()
     };
     let temporary = parent.join(format!(".bwrecover-{tag}.tmp"));
-    {
+    // A write that fails (a full volume is the case this exists for) must not leave the
+    // temporary behind: the user would see a `.bwrecover-…tmp` next to their document with
+    // half the plaintext in it, and would have no way to tell it from a recovered file.
+    let written = {
         let mut file = fs::File::create(robust::long_path(&temporary))?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
+        file.write_all(bytes).and_then(|()| file.sync_all())
+    };
+    if let Err(err) = written {
+        let _ = fs::remove_file(robust::long_path(&temporary));
+        return Err(err);
     }
     match fs::rename(robust::long_path(&temporary), robust::long_path(path)) {
         Ok(()) => Ok(()),
@@ -2046,6 +2065,26 @@ fn already_identical(path: &Path, digest: &str) -> bool {
     match fs::read(robust::long_path(path)) {
         Ok(existing) => sha256_hex(&existing) == digest,
         Err(_) => false,
+    }
+}
+
+/// Moves the encrypted original into the backup folder, clearing a read-only attribute once.
+///
+/// The plaintext is already written and verified at this point, so failing to move the
+/// source costs the user their original for no reason. Windows refuses to rename a file that
+/// carries `FILE_ATTRIBUTE_READONLY` ("access denied"), which a backup tool or the user's own
+/// "protect this document" tick leaves behind. The attribute is cleared only after the plain
+/// rename fails, and the caller reports that it happened.
+fn move_to_backup(source: &Path, destination: &Path) -> io::Result<bool> {
+    match fs::rename(robust::long_path(source), robust::long_path(destination)) {
+        Ok(()) => Ok(false),
+        Err(err) => {
+            if robust::is_read_only(source) && robust::clear_read_only(source).is_ok() {
+                fs::rename(robust::long_path(source), robust::long_path(destination)).map(|()| true)
+            } else {
+                Err(err)
+            }
+        }
     }
 }
 
@@ -2103,6 +2142,23 @@ pub fn apply_scan(
     apply_scan_with_progress(scan, keys, options, &mut |_| ProgressControl::Continue)
 }
 
+/// [`apply_scan`] with a free-space plan: refuses to start when the volume is too full.
+///
+/// The plaintext sizes are exact (the `BWLK` header carries them), so the requirement is a
+/// sum and not an estimate; the margin and the verdict come from [`space`]. A probe that
+/// cannot answer (`None`) never blocks the batch — see [`space::SpaceVerdict::Unknown`].
+pub fn apply_scan_with_space(
+    scan: &RecoveryScan,
+    keys: &[KeyCandidate],
+    options: &ApplyOptions,
+    policy: &space::SpacePolicy,
+    probe: &dyn space::SpaceProbe,
+) -> ApplyReport {
+    apply_scan_guarded(scan, keys, options, policy, probe, &mut |_| {
+        ProgressControl::Continue
+    })
+}
+
 /// Running totals of one batch, and the event built from them.
 #[derive(Debug, Clone, Default)]
 struct Counters {
@@ -2139,6 +2195,59 @@ fn report_progress(
     notify(&counters.event(phase, current)) == ProgressControl::Stop
 }
 
+/// How often a running batch re-reads the free-space figure.
+///
+/// The plan is exact, so this is a safety net for a volume that other processes are filling
+/// while the batch runs. Once every 16 files costs one syscall per 16 writes and still
+/// catches a batch that is about to run a full disk into a truncated file.
+pub const SPACE_RECHECK_EVERY: usize = 16;
+
+/// Sums the plaintext this batch will actually write and measures it against the volume.
+///
+/// Public so the CLI can put the same plan into the `--json` document **before** a dry run
+/// writes anything: the wizard shows "필요 412 MiB / 여유 96 MiB" next to the `[복구]` button
+/// instead of letting the user press it and learn the answer from a failure.
+///
+/// Files that will not be written are left out on purpose: an unmatched file, a probable
+/// match without `--accept-probable`, a file the scan could not read, and a file a previous
+/// run already finished (proved by the checkpoint) all contribute nothing. Counting them
+/// would block a recovery over room it never needed.
+pub fn plan_space(
+    scan: &RecoveryScan,
+    options: &ApplyOptions,
+    checkpoint: Option<&RecoveryCheckpoint>,
+    policy: &space::SpacePolicy,
+    probe: &dyn space::SpaceProbe,
+) -> space::SpaceForecast {
+    let mut body_bytes = 0u64;
+    let mut files = 0usize;
+    for file in &scan.files {
+        if file.error.is_some() || file.already_recovered {
+            continue;
+        }
+        let accepted = match file.status {
+            RecoveryStatus::Verified => true,
+            RecoveryStatus::Probable => options.accept_probable,
+            RecoveryStatus::Unmatched => false,
+        };
+        if !accepted || file.key_index.is_none() {
+            continue;
+        }
+        if checkpoint.is_some_and(|checkpoint| checkpoint.proof(&file.path).is_some()) {
+            continue;
+        }
+        body_bytes = body_bytes.saturating_add(file.plaintext_bytes);
+        files += 1;
+    }
+    // The plaintext goes beside the encrypted file unless the caller chose a folder; the
+    // scan root is then the best single volume to ask about, and the report names it.
+    let target = options
+        .output_dir
+        .clone()
+        .unwrap_or_else(|| scan.directory.clone());
+    space::forecast(&target, body_bytes, files, policy, probe)
+}
+
 /// Writes the checkpoint, downgrading a failure to a warning that is said only once.
 fn save_checkpoint(checkpoint: &RecoveryCheckpoint, path: &Path, warnings: &mut Vec<String>) {
     if let Err(err) = checkpoint.save(path) {
@@ -2171,6 +2280,36 @@ pub fn apply_scan_with_progress(
     scan: &RecoveryScan,
     keys: &[KeyCandidate],
     options: &ApplyOptions,
+    notify: &mut dyn FnMut(&ProgressEvent) -> ProgressControl,
+) -> ApplyReport {
+    apply_scan_guarded(
+        scan,
+        keys,
+        options,
+        &space::SpacePolicy::default(),
+        &space::UnknownSpace,
+        notify,
+    )
+}
+
+/// [`apply_scan_with_progress`] plus the free-space gate and a mid-batch re-check.
+///
+/// # The two places the disk is consulted
+///
+/// 1. **Before the first file**: the exact plaintext sum plus the margin is compared with
+///    what the volume has. A shortfall ends the batch with `space_blocked` and nothing
+///    written — which is the whole point: a truncated file is worse than an untouched one.
+/// 2. **Every [`SPACE_RECHECK_EVERY`] files**: the figure is read again. The plan is exact,
+///    but the machine keeps working while a large batch runs (logs, Defender, Windows Update),
+///    so a volume that was fine at the start can be nearly full at file 8,000. When less than
+///    the margin is left the batch stops *between* files, with the checkpoint already saved.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_scan_guarded(
+    scan: &RecoveryScan,
+    keys: &[KeyCandidate],
+    options: &ApplyOptions,
+    policy: &space::SpacePolicy,
+    probe: &dyn space::SpaceProbe,
     notify: &mut dyn FnMut(&ProgressEvent) -> ProgressControl,
 ) -> ApplyReport {
     let mut report = ApplyReport::default();
@@ -2243,6 +2382,18 @@ pub fn apply_scan_with_progress(
     // written after the user asked it to stop, which is exactly the kind of "it ignored me"
     // behaviour that makes people kill the process instead.
     let stop_at_start = report_progress(notify, &counters, ProgressPhase::Started, None);
+
+    // The free-space plan, before a single byte is written.
+    let plan = plan_space(scan, options, checkpoint.as_ref(), policy, probe);
+    report.space = Some(plan.clone());
+    if plan.verdict.blocks() {
+        report.space_blocked = true;
+        report
+            .failed
+            .push((plan.target.clone(), plan.blocking_message()));
+        report_progress(notify, &counters, ProgressPhase::Stopped, None);
+        return report;
+    }
 
     for file in &scan.files {
         if stop_at_start {
@@ -2472,11 +2623,17 @@ pub fn apply_scan_with_progress(
                 if let Some(parent) = destination.parent() {
                     let _ = fs::create_dir_all(robust::long_path(parent));
                 }
-                match fs::rename(
-                    robust::long_path(&file.path),
-                    robust::long_path(&destination),
-                ) {
-                    Ok(()) => backup_path = Some(destination),
+                match move_to_backup(&file.path, &destination) {
+                    Ok(cleared) => {
+                        if cleared {
+                            report.notes.push(format!(
+                                "the read-only attribute of {} was cleared so the encrypted original could be moved to {}",
+                                file.path.display(),
+                                destination.display()
+                            ));
+                        }
+                        backup_path = Some(destination);
+                    }
                     Err(err) => report.failed.push((
                         file.path.clone(),
                         format!(
@@ -2540,6 +2697,24 @@ pub fn apply_scan_with_progress(
             }
         }
         counters.done += 1;
+        // Mid-batch free-space re-check: stop between files, never inside one.
+        if counters.written > 0 && counters.written.is_multiple_of(SPACE_RECHECK_EVERY) {
+            if let Some(available) = probe.available_bytes(&plan.target) {
+                if available < plan.margin_bytes {
+                    report.space_blocked = true;
+                    report.notes.push(format!(
+                        "stopped after {} file(s): only {} is left on {}, which is less than the {} safety margin; \
+                         nothing more was written and the checkpoint holds what is done (re-run with --resume)",
+                        counters.written,
+                        space::human_bytes(available),
+                        plan.target.display(),
+                        space::human_bytes(plan.margin_bytes)
+                    ));
+                    report_progress(notify, &counters, ProgressPhase::Stopped, None);
+                    break;
+                }
+            }
+        }
         if report_progress(notify, &counters, ProgressPhase::File, Some(name)) {
             report.stopped = true;
             report_progress(notify, &counters, ProgressPhase::Stopped, None);
@@ -3949,6 +4124,242 @@ mod tests {
         assert_eq!(scan.skipped_links, 1);
         assert_eq!(scan.files_scanned, 0);
         assert!(scan.files.is_empty());
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Free-space gate (hardening wave 10)
+    // -----------------------------------------------------------------------------------
+
+    /// One verified encrypted file in `dir`, and the scan that found it.
+    fn one_verified_file(dir: &Path, name: &str, iv: u8) -> (Vec<KeyCandidate>, RecoveryScan) {
+        fs::write(
+            dir.join(name),
+            encrypt_container(&FIPS_KEY_256, AesMode::Cbc, &[iv; IV_LEN], &decoy_docx())
+                .expect("encrypt"),
+        )
+        .expect("write");
+        let keys = vec![candidate(0, &FIPS_KEY_256)];
+        let scan = scan_directory(dir, &keys, &ScanOptions::default()).expect("scan");
+        (keys, scan)
+    }
+
+    #[test]
+    fn a_full_disk_stops_the_batch_before_the_first_file() {
+        let dir = temp_dir("space-short");
+        let (keys, scan) = one_verified_file(&dir, "a.docx.locked", 11);
+        let entries_before = fs::read_dir(&dir).expect("read_dir").count();
+
+        // 1 KiB free against a 32 MiB floor: the batch must not start.
+        let report = apply_scan_with_space(
+            &scan,
+            &keys,
+            &ApplyOptions::default(),
+            &space::SpacePolicy::default(),
+            &space::FixedSpace(Some(1024)),
+        );
+
+        assert!(report.space_blocked, "the shortfall must be reported");
+        assert!(report.recovered.is_empty());
+        assert_eq!(report.failed.len(), 1);
+        assert!(report.failed[0].1.contains("not enough free space"));
+        let plan = report.space.as_ref().expect("the plan is reported");
+        assert!(plan.verdict.blocks());
+        assert_eq!(plan.files, 1);
+        assert_eq!(
+            fs::read_dir(&dir).expect("read_dir").count(),
+            entries_before,
+            "a blocked batch writes nothing at all — not even a temporary file"
+        );
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_roomy_disk_recovers_and_reports_the_numbers() {
+        let dir = temp_dir("space-fits");
+        let (keys, scan) = one_verified_file(&dir, "a.docx.locked", 12);
+
+        let report = apply_scan_with_space(
+            &scan,
+            &keys,
+            &ApplyOptions::default(),
+            &space::SpacePolicy::default(),
+            &space::FixedSpace(Some(10 * space::MIB * 1024)),
+        );
+
+        assert!(!report.space_blocked);
+        assert_eq!(report.recovered.len(), 1);
+        let plan = report.space.as_ref().expect("the plan is reported");
+        assert_eq!(plan.verdict.name(), "fits");
+        assert_eq!(plan.body_bytes, report.recovered[0].bytes);
+        assert!(plan.to_json()["available_bytes"].as_u64().is_some());
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_unknown_figure_never_blocks_a_recovery() {
+        let dir = temp_dir("space-unknown");
+        let (keys, scan) = one_verified_file(&dir, "a.docx.locked", 13);
+
+        let report = apply_scan_with_space(
+            &scan,
+            &keys,
+            &ApplyOptions::default(),
+            &space::SpacePolicy::default(),
+            &space::UnknownSpace,
+        );
+
+        assert!(!report.space_blocked);
+        assert_eq!(report.recovered.len(), 1);
+        assert_eq!(
+            report.space.as_ref().expect("plan").verdict.name(),
+            "unknown"
+        );
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn files_that_will_not_be_written_are_not_counted_against_the_disk() {
+        let dir = temp_dir("space-accounting");
+        let (keys, scan) = one_verified_file(&dir, "a.docx.locked", 14);
+        // A file the scan proved finished is skipped by the batch, so it needs no room.
+        let mut resumed = scan.clone();
+        resumed.files[0].already_recovered = true;
+
+        let report = apply_scan_with_space(
+            &resumed,
+            &keys,
+            &ApplyOptions::default(),
+            &space::SpacePolicy::default(),
+            &space::FixedSpace(Some(0)),
+        );
+
+        let plan = report.space.as_ref().expect("plan");
+        assert_eq!(plan.files, 0);
+        assert_eq!(plan.body_bytes, 0);
+        assert!(!report.space_blocked, "nothing to write needs no room");
+        assert_eq!(report.already_done.len(), 1);
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_volume_that_runs_out_mid_batch_stops_between_files() {
+        let dir = temp_dir("space-mid-batch");
+        // 17 files so the re-check (every 16 written) actually fires.
+        for index in 0..17u8 {
+            fs::write(
+                dir.join(format!("doc{index:02}.docx.locked")),
+                encrypt_container(
+                    &FIPS_KEY_256,
+                    AesMode::Cbc,
+                    &[20 + index; IV_LEN],
+                    &decoy_docx(),
+                )
+                .expect("encrypt"),
+            )
+            .expect("write");
+        }
+        let keys = vec![candidate(0, &FIPS_KEY_256)];
+        let scan = scan_directory(&dir, &keys, &ScanOptions::default()).expect("scan");
+        assert_eq!(scan.verified(), 17);
+
+        // Plenty at the start, nothing at the re-check: the probe counts calls so the first
+        // (the plan) sees room and the second sees a volume that filled up meanwhile.
+        struct FillingProbe(std::cell::Cell<usize>);
+        impl space::SpaceProbe for FillingProbe {
+            fn available_bytes(&self, _path: &Path) -> Option<u64> {
+                let calls = self.0.get();
+                self.0.set(calls + 1);
+                if calls == 0 {
+                    Some(1024 * space::MIB)
+                } else {
+                    Some(1024)
+                }
+            }
+        }
+        let probe = FillingProbe(std::cell::Cell::new(0));
+
+        let report = apply_scan_with_space(
+            &scan,
+            &keys,
+            &ApplyOptions::default(),
+            &space::SpacePolicy::default(),
+            &probe,
+        );
+
+        assert!(report.space_blocked);
+        assert_eq!(report.recovered.len(), SPACE_RECHECK_EVERY);
+        assert!(report
+            .notes
+            .iter()
+            .any(|note| note.contains("less than the") && note.contains("safety margin")));
+        // Everything written is whole and re-hashed; nothing is half written.
+        for applied in &report.recovered {
+            let bytes = fs::read(&applied.output_path).expect("read back");
+            assert_eq!(sha256_hex(&bytes), applied.sha256);
+        }
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_write_that_fails_leaves_no_temporary_behind() {
+        let dir = temp_dir("space-temp-cleanup");
+        // A directory where the plaintext should go makes `File::create` fail after the
+        // temporary name was chosen; the temporary must not survive the failure.
+        let target = dir.join("blocked");
+        fs::create_dir_all(target.join("doc.docx")).expect("dir");
+
+        let result = write_atomic(&target.join("doc.docx"), b"plaintext");
+
+        assert!(result.is_err());
+        let leftovers: Vec<_> = fs::read_dir(&target)
+            .expect("read_dir")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| name.starts_with(".bwrecover-"))
+            .collect();
+        assert!(leftovers.is_empty(), "left behind: {leftovers:?}");
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_original_can_still_be_moved_to_the_backup_folder() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("space-readonly-backup");
+        let (keys, scan) = one_verified_file(&dir, "a.docx.locked", 15);
+        let original = dir.join("a.docx.locked");
+        let mut permissions = fs::metadata(&original).expect("metadata").permissions();
+        permissions.set_mode(0o444);
+        fs::set_permissions(&original, permissions).expect("chmod");
+
+        let backup = dir.join("encrypted-backup");
+        let report = apply_scan(
+            &scan,
+            &keys,
+            &ApplyOptions {
+                backup_dir: Some(backup.clone()),
+                ..ApplyOptions::default()
+            },
+        );
+
+        assert_eq!(report.recovered.len(), 1);
+        assert!(
+            report.recovered[0]
+                .backup_path
+                .as_ref()
+                .is_some_and(|path| path.is_file()),
+            "the read-only original reached the backup folder: {:?}",
+            report.failed
+        );
 
         fs::remove_dir_all(&dir).ok();
     }

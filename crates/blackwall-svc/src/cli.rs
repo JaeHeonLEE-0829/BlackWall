@@ -139,6 +139,11 @@ pub struct CliOptions {
     /// run must then write exactly the ticked ones — a selection that the command ignores
     /// would be a lie in the UI.
     pub recover_only: Vec<PathBuf>,
+    /// Recovery: pretend the target volume has this many bytes free (`--space-available`).
+    ///
+    /// Diagnostics only: it exists so a nearly-full disk can be rehearsed on a healthy
+    /// machine (and in CI). The gate's decisions and its refusal are identical either way.
+    pub space_available: Option<u64>,
     /// Machine-readable output (`--recover --json`, `--doctor --json`).
     pub json: bool,
     /// Run the self-diagnostics (`--doctor`).
@@ -202,6 +207,7 @@ impl Default for CliOptions {
             overwrite: false,
             recover_keys: Vec::new(),
             recover_only: Vec::new(),
+            space_available: None,
             recover_checkpoint: None,
             resume: false,
             progress_jsonl: false,
@@ -282,6 +288,8 @@ OPTIONS:
     --overwrite              With --recover: replace an existing target file.
     --recover-key <HEX>      Extra candidate key (repeatable).
     --recover-only <PATH>    With --recover: only act on this encrypted file (repeatable).
+    --space-available <N>    With --recover: pretend the target volume has N bytes free
+                             (diagnostics: rehearse a full disk without filling one).
     --recover-checkpoint <DIR>
                              With --recover: keep recover_checkpoint.json in DIR.
     --resume                 With --recover: skip files a previous run finished (re-verified).
@@ -458,6 +466,9 @@ where
                 options
                     .recover_only
                     .push(PathBuf::from(take_value(&flag, inline, &mut iter)?));
+            }
+            "--space-available" => {
+                options.space_available = Some(parse_number(&flag, inline, &mut iter)?);
             }
             "--sync-feed-url" => {
                 options.feed_sync_url = Some(take_value(&flag, inline, &mut iter)?);

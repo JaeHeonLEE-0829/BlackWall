@@ -36,6 +36,7 @@ mod notify;
 mod options;
 mod pipe_client;
 mod reconnect;
+mod taskbar;
 
 #[cfg(windows)]
 mod tray_win;
@@ -83,6 +84,7 @@ fn main() -> ExitCode {
         Command::PrintNotify => print_notify(&mut report),
         Command::NotifySelftest => print_notify_selftest(&mut report),
         Command::ReconnectSelftest => print_reconnect_selftest(&mut report),
+        Command::TaskbarSelftest => print_taskbar_selftest(&mut report),
         Command::InstanceStatus => {
             // Probe and release: the lock is held only for the length of this call.
             let check = instance::acquire();
@@ -283,6 +285,20 @@ fn print_notify_selftest(report: &mut String) -> ExitCode {
 /// the output is asserted (`restored outage_ms=…`, `outages=2`).
 fn print_reconnect_selftest(report: &mut String) -> ExitCode {
     for line in reconnect::selftest_lines() {
+        report.push_str(&line);
+        report.push('\n');
+    }
+    ExitCode::SUCCESS
+}
+
+/// Prints the scripted shell-restart recovery sequence (`--taskbar-selftest`).
+///
+/// Text instead of a claim: `explorer.exe` cannot be restarted inside the CI job, so the
+/// decision table behind the tray's `TaskbarCreated` handling is exercised on a fixed script
+/// and the output is asserted (`restart n=2 action=deferred`, `heal n=2 action=skipped`,
+/// `storm=true`).
+fn print_taskbar_selftest(report: &mut String) -> ExitCode {
+    for line in taskbar::selftest_lines() {
         report.push_str(&line);
         report.push('\n');
     }

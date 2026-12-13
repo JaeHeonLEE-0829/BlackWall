@@ -24,6 +24,7 @@
 //! | [`recover`] | Pure-Rust AES decryption, the `BWLK` container and the extracted-key recovery assistant |
 //! | [`robust`] | Reading damaged artifacts: BOM/UTF-16, empty or truncated JSON, key salvage, I/O messages |
 //! | [`singleton`] | One process per role: stale-lock reclamation, PID reuse, unwritable-folder fallback |
+//! | [`space`] | Free-space forecast before a recovery writes a single byte |
 //! | [`retention`] | Bounded logs/quarantine/backups, log rotation and the low-disk dump cap |
 //! | [`traits`] | `ProcessControl`, `NetworkIsolator`, `FsWatcher` abstractions + mocks |
 //! | [`pipeline`] | Suspend → isolate → dump responder built on those traits |
@@ -43,6 +44,7 @@ pub mod retention;
 pub mod robust;
 pub mod scorer;
 pub mod singleton;
+pub mod space;
 pub mod traits;
 
 pub use canary::{CanaryKind, CanaryPosition, CanarySpec};
@@ -65,6 +67,7 @@ pub use robust::{
 };
 pub use scorer::{BehavioralScorer, ScoreSnapshot, Severity, Signal};
 pub use singleton::{InstanceCheck, InstanceGuard, InstanceRecord, ProcessProbe, StaleReason};
+pub use space::{SpaceForecast, SpacePolicy, SpaceProbe, SpaceVerdict, UnknownSpace};
 pub use traits::{
     CallLog, DumpReport, FileAction, FileEvent, FsWatcher, NetworkIsolator, OsError,
     ProcessControl, ProcessGroupId, ProcessId,

@@ -40,7 +40,7 @@
          a deleted output must be the only file redone, a truncated checkpoint must be a
          warning rather than a failed batch, and `--progress-jsonl` must stream one JSON
          line per finished file on stderr,
-     12. runs `--doctor --json` (twelve checks, versioned document, no failure on a host
+     12. runs `--doctor --json` (thirteen checks, versioned document, no failure on a host
          without the driver) and `--sync-feed-only` against a closed port (the real TLS
          transport must report `status=offline` and exit 0); a stale isolation marker must be
          cleaned by the repairing run and left alone by `--no-repair`, and the intel database
@@ -49,7 +49,12 @@
      13. last, builds the MSI with `wix` (v5 toolset installed on demand through `dotnet
          tool install`; a runner that cannot obtain it offline is a SKIP, never a
          failure) and passes `-d DriverDir`, so the installer stages the exact signed
-         `blackwall_flt.sys` this run produced.
+         `blackwall_flt.sys` this run produced,
+     14. hardening wave 10: a real free-space plan from `GetDiskFreeSpaceExW` in the recovery
+         document and a rehearsed full disk (`--space-available`) that must refuse with exit 5
+         *before* writing a byte, `--taskbar-selftest` (the `TaskbarCreated` recovery
+         decisions: re-add, folded broadcast, deferred re-add, storm, balloon repair) and the
+         firewall-engine state in `--unisolate --json` and the doctor's thirteenth check.
 
     PowerShell 5.1 compatible by design (KH-004): no `&&`, no `??`, no ternary, explicit
     `-Encoding utf8`, and every native call checked through `$LASTEXITCODE`.
@@ -1101,6 +1106,52 @@ try {
             Assert-True -Condition ($dryVerified -ge 1) -Message ("dry run verified " + $dryVerified + " file(s) with an extracted key") | Out-Null
             Assert-True -Condition ($dryWritten -eq 0) -Message "dry run wrote nothing" | Out-Null
             Assert-True -Condition ($dryKeys -ge 1) -Message "dry run loaded the candidate keys" | Out-Null
+            # Free-space plan (hardening wave 10): the real volume is read with
+            # GetDiskFreeSpaceExW, so a dry run already tells the wizard what the batch needs.
+            $drySpace = Get-JsonField -Document $dryDocument -Name "space"
+            $drySpaceVerdict = [string](Get-JsonField -Document $drySpace -Name "verdict")
+            $drySpaceAvailable = Get-JsonField -Document $drySpace -Name "available_bytes"
+            $drySpaceNeeded = Get-JsonField -Document $drySpace -Name "needed_bytes"
+            Write-Summary ("[smoke] recover space: verdict=" + $drySpaceVerdict + " needed=" + $drySpaceNeeded + " available=" + $drySpaceAvailable)
+            Assert-True -Condition ($drySpaceVerdict -eq "fits") -Message ("the free-space plan says the batch fits (got " + $drySpaceVerdict + ")") | Out-Null
+            Assert-True -Condition ($null -ne $drySpaceAvailable -and [int64]$drySpaceAvailable -gt 0) -Message ("the plan carries a real free-space figure (got " + $drySpaceAvailable + ")") | Out-Null
+            Assert-True -Condition ($null -ne $drySpaceNeeded -and [int64]$drySpaceNeeded -gt 0) -Message ("the plan carries a needed-bytes figure (got " + $drySpaceNeeded + ")") | Out-Null
+        }
+
+        # 10b-quater. A nearly-full disk is rehearsed instead of produced: `--space-available`
+        #          replaces the OS figure, and the gate must refuse before writing a byte.
+        #          Exit 5 is its own answer ("free space"), not 4 ("nothing recoverable").
+        $fullOut = Join-Path $env:TEMP ("BlackWallRecoveredFull_CI_" + $stamp)
+        $fullRun = Invoke-Svc -SvcArgs @("--recover", $latest.FullName, "--recover-scan", $SandboxDir, "--recover-output", $fullOut, "--space-available", "1048576", "--json") -Label "recover-full-disk"
+        Write-Summary ("[smoke] recover on a full disk: exit=" + $fullRun.ExitCode)
+        Assert-True -Condition ($fullRun.ExitCode -eq 5) -Message ("--recover on a full volume exits 5 (got " + $fullRun.ExitCode + ")") | Out-Null
+        $fullDocument = ConvertFrom-JsonDocument -Text $fullRun.Output
+        Assert-True -Condition ($null -ne $fullDocument) -Message "--recover on a full volume printed a JSON document" | Out-Null
+        if ($null -ne $fullDocument) {
+            $fullBlocked = Get-JsonField -Document $fullDocument -Name "space_blocked"
+            $fullSpace = Get-JsonField -Document $fullDocument -Name "space"
+            $fullVerdict = [string](Get-JsonField -Document $fullSpace -Name "verdict")
+            $fullShortfall = Get-JsonField -Document $fullSpace -Name "shortfall_bytes"
+            $fullWritten = Get-JsonField -Document $fullDocument -Name "written"
+            Write-Summary ("[smoke] recover on a full disk: verdict=" + $fullVerdict + " shortfall=" + $fullShortfall + " written=" + $fullWritten)
+            Assert-True -Condition ($fullBlocked -eq $true) -Message "the document says space_blocked=true" | Out-Null
+            Assert-True -Condition ($fullVerdict -eq "short") -Message ("the plan says short (got " + $fullVerdict + ")") | Out-Null
+            Assert-True -Condition ($null -ne $fullShortfall -and [int64]$fullShortfall -gt 0) -Message "the plan says by how much the volume is short" | Out-Null
+            Assert-True -Condition ($fullWritten -eq 0) -Message "a blocked batch writes nothing" | Out-Null
+        }
+        if (Test-Path $fullOut) {
+            $fullFiles = @(Get-ChildItem -LiteralPath $fullOut -File -Recurse -ErrorAction SilentlyContinue)
+            Assert-True -Condition ($fullFiles.Count -eq 0) -Message ("the output folder of a blocked batch is empty (found " + $fullFiles.Count + " file(s))") | Out-Null
+        }
+        # A dry run on the same volume is information, not a failure: exit 0, numbers in the doc.
+        $dryFull = Invoke-Svc -SvcArgs @("--recover", $latest.FullName, "--recover-scan", $SandboxDir, "--dry-run", "--space-available", "0", "--json") -Label "recover-full-disk-dry"
+        Assert-True -Condition ($dryFull.ExitCode -eq 0) -Message ("a dry run on a full volume still exits 0 (got " + $dryFull.ExitCode + ")") | Out-Null
+        $dryFullDocument = ConvertFrom-JsonDocument -Text $dryFull.Output
+        if ($null -ne $dryFullDocument) {
+            $dryFullWarnings = @(Get-JsonField -Document $dryFullDocument -Name "warnings")
+            $dryFullText = $dryFullWarnings -join " "
+            Assert-True -Condition ($dryFullText.Contains("not enough free space")) -Message "the dry run warns about the shortfall before the user presses recover" | Out-Null
+            Assert-True -Condition ($dryFullText.Contains("Nothing was written")) -Message "the warning says nothing was written" | Out-Null
         }
         foreach ($target in $presentTargets) {
             $suggested = [string](Get-JsonField -Document $target -Name "suggested_name")
@@ -1473,7 +1524,7 @@ try {
         }
     }
 
-    # 10c. Self-diagnostics: twelve checks, a versioned JSON document, and a non-failing run
+    # 10c. Self-diagnostics: thirteen checks, a versioned JSON document, and a non-failing run
     #      on a host that has no driver loaded (warnings are not failures).
     $doctorDir = Join-Path $env:TEMP ("BlackWallDoctor_CI_" + $stamp)
     $doctorRun = Invoke-Svc -SvcArgs @(
@@ -1492,7 +1543,7 @@ try {
         $doctorOverall = Get-JsonField -Document $doctorDocument -Name "overall"
         Write-Summary ("[smoke] doctor: schema=" + $doctorSchema + " overall=" + $doctorOverall + " checks=" + $doctorChecks.Count)
         Assert-True -Condition ($doctorSchema -eq 1) -Message ("doctor JSON schema_version is 1 (got " + $doctorSchema + ")") | Out-Null
-        Assert-True -Condition ($doctorChecks.Count -eq 12) -Message ("doctor reported 12 checks (got " + $doctorChecks.Count + ")") | Out-Null
+        Assert-True -Condition ($doctorChecks.Count -eq 13) -Message ("doctor reported 13 checks (got " + $doctorChecks.Count + ")") | Out-Null
         $doctorIds = @()
         foreach ($check in $doctorChecks) {
             $checkId = Get-JsonField -Document $check -Name "id"
@@ -1501,7 +1552,7 @@ try {
             Write-Summary ("[smoke] doctor check: " + $checkId + " = " + $checkStatus)
             Assert-True -Condition (@("PASS", "WARN", "FAIL") -contains [string]$checkStatus) -Message ("doctor check " + $checkId + " has a valid status") | Out-Null
         }
-        foreach ($requiredId in @("kernel-port", "etw", "intel-db", "config-json", "font", "data-dir", "driver-staging", "isolation-state", "retention", "startup-lock", "intel-rules", "service-recovery")) {
+        foreach ($requiredId in @("kernel-port", "etw", "intel-db", "config-json", "font", "data-dir", "driver-staging", "isolation-state", "retention", "startup-lock", "intel-rules", "service-recovery", "firewall-engine")) {
             Assert-True -Condition ($doctorIds -contains $requiredId) -Message ("doctor reports the " + $requiredId + " check") | Out-Null
         }
         # No driver is loaded on a runner, so that check must never claim PASS.
@@ -2229,7 +2280,7 @@ try {
                 Assert-True -Condition (Test-Path -LiteralPath (Join-Path $bundleDir $bundleFile)) -Message ("the bundle holds " + $bundleFile) | Out-Null
             }
             $bundleDoctor = Get-Content -LiteralPath (Join-Path $bundleDir "doctor.json") -Raw -Encoding UTF8 | ConvertFrom-Json
-            Assert-True -Condition (@($bundleDoctor.checks).Count -eq 12) -Message ("the bundle's doctor report has all twelve checks (got " + @($bundleDoctor.checks).Count + ")") | Out-Null
+            Assert-True -Condition (@($bundleDoctor.checks).Count -eq 13) -Message ("the bundle's doctor report has all thirteen checks (got " + @($bundleDoctor.checks).Count + ")") | Out-Null
             Assert-True -Condition ([int]$bundleDoctor.fixed -eq 0) -Message "exporting a bundle repaired nothing (fixed=0)" | Out-Null
             $bundleText = ""
             foreach ($bundleJson in @(Get-ChildItem -LiteralPath $bundleDir -Recurse -Filter *.json -File)) {
@@ -2513,6 +2564,30 @@ try {
     Assert-True -Condition ($reconnectRun.Output.Contains("restored outage_ms=4000 failed_polls=2")) -Message "the tray measures the outage and how many polls failed" | Out-Null
     Assert-True -Condition ($reconnectRun.Output.Contains("summary online=true outages=2 restores=2")) -Message "two outages, two recoveries, and it ends online" | Out-Null
 
+    # Hardening wave 10: `explorer.exe` restarting erases every notification-area icon in the
+    # session. The runner cannot restart the shell inside a job, so the decision table is
+    # driven over a fixed script (restart, a folded broadcast, the deferred re-add, a storm of
+    # five, and a balloon whose icon the shell lost) and the decisions are asserted here.
+    $taskbarRun = Invoke-Tray -TrayArgs @("--taskbar-selftest")
+    Assert-True -Condition ($taskbarRun.ExitCode -eq 0) -Message ("blackwall-tray --taskbar-selftest exited 0 (got " + $taskbarRun.ExitCode + ")") | Out-Null
+    Write-Summary "[smoke] tray --taskbar-selftest:"
+    foreach ($taskbarLine in ($taskbarRun.Output -split "`r?`n")) {
+        if ($taskbarLine.Trim().Length -gt 0) {
+            Write-Summary ("[smoke] | " + $taskbarLine)
+        }
+    }
+    Assert-True -Condition ($taskbarRun.Output.Contains("restart n=1 action=re_add")) -Message "the first TaskbarCreated re-adds the icons" | Out-Null
+    Assert-True -Condition ($taskbarRun.Output.Contains("restart n=2 action=deferred")) -Message "a second broadcast inside the spacing is folded, not repeated" | Out-Null
+    Assert-True -Condition ($taskbarRun.Output.Contains("deferred n=1 due_early=false")) -Message "the folded re-add does not happen before it is due" | Out-Null
+    Assert-True -Condition ($taskbarRun.Output.Contains("deferred n=2 action=re_add")) -Message "the folded re-add happens once it is due" | Out-Null
+    Assert-True -Condition ($taskbarRun.Output.Contains("storm=true")) -Message "a burst of restarts is reported as a storm" | Out-Null
+    Assert-True -Condition ($taskbarRun.Output.Contains("heal n=1 action=re_add_icon")) -Message "a failed balloon repairs the icon it needs" | Out-Null
+    Assert-True -Condition ($taskbarRun.Output.Contains("heal n=2 action=skipped")) -Message "the repair is throttled so a broken shell is not hammered" | Out-Null
+    Assert-True -Condition ($taskbarRun.Output.Contains("taskbar summary restarts=")) -Message "the selftest reports its counters" | Out-Null
+    # `--print-notify` runs the same code path a real balloon takes, including the shell-repair
+    # step before it; on a healthy runner there is nothing to repair and it says so.
+    Assert-True -Condition ($taskbarRun.Output.Contains("readd_failures=0")) -Message "no icon re-add was refused in the script" | Out-Null
+
     # The same policy against the live service: one freeze is on screen, so exactly one
     # balloon is due — and the dump shows the cooldown the tray applies.
     $notifyLiveRun = Invoke-Tray -TrayArgs @("--print-notify")
@@ -2596,7 +2671,7 @@ try {
         }
     }
     Assert-True -Condition ($doctorTabRun.Output.Contains("loaded=true")) -Message "the doctor tab loaded a report" | Out-Null
-    Assert-True -Condition ($doctorTabRun.Output.Contains("checks=12")) -Message "the doctor tab shows all twelve checks" | Out-Null
+    Assert-True -Condition ($doctorTabRun.Output.Contains("checks=13")) -Message "the doctor tab shows all thirteen checks" | Out-Null
     Assert-True -Condition ($doctorTabRun.Output.Contains("fixed=0")) -Message "the doctor tab reports the auto-fixed count (nothing to fix here)" | Out-Null
     # Korean is built from code points: this file is UTF-8 without a BOM and PowerShell 5.1
     # would read a literal as ANSI mojibake (KH-004).
@@ -2751,7 +2826,13 @@ try {
             $escapeFound = Get-JsonField -Document $escapeDocument -Name "filters_found"
             $escapeRemoved = Get-JsonField -Document $escapeDocument -Name "filters_removed"
             $escapeCleared = Get-JsonField -Document $escapeDocument -Name "marker_cleared"
-            Write-Summary ("[smoke] escape: status=" + $escapeStatus + " found=" + $escapeFound + " removed=" + $escapeRemoved + " marker_cleared=" + $escapeCleared)
+            $escapeEngine = [string](Get-JsonField -Document $escapeDocument -Name "firewall_engine")
+            $escapeElapsed = Get-JsonField -Document $escapeDocument -Name "elapsed_ms"
+            Write-Summary ("[smoke] escape: status=" + $escapeStatus + " found=" + $escapeFound + " removed=" + $escapeRemoved + " marker_cleared=" + $escapeCleared + " firewall=" + $escapeEngine + " engine_ms=" + $escapeElapsed)
+            # Hardening wave 10: the engine state is read before anything is asked of WFP, so a
+            # stopped Base Filtering Engine is reported as that instead of as a permission error.
+            Assert-True -Condition ($escapeEngine -eq "running") -Message ("--unisolate reports the firewall engine as running on this host (got " + $escapeEngine + ")") | Out-Null
+            Assert-True -Condition ($null -ne $escapeElapsed) -Message "--unisolate reports how long the engine talk took" | Out-Null
             Assert-True -Condition ($escapeStatus -eq "clean") -Message ("--unisolate reports status=clean (got " + $escapeStatus + ")") | Out-Null
             Assert-True -Condition ($escapeFound -ge 12) -Message ("--unisolate found the 12 host-isolation filters (" + $escapeFound + ")") | Out-Null
             Assert-True -Condition ($escapeRemoved -ge 12) -Message ("--unisolate deleted the filters of another process's WFP session (" + $escapeRemoved + ")") | Out-Null
@@ -3011,7 +3092,7 @@ finally {
 
     if ($script:failures -eq 0) {
         Write-Summary ("[smoke] packaging: driver staged in the MSI=" + $script:msiDriverStaged + " msi_bytes=" + $script:msiBytes + " driver_dir=" + $script:driverStagingDir)
-        Write-Summary "[smoke] RESULT: PASS - canary detection, suspension, dump, key recovery, the AES recovery assistant (dry run + byte-identical files), the extreme-condition recovery resilience (BOM, 0-byte and truncated key files, a file held open by another program, Korean/spaced names), the twelve doctor checks, the offline feed-sync fallback, the WFP emergency escape (--unisolate deleting another process's filters and the live service reconciling), the retention/disk guard (--prune-only), the single-instance guards for service and tray, the installer upgrade/uninstall audit, kernel ETW attribution, the decoy watchdog freeze, the three-tab dashboard view model (protection cards, threat banner, timeline, recovery wizard, doctor tab), the recovery selection (--recover-only), the resumable recovery batch (--resume twice, a deleted output redone, a truncated checkpoint survived, JSONL progress on stderr), the doctor cleaning a stale isolation and leaving a locked database alone, and the tray IPC actions (resume/terminate/host isolation) verified"
+        Write-Summary "[smoke] RESULT: PASS - canary detection, suspension, dump, key recovery, the AES recovery assistant (dry run + byte-identical files), the extreme-condition recovery resilience (BOM, 0-byte and truncated key files, a file held open by another program, Korean/spaced names), the thirteen doctor checks, the offline feed-sync fallback, the WFP emergency escape (--unisolate deleting another process's filters and the live service reconciling), the retention/disk guard (--prune-only), the single-instance guards for service and tray, the installer upgrade/uninstall audit, kernel ETW attribution, the decoy watchdog freeze, the three-tab dashboard view model (protection cards, threat banner, timeline, recovery wizard, doctor tab), the recovery selection (--recover-only), the resumable recovery batch (--resume twice, a deleted output redone, a truncated checkpoint survived, JSONL progress on stderr), the free-space gate (a real GetDiskFreeSpaceExW plan and a rehearsed full disk refusing with exit 5 before writing a byte), the shell-restart recovery of both tray icons (TaskbarCreated re-add, folded broadcast, storm, balloon repair), the firewall-engine check and the escape hatch reporting BFE state, the doctor cleaning a stale isolation and leaving a locked database alone, and the tray IPC actions (resume/terminate/host isolation) verified"
     } else {
         Write-Summary ("[smoke] RESULT: FAIL - " + $script:failures + " assertion(s) failed")
     }

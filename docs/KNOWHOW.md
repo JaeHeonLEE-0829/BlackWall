@@ -117,6 +117,10 @@
 | [KH-095](#kh-095-검증-전에-etag를-쓰지-마라--한-번의-깨진-응답이-영원한-최신이다) | 검증 전에 ETag를 쓰지 마라 — 한 번의 깨진 응답이 영원한 "최신"이다 | `crates/blackwall-intel/src/updater.rs` | `#updater` `#security` `#rust` | 2026-12-13 |
 | [KH-096](#kh-096-서명된-옛-릴리스는-업데이트가-아니다--버전은-경로-조각이고-바닥은-설치본이다) | 서명된 옛 릴리스는 업데이트가 아니다 — 버전은 경로 조각이고, 바닥은 설치본이다 | `crates/blackwall-intel/src/updater.rs` | `#updater` `#security` | 2026-12-13 |
 | [KH-097](#kh-097-증거와-결정을-분리하라--해시가-바뀌었다는-사실은-업데이트인지-교체인지-말하지-않는다) | 증거와 결정을 분리하라 — 해시가 바뀌었다는 사실은 업데이트인지 교체인지 말하지 않는다 | `crates/blackwall-svc/src/allowlist.rs`, `crates/blackwall-tray/src/dashboard/overview.rs` | `#security` `#ui` | 2026-12-13 |
+| [KH-098](#kh-098-의사복구탈출구가-묻는-대상은-멈출-수-있다--유한-대기로-물어라) | 의사·복구·탈출구가 묻는 대상은 멈출 수 있다 — 유한 대기로 물어라 | `crates/blackwall-core/src/robust.rs`, `crates/blackwall-svc/src/{flt_port,wfp,isolation}.rs` | `#driver` `#hardening` `#rust` | 2026-12-13 |
+| [KH-099](#kh-099-taskbarcreated는-top-level-창에만-온다--메시지-전용-창의-트레이-아이콘은-셸-재시작-뒤-영원히-사라진다) | `TaskbarCreated`는 top-level 창에만 온다 — 메시지 전용 창의 트레이 아이콘은 셸 재시작 뒤 사라진다 | `crates/blackwall-tray/src/{notify,taskbar,tray_win}.rs` | `#tray` `#win32` `#ui` | 2026-12-13 |
+| [KH-100](#kh-100-꽉-찬-디스크는-권한-없음으로-보인다--쓰기-전에-계산하고-임시-파일은-실패해도-지워라) | 꽉 찬 디스크는 "권한 없음"으로 보인다 — 쓰기 전에 계산하고 임시 파일은 실패해도 지워라 | `crates/blackwall-core/src/space.rs`, `recover.rs`, `blackwall-svc/src/space_probe.rs` | `#recovery` `#hardening` `#rust` | 2026-12-13 |
+| [KH-101](#kh-101-방화벽-엔진이-멈춰-있으면-관리자-권한이-아니라-bfe가-멈췄다고-말해야-한다) | 방화벽 엔진이 멈춰 있으면 "관리자 권한"이 아니라 "BFE가 멈췄다"고 말해야 한다 | `crates/blackwall-svc/src/{firewall,isolation,doctor}.rs` | `#wfp` `#doctor` `#hardening` | 2026-12-13 |
 
 ---
 
@@ -1456,3 +1460,60 @@
   - **보안은 그대로**: 동결은 이미 끝났고 `bypass`는 꺼진 채다. 재개는 사용자가 누르는 버튼이고, 그 승인은 새 해시에 묶여 다음 교체에 다시 판단된다. 자동 재개·자동 화이트리스트는 없다.
   - `--allowlist-check`도 같은 triage와 두 갈래 문장을 출력해, 사건이 생기기 **전에** 같은 답을 얻을 수 있게 한다(JSON 필드 포함).
 - **재발 방지 주의사항**: "왜 막았나"를 설명하는 기능을 만들 때 ① **증거**(측정값)와 **결정**(막을지 말지)을 다른 필드에 두십시오 ② 증거가 결론처럼 읽히는 문장을 쓰지 마십시오("업데이트입니다" X, "업데이트일 수 있습니다 — 확인할 것: …" O) ③ 설명이 자동 조치를 켜지 않게 하십시오.
+
+### [KH-098] 의사·복구·탈출구가 묻는 대상은 멈출 수 있다 — 유한 대기로 물어라
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `crates/blackwall-core/src/robust.rs`(`with_deadline`, `DeadlineError`), `crates/blackwall-svc/src/flt_port.rs`(`PORT_PROBE_BUDGET_MS`, `PortProbe::TimedOut`), `crates/blackwall-svc/src/doctor.rs`(`check_kernel_port`), `crates/blackwall-svc/src/wfp.rs`(정리 예산), `crates/blackwall-svc/src/isolation.rs`(`PURGE_BUDGET_MS`)
+- **태그**: `#etw` `#driver` `#hardening` `#rust`
+- **상황 / 증상**: `--doctor`의 첫 검사는 `FilterConnectCommunicationPort`로 미니필터 포트에 붙는다. 이 API에는 타임아웃 인자가 없다. 드라이버가 로드되어 있지만 **멈춰 있으면**(필터 안에서 브레이크, 자체 I/O에서 교착) 이 호출은 돌아오지 않고, 사용자가 원인을 찾으려고 연 진단 명령이 그대로 멈춘다. `--unisolate`의 WFP 열거·삭제도 같은 성질이라, 탈출구가 함께 잠긴다.
+- **검증된 해결책**:
+  - `robust::with_deadline(budget, work)` — 작업을 워커 스레드에서 돌리고 `recv_timeout`으로 회수한다. 스레드는 **detach**한다(Rust에서 syscall 안의 스레드를 안전하게 중단할 수 없고, 호출자는 출력 후 곧 종료하는 원샷 CLI다). 중요한 것은 **호출자가 절대 막히지 않는 것**이다.
+  - 포트 프로브는 3초(`PORT_PROBE_BUDGET_MS`) → `PortProbe::TimedOut`이라는 **별도 상태**로 보고한다. "실패(권한/프로토콜)"와 "무응답(교착)"은 사용자가 할 일이 다르다 — 전자는 관리자 권한, 후자는 언로드/재부팅이다.
+  - WFP 정리에는 **전체 예산**(`PURGE_BUDGET_MS` = 20초)을 두고 레이어 사이·삭제 루프 안에서 `Instant::elapsed`로 확인한다. 예산을 넘으면 `PurgeOutcome.budget_exceeded`를 세우고 남은 일을 포기한 뒤, 보고서는 `partial` + "재부팅이 확실한 길"로 끝난다. **마커는 지우지 않는다**(다음 기동이 다시 정리한다).
+  - 테스트: `a_bounded_call_that_never_answers_is_a_timeout_not_a_hang`(120ms 예산, 5초 작업 → 1초 안에 반환), `a_cleanup_that_ran_out_of_budget_keeps_the_marker_and_says_reboot`.
+- **재발 방지 주의사항**: 커널·서비스·드라이버에 묻는 진단 경로를 새로 만들 때 ① 이 호출이 **멈출 수 있는가** ② 멈췄을 때 사용자가 기다리는 것이 합당한가 ③ 무응답을 "실패"와 **다른 상태**로 보고하는가를 확인하십시오. 타임아웃은 "검사를 건너뛴다"가 아니라 "무응답이라고 말한다"여야 합니다.
+
+### [KH-099] `TaskbarCreated`는 top-level 창에만 온다 — 메시지 전용 창의 트레이 아이콘은 셸 재시작 뒤 영원히 사라진다
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `crates/blackwall-tray/src/notify.rs`(balloon: `window`, `wnd_proc`, `add_icon`, `pump_shell_recovery`), `crates/blackwall-tray/src/taskbar.rs`(`ShellRecovery`), `crates/blackwall-tray/src/tray_win.rs`
+- **태그**: `#tray` `#win32` `#ui`
+- **상황 / 증상**: `explorer.exe`가 재시작하면(업데이트·크래시·사용자가 작업 표시줄을 죽임) 세션의 **모든 알림 영역 아이콘이 지워진다**. 셸은 `RegisterWindowMessageW("TaskbarCreated")`를 **모든 top-level 창에 브로드캐스트**해 다시 넣으라고 알린다. BlackWall의 방패 아이콘은 `tray-icon` 0.19가 스스로 처리하지만, **풍선 아이콘은 `HWND_MESSAGE`(메시지 전용 창)에 붙어 있었다** — 메시지 전용 창은 top-level이 아니므로 브로드캐스트를 받지 못한다. 증상은 조용하다: `Shell_NotifyIconW(NIM_MODIFY)`가 `FALSE`를 돌려줄 뿐, 사용자는 "동결됐다"는 알림이 끊긴 것을 나중에야 안다.
+- **검증된 해결책**:
+  - 풍선 창을 **숨은 top-level 창**으로 만든다: `WS_POPUP` + `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`, `WS_VISIBLE` 없음, 0×0. 작업 표시줄·Alt+Tab·클릭 영역에 나타나지 않으면서 브로드캐스트는 받는다.
+  - **창 프로시저에서는 세지 않는다**: `TaskbarCreated`를 받으면 카운터만 올리고(`PENDING_RESTARTS`), `NIM_ADD`는 트레이 루프(`pump_shell_recovery`, 50ms 주기)와 `BalloonSink::show`가 한다. 창 프로시저 안에서 셸을 호출하면 자신에게 재진입할 수 있다.
+  - **스로틀은 하되 영구 억제는 하지 않는다**(`taskbar::ShellRecovery`): 재추가 간격 1초, 그 안의 메시지는 **하나의 대기 재추가로 접힌다**(가장 이른 due 시각 유지 — 스트림이 계속 와도 영원히 미루지 않는다). 폭주(60초에 4회 이상)는 `storm=true`로 기록한다. 즉시 재추가가 일어나면 대기분은 취소한다(아이콘 깜빡임 방지).
+  - **`NIM_MODIFY` 실패는 증거다**: 아이콘이 없다는 뜻이므로 5초 간격으로 1회 `NIM_ADD` 후 재시도한다(`on_balloon_failed`). 영구 고장 셸에서 폴마다 `NIM_ADD`하는 것을 막는 것이 간격이다.
+  - 검증: Linux 단위 테스트 13개(`ShellRecovery`) + `--taskbar-selftest`(고정 스크립트: re_add → deferred → due_early=false → re_add → storm → heal/skipped) + Windows 스모크가 그 출력을 단언. `explorer.exe`를 재시작하는 일은 CI 잡 안에서 불가능하므로 **결정표를 출력으로 고정**했다.
+- **재발 방지 주의사항**: 알림 영역·셸 통합을 만들 때 ① 브로드캐스트를 받는 창인가(top-level인가) ② 재추가가 **상태(아이콘·툴팁·메뉴)** 를 복원하는가 ③ 폭주 시 영구 억제하지 않는가 ④ "실패"가 조용한 `FALSE`인 API에서 실패를 **증거로 승격**했는가를 확인하십시오.
+
+### [KH-100] 꽉 찬 디스크는 "권한 없음"으로 보인다 — 쓰기 전에 계산하고, 임시 파일은 실패해도 지워라
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `crates/blackwall-core/src/space.rs`(`SpacePolicy`·`SpaceVerdict`·`forecast`), `crates/blackwall-core/src/recover.rs`(`plan_space`, `apply_scan_guarded`, `write_atomic`, `move_to_backup`), `crates/blackwall-svc/src/space_probe.rs`(`GetDiskFreeSpaceExW`/`df`), `crates/blackwall-svc/src/recover_cli.rs`(`EXIT_NO_SPACE`, `--space-available`)
+- **태그**: `#recovery` `#hardening` `#rust`
+- **상황 / 증상**: 복구 배치는 검증된 파일마다 평문을 쓴다. `C:`가 거의 찼으면 앞의 몇 개는 성공하고, 그 다음 `write_all`이 `ERROR_DISK_FULL`(112)이나 `ERROR_HANDLE_DISK_FULL`로 실패한다. 사용자에게 보이는 것은 파일별 "access denied"/"not enough space"이고, 폴더에는 **`.bwrecover-….tmp` 반쪽 파일**이 남는다 — 어느 문서가 온전한지 알 수 없다. 원인은 ① 공간을 **쓰기 전에 계산하지 않은 것** ② `write_atomic`이 `File::create` 뒤 `write_all` 실패 시 임시 파일을 지우지 않은 것 ③ 백업 이동이 **읽기 전용 원본**에서 `MoveFileEx` 거부(Windows는 `FILE_ATTRIBUTE_READONLY` 파일의 rename/delete를 거부)로 실패한 것이다.
+- **검증된 해결책**:
+  - 평문 크기는 `BWLK` 헤더에 있으므로 **정확한 합**을 낸다(추정 아님). 여유 마진은 32 MiB 또는 5% 중 큰 값(`SpacePolicy`) — 파일시스템 메타데이터·동시에 존재하는 임시 파일·배치가 도는 동안의 다른 사용을 덮는다.
+  - 판정은 4가지: `fits` / `tight`(마진의 1/4 미만이 남음, 막지는 않음) / `short`(부족분 명시, **시작 거부**) / `unknown`(플랫폼이 못 알려줌 → **막지 않는다**: 공간을 모른다고 사용자 파일 복구를 거부하는 것이 더 나쁘다).
+  - `files == 0`인 배치는 **절대 막지 않는다** — 두 번째 `--recover`(이미 다 된 상태)가 꽉 찬 디스크에서 "이미 복구됨"을 말하지 못하면 안 된다.
+  - 대형 배치는 16파일마다 다시 측정하고, 마진보다 적게 남으면 **파일 사이에서** 멈춘다(체크포인트는 이미 저장됨 → `--resume`으로 이어서).
+  - 출구: `EXIT_NO_SPACE = 5` + `--recover --json`의 `space{verdict,needed_bytes,available_bytes,shortfall_bytes}` + `space_blocked: true`. **드라이런에서도 같은 계획**을 싣는다(위저드가 `[복구]` 누르기 전에 경고). `--space-available <BYTES>`로 꽉 찬 디스크를 **예행**한다(CI).
+  - `write_atomic`은 실패 시 임시 파일을 지운다. 백업 이동은 평범한 rename이 실패하고 원본이 읽기 전용일 때만 속성을 풀고 1회 재시도하며, 그 사실을 `notes`에 남긴다.
+  - 테스트: core 17개(`a_full_disk_stops_the_batch_before_the_first_file`, `a_volume_that_runs_out_mid_batch_stops_between_files`, `a_write_that_fails_leaves_no_temporary_behind`, `a_read_only_original_can_still_be_moved_to_the_backup_folder`, `files_that_will_not_be_written_are_not_counted_against_the_disk` …) + svc 2개(exit 5 / 드라이런 0).
+- **재발 방지 주의사항**: "여러 파일을 쓰는" 기능을 만들 때 ① 총 필요량을 **쓰기 전에** 계산했는가 ② 모를 때의 기본값이 **진행**인가(차단이 아님) ③ 실패가 임시 산출물을 남기지 않는가 ④ 공간 부족을 **다른 exit code/문장**으로 말하는가를 확인하십시오.
+
+### [KH-101] 방화벽 엔진이 멈춰 있으면 "관리자 권한"이 아니라 "BFE가 멈췄다"고 말해야 한다
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/firewall.rs`(`FirewallState`, `state_from_service_state`, `query`), `crates/blackwall-svc/src/isolation.rs`(`run_escape_with`), `crates/blackwall-svc/src/doctor.rs`(`check_firewall_engine`)
+- **태그**: `#wfp` `#doctor` `#hardening`
+- **상황 / 증상**: WFP의 모든 실패를 "관리자 권한 필요"로 안내하던 시절, **BFE(Base Filtering Engine) 서비스가 정지**된 PC에서는 `FwpmEngineOpen0`이 `FWP_E_SERVICE_NOT_RUNNING`(`0x8032_000C`)으로 실패했다. 사용자는 전원을 켜도 안 되는 안내를 받았고, 더 나쁘게는 `--doctor`의 격리 검사가 그 실패를 `NotEvaluated`로 접어 **PASS**로 보고했다 — 실제로는 **아무 방화벽도 집행되지 않는** 상태였다(BlackWall의 호스트 격리도, Windows 방화벽도).
+- **검증된 해결책**:
+  - 상태를 **WFP보다 먼저 SCM으로** 읽는다(`firewall::query`: `OpenSCManagerW` → `OpenServiceW("BFE")` → `QueryServiceStatusEx`). `dwCurrentState` → `Running` / `Stopped{label}` / `NotInstalled` / `Unknown` / `NotEvaluated` 분류는 숫자 매핑 함수로 분리해 Linux에서 전수 테스트한다.
+  - `nothing_can_be_filtered()`는 **Stopped/NotInstalled만** 참이다. `Unknown`은 참이 아니다 — SCM 조회 실패를 "격리가 풀렸다"로 바꾸면 사용자가 잘못된 결정을 한다.
+  - `--unisolate`: 엔진이 멈춰 있으면 **WFP에 아무것도 묻지 않고**(묻으면 실패가 권한 오류처럼 보인다) `status=clean` + `firewall_engine=stopped` + `net start bfe` 안내 + `elapsed_ms`. 마커는 지운다(남은 격리는 없다).
+  - `--doctor`: **13번째 검사 `firewall-engine`**. `FAIL`은 보호가 실제로 꺼진 경우(Stopped/NotInstalled)에만, `Unknown`은 WARN(KH-090 규칙). 대시보드 슬롯 목록에도 추가(순서는 끝에 붙임, KH-082).
+  - 테스트: `firewall` 6개(상태 매핑·unknown 낙관 금지), `isolation` 3개(멈춘 엔진은 묻지 않음 / unknown은 그대로 정리 / 예산 초과는 마커 유지), doctor JSON 검사 수 12→13.
+- **재발 방지 주의사항**: 플랫폼 서비스에 의존하는 기능에서 실패 코드를 해석할 때 ① 그 실패가 **권한**인지 **서비스 정지**인지 구분했는가 ② 서비스 정지는 "보호가 꺼졌다"는 사실이므로 PASS로 접지 않았는가 ③ 상태를 모를 때 낙관(정상)으로도 비관(격리 해제)으로도 단정하지 않았는가를 확인하십시오.

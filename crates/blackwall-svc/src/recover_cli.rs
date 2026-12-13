@@ -16,17 +16,24 @@
 //!   ([`RECOVER_SCHEMA_VERSION`]) because the dashboard reads it.
 //!
 //! Exit codes: `0` a file was (or, in a dry run, could be) recovered, `3` no candidate keys
-//! were found, `4` nothing was recoverable, `2` usage error.
+//! were found, `4` nothing was recoverable, `5` the volume is too full to write safely
+//! (nothing was written, or the batch stopped between files), `2` usage error.
 
 use std::path::{Path, PathBuf};
 
 use blackwall_core::recover::{
-    apply_scan_with_progress, load_candidates, now_ms, scan_directory_resumable, AesMode,
+    apply_scan_guarded, load_candidates, now_ms, plan_space, scan_directory_resumable, AesMode,
     ApplyOptions, ApplyReport, KeyCandidate, KeySource, ProgressControl, ProgressEvent,
     ProgressPhase, RecoveryCheckpoint, RecoveryMethod, RecoveryScan, RecoveryStatus, ScanOptions,
 };
 use blackwall_core::robust;
+use blackwall_core::space::{self, SpaceProbe};
 use serde::Serialize;
+
+use crate::space_probe::PlatformSpaceProbe;
+
+#[cfg(test)]
+use blackwall_core::recover::apply_scan_with_progress;
 
 /// Version of the `--json` document below.
 pub const RECOVER_SCHEMA_VERSION: u32 = 1;
@@ -76,6 +83,11 @@ pub struct RecoverRequest {
     /// half. The batch checks the path at every file boundary, so the stop lands in the gap
     /// where the checkpoint is consistent (KH-075).
     pub stop_file: Option<PathBuf>,
+    /// Pretend the target volume has this many bytes free (`--space-available`).
+    ///
+    /// Diagnostics: a nearly-full disk cannot be produced in CI, and the refusal it earns is
+    /// the code path that must not be wrong. `None` asks the OS.
+    pub space_available: Option<u64>,
 }
 
 /// Exit codes, mirrored in `USAGE`.
@@ -86,6 +98,10 @@ pub const EXIT_USAGE: u8 = 2;
 pub const EXIT_NO_KEYS: u8 = 3;
 /// Keys were available but no file could be recovered.
 pub const EXIT_NOTHING: u8 = 4;
+/// The volume does not have room for the batch; nothing was written (or the batch stopped
+/// between files). Distinct from [`EXIT_NOTHING`] because the fix is "free space", not
+/// "find a key".
+pub const EXIT_NO_SPACE: u8 = 5;
 
 /// Machine-readable output of one `--recover` run.
 #[derive(Debug, Clone, Serialize)]
@@ -141,6 +157,16 @@ pub struct RecoverDocument {
     pub checkpoint_path: Option<String>,
     /// `true` when the batch stopped early (a checkpoint is still valid).
     pub stopped: bool,
+    /// `true` when the batch never started (or stopped) because the volume is too full.
+    ///
+    /// Its own field, with its own exit code (5): the user has not lost anything, they have
+    /// to free space — a different sentence from "nothing was recoverable".
+    pub space_blocked: bool,
+    /// The free-space plan: plaintext bytes, margin, what the volume has, and the verdict.
+    ///
+    /// Also present in a dry run, so the wizard can warn before `[복구]` is pressed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub space: Option<serde_json::Value>,
     /// Per-file scan results.
     pub files: Vec<FileEntry>,
     /// Problems met while walking or writing.
@@ -331,6 +357,43 @@ pub fn run(request: &RecoverRequest) -> u8 {
     warnings.extend(scan.warnings.iter().cloned());
     let scan = restrict_to_selection(scan, &request.only, &mut warnings);
 
+    let apply_options = ApplyOptions {
+        output_dir: request.output_dir.clone(),
+        accept_probable: request.accept_probable,
+        backup_dir: request.backup_dir.clone(),
+        overwrite: request.overwrite,
+        checkpoint_dir: if request.dry_run {
+            None
+        } else {
+            checkpoint_dir.clone()
+        },
+        resume: request.resume,
+    };
+
+    // `--space-available` replaces the OS answer (diagnostics and CI); everything else goes
+    // through the platform probe.
+    let probe: Box<dyn SpaceProbe> = match request.space_available {
+        Some(bytes) => Box::new(space::FixedSpace(Some(bytes))),
+        None => Box::new(PlatformSpaceProbe),
+    };
+
+    // The free-space plan, before anything is written and in both modes: a dry run puts it
+    // in the document so the wizard can warn before `[복구]` is pressed, and an apply pass
+    // measures the same thing before its first byte (the core gate then refuses to start).
+    let plan = plan_space(
+        &scan,
+        &apply_options,
+        previous.as_ref(),
+        &space::SpacePolicy::default(),
+        probe.as_ref(),
+    );
+    if plan.verdict.blocks() {
+        push_unique(&mut warnings, plan.blocking_message());
+    }
+    if !request.json {
+        println!("[recover] space: {}", plan.describe());
+    }
+
     let applied = if request.dry_run {
         None
     } else {
@@ -349,26 +412,17 @@ pub fn run(request: &RecoverRequest) -> u8 {
             }
             ProgressControl::Continue
         };
-        Some(apply_scan_with_progress(
+        Some(apply_scan_guarded(
             &scan,
             &keys,
-            &ApplyOptions {
-                output_dir: request.output_dir.clone(),
-                accept_probable: request.accept_probable,
-                backup_dir: request.backup_dir.clone(),
-                overwrite: request.overwrite,
-                checkpoint_dir: if request.dry_run {
-                    None
-                } else {
-                    checkpoint_dir.clone()
-                },
-                resume: request.resume,
-            },
+            &apply_options,
+            &space::SpacePolicy::default(),
+            probe.as_ref(),
             &mut notify,
         ))
     };
 
-    let document = build_document(
+    let mut document = build_document(
         request,
         &scan,
         key_path.as_ref(),
@@ -376,6 +430,10 @@ pub fn run(request: &RecoverRequest) -> u8 {
         &warnings,
         &scan_root_display,
     );
+    // The plan is not the batch's opinion: it is what the volume said. It goes into the
+    // document whether or not the batch ran (a dry run needs it most).
+    document.space = Some(plan.to_json());
+    document.space_blocked = applied.as_ref().is_some_and(|report| report.space_blocked);
 
     if request.json {
         match serde_json::to_string_pretty(&document) {
@@ -394,6 +452,11 @@ pub fn run(request: &RecoverRequest) -> u8 {
     // here would make the wizard show an error over a correct, deliberate stop.
     if document.stopped {
         return EXIT_OK;
+    }
+    // A volume without room is its own answer: nothing was written, and the message says
+    // what to do about it (free space, then run again — recovered files are skipped).
+    if document.space_blocked {
+        return EXIT_NO_SPACE;
     }
     // A batch whose files are already on disk (proved by digest) did its job; only then is a
     // missing candidate list not a failure worth exiting 3 for.
@@ -539,6 +602,8 @@ fn build_document(
             .and_then(|report| report.checkpoint_path.as_ref())
             .map(|path| path.display().to_string()),
         stopped: applied.as_ref().is_some_and(|report| report.stopped),
+        space_blocked: false,
+        space: None,
         failed,
         output_dir: request
             .output_dir
@@ -938,6 +1003,46 @@ mod tests {
         assert_eq!(std::fs::read(&written).expect("read"), plaintext);
         assert!(backup.join("!00_bw_canary_01.docx.locked").is_file());
         assert!(!dir.join("!00_bw_canary_01.docx.locked").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_full_volume_exits_five_and_writes_nothing() {
+        // `--space-available` is how a full disk is rehearsed without filling one: the gate,
+        // the message and the exit code are the same code path the user hits on a real C:.
+        let (dir, _plaintext) = incident("space-short");
+        let out = dir.join("out");
+        let request = RecoverRequest {
+            incident_dir: dir.clone(),
+            output_dir: Some(out.clone()),
+            space_available: Some(1024),
+            ..RecoverRequest::default()
+        };
+
+        assert_eq!(run(&request), EXIT_NO_SPACE);
+        assert!(
+            !out.join("!00_bw_canary_01.docx").exists(),
+            "nothing may be written when the volume is too full"
+        );
+        // The encrypted original is untouched as well.
+        assert!(dir.join("!00_bw_canary_01.docx.locked").is_file());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_dry_run_on_a_full_volume_still_reports_successfully() {
+        // The dry run writes nothing, so a shortfall is information for the wizard, not a
+        // failure: exit 0, and the JSON document carries the numbers.
+        let (dir, _plaintext) = incident("space-dry");
+        let request = RecoverRequest {
+            incident_dir: dir.clone(),
+            dry_run: true,
+            json: true,
+            space_available: Some(0),
+            ..RecoverRequest::default()
+        };
+
+        assert_eq!(run(&request), EXIT_OK);
         std::fs::remove_dir_all(&dir).ok();
     }
 

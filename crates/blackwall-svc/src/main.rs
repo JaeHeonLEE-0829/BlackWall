@@ -37,6 +37,7 @@ mod doctor;
 mod dumper;
 mod etw;
 mod exclusions;
+mod firewall;
 mod flt_port;
 mod freezer;
 mod hygiene;
@@ -50,6 +51,7 @@ mod recover_cli;
 mod runtime;
 mod scm_hardening;
 mod shutdown;
+mod space_probe;
 mod support_bundle;
 mod watchdog;
 mod watcher;
@@ -424,12 +426,16 @@ fn main() -> ExitCode {
     if options.unisolate {
         let config = ServiceConfig::for_maintenance(&options);
         let marker = isolation::IsolationMarker::new(&config.quarantine_root);
-        let report = isolation::run_escape(
+        // The engine state is read first: a stopped Base Filtering Engine is the one reason a
+        // purge finds nothing while the host is not isolated, and it must be reported as that
+        // rather than as a permission problem (hardening wave 10).
+        let report = isolation::run_escape_with(
             &marker,
             &isolation::PlatformPurger,
             authz::process_is_elevated(),
             options.dry_run,
             now_ms(),
+            &firewall::query(),
         );
         if options.json {
             println!("{}", report.json());
@@ -462,6 +468,7 @@ fn main() -> ExitCode {
             resume: options.resume,
             progress_jsonl: options.progress_jsonl,
             stop_file: options.recover_stop_file.clone(),
+            space_available: options.space_available,
         };
         return ExitCode::from(recover_cli::run(&request));
     }
