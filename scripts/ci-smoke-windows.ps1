@@ -2190,11 +2190,14 @@ try {
         $plantedKey = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
         $plantedKeysJson = '{"schema_version":1,"pid":1,"dump_path":"fast_rw_dump.bin","dump_bytes":64,"scanned_at_ms":1,"candidate_count":1,"truncated":false,"candidates":[{"offset":1024,"variant":"AES-256","key_len":32,"schedule_len":240,"key_hex":"' + $plantedKey + '"}]}'
         Set-Content -LiteralPath (Join-Path $bundleIncidentDir "key_candidates.json") -Value $plantedKeysJson -Encoding ASCII
-        $plantedIncidentJson = '{"schema_version":1,"event_id":"1765000000000-1","pid":1,"group_id":1,"image_path":"C:\\BlackWallSandbox_CI\\blackwall-sim.exe","score":100,"severity":"critical","signals":[{"code":"canary_modify","weight":100,"occurrences":1,"first_seen_ms":1}],"detected_at_ms":1765000000000,"generated_at_ms":1765000000100,"frozen":true,"suspended_pids":[1],"terminated":false,"latency_ms":5,"quarantine_dir":"x","key_scan":{"path":"key_candidates.json","candidate_count":1,"truncated":false},"score_breakdown":{"total":100,"critical_threshold":100,"decisive":["canary_modify"],"lines":[],"facts":{"canary_hit":true,"trigger":"canary_file","rename_burst":0,"mass_modify":false,"entropy_spike":false,"intel_match":false,"watchdog_kill":false,"recovery_disable":false,"c2_attempt":false,"authenticode":"unsigned","exclusion":"not_excluded"},"suppressed":[],"note":"score 100 - canary modify"},"response_steps":["suspend:1:ok"],"errors":[]}'
+        $plantedIncidentJson = '{"schema_version":1,"event_id":"1765000000000-1","pid":1,"group_id":1,"image_path":"C:\\BlackWallSandbox_CI\\blackwall-sim.exe","score":100,"severity":"critical","signals":[{"code":"canary_modify","weight":100,"occurrences":1,"first_seen_ms":1}],"detected_at_ms":1765000000000,"generated_at_ms":1765000000100,"frozen":true,"suspended_pids":[1],"terminated":false,"latency_ms":5,"quarantine_dir":"x","key_scan":{"path":"key_candidates.json","candidate_count":1,"truncated":false},"score_breakdown":{"total":100,"critical_threshold":100,"decisive":["canary_modify"],"lines":[],"key_hex":"' + $plantedKey + '","facts":{"canary_hit":true,"trigger":"canary_file","rename_burst":0,"mass_modify":false,"entropy_spike":false,"intel_match":false,"watchdog_kill":false,"recovery_disable":false,"c2_attempt":false,"authenticode":"unsigned","exclusion":"not_excluded"},"suppressed":[],"note":"score 100 - canary modify"},"response_steps":["suspend:1:ok"],"errors":[]}'
         Set-Content -LiteralPath (Join-Path $bundleIncidentDir "incident.json") -Value $plantedIncidentJson -Encoding UTF8
         Set-Content -LiteralPath (Join-Path $bundleIncidentDir "fast_rw_dump.bin") -Value "RAW-PROCESS-MEMORY-MARKER" -Encoding ASCII
 
-        $bundleRun = Invoke-Svc -SvcArgs @("--support-bundle", $hangulRoot, "--quarantine-dir", $bundleQuarantine, "--json") -Label "support-bundle"
+        # The console service wrote this log earlier in the run, so the bundle tails a real one
+        # (a service started without --log-file has no log to tail, and the manifest says
+        # `missing` instead of inventing one).
+        $bundleRun = Invoke-Svc -SvcArgs @("--support-bundle", $hangulRoot, "--quarantine-dir", $bundleQuarantine, "--log-file", $svcLog, "--json") -Label "support-bundle"
         Write-Summary ("[smoke] support bundle: exit=" + $bundleRun.ExitCode)
         Assert-True -Condition ($bundleRun.ExitCode -eq 0) -Message ("--support-bundle in a Korean path with a space exits 0 (got " + $bundleRun.ExitCode + ")") | Out-Null
         $bundleReport = ConvertFrom-JsonDocument -Text $bundleRun.Output
@@ -2206,6 +2209,8 @@ try {
             Assert-True -Condition ($bundleDir.Contains($([string]([char]0xD55C)) + $([string]([char]0xAE00)))) -Message "the bundle lives inside the Korean path the user named" | Out-Null
             Assert-True -Condition ((Split-Path -Leaf $bundleDir).StartsWith("blackwall-support-")) -Message "the bundle folder is timestamped, so two exports never collide" | Out-Null
             Assert-True -Condition (Test-Path -LiteralPath $bundleManifest) -Message "the manifest exists" | Out-Null
+            $bundleLog = @(Get-ChildItem -LiteralPath $bundleDir -Recurse -File -Filter *.log)
+            Assert-True -Condition ($bundleLog.Count -ge 1) -Message ("the service log was tailed into the bundle (" + $bundleLog.Count + " log file(s))") | Out-Null
             foreach ($bundleFile in @("doctor.json", "service-recovery.json", "incidents.json", "manifest.json")) {
                 Assert-True -Condition (Test-Path -LiteralPath (Join-Path $bundleDir $bundleFile)) -Message ("the bundle holds " + $bundleFile) | Out-Null
             }
