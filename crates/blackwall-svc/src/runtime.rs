@@ -2895,8 +2895,17 @@ mod tests {
                 .ends_with("!00_bw_canary_01.docx"),
             "{breakdown}"
         );
-        // Linux has no WinVerifyTrust, so the honest answer is `unknown`, not `unsigned`.
-        assert_eq!(breakdown["facts"]["authenticode"], "unknown");
+        // Linux has no WinVerifyTrust and answers `unknown`; the Windows runner can ask and
+        // answers `unsigned` for a test image with no signature. Both are honest — what must
+        // never happen is `signed`, which would mean a freeze that the fast path allowed
+        // (KH-050: assert the decision, not the platform's vocabulary).
+        let authenticode = breakdown["facts"]["authenticode"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            authenticode == "unknown" || authenticode == "unsigned",
+            "{breakdown}"
+        );
         assert_eq!(breakdown["facts"]["exclusion"], "not_excluded");
         assert_eq!(breakdown["facts"]["allowlist"], "not_listed");
         assert_eq!(breakdown["lines"][0]["weight"], 100);
