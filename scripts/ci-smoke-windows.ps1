@@ -742,6 +742,10 @@ function Invoke-MsiUnpackCheck {
     $unpacked = @(Get-ChildItem -Path $unpackRoot -Recurse -File -ErrorAction SilentlyContinue)
     $unpackedNames = @($unpacked | ForEach-Object { $_.Name })
     Write-Summary ("[smoke] MSI unpack: " + $unpacked.Count + " file(s): " + ($unpackedNames -join ", "))
+    # An administrative image carries a **copy of the package itself** next to the payload, so
+    # that the image can be installed later; that copy is not part of what gets installed and
+    # is not counted as a payload file.
+    $payload = @($unpacked | Where-Object { $_.Extension -ne ".msi" })
 
     $unpackedSvc = @($unpacked | Where-Object { $_.Name -eq "blackwall-svc.exe" })
     $unpackedTray = @($unpacked | Where-Object { $_.Name -eq "blackwall-tray.exe" })
@@ -795,11 +799,15 @@ function Invoke-MsiUnpackCheck {
     # Payload hygiene at the level of the artifact: the user's decisions and this run's memory
     # dumps are not part of an installer, and a component that claims them would delete or ship
     # them on the next upgrade.
-    $leaked = @($unpacked | Where-Object { $_.Name -eq "allowlist.json" -or $_.Name -eq "fast_rw_dump.bin" -or $_.Name -eq "key_candidates.json" -or $_.Name -eq "config.json" })
+    $leaked = @($payload | Where-Object { $_.Name -eq "allowlist.json" -or $_.Name -eq "fast_rw_dump.bin" -or $_.Name -eq "key_candidates.json" -or $_.Name -eq "config.json" })
     Assert-True -Condition ($leaked.Count -eq 0) -Message "the MSI carries no user data (allowlist.json, config.json, dump, key candidates)" | Out-Null
-    $expectedFiles = 2
-    if ($script:msiDriverStaged) { $expectedFiles = 4 }
-    Assert-True -Condition ($unpacked.Count -le ($expectedFiles + 1)) -Message ("the package holds only the expected files (" + $unpacked.Count + " found, at most " + ($expectedFiles + 1) + " expected with the catalog)") | Out-Null
+    $expectedPayload = 2
+    $payloadNote = "two executables"
+    if ($script:msiDriverStaged) {
+        $expectedPayload = 5
+        $payloadNote = "two executables plus sys/inf/cat"
+    }
+    Assert-True -Condition ($payload.Count -le $expectedPayload) -Message ("the package holds only the expected files (" + $payload.Count + " payload file(s) found, at most " + $expectedPayload + " expected: " + $payloadNote + ")") | Out-Null
 
     Remove-DirectoryWithRetry -Path $unpackRoot
 }

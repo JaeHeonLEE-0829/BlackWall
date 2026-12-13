@@ -1565,6 +1565,7 @@
 - **검증된 해결책**:
   - **행정 설치(administrative install)**: `msiexec /a <MSI> /qn TARGETDIR=<temp> /l*v <log>`. 패키지의 캐비닛을 **실제 설치와 같은 방식으로** 풀어 놓되 서비스·레지스트리·Program Files는 건드리지 않는다. 러너에서 안전하고, **소스가 아니라 진짜 MSI 바이트**를 읽는 유일한 단계다.
   - 단정: ① `blackwall-svc.exe`·`blackwall-tray.exe`가 각각 정확히 1개 ② 비어 있지 않음 ③ **릴리스 빌드와 SHA-256 동일**(패키지가 이번 실행의 바이너리를 담았다) ④ 둘이 같은 `BlackWall` 폴더 ⑤ 드라이버를 스테이징한 빌드면 `blackwall_flt.sys`·`.inf`가 `driver\` 하위에 있고 `.sys`는 서명된 산출물과 해시 동일 ⑥ 사용자 데이터(`allowlist.json`·`config.json`·덤프·키 후보)가 **없다** ⑦ 파일 수가 예상(2 또는 4~5) 이하 ⑧ exit 0(1619/1620/1639는 러너 한계가 아니라 산출물 결함).
+  - 행정 설치 이미지에는 **패키지 자신의 사본(`.msi`)이 페이로드와 함께** 들어간다(그 이미지로 나중에 설치할 수 있게). 그러므로 페이로드 수를 셀 때 `.msi`를 제외해야 한다 — 첫 실행은 5개를 기대했는데 6개가 나와 실패했다.
   - 레이아웃은 **이름으로 찾고** 상대 위치로 단정한다: 행정 설치의 최상위 폴더 이름(`ProgramFiles64Folder` 등)은 WiX 버전에 따라 다를 수 있으므로 절대 경로를 고정하지 않고, `BlackWall` 폴더와 그 안의 `driver` 폴더라는 **제품이 의존하는 모양**만 검사한다.
   - PowerShell 5.1: `/l*v <path>`는 **한 인자**로 넘겨야 하고(공백 포함 → `ConvertTo-ArgumentLine`이 인용), `Out-File -Encoding utf8`은 BOM을 붙이므로 JSON 픽스처는 `[System.IO.File]::WriteAllText(..., New-Object System.Text.UTF8Encoding($false))`로 쓴다.
   - **`Start-Process -Wait`로 msiexec을 기다리지 마라**: `-Wait`는 그 프로세스만이 아니라 **자식 트리 전체**가 끝나기를 기다린다. `msiexec`은 Windows Installer 서비스(`msiexec.exe /V`)를 남기는 경우가 있어 첫 wave-11 CI 실행이 **21분 동안 아무 출력 없이** 멈췄다(스모크 로그가 `MSI unpack:` 줄에서 끊겼다). `-PassThru` + `$proc.WaitForExit(180000)`은 **그 프로세스만** 기다리므로 정상 종료 직후 돌아오고, 예산을 넘으면 죽이고 FAIL로 보고한다(KH-021의 규칙을 외부 설치 프로그램에도 적용).
