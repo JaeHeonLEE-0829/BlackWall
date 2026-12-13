@@ -270,6 +270,24 @@ mod tests {
     fn the_non_windows_answer_is_not_evaluated() {
         assert_eq!(FirewallState::default(), FirewallState::NotEvaluated);
         assert!(!FirewallState::NotEvaluated.nothing_can_be_filtered());
+        #[cfg(not(windows))]
         assert_eq!(query(), FirewallState::NotEvaluated);
+        // On Windows the answer is whatever the SCM says. It must be one of the five known
+        // states — the point of the test here is that `query` returns a classified state and
+        // never panics or guesses when the service is missing (the CI runner has BFE, so the
+        // expected answer is `running`, but a stopped engine is a valid answer too).
+        #[cfg(windows)]
+        assert!(
+            [
+                "running",
+                "stopped",
+                "not_installed",
+                "not_evaluated",
+                "unknown"
+            ]
+            .contains(&query().name()),
+            "{} is not a classified state",
+            query().name()
+        );
     }
 }

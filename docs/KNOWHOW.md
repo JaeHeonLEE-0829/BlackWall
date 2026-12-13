@@ -1516,4 +1516,5 @@
   - `--unisolate`: 엔진이 멈춰 있으면 **WFP에 아무것도 묻지 않고**(묻으면 실패가 권한 오류처럼 보인다) `status=clean` + `firewall_engine=stopped` + `net start bfe` 안내 + `elapsed_ms`. 마커는 지운다(남은 격리는 없다).
   - `--doctor`: **13번째 검사 `firewall-engine`**. `FAIL`은 보호가 실제로 꺼진 경우(Stopped/NotInstalled)에만, `Unknown`은 WARN(KH-090 규칙). 대시보드 슬롯 목록에도 추가(순서는 끝에 붙임, KH-082).
   - 테스트: `firewall` 6개(상태 매핑·unknown 낙관 금지), `isolation` 3개(멈춘 엔진은 묻지 않음 / unknown은 그대로 정리 / 예산 초과는 마커 유지), doctor JSON 검사 수 12→13.
+- **호스트 전용 단정 주의**: `query()`를 `NotEvaluated`와 비교하는 테스트를 그대로 두면 Windows 네이티브 테스트에서 **실제 BFE 상태**가 나와 실패한다(Wave 10 첫 CI 실행). 플랫폼 의존 함수의 테스트는 `#[cfg(not(windows))]`/`#[cfg(windows)]`로 답을 나누고, Windows 쪽은 "분류된 상태 중 하나"를 단정한다.
 - **재발 방지 주의사항**: 플랫폼 서비스에 의존하는 기능에서 실패 코드를 해석할 때 ① 그 실패가 **권한**인지 **서비스 정지**인지 구분했는가 ② 서비스 정지는 "보호가 꺼졌다"는 사실이므로 PASS로 접지 않았는가 ③ 상태를 모를 때 낙관(정상)으로도 비관(격리 해제)으로도 단정하지 않았는가를 확인하십시오.
