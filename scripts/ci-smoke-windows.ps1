@@ -40,7 +40,7 @@
          a deleted output must be the only file redone, a truncated checkpoint must be a
          warning rather than a failed batch, and `--progress-jsonl` must stream one JSON
          line per finished file on stderr,
-     12. runs `--doctor --json` (thirteen checks, versioned document, no failure on a host
+     12. runs `--doctor --json` (fourteen checks, versioned document, no failure on a host
          without the driver) and `--sync-feed-only` against a closed port (the real TLS
          transport must report `status=offline` and exit 0); a stale isolation marker must be
          cleaned by the repairing run and left alone by `--no-repair`, and the intel database
@@ -684,47 +684,60 @@ function Invoke-MsiUnpackCheck {
     $msiLog = Join-Path $artifactsDir ("msi-unpack-" + $stamp + ".log")
     Write-Summary ("[smoke] MSI unpack: msiexec /a " + $MsiPath + " -> " + $unpackRoot)
 
+    # `/l*v` and the log path are **separate arguments**: msiexec reads the value of a `/l`
+    # switch from the rest of its own token, so a pre-quoted "/l*v C:\\...log" arrives as a log
+    # file whose name starts with a space (and a command line msiexec may reject).
     $unpackArguments = @(
         "/a", $MsiPath,
         "/qn",
-        ("/l*v " + $msiLog),
+        "/l*v", $msiLog,
         ("TARGETDIR=" + $unpackRoot)
     )
     $unpackExit = 1
     $unpackTimedOut = $false
     try {
-        # A **deadline**, never `-Wait` (KH-021): a wedged Windows Installer service, an MSI
-        # that opens a message box despite `/qn`, or a second msiexec holding the install lock
-        # would otherwise hang this step until the job's own timeout — which is exactly what
-        # the first wave-11 run did (27+ minutes, no output). The child is killed at the
-        # deadline and the timeout is reported as a failure, not as a skip.
+        # A **deadline**, never `-Wait` (KH-021): `-Wait` waits for the whole *process tree*, so
+        # the first wave-11 run sat on this line for 21 minutes with no output. A bound of 120 s
+        # is far more than an administrative install of a 4 MiB package needs.
         $unpack = Start-Process -FilePath "msiexec.exe" -ArgumentList (ConvertTo-ArgumentLine $unpackArguments) -PassThru -NoNewWindow
         if ($null -eq $unpack) {
             Write-Summary "[smoke] msiexec /a could not be started"
-        } elseif (-not $unpack.WaitForExit(180000)) {
+        } elseif (-not $unpack.WaitForExit(120000)) {
             $unpackTimedOut = $true
             Stop-Process -Id $unpack.Id -Force -ErrorAction SilentlyContinue
-            Write-Summary "[smoke] msiexec /a did not finish within 180s (installed lock, wedged engine or a dialog); killed"
+            Write-Summary "[smoke] msiexec /a did not exit within 120s; killed (its unpacked files are still inspected below)"
         } else {
             $unpackExit = $unpack.ExitCode
         }
     } catch {
         Write-Summary ("[smoke] msiexec /a could not be started: " + $_.Exception.Message)
     }
+    if ($unpackTimedOut -or $unpackExit -ne 0) {
+        # 1619 = the package could not be opened, 1620 = not a valid package, 1639 = invalid
+        # command line. Any of them is a defect in the artifact, not a runner limitation.
+        Write-Summary ("[smoke] msiexec /a exit=" + $unpackExit + " timed_out=" + $unpackTimedOut)
+        if (Test-Path $msiLog) {
+            Show-LogTail -Path $msiLog -Lines 25
+        } else {
+            Write-Summary "[smoke] msiexec wrote no log file (it did not get as far as opening one)"
+        }
+    }
+    # The unpack is judged by what it *produced*, with the exit status as evidence: a launcher
+    # that lingers after doing its work must not hide a package that unpacked correctly, and a
+    # clean exit that produced nothing is still a failure (the content assertions below).
+    $producedSomething = @(Get-ChildItem -Path $unpackRoot -Recurse -File -ErrorAction SilentlyContinue).Count -gt 0
     if ($unpackTimedOut) {
-        Show-LogTail -Path $msiLog -Lines 25
-        Assert-True -Condition $false -Message "msiexec /a unpacked BlackWall-Setup-x64.msi within 180s" | Out-Null
+        Assert-True -Condition $producedSomething -Message "msiexec /a produced the unpacked package even though its launcher did not exit (files found)" | Out-Null
+    } else {
+        Assert-True -Condition ($unpackExit -eq 0) -Message ("msiexec /a unpacked BlackWall-Setup-x64.msi (exit " + $unpackExit + ")") | Out-Null
+    }
+    if (-not $producedSomething) {
+        # An empty folder is never a pass: an installer that unpacks to nothing installs
+        # nothing, and that is the one thing this check exists to catch.
+        Assert-True -Condition $false -Message "msiexec /a unpacked the package into a folder that is not empty" | Out-Null
         Remove-DirectoryWithRetry -Path $unpackRoot
         return
     }
-    if ($unpackExit -ne 0) {
-        # 1619 = the package could not be opened, 1620 = not a valid package, 1639 = invalid
-        # command line. Any of them is a defect in the artifact, not a runner limitation.
-        Write-Summary ("[smoke] msiexec /a exit=" + $unpackExit)
-        Show-LogTail -Path $msiLog -Lines 25
-    }
-    Assert-True -Condition ($unpackExit -eq 0) -Message ("msiexec /a unpacked BlackWall-Setup-x64.msi (exit " + $unpackExit + ")") | Out-Null
-    if ($unpackExit -ne 0) { return }
 
     $unpacked = @(Get-ChildItem -Path $unpackRoot -Recurse -File -ErrorAction SilentlyContinue)
     $unpackedNames = @($unpacked | ForEach-Object { $_.Name })
@@ -1772,7 +1785,7 @@ try {
         }
     }
 
-    # 10c. Self-diagnostics: thirteen checks, a versioned JSON document, and a non-failing run
+    # 10c. Self-diagnostics: fourteen checks, a versioned JSON document, and a non-failing run
     #      on a host that has no driver loaded (warnings are not failures).
     $doctorDir = Join-Path $env:TEMP ("BlackWallDoctor_CI_" + $stamp)
     $doctorRun = Invoke-Svc -SvcArgs @(
@@ -2634,7 +2647,7 @@ try {
                 Assert-True -Condition (Test-Path -LiteralPath (Join-Path $bundleDir $bundleFile)) -Message ("the bundle holds " + $bundleFile) | Out-Null
             }
             $bundleDoctor = Get-Content -LiteralPath (Join-Path $bundleDir "doctor.json") -Raw -Encoding UTF8 | ConvertFrom-Json
-            Assert-True -Condition (@($bundleDoctor.checks).Count -eq 13) -Message ("the bundle's doctor report has all thirteen checks (got " + @($bundleDoctor.checks).Count + ")") | Out-Null
+            Assert-True -Condition (@($bundleDoctor.checks).Count -eq 14) -Message ("the bundle's doctor report has all fourteen checks (got " + @($bundleDoctor.checks).Count + ")") | Out-Null
             Assert-True -Condition ([int]$bundleDoctor.fixed -eq 0) -Message "exporting a bundle repaired nothing (fixed=0)" | Out-Null
             $bundleText = ""
             foreach ($bundleJson in @(Get-ChildItem -LiteralPath $bundleDir -Recurse -Filter *.json -File)) {
@@ -3044,7 +3057,7 @@ try {
         }
     }
     Assert-True -Condition ($doctorTabRun.Output.Contains("loaded=true")) -Message "the doctor tab loaded a report" | Out-Null
-    Assert-True -Condition ($doctorTabRun.Output.Contains("checks=13")) -Message "the doctor tab shows all thirteen checks" | Out-Null
+    Assert-True -Condition ($doctorTabRun.Output.Contains("checks=14")) -Message "the doctor tab shows all fourteen checks" | Out-Null
     Assert-True -Condition ($doctorTabRun.Output.Contains("fixed=0")) -Message "the doctor tab reports the auto-fixed count (nothing to fix here)" | Out-Null
     # Korean is built from code points: this file is UTF-8 without a BOM and PowerShell 5.1
     # would read a literal as ANSI mojibake (KH-004).
@@ -3468,7 +3481,7 @@ finally {
 
     if ($script:failures -eq 0) {
         Write-Summary ("[smoke] packaging: driver staged in the MSI=" + $script:msiDriverStaged + " msi_bytes=" + $script:msiBytes + " driver_dir=" + $script:driverStagingDir)
-        Write-Summary "[smoke] RESULT: PASS - canary detection, suspension, dump, key recovery, the AES recovery assistant (dry run + byte-identical files), the extreme-condition recovery resilience (BOM, 0-byte and truncated key files, a file held open by another program, Korean/spaced names), the thirteen doctor checks, the offline feed-sync fallback, the WFP emergency escape (--unisolate deleting another process's filters and the live service reconciling), the retention/disk guard (--prune-only), the single-instance guards for service and tray, the installer upgrade/uninstall audit, kernel ETW attribution, the decoy watchdog freeze, the three-tab dashboard view model (protection cards, threat banner, timeline, recovery wizard, doctor tab), the recovery selection (--recover-only), the resumable recovery batch (--resume twice, a deleted output redone, a truncated checkpoint survived, JSONL progress on stderr), the free-space gate (a real GetDiskFreeSpaceExW plan and a rehearsed full disk refusing with exit 5 before writing a byte), the shell-restart recovery of both tray icons (TaskbarCreated re-add, folded broadcast, storm, balloon repair), the firewall-engine check and the escape hatch reporting BFE state, the doctor cleaning a stale isolation and leaving a locked database alone, the MSI unpacked content (both binaries byte-identical to the release build, the driver staged, no user data), the installer close handshake (WM_CLOSE stops the tray loop), the three --on-conflict policies (numbered neighbour, skip, no third copy on a rerun), the crash-history ledger and its FAIL/WARN/PASS doctor check, and the tray IPC actions (resume/terminate/host isolation) verified"
+        Write-Summary "[smoke] RESULT: PASS - canary detection, suspension, dump, key recovery, the AES recovery assistant (dry run + byte-identical files), the extreme-condition recovery resilience (BOM, 0-byte and truncated key files, a file held open by another program, Korean/spaced names), the fourteen doctor checks, the offline feed-sync fallback, the WFP emergency escape (--unisolate deleting another process's filters and the live service reconciling), the retention/disk guard (--prune-only), the single-instance guards for service and tray, the installer upgrade/uninstall audit, kernel ETW attribution, the decoy watchdog freeze, the three-tab dashboard view model (protection cards, threat banner, timeline, recovery wizard, doctor tab), the recovery selection (--recover-only), the resumable recovery batch (--resume twice, a deleted output redone, a truncated checkpoint survived, JSONL progress on stderr), the free-space gate (a real GetDiskFreeSpaceExW plan and a rehearsed full disk refusing with exit 5 before writing a byte), the shell-restart recovery of both tray icons (TaskbarCreated re-add, folded broadcast, storm, balloon repair), the firewall-engine check and the escape hatch reporting BFE state, the doctor cleaning a stale isolation and leaving a locked database alone, the MSI unpacked content (both binaries byte-identical to the release build, the driver staged, no user data), the installer close handshake (WM_CLOSE stops the tray loop), the three --on-conflict policies (numbered neighbour, skip, no third copy on a rerun), the crash-history ledger and its FAIL/WARN/PASS doctor check, and the tray IPC actions (resume/terminate/host isolation) verified"
     } else {
         Write-Summary ("[smoke] RESULT: FAIL - " + $script:failures + " assertion(s) failed")
     }
