@@ -410,14 +410,27 @@ pub fn reply_for(
     privilege: ClientPrivilege,
     now_ms: u64,
 ) -> Vec<u8> {
+    reply_for_noted(frame, dispatcher, privilege, now_ms).0
+}
+
+/// [`reply_for`], plus how many frozen entries the reply had to leave out to fit one frame.
+///
+/// The count is not a curiosity: `fit_status_frame` only drops records when the whole list
+/// would exceed [`blackwall_core::ipc::MAX_FRAME_BYTES`], and a reply that silently showed
+/// four of twelve frozen processes would be a quieter version of the same lie wave 18 removes
+/// (hardening wave 18, KH-133).
+pub fn reply_for_noted(
+    frame: &[u8],
+    dispatcher: &dyn ActionDispatcher,
+    privilege: ClientPrivilege,
+    now_ms: u64,
+) -> (Vec<u8>, u32) {
     match parse_request(frame) {
-        Ok(request) => reply_for_request(request, dispatcher, privilege, now_ms),
+        Ok(request) => reply_for_request_noted(request, dispatcher, privilege, now_ms),
         // An undecodable frame still gets a status snapshot: the tray's polling loop uses
         // "write a status query, read a status reply" as its only health check, and a silent
         // connection would look like a dead service. It never executes anything.
-        Err(_) => IpcMessage::Status(dispatcher.status(now_ms))
-            .to_frame()
-            .unwrap_or_else(|_| status_fallback(now_ms)),
+        Err(_) => frame_for_message(IpcMessage::Status(dispatcher.status(now_ms)), now_ms),
     }
 }
 
@@ -432,6 +445,17 @@ pub fn reply_for_request(
     privilege: ClientPrivilege,
     now_ms: u64,
 ) -> Vec<u8> {
+    reply_for_request_noted(request, dispatcher, privilege, now_ms).0
+}
+
+/// [`reply_for_request`], plus the number of frozen entries the reply left out (see
+/// [`reply_for_noted`]).
+pub fn reply_for_request_noted(
+    request: Request,
+    dispatcher: &dyn ActionDispatcher,
+    privilege: ClientPrivilege,
+    now_ms: u64,
+) -> (Vec<u8>, u32) {
     let message = match request {
         Request::Action(action) => {
             IpcMessage::ActionResult(dispatcher.dispatch(&action, privilege, now_ms))
@@ -439,9 +463,28 @@ pub fn reply_for_request(
         Request::Status => IpcMessage::Status(dispatcher.status(now_ms)),
     };
 
-    message
-        .to_frame()
-        .unwrap_or_else(|_| status_fallback(now_ms))
+    frame_for_message(message, now_ms)
+}
+
+/// Serialises one reply, fitting a status snapshot into the frame budget honestly.
+///
+/// A status reply that does not fit used to fall back to [`status_fallback`], which says
+/// `protected: false` — so a mass freeze with unusually long image paths would have told the
+/// user, in the middle of a ransomware event, that nothing was protected. `fit_status_frame`
+/// removes detail instead (paths, then the oldest records, then watched folders) and keeps
+/// every field the tray turns into the shield (hardening wave 18).
+fn frame_for_message(message: IpcMessage, now_ms: u64) -> (Vec<u8>, u32) {
+    if let IpcMessage::Status(snapshot) = &message {
+        if let Ok(fitted) = blackwall_core::ipc::fit_status_frame(snapshot) {
+            return fitted;
+        }
+    }
+    match message.to_frame() {
+        Ok(frame) => (frame, 0),
+        // Unreachable for a status reply that went through `fit_status_frame`; kept so a
+        // future message kind can never leave the client with no answer at all.
+        Err(_) => (status_fallback(now_ms), 0),
+    }
 }
 
 /// Minimal status frame used only if serialisation of a real snapshot fails.
@@ -456,6 +499,7 @@ fn status_fallback(now_ms: u64) -> Vec<u8> {
         active_alerts: 0,
         watched_directories: Vec::new(),
         captured_at_ms: now_ms,
+        frozen_truncated: 0,
     };
     IpcMessage::Status(snapshot)
         .to_frame()
@@ -735,7 +779,7 @@ mod imp {
     use crate::logging::Logger;
 
     use super::{
-        now_ms, reply_for, reply_for_request, Connections, PipeServer, SilenceLedger,
+        now_ms, reply_for_noted, reply_for_request_noted, Connections, PipeServer, SilenceLedger,
         CONTROL_INSTANCES, IPC_MAX_CONCURRENT, PIPE_BUFFER_BYTES, PIPE_SDDL,
     };
 
@@ -827,6 +871,12 @@ mod imp {
 
         for lane in LANES {
             let connections = Arc::new(Connections::new(lane.instances));
+            // Hardening wave 18: the first instance of a lane **is** the question "is this name
+            // still ours?". `FILE_FLAG_FIRST_PIPE_INSTANCE` makes the kernel create the
+            // instance only when the name has none, so a success is proof nobody took it and a
+            // refusal is proof somebody did. The claimed handle becomes worker 0's first
+            // instance, so the check costs no window in which the name is absent (KH-018).
+            let claimed = claim_lane(lane, &logger);
             logger.info(
                 if lane.label == "control" {
                     "ipc_control_lane_started"
@@ -842,16 +892,27 @@ mod imp {
             );
 
             let spawned_before = workers.len();
+            let mut claimed = claimed;
             for index in 0..connections.limit() {
                 let stop = stop.clone();
                 let dispatcher = dispatcher.clone();
                 let worker_logger = logger.clone();
                 let connections = connections.clone();
                 let ledger = ledger.clone();
+                // Only the first worker gets the claimed instance; the rest create their own.
+                let initial = if index == 0 { claimed.take() } else { None };
                 match std::thread::Builder::new()
                     .name(format!("bw-ipc-{}-{index}", lane.label))
                     .spawn(move || {
-                        worker(stop, dispatcher, worker_logger, connections, lane, ledger)
+                        worker(
+                            stop,
+                            dispatcher,
+                            worker_logger,
+                            connections,
+                            lane,
+                            ledger,
+                            initial,
+                        )
                     }) {
                     Ok(handle) => workers.push(handle),
                     Err(err) => logger.warn(
@@ -863,6 +924,25 @@ mod imp {
                         ],
                     ),
                 }
+            }
+
+            // A claimed instance nobody serves would hold one of the lane's instances for the
+            // life of the process (and, with `FILE_FLAG_FIRST_PIPE_INSTANCE`, prove the name is
+            // taken when the question is asked again). Close it rather than leak it.
+            if let Some(raw) = claimed.take() {
+                crate::pipe_probe::close_probe_handle(raw);
+                logger.warn(
+                    "ipc_pipe_unserved",
+                    &[
+                        ("lane", lane.label.to_string()),
+                        (
+                            "detail",
+                            "no worker took the claimed instance; the name is not served by \
+                             this lane until a worker starts"
+                                .to_string(),
+                        ),
+                    ],
+                );
             }
 
             if workers.len() == spawned_before {
@@ -903,12 +983,123 @@ mod imp {
         }
     }
 
+    /// Claims the first instance of `lane`, and says in the log who else holds the name.
+    ///
+    /// Hardening wave 18. The claim is the kernel's own answer to "does this name already
+    /// exist?" (`FILE_FLAG_FIRST_PIPE_INSTANCE`), so the service cannot mistake a squatted
+    /// name for a free one. Four outcomes get four markers, because they need four different
+    /// reactions from whoever reads the log:
+    ///
+    /// | verdict | marker | what it means |
+    /// | :--- | :--- | :--- |
+    /// | free | `ipc_pipe_claimed` | the name was ours, as it should be |
+    /// | impostor | `ipc_pipe_squatted` | another program held the name before the service started |
+    /// | service | `ipc_pipe_dual_service` | a second copy of this product serves the name |
+    /// | unknown | `ipc_pipe_holder_unknown` | held, and the holder could not be identified |
+    ///
+    /// A squatted lane does **not** stop the service: protection runs without IPC, the tray's
+    /// identity check refuses the stranger's answers (KH-132), and the other lane is unaffected.
+    /// Refusing to start would hand an unelevated program the power to keep BlackWall down.
+    fn claim_lane(lane: Lane, logger: &Arc<Logger>) -> Option<u64> {
+        use crate::pipe_probe::{Claim, LaneState};
+
+        match crate::pipe_probe::claim(lane.name, lane.instances as u32, Some(super::PIPE_SDDL)) {
+            Claim::Free(handle) => {
+                logger.info(
+                    "ipc_pipe_claimed",
+                    &[
+                        ("lane", lane.label.to_string()),
+                        ("pipe", lane.name.to_string()),
+                        ("instances", lane.instances.to_string()),
+                    ],
+                );
+                Some(handle)
+            }
+            Claim::Taken {
+                state,
+                holder,
+                detail,
+            } => {
+                let mut fields: Vec<(&str, String)> = vec![
+                    ("lane", lane.label.to_string()),
+                    ("pipe", lane.name.to_string()),
+                    ("holder", state.name().to_string()),
+                ];
+                if let Some(holder) = &holder {
+                    fields.push(("holder_pid", holder.pid.to_string()));
+                    fields.push(("holder_image", holder.image_label()));
+                    fields.push((
+                        "holder_elevated",
+                        match holder.elevated {
+                            Some(true) => "true".to_string(),
+                            Some(false) => "false".to_string(),
+                            None => "unknown".to_string(),
+                        },
+                    ));
+                }
+                // A `detail` that is already present (the claim's own reason) is never
+                // replaced: the next sentence is appended as `note=`, so one line carries
+                // both why the identity is missing and what the service did about it.
+                if !detail.is_empty() {
+                    fields.push(("detail", detail));
+                }
+                match state {
+                    LaneState::Impostor => {
+                        fields.push((
+                            "action",
+                            "serving anyway: detection and freezing do not need IPC, the tray \
+                             refuses this name's answers and falls back to the other lane"
+                                .to_string(),
+                        ));
+                        logger.warn("ipc_pipe_squatted", &fields);
+                    }
+                    LaneState::Service => {
+                        fields.push((
+                            "action",
+                            "a second copy of blackwall-svc.exe serves this name (a portable \
+                             install or a restart whose predecessor has not exited)"
+                                .to_string(),
+                        ));
+                        logger.warn("ipc_pipe_dual_service", &fields);
+                    }
+                    LaneState::Ours => logger.info("ipc_pipe_already_ours", &fields),
+                    LaneState::Clear | LaneState::Unknown => {
+                        logger.warn("ipc_pipe_holder_unknown", &fields)
+                    }
+                }
+                None
+            }
+            Claim::Failed(detail) => {
+                logger.warn(
+                    "ipc_pipe_claim_failed",
+                    &[
+                        ("lane", lane.label.to_string()),
+                        ("pipe", lane.name.to_string()),
+                        ("detail", detail),
+                        (
+                            "action",
+                            "creating instances the ordinary way; this lane is served but \
+                             nobody asked whether the name was already taken"
+                                .to_string(),
+                        ),
+                    ],
+                );
+                None
+            }
+        }
+    }
+
     /// One serving thread: create an instance, wait for a client, serve it, start over.
     ///
     /// The instance is **not** pre-armed before serving (wave 13 did that with a single
     /// thread to keep the pipe name from disappearing, KH-018); with a pool the other workers
     /// are the ones that keep the name available, and holding two instances per worker would
     /// double the kernel buffer of a bounded pool for no gain.
+    ///
+    /// `initial` is the instance the start-up claim already created (hardening wave 18). Worker
+    /// 0 of every lane receives it, so the first instance is created exactly once and the claim
+    /// leaves no moment in which the name does not exist.
+    #[allow(clippy::too_many_arguments)]
     fn worker(
         stop: Arc<AtomicBool>,
         dispatcher: Arc<dyn ActionDispatcher>,
@@ -916,6 +1107,7 @@ mod imp {
         connections: Arc<Connections>,
         lane: Lane,
         ledger: Arc<SilenceLedger>,
+        initial: Option<u64>,
     ) {
         let mut wide: Vec<u16> = lane.name.encode_utf16().collect();
         wide.push(0);
@@ -950,15 +1142,20 @@ mod imp {
         };
         let secured = descriptor_guard.is_some();
 
+        let mut pending =
+            initial.map(|raw| OwnedHandle(HANDLE(raw as usize as *mut std::ffi::c_void)));
+
         while !stop.load(Ordering::SeqCst) {
-            let Some(listening) = arm_instance(
-                &wide,
-                &attributes,
-                secured,
-                lane.instances as u32,
-                &stop,
-                &logger,
-            ) else {
+            let Some(listening) = pending.take().or_else(|| {
+                arm_instance(
+                    &wide,
+                    &attributes,
+                    secured,
+                    lane.instances as u32,
+                    &stop,
+                    &logger,
+                )
+            }) else {
                 break;
             };
 
@@ -1102,9 +1299,9 @@ mod imp {
         let client = authz::client_pid(handle);
 
         let outcome = receive_request(handle, logger, connections, ledger, client, lane);
-        let frame = match outcome {
+        let (frame, trimmed) = match outcome {
             Received::Request(request) => {
-                reply_for_request(request, dispatcher, privilege, now_ms())
+                reply_for_request_noted(request, dispatcher, privilege, now_ms())
             }
             // A whole frame whose body was not valid JSON: answer the health check instead
             // of going silent (the client reports a protocol mismatch).
@@ -1113,7 +1310,7 @@ mod imp {
                     "ipc_frame_malformed",
                     &[("detail", detail), ("lane", lane.to_string())],
                 );
-                reply_for(&[], dispatcher, privilege, now_ms())
+                reply_for_noted(&[], dispatcher, privilege, now_ms())
             }
             // A silent, half-written, oversized or closed connection: nothing to answer.
             Received::Rejected(detail) => {
@@ -1125,6 +1322,23 @@ mod imp {
             }
         };
 
+        if trimmed > 0 {
+            // The client is told how many it did not get (`frozen_truncated`); the log says it
+            // too, because this only happens when a reply reached the 1 MiB frame budget.
+            logger.warn(
+                "ipc_status_trimmed",
+                &[
+                    ("lane", lane.to_string()),
+                    ("dropped", trimmed.to_string()),
+                    (
+                        "detail",
+                        "the frozen list exceeded the frame budget; the newest records were \
+                         kept and the count is reported as frozen_truncated"
+                            .to_string(),
+                    ),
+                ],
+            );
+        }
         deliver(handle, &frame, logger);
     }
 
@@ -1440,6 +1654,7 @@ mod tests {
                 active_alerts: 1,
                 watched_directories: vec![r"C:\BlackWallSandbox".to_string()],
                 captured_at_ms: now_ms,
+                frozen_truncated: 0,
             }
         }
 
@@ -1489,6 +1704,112 @@ mod tests {
             dispatcher.calls.lock().expect("lock").is_empty(),
             "a status query must not execute anything"
         );
+    }
+
+    /// A dispatcher whose snapshot is larger than one frame, with `protected: true`.
+    struct HugeDispatcher {
+        records: usize,
+        path_len: usize,
+    }
+
+    impl ActionDispatcher for HugeDispatcher {
+        fn status(&self, now_ms: u64) -> StatusSnapshot {
+            StatusSnapshot {
+                protocol_version: blackwall_core::ipc::PROTOCOL_VERSION,
+                service_version: "0.1.0".to_string(),
+                protected: true,
+                host_isolated: false,
+                uptime_secs: 42,
+                frozen_processes: (0..self.records)
+                    .map(|pid| FrozenProcess {
+                        pid: pid as u32,
+                        group_id: pid as u64,
+                        image_path: format!("C:\\{}\\sim.exe", "x".repeat(self.path_len)),
+                        score: 100,
+                        frozen_at_ms: 1,
+                        dump_path: None,
+                    })
+                    .collect(),
+                active_alerts: self.records as u32,
+                watched_directories: vec![r"C:\BlackWallSandbox".to_string()],
+                captured_at_ms: now_ms,
+                frozen_truncated: 0,
+            }
+        }
+
+        fn dispatch(
+            &self,
+            _action: &UserAction,
+            _privilege: ClientPrivilege,
+            _now_ms: u64,
+        ) -> ActionResult {
+            ActionResult {
+                action: "status".to_string(),
+                pid: None,
+                accepted: false,
+                detail: "not used".to_string(),
+                completed_at_ms: 0,
+            }
+        }
+    }
+
+    #[test]
+    fn a_status_reply_over_the_frame_budget_never_tells_the_tray_it_is_unprotected() {
+        // 5,000 records with 200-character paths: the snapshot the old code answered with
+        // `status_fallback` -- `protected: false`, "nothing is protected" -- in the middle of
+        // a mass freeze (hardening wave 18).
+        let dispatcher = HugeDispatcher {
+            records: 5_000,
+            path_len: 200,
+        };
+        // The query is what a client sends (a status probe), not the answer.
+        let query = IpcMessage::Status(StatusSnapshot {
+            protocol_version: blackwall_core::ipc::PROTOCOL_VERSION,
+            service_version: String::new(),
+            protected: false,
+            host_isolated: false,
+            uptime_secs: 0,
+            frozen_processes: Vec::new(),
+            active_alerts: 0,
+            watched_directories: Vec::new(),
+            captured_at_ms: 0,
+            frozen_truncated: 0,
+        })
+        .to_frame()
+        .expect("a query frame");
+        let (reply, dropped) =
+            reply_for_noted(&query, &dispatcher, ClientPrivilege::StandardUser, 9);
+
+        assert!(dropped > 0, "the fixture must exceed the budget");
+        assert!(
+            reply.len()
+                <= blackwall_core::ipc::FRAME_HEADER_LEN + blackwall_core::ipc::MAX_FRAME_BYTES
+        );
+        let (message, _) = IpcMessage::from_frame(&reply)
+            .expect("parse")
+            .expect("complete");
+        match message {
+            IpcMessage::Status(status) => {
+                assert!(
+                    status.protected,
+                    "protection is still true, and now it is said"
+                );
+                assert_eq!(status.frozen_truncated, dropped);
+                assert_eq!(status.frozen_processes.len() + dropped as usize, 5_000);
+                assert_eq!(status.uptime_secs, 42);
+            }
+            other => panic!("expected a status snapshot, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_normal_status_reply_reports_no_trimming() {
+        let dispatcher = RecordingDispatcher::new(true);
+        let query = IpcMessage::Status(dispatcher.status(1))
+            .to_frame()
+            .expect("frame");
+        let (_, dropped) = reply_for_noted(&query, &dispatcher, ClientPrivilege::StandardUser, 9);
+        assert_eq!(dropped, 0);
     }
 
     #[test]

@@ -114,6 +114,16 @@ pub struct CliOptions {
     /// prove that a swapped binary at an allowlisted path loses the user's bypass without
     /// needing a running service and a real canary attack (hardening wave 6).
     pub allowlist_check: Option<PathBuf>,
+    /// Report which process holds the service's pipe names, and exit
+    /// (`--pipe-selfcheck [--json]`).
+    ///
+    /// The start-up claim of hardening wave 18 asked as a one-shot: a named pipe is created by
+    /// whoever asks for the name first, so before the service exists an unelevated program can
+    /// be the only server of `\\.\pipe\BlackWallIPCControl` and answer the tray with a snapshot
+    /// that says "protected". The service now detects that at start-up and leaves an
+    /// `ipc_pipe_squatted` line; this flag is how a user (and the Windows CI smoke) asks the
+    /// same question without a running service, and how the doctor's `ipc-pipe` check reads it.
+    pub pipe_selfcheck: bool,
     /// Build a diagnostic support bundle in this folder and exit
     /// (`--support-bundle <DIR> [--json]`).
     ///
@@ -237,6 +247,7 @@ impl Default for CliOptions {
             exclusion_check: None,
             allowlist_check: None,
             allowlist_remove: None,
+            pipe_selfcheck: false,
             support_bundle: None,
             service_hardening: false,
             service_hardening_verify: false,
@@ -268,6 +279,7 @@ USAGE:
     blackwall-svc --service
     blackwall-svc --recover <INCIDENT_DIR> [--dry-run] [OPTIONS]
     blackwall-svc --doctor [--json] [--no-repair] [--out <PATH>]
+    blackwall-svc --pipe-selfcheck [--json] [--out <PATH>]
     blackwall-svc --support-bundle <DIR> [--json]
     blackwall-svc --decoy-heal-check <DIR> [--json]
     blackwall-svc --exclusion-check <IMAGE> [--json]
@@ -327,7 +339,11 @@ OPTIONS:
     --intel-rules-check <INTEL_DIR>
                              Load INTEL_DIR\rules like a start-up would, roll back to the
                              last known good bundle if it will not load, and report.
-    --doctor                 Self-diagnostics: 14 checks with PASS/WARN/FAIL and a hint.
+    --pipe-selfcheck         Who holds \\\\.\\pipe\\BlackWallIPC and \\\\.\\pipe\\BlackWallIPCControl
+                             right now (clear | ours | service | impostor | unknown). Exit 0 when
+                             nothing else holds them, 3 when somebody else does, 4 when the
+                             platform could not be asked.
+    --doctor                 Self-diagnostics: 15 checks with PASS/WARN/FAIL and a hint.
     --support-bundle DIR     Write a diagnostic bundle (doctor, SCM, logs, incidents, allowlist
                              metadata) into DIR\\blackwall-support-<stamp>. No dump, no AES key,
                              no links followed, and nothing repaired.
@@ -501,6 +517,7 @@ where
                 options.allowlist_remove =
                     Some(PathBuf::from(take_value(&flag, inline, &mut iter)?));
             }
+            "--pipe-selfcheck" => options.pipe_selfcheck = true,
             "--support-bundle" => {
                 options.support_bundle = Some(PathBuf::from(take_value(&flag, inline, &mut iter)?));
             }

@@ -46,6 +46,7 @@ mod instance;
 mod intel;
 mod isolation;
 mod logging;
+mod pipe_probe;
 mod pipe_server;
 mod preflight;
 mod recover_cli;
@@ -89,6 +90,10 @@ type Service = ServiceState<freezer::PlatformProcessControl, wfp::PlatformNetwor
 
 /// Exit code for a configuration error.
 const EXIT_CONFIG: u8 = 2;
+/// `--pipe-selfcheck`: somebody else is serving one of our pipe names.
+const EXIT_PIPE_SQUATTED: u8 = 3;
+/// `--pipe-selfcheck`: no lane could be probed (no named pipes on this platform).
+const EXIT_PIPE_UNCHECKED: u8 = 4;
 
 /// `--intel-rules-check <INTEL_DIR>`: load the installed rule bundle the way a start-up does.
 ///
@@ -275,6 +280,107 @@ fn allowlist_check(image: &Path, list_file: &Path, json_output: bool) -> u8 {
         }
     }
     0
+}
+
+/// `--pipe-selfcheck`: who holds `\\.\pipe\BlackWallIPC` and `\\.\pipe\BlackWallIPCControl`.
+///
+/// The start-up claim of hardening wave 18, asked as a one-shot. A named pipe is created by
+/// whoever asks for the name first, so a program that is not the service can be its only
+/// server — and until wave 18 nothing said so: no log line, no check, no evidence a user could
+/// send to support. The service now logs `ipc_pipe_squatted` at start-up; this is the same
+/// question asked without starting one.
+///
+/// Exit codes are part of the contract (the Windows smoke asserts them):
+///
+/// * `0` — every lane is free or served by this product (this process or another copy),
+/// * `3` — somebody else is holding a lane (the code the tray answers when it refuses an
+///   impostor's snapshot),
+/// * `4` — no lane could be probed at all (named pipes are a Windows feature), which is never
+///   reported as `0`: "not checked" is not "fine".
+fn pipe_selfcheck(json_output: bool, out: Option<&Path>) -> u8 {
+    use pipe_probe::LaneState;
+
+    let probes = pipe_probe::probe_lanes();
+    let squatted = probes
+        .iter()
+        .filter(|probe| probe.state.is_impostor())
+        .count();
+    let unknown = probes
+        .iter()
+        .filter(|probe| probe.state == LaneState::Unknown)
+        .count();
+    let code = if squatted > 0 {
+        EXIT_PIPE_SQUATTED
+    } else if probes.is_empty() || unknown == probes.len() {
+        EXIT_PIPE_UNCHECKED
+    } else {
+        0
+    };
+
+    let text = if json_output {
+        format!("{}\n", pipe_probe::json_document(&probes))
+    } else {
+        let mut document = String::new();
+        document.push_str(&format!(
+            "pipe-selfcheck our_pid={} our_image={}\n",
+            std::process::id(),
+            pipe_probe::our_image()
+                .map(|image| image.display().to_string())
+                .unwrap_or_else(|| "unknown".to_string())
+        ));
+        for probe in &probes {
+            document.push_str(&format!(
+                "lane {} pipe={} state={}",
+                probe.lane,
+                probe.pipe,
+                probe.state.name()
+            ));
+            if let Some(holder) = &probe.holder {
+                document.push_str(&format!(
+                    " holder_pid={} holder_image={} holder_elevated={}",
+                    holder.pid,
+                    holder.image_label(),
+                    match holder.elevated {
+                        Some(true) => "true",
+                        Some(false) => "false",
+                        None => "unknown",
+                    }
+                ));
+            }
+            if !probe.detail.is_empty() {
+                document.push_str(&format!(
+                    " detail={}",
+                    probe.detail.replace(['\r', '\n'], " ")
+                ));
+            }
+            document.push('\n');
+        }
+        document.push_str(&format!(
+            "result squatted={} unknown={} lanes={}\n",
+            squatted,
+            unknown,
+            probes.len()
+        ));
+        document
+    };
+
+    match out {
+        Some(path) => match crate::doctor::write_report(path, &text) {
+            // The document went where the caller asked; its exit code still says what it says.
+            Ok(()) => code,
+            Err(err) => {
+                eprintln!(
+                    "pipe_selfcheck_out_failed path={} error={err}",
+                    path.display()
+                );
+                code.max(EXIT_CONFIG)
+            }
+        },
+        None => {
+            print!("{text}");
+            code
+        }
+    }
 }
 
 /// `--allowlist-remove <PATH>`: drop one path's decision from the allowlist file.
@@ -541,6 +647,13 @@ fn main() -> ExitCode {
             .clone()
             .unwrap_or_else(config::default_allowlist_path);
         return ExitCode::from(allowlist_check(&image, &list_file, options.json));
+    }
+
+    // One-shot: who holds our pipe names right now (hardening wave 18). This asks exactly the
+    // question the service's start-up claim asks, so the smoke and a user get the same answer
+    // without a running service.
+    if options.pipe_selfcheck {
+        return ExitCode::from(pipe_selfcheck(options.json, options.out.as_deref()));
     }
 
     // One-shot: one folder that says what this machine thinks (hardening wave 8).
@@ -2014,6 +2127,7 @@ mod tests {
             active_alerts: 0,
             watched_directories: Vec::new(),
             captured_at_ms: 0,
+            frozen_truncated: 0,
         };
         assert_eq!(
             snapshot.protocol_version,

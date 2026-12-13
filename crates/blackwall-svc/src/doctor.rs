@@ -1,6 +1,6 @@
 //! `blackwall-svc --doctor` — preflight, self-diagnostics and the self-healing fallbacks.
 //!
-//! Twelve checks, each answering one question the service needs a "yes" to before it can
+//! Fifteen checks, each answering one question the service needs a "yes" to before it can
 //! claim to protect anything:
 //!
 //! | id | question |
@@ -17,6 +17,7 @@
 //! | `startup-lock` | does another BlackWall service hold this data folder? |
 //! | `intel-rules` | is the installed YARA rule bundle the one actually compiled, and can it self-heal? |
 //! | `service-recovery` | does the SCM still hold the five-step restart ladder, and can the doctor re-apply it? |
+//! | `ipc-pipe` | who holds `\\.\pipe\BlackWallIPC` and `\\.\pipe\BlackWallIPCControl` right now — this product, nobody, or somebody else? |
 //!
 //! Two design rules make this honest:
 //!
@@ -308,7 +309,7 @@ fn stamp() -> String {
     format!("{}", now_ms())
 }
 
-/// Runs all fourteen checks.
+/// Runs all fifteen checks.
 pub fn check_all(env: &DoctorEnv) -> DoctorReport {
     check_all_with(env, &PlatformRecovery)
 }
@@ -334,6 +335,7 @@ pub fn check_all_with(env: &DoctorEnv, recovery: &dyn RecoveryBackend) -> Doctor
         check_service_recovery(env, recovery),
         check_firewall_engine(env),
         check_crash_loop(env),
+        check_ipc_pipe(env),
     ];
     let passed = checks
         .iter()
@@ -518,6 +520,143 @@ fn check_firewall_engine(env: &DoctorEnv) -> CheckResult {
         )
         .with_remediation(
             "run from an elevated prompt; if the SCM is unreachable, `sc query BFE` from a normal prompt says whether the service exists",
+        ),
+    }
+}
+
+/// 15. Who holds the two IPC pipe names (hardening wave 18).
+///
+/// Named pipes are first-come: whoever calls `CreateNamedPipeW` first owns the name, and one
+/// name accepts instances from more than one process. Before this check a program that is not
+/// the service could therefore be the only server of `\\.\pipe\BlackWallIPCControl` and
+/// answer the tray with a snapshot that says "protected" — the tray's own identity check
+/// (KH-132) refuses that answer, but nothing on the machine *said* it was happening. The
+/// service now logs `ipc_pipe_squatted` at start-up and this check reports it to the user.
+///
+/// | lane state | status | why |
+/// | :--- | :--- | :--- |
+/// | free | PASS | nothing holds the name (the service is not running) |
+/// | ours / another copy of the service | PASS | the name is served by this product |
+/// | held, holder unreadable | WARN | the name is taken and nobody can say by whom |
+/// | held by another program | FAIL | the tray must refuse that lane's answers, so the user cannot see or control protection through it |
+///
+/// FAIL is not "protection stopped": detection, freezing, dumps and WFP isolation never use
+/// the pipe. It is "the window onto protection is being impersonated", which is exactly what
+/// a user must be told about rather than shown a green shield over.
+fn check_ipc_pipe(env: &DoctorEnv) -> CheckResult {
+    const ID: &str = "ipc-pipe";
+    const TITLE: &str = "IPC pipe ownership";
+
+    if !env.is_windows() {
+        return CheckResult::warn(ID, TITLE, "not evaluated: named pipes are Windows-only");
+    }
+    let probes = crate::pipe_probe::probe_lanes();
+    if probes.is_empty() {
+        return CheckResult::warn(ID, TITLE, "no pipe lane could be probed");
+    }
+
+    let mut worst = CheckStatus::Pass;
+    let mut parts: Vec<String> = Vec::new();
+    let mut remediation: Option<&'static str> = None;
+    for probe in &probes {
+        let (status, detail, hint) = lane_verdict(probe);
+        worst = worst.max(status);
+        parts.push(detail);
+        if remediation.is_none() {
+            remediation = hint;
+        }
+    }
+
+    let detail = parts.join("; ");
+    let mut result = match worst {
+        CheckStatus::Pass => CheckResult::pass(ID, TITLE, detail),
+        CheckStatus::Warn => CheckResult::warn(ID, TITLE, detail),
+        CheckStatus::Fail => CheckResult::fail(ID, TITLE, detail),
+    };
+    if let Some(hint) = remediation {
+        result = result.with_remediation(hint);
+    }
+    result
+}
+
+/// The verdict for one lane, as status + sentence + hint.
+///
+/// Pure (it reads the probe, not the machine), so the whole table is exercised on Linux.
+pub(crate) fn lane_verdict(
+    probe: &crate::pipe_probe::LaneProbe,
+) -> (CheckStatus, String, Option<&'static str>) {
+    use crate::pipe_probe::LaneState;
+
+    const IDENTIFY_HINT: &str = "run the check from an elevated prompt: identifying the holder \
+                                 needs `PROCESS_QUERY_LIMITED_INFORMATION` on the service process";
+    const SQUAT_HINT: &str = "find the program holding the name (`Get-Process -Id <pid>`) and \
+                              remove it, then restart the service (`sc stop BlackWall` and \
+                              `sc start BlackWall`); if it is unknown to you, scan the machine \
+                              and send `blackwall-svc --support-bundle` to a support engineer";
+
+    match probe.state {
+        LaneState::Clear => (
+            CheckStatus::Pass,
+            format!(
+                "{}: nothing holds {} (the service is not running)",
+                probe.lane, probe.pipe
+            ),
+            None,
+        ),
+        LaneState::Ours => (
+            CheckStatus::Pass,
+            format!(
+                "{}: served by this process (pid {})",
+                probe.lane,
+                probe
+                    .holder
+                    .as_ref()
+                    .map(|holder| holder.pid.to_string())
+                    .unwrap_or_else(|| "?".to_string())
+            ),
+            None,
+        ),
+        LaneState::Service => (
+            CheckStatus::Pass,
+            format!(
+                "{}: served by {} — a copy of this product",
+                probe.lane,
+                probe
+                    .holder
+                    .as_ref()
+                    .map(crate::pipe_probe::PipeHolder::describe)
+                    .unwrap_or_else(|| "blackwall-svc.exe".to_string())
+            ),
+            None,
+        ),
+        LaneState::Unknown => (
+            CheckStatus::Warn,
+            format!(
+                "{}: somebody holds {} but its identity could not be read ({})",
+                probe.lane,
+                probe.pipe,
+                if probe.detail.is_empty() {
+                    "no detail"
+                } else {
+                    &probe.detail
+                }
+            ),
+            Some(IDENTIFY_HINT),
+        ),
+        LaneState::Impostor => (
+            CheckStatus::Fail,
+            format!(
+                "{}: {} is served by another program — {} — so the tray refuses its answers and \
+                 that lane cannot show or control protection",
+                probe.lane,
+                probe.pipe,
+                probe
+                    .holder
+                    .as_ref()
+                    .map(crate::pipe_probe::PipeHolder::describe)
+                    .unwrap_or_else(|| "an unknown process".to_string())
+            ),
+            Some(SQUAT_HINT),
         ),
     }
 }
@@ -2114,7 +2253,7 @@ mod tests {
         let report = check_all(&env);
 
         assert_eq!(report.schema_version, DOCTOR_SCHEMA_VERSION);
-        assert_eq!(report.checks.len(), 14);
+        assert_eq!(report.checks.len(), 15);
         assert!(!report.has_failures(), "{:?}", report.checks);
         assert_eq!(find(&report, "font").status, CheckStatus::Pass);
         assert_eq!(find(&report, "data-dir").status, CheckStatus::Pass);
@@ -2540,7 +2679,7 @@ mod tests {
         let json = serde_json::to_value(&report).expect("json");
         assert_eq!(json["schema_version"], DOCTOR_SCHEMA_VERSION);
         assert_eq!(json["overall"], "WARN");
-        assert_eq!(json["checks"].as_array().map(Vec::len), Some(14));
+        assert_eq!(json["checks"].as_array().map(Vec::len), Some(15));
         let ids: Vec<&str> = json["checks"]
             .as_array()
             .expect("array")
@@ -2563,7 +2702,8 @@ mod tests {
                 "intel-rules",
                 "service-recovery",
                 "firewall-engine",
-                "crash-loop"
+                "crash-loop",
+                "ipc-pipe"
             ]
         );
         assert_eq!(json["checks"][0]["status"], "WARN");
@@ -3401,7 +3541,7 @@ mod tests {
 
         let report = check_all_with(&env, &backend);
 
-        assert_eq!(report.checks.len(), 14);
+        assert_eq!(report.checks.len(), 15);
         let check = find(&report, "service-recovery");
         assert!(check.fixed);
         assert_eq!(report.fixed, 1, "only the recovery check repaired anything");
@@ -3478,6 +3618,97 @@ mod tests {
             "the temporary file is removed when the rename fails"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn pipe_probe(
+        lane: &'static str,
+        state: crate::pipe_probe::LaneState,
+    ) -> crate::pipe_probe::LaneProbe {
+        crate::pipe_probe::LaneProbe {
+            lane,
+            pipe: format!(r"\\.\pipe\BlackWall{}", lane),
+            state,
+            holder: None,
+            detail: String::new(),
+        }
+    }
+
+    #[test]
+    fn the_pipe_check_reads_its_own_name_as_a_pass() {
+        use crate::pipe_probe::{LaneState, PipeHolder};
+
+        let mut probe = pipe_probe("main", LaneState::Service);
+        probe.holder = Some(PipeHolder {
+            pid: 4242,
+            image: Some(PathBuf::from(
+                r"C:\Program Files\BlackWall\blackwall-svc.exe",
+            )),
+            elevated: Some(true),
+            detail: None,
+        });
+        let (status, detail, hint) = lane_verdict(&probe);
+        assert_eq!(status, CheckStatus::Pass, "{detail}");
+        assert!(detail.contains("blackwall-svc.exe (pid 4242)"), "{detail}");
+        assert!(hint.is_none());
+
+        let (status, detail, _) = lane_verdict(&pipe_probe("control", LaneState::Clear));
+        assert_eq!(status, CheckStatus::Pass);
+        assert!(detail.contains("nothing holds"), "{detail}");
+    }
+
+    #[test]
+    fn somebody_else_holding_the_pipe_is_a_failure_with_a_way_out() {
+        use crate::pipe_probe::{LaneState, PipeHolder};
+
+        let mut probe = pipe_probe("control", LaneState::Impostor);
+        probe.holder = Some(PipeHolder {
+            pid: 5151,
+            image: Some(PathBuf::from(r"C:\Users\me\Downloads\tool.exe")),
+            elevated: Some(false),
+            detail: None,
+        });
+        let (status, detail, hint) = lane_verdict(&probe);
+        assert_eq!(status, CheckStatus::Fail);
+        assert!(detail.contains("served by another program"), "{detail}");
+        assert!(detail.contains("pid 5151"), "{detail}");
+        assert!(
+            hint.expect("a hint").contains("Get-Process"),
+            "the hint names the step that finds the program"
+        );
+        // The sentence must not claim protection stopped: only the lane is unusable.
+        assert!(
+            detail.contains("cannot show or control protection"),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_holder_is_a_warning_not_a_failure() {
+        use crate::pipe_probe::LaneState;
+
+        let mut probe = pipe_probe("main", LaneState::Unknown);
+        probe.detail = "OpenProcess(4242): Access is denied.".to_string();
+        let (status, detail, hint) = lane_verdict(&probe);
+        assert_eq!(status, CheckStatus::Warn);
+        assert!(detail.contains("could not be read"), "{detail}");
+        assert!(detail.contains("Access is denied"), "{detail}");
+        assert!(hint.expect("a hint").contains("elevated"));
+    }
+
+    #[test]
+    fn the_pipe_check_is_in_the_report_and_never_fails_without_pipes() {
+        // Off Windows there are no named pipes, so the check must be a WARN that says so —
+        // never a FAIL (an honest "not evaluated", the rule the ETW check follows).
+        let env = healthy_env("ipc-pipe-report");
+        let report = check_all(&env);
+        let check = find(&report, "ipc-pipe");
+        if env.is_windows() {
+            assert_ne!(check.status, CheckStatus::Fail, "{:?}", check.detail);
+        } else {
+            assert_eq!(check.status, CheckStatus::Warn);
+            assert!(check.detail.contains("not evaluated"), "{}", check.detail);
+        }
+        std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
     }
 
     #[test]
