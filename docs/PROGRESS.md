@@ -211,7 +211,7 @@
 | **도달 한도 유형** | `-` (`Daily` / `Weekly` / `Both`) |
 | **추정 사용률 (%)** | `-` |
 | **다음 초기화 예정 시각 (KST)** | `-` |
-| **안정 커밋 해시 (`main`)** | `040ba00` (하드닝 Wave 13 — 두 잡 PASS, Run [49117016603](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/49117016603); UAC 승격 수리·파이프 수신 재작성·업그레이드 복귀 제약, 1021 tests) |
+| **안정 커밋 해시 (`main`)** | `61681a0` (하드닝 Wave 13 문서 포함 — 두 잡 PASS, Run [49118161955](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/49118161955); 코드 `040ba00`은 Run [49117016603](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/49117016603); UAC 승격 수리·파이프 수신 재작성·업그레이드 복귀 제약, 1021 host tests) |
 | **작업 트리 청결 여부** | `CLEAN` |
 | **재개 시 첫 번째 실행 지시** | `1) AGENTS.md, docs/PROGRESS.md, docs/KNOWHOW.md(KH-037~115) 읽기 -> 2) Tier 1(fmt/clippy/test host+msvc, CC/AR/링커=.toolchain/bin, CC_x86_64_pc_windows_msvc=/bin/false) 재실행 -> 3) 하드닝 Wave 14 착수(VM 실기 묶음 + ACL 실측 + UAC 승인/취소 실기 + Start-menu 바로가기)` |
 
@@ -236,7 +236,7 @@
   - `cargo check --workspace --target x86_64-pc-windows-msvc`: PASS
   - `cargo test --workspace`: PASS — **1021 passed, 0 failed, 1 ignored** (core 229, intel 130, sim 28, svc 415, tray 219), 신규 **46개**.
   - 로컬 실측(Linux, 실제 바이너리): `blackwall-tray --elevation-plan` → `elevation elevated=false …` / `plan repair=false runas=false` / `plan repair=true runas=true out=…/doctor-elevated-<stamp>-<pid>.json`; `blackwall-svc --doctor --repair --json --out <f>` → **stdout 0바이트**, 파일에 schema 1·14검사, `.tmp-*` 없음; `blackwall-tray --doctor-from-out <f>` → `doctor overall=WARN checks=1 …` (파일 보존).
-- **실검증 결과 (Tier 2, `windows-latest`) — Run [49117016603](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/49117016603) (`040ba00`), 두 잡 PASS**: Linux PASS(229 tests, 52초) / Windows **1010 passed, 0 failed, 1 ignored**(core 219 + intel 130 + sim 28 + svc 414 + tray 219), 스모크 `RESULT: PASS`.
+- **실검증 결과 (Tier 2, `windows-latest`) — Run [49117016603](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/49117016603) (`040ba00`), 두 잡 PASS** — 문서 커밋 `61681a0`도 Run [49118161955](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/49118161955)에서 두 잡 PASS: Linux PASS(229 tests, 52초) / Windows **1010 passed, 0 failed, 1 ignored**(core 219 + intel 130 + sim 28 + svc 414 + tray 219), 스모크 `RESULT: PASS`.
 
   | 스모크 어서션 (Wave 13 신규) | 실측값 |
   | :--- | :--- |
