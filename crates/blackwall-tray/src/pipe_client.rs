@@ -651,8 +651,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(windows))]
     fn a_transport_that_was_never_usable_names_no_lane() {
         // `--status` on Linux prints `lane=none`; a missing lane must not read as "control".
+        // (`UnavailableTransport` only exists where the pipe does not, so this test does too.)
         assert_eq!(UnavailableTransport.lane(), "none");
     }
 
