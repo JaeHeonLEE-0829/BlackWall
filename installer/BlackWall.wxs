@@ -128,11 +128,12 @@
     restarted by the SCM (`ServiceControl Start="install" Wait="yes"`), not by the tray.
 
     Two things are verified instead of assumed, because they are the parts a comment cannot
-    prove: `blackwall-tray.exe --elevation-plan` prints the UAC decision for a repair against
-    the token the process really holds, and the smoke test reads the tray's **embedded
-    manifest** (`mt.exe -inputresource:...;#1`) and fails if it ever says
-    `requireAdministrator` or `highestAvailable`. A tray that asked for elevation on its own
-    would break the security model regardless of who started it.
+    prove: the tray's `elevation-plan` mode prints the UAC decision for a repair against the
+    token the process really holds, and the smoke test reads the tray's **embedded manifest**
+    (`mt.exe -inputresource:...;#1`) and fails if it ever says `requireAdministrator` or
+    `highestAvailable`. A tray that asked for elevation on its own would break the security
+    model regardless of who started it. (The command lines are spelled without their leading
+    dashes here only because an XML comment may not contain two hyphens in a row.)
 
     What is *not* implemented, on purpose: a scheduled task, a `RunOnce` value written by the
     MSI, or an `explorer.exe` hand-off to relaunch the tray immediately after an upgrade.

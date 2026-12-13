@@ -2055,9 +2055,13 @@ try {
         "--allowlist-file", (Join-Path $elevOutDir "allowlist.json"),
         "--watch-dir", $SandboxDir
     ) -Label "doctor-out"
-    Write-Summary ("[smoke] doctor --out: exit=" + $outRun.ExitCode + " stdout_bytes=" + $outRun.Stdout.Length)
+    # `Get-Content -Raw` on an empty file answers $null, and `$null.Trim()` ends the whole
+    # script with "You cannot call a method on a null-valued expression" (the first run of this
+    # block died exactly there). Everything read back is therefore cast to [string] first.
+    $outStdout = [string]$outRun.Stdout
+    Write-Summary ("[smoke] doctor --out: exit=" + $outRun.ExitCode + " stdout_bytes=" + $outStdout.Length)
     Assert-True -Condition ($outRun.ExitCode -eq 0) -Message ("--doctor --out exits 0 (got " + $outRun.ExitCode + ")") | Out-Null
-    Assert-True -Condition ($outRun.Stdout.Trim().Length -eq 0) -Message ("--doctor --out writes nothing to stdout (got " + $outRun.Stdout.Length + " chars)") | Out-Null
+    Assert-True -Condition ($outStdout.Trim().Length -eq 0) -Message ("--doctor --out writes nothing to stdout (got " + $outStdout.Length + " chars)") | Out-Null
     Assert-True -Condition (Test-Path -LiteralPath $elevOut) -Message ("--doctor --out created " + $elevOut) | Out-Null
     $elevDocument = $null
     if (Test-Path -LiteralPath $elevOut) {
