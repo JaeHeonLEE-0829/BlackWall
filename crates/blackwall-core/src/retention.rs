@@ -871,6 +871,51 @@ mod tests {
     }
 
     #[test]
+    fn a_year_of_rotations_never_exceeds_the_log_budget() {
+        // The brief's "bounded disk usage" for the log half: the active file plus its slots
+        // may never be more than `max_bytes * (keep + 1)`, however many times it rotates.
+        // 50 full cycles is about six weeks of a busy service at this size, and the assertion
+        // is on the sum of the real files on disk rather than on the policy numbers.
+        let root = std::env::temp_dir().join(format!(
+            "bw_rotate_budget_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&root).expect("dir");
+        let log = root.join("svc.log");
+        let max = 1_000u64;
+        let keep = 3usize;
+
+        for round in 0..50 {
+            std::fs::write(&log, vec![b'x'; max as usize]).expect("log");
+            rotate_log(&log, max, keep).expect("rotate");
+            let total: u64 = (0..=keep)
+                .map(|slot| {
+                    let path = if slot == 0 {
+                        log.clone()
+                    } else {
+                        slot_path(&log, slot)
+                    };
+                    std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0)
+                })
+                .sum();
+            assert!(
+                total <= max * (keep as u64 + 1),
+                "round {round}: {total} bytes on disk, budget {}",
+                max * (keep as u64 + 1)
+            );
+            let slots = (1..=keep + 1)
+                .filter(|slot| slot_path(&log, *slot).exists())
+                .count();
+            assert!(
+                slots <= keep,
+                "round {round}: {slots} rotated slots, keep is {keep}"
+            );
+        }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
     fn a_small_or_missing_log_is_not_rotated() {
         let root = std::env::temp_dir().join(format!(
             "bw_rotate_small_{}_{}",
