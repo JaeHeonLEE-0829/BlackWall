@@ -65,7 +65,7 @@ mod imp {
     };
 
     /// `ERROR_CLASS_ALREADY_EXISTS` — a second registration in the same process is not an error.
-    const ERROR_CLASS_ALREADY_EXISTS: i32 = 1410;
+    const ERROR_CLASS_ALREADY_EXISTS: u32 = 1410;
 
     /// The window class this module registers (one per process; the tray is one per session).
     const CLASS_NAME: PCWSTR = w!("BlackWallTrayClose");
@@ -140,7 +140,13 @@ mod imp {
                 };
                 if RegisterClassW(&class) == 0 {
                     let err = Error::from_win32();
-                    if err.code().0 != ERROR_CLASS_ALREADY_EXISTS {
+                    // `Error::from_win32()` wraps the Win32 code in an HRESULT
+                    // (`HRESULT_FROM_WIN32(1410)` = 0x8007_0582), so the code has to be read
+                    // out of the low 16 bits — comparing the HRESULT to 1410 made a second
+                    // window in the same process look like a failure (the Windows CI test
+                    // process creates two).
+                    let win32_code = (err.code().0 as u32) & 0x0000_FFFF;
+                    if win32_code != ERROR_CLASS_ALREADY_EXISTS {
                         return Err(format!("RegisterClassW: {err}"));
                     }
                 }
