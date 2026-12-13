@@ -1081,6 +1081,11 @@ mod tests {
         };
         #[cfg(windows)]
         let can_still_delete = {
+            // The probe must perform the *same operation* the pass performs: `remove_dir_all`
+            // on a folder holding a read-only file. Rust's implementation clears
+            // FILE_ATTRIBUTE_READONLY on Windows, so the answer is usually "yes, it deletes
+            // it" — and then there is no obstacle to test, which the assertion below says out
+            // loud instead of pretending otherwise.
             let scratch = root.join("scratch");
             std::fs::create_dir_all(&scratch).expect("scratch");
             let probe = scratch.join("probe.tmp");
@@ -1088,8 +1093,8 @@ mod tests {
             let mut permissions = std::fs::metadata(&probe).expect("probe").permissions();
             permissions.set_readonly(true);
             std::fs::set_permissions(&probe, permissions).expect("probe readonly");
-            let outcome = std::fs::remove_file(&probe).is_ok();
-            std::fs::remove_dir_all(&scratch).ok();
+            let outcome = std::fs::remove_dir_all(&scratch).is_ok();
+            let _ = std::fs::remove_dir_all(&scratch);
             outcome
         };
 
@@ -1120,15 +1125,20 @@ mod tests {
         }
         #[cfg(windows)]
         {
-            let mut permissions = std::fs::metadata(dirs[0].join("fast_rw_dump.bin"))
-                .expect("metadata")
-                .permissions();
-            // Restoring the attribute this test set, not making a file world-writable: the
-            // `permissions_set_readonly_false` lint is about POSIX modes, and this branch only
-            // compiles on Windows where `readonly(false)` means FILE_ATTRIBUTE_READONLY = 0.
-            #[allow(clippy::permissions_set_readonly_false)]
-            permissions.set_readonly(false);
-            std::fs::set_permissions(dirs[0].join("fast_rw_dump.bin"), permissions).ok();
+            // The folder may already be gone: Rust's `remove_dir_all` clears
+            // FILE_ATTRIBUTE_READONLY on its way in (POSIX delete), so a successful pass
+            // leaves nothing to restore. Only an artefact that survived has a permission to
+            // put back.
+            if let Ok(metadata) = std::fs::metadata(dirs[0].join("fast_rw_dump.bin")) {
+                let mut permissions = metadata.permissions();
+                // Restoring the attribute this test set, not making a file world-writable: the
+                // `permissions_set_readonly_false` lint is about POSIX modes, and this branch
+                // only compiles on Windows where `readonly(false)` means
+                // FILE_ATTRIBUTE_READONLY = 0.
+                #[allow(clippy::permissions_set_readonly_false)]
+                permissions.set_readonly(false);
+                std::fs::set_permissions(dirs[0].join("fast_rw_dump.bin"), permissions).ok();
+            }
         }
 
         if can_still_delete {

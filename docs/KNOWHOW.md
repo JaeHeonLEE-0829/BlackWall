@@ -125,6 +125,11 @@
 | [KH-103](#kh-103-크래시-루프는-로그가-아니라-원장ledger으로-판정한다--시작정상-종료-마커와-인스턴스-락-순서) | 크래시 루프는 로그가 아니라 원장(ledger)으로 판정한다 — 시작·정상 종료 마커와 인스턴스 락 순서 | `crates/blackwall-core/src/crash.rs`, `blackwall-svc/src/{main,doctor}.rs` | `#hardening` `#doctor` `#rust` | 2026-12-13 |
 | [KH-104](#kh-104-msi가-컴파일된다는-것은-내용이-있다는-뜻이-아니다--msiexec-a로-포장을-뜯어-검증하라) | MSI가 컴파일된다는 것은 내용이 있다는 뜻이 아니다 — `msiexec /a`로 포장을 뜯어 검증하라 | `scripts/ci-smoke-windows.ps1`, `installer/BlackWall.wxs` | `#tooling` `#installer` `#hardening` | 2026-12-13 |
 | [KH-105](#kh-105-tray-icon은-wm_close를-처리하지-않는다--업그레이드의-정중한-종료는-우리-창이-필요하다) | `tray-icon`은 `WM_CLOSE`를 처리하지 않는다 — 업그레이드의 "정중한 종료"는 우리 창이 필요하다 | `crates/blackwall-tray/src/{close_window,tray_win}.rs`, `installer/BlackWall.wxs` | `#installer` `#tray` `#win32` | 2026-12-13 |
+| [KH-106](#kh-106-programdata는-권한이-아니다--acl을-패키지가-써야-하고-쓰기-경로는-localappdata로-모아야-한다) | `%ProgramData%`는 권한이 아니다 — ACL을 패키지가 써야 하고, 쓰기 경로는 `%LOCALAPPDATA%`로 모아야 한다 | `installer/BlackWall.wxs`, `crates/blackwall-tray/src/paths.rs`, `crates/blackwall-svc/src/install_layout.rs` | `#installer` `#security` `#hardening` | 2026-12-13 |
+| [KH-107](#kh-107-라디오-버튼은-argv에-들어가기-전까지-기능이-아니다--두-정책이-한-실행에-찍히는-버그) | 라디오 버튼은 argv에 들어가기 전까지 기능이 아니다 — 한 실행에 두 정책이 찍히는 버그 | `crates/blackwall-tray/src/dashboard/{recover,run}.rs`, `options.rs` | `#ui` `#recovery` `#rust` | 2026-12-13 |
+| [KH-108](#kh-108-재개-체크포인트는-최적화이므로-크기를-정해야-한다--상한과-묶음-쓰기) | 재개 체크포인트는 최적화이므로 크기를 정해야 한다 — 상한과 묶음 쓰기 | `crates/blackwall-core/src/recover.rs` | `#recovery` `#performance` `#rust` | 2026-12-13 |
+| [KH-109](#kh-109-경로는-pathbuf가-아니라-정체성으로-비교하라--verbatim-접두사와-대소문자가-살아있는-사건을-지운다) | 경로는 `PathBuf`가 아니라 정체성으로 비교하라 — verbatim 접두사와 대소문자가 살아있는 사건을 지운다 | `crates/blackwall-core/src/{links,retention}.rs`, `crates/blackwall-svc/src/hygiene.rs` | `#security` `#rust` `#hardening` | 2026-12-13 |
+| [KH-110](#kh-110-지울-수-없는-아티팩트는-지웠거나-이름을-대라--0바이트-인덱스와-읽기-전용-덤프) | 지울 수 없는 아티팩트는 "지웠거나 이름을 대라" — 0바이트 인덱스와 읽기 전용 덤프 | `crates/blackwall-core/src/retention.rs`, `scripts/ci-smoke-windows.ps1` | `#hardening` `#vm-test` `#rust` | 2026-12-13 |
 
 ---
 
@@ -1585,3 +1590,61 @@
   - **HRESULT 함정(첫 Windows CI 실행이 잡은 결함)**: `RegisterClassW`가 0을 돌려줬을 때 `Error::from_win32()`의 `.code().0`은 1410이 아니라 **`HRESULT_FROM_WIN32(1410)` = `0x8007_0582`** 다(하위 16비트가 Win32 코드). 그대로 1410과 비교했더니 **같은 프로세스의 두 번째 창 생성이 실패**로 보였다(테스트 프로세스가 두 번 만든다). Win32 코드 비교는 `(code.0 as u32) & 0xFFFF`로 한다.
   - 남은 한계: 업그레이드 뒤 트레이는 **다음 로그온**에 돌아온다(HKLM Run). 상승된 설치 프로그램이 사용자 세션의 트레이를 띄우면 권한이 다른 두 번째 인스턴스가 되므로, 이번 웨이브에서는 의도적으로 시작하지 않았다(Wave 12 후보).
 - **재발 방지 주의사항**: "설치 프로그램이 실행 중인 앱을 닫는다"를 다룰 때 ① 그 앱이 **그 메시지에 답하는가**(라이브러리가 대신 처리한다고 가정하지 말 것) ② 답하지 않을 때 벌어지는 일(유령 아이콘·타임아웃·강제 종료)을 확인했는가 ③ 파괴가 아니라 **정상 종료 경로**로 빠져나가는가 ④ 업그레이드에서 옛 제품 제거가 새 설치보다 **먼저**인가를 확인하십시오.
+
+### [KH-106] `%ProgramData%`는 권한이 아니다 — ACL을 패키지가 써야 하고, 쓰기 경로는 `%LOCALAPPDATA%`로 모아야 한다
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `installer/BlackWall.wxs`(`util:PermissionEx` × 18), `crates/blackwall-tray/src/paths.rs`, `crates/blackwall-svc/src/install_layout.rs`, `scripts/ci-smoke-windows.ps1`(`Test-MsiLockPermissions`), `scripts/vm-test/run-e2e.ps1`
+- **상황 / 증상**: Wave 11 감사의 마지막 항목은 "MSI가 만든 `%ProgramData%\BlackWall`에 **표준 사용자가 파일을 만들 수 있는지** 아무도 모른다"였다. `%ProgramData%`의 상속 ACL은 머신 정책에 달려 있고, 기본값은 루트에 `Users: 폴더 만들기/데이터 추가`를 준다. 그 폴더에는 `allowlist.json`(어떤 프로그램을 절대 동결하지 않을지), 룰 번들, `intel.db`, 격리 폴더가 들어 있다 — **표준 사용자가 쓸 수 있으면 방어 정책을 사용자가 편집할 수 있다**는 뜻이다. 반대쪽 위험도 있었다: 트레이(비관리자)가 지원 번들을 `%ProgramData%`에 내보내면 관리자가 테스트할 때는 되고 사용자에게는 `ACCESS_DENIED`가 난다.
+- **검증된 해결책**:
+  - **두 폴더, 두 계약**: `%ProgramData%\BlackWall` = SYSTEM/Administrators 쓰기, Users **읽기만**. `%LOCALAPPDATA%\BlackWall` = 그 사용자. 트레이가 *만드는* 모든 것(복구된 평문, 진단 JSON, 지원 번들, 단일 인스턴스 락)은 `crates/blackwall-tray/src/paths.rs`의 네 함수만 거치게 통합했고, `per_user_root_from(local, temp)`로 환경을 주입해 Linux 단위 테스트가 "네 폴더 모두 LOCALAPPDATA 아래, ProgramData 아님"을 단정한다.
+  - **WiX**: 데이터 폴더 컴포넌트 **6개 각각**의 `<CreateFolder>` 안에 `util:PermissionEx` 3줄(SYSTEM full, Administrators full, Users `Read/Traverse/ReadAttributes/ReadExtendedAttributes/ReadPermission/Synchronize`, 모두 `Inheritable="yes"`). ① `Append`를 쓰지 않으므로 DACL이 **대체**된다(상속된 `CREATOR OWNER: full`이 남지 않는다) ② 부모의 ACE 전파에 기대지 않고 6개 폴더가 각자 정책을 갖는다(같은 설치 안에서 **먼저** 만들어진 하위 폴더에는 SetNamedSecurityInfo가 자동 전파되지 않는다) ③ `GenericRead`는 문서상 "read 권한 부여에 실패할 수 있다"고 적혀 있어 쓰지 않고 개별 권한을 나열했다 ④ 계정 이름은 `SYSTEM`/`Administrators`/`Users` — **SAM 계정명**이라 표시 언어(한국어 Windows)와 무관하다.
+  - **세 층의 검증**: ⓐ Rust `install_layout` 테스트가 `.wxs`를 텍스트로 읽어 18개 항목·권한·상속을 단정하고, **Users에 쓰기 권한이 하나라도 있으면 실패**한다(주석은 먼저 걷어낸다 — 이 파일은 자기 규칙을 주석으로 설명하므로) ⓑ 스모크가 같은 것을 PowerShell 정규식으로 한 번 더 보고, **빌드된 MSI의 `MsiLockPermissionsEx` 테이블**(COM `WindowsInstaller.Installer` + `InvokeMember`)을 읽어 18행·6개 폴더·Users 행 6개를 단정한다(소스가 아니라 패키지) ⓒ VM 스크립트가 **설치된 DACL**을 `Get-Acl` + SID(`S-1-5-32-545`)로 읽어 "Users가 읽을 수 있고 쓸 수 없다"를 본다(`icacls` 출력은 지역화되어 파싱하지 않는다).
+  - **결과적으로 생긴 제약**: `blackwall-svc --doctor --repair`를 **표준 사용자**로 돌리면 이제 ProgramData 쓰기가 실패한다. 의사는 이미 `elevated=false`를 문서에 담고 검사별로 "관리자 권한으로 실행하라"는 조치 문장을 내므로 기능이 조용히 죽지는 않지만, 트레이의 `[자가진단 수리]` 버튼이 UAC를 띄우지 않는 것은 남은 UX 부채다(Wave 13 후보: `ShellExecuteExW runas` + `--out`).
+- **재발 방지 주의사항**: 권한 경계를 만들 때 ① 그 폴더에 **무엇이 들어 있는가**(정책 파일이면 쓰기 권한 = 정책 편집 권한) ② 비관리자 구성 요소가 그 폴더에 **쓰는 경로가 있는가** ③ ACL을 소스·패키지·설치본 **세 곳**에서 확인했는가 ④ 계정 이름이 지역화에 안전한가(SAM 이름 vs 표시 이름) ⑤ 상속에 기대지 않고 폴더마다 썼는가를 확인하십시오.
+
+### [KH-107] 라디오 버튼은 argv에 들어가기 전까지 기능이 아니다 — 한 실행에 두 정책이 찍히는 버그
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `crates/blackwall-tray/src/dashboard/{recover,run}.rs`, `crates/blackwall-tray/src/options.rs`, `crates/blackwall-svc/src/recover_cli.rs`
+- **상황 / 증상**: Wave 11이 서비스에 `--on-conflict rename|skip|overwrite`를 넣었지만 사용자는 고를 수 없었다(항상 기본값). 이번 Wave에서 위저드에 라디오 그룹을 붙였더니, 헤드리스 덤프가 **`on_conflict=rename ... applied=skip`** 을 찍었다 — 화면의 선택과 실제 실행이 다르게 보고된 것이다. 원인은 `run_recover`가 **요청이 아니라 `RecoverView::new()`의 기본값으로 뷰를 만들었기** 때문: 실제 창은 자기 뷰의 값을 요청에 넣으므로 정상이었고, `--print-recover`(와 그 위에 서는 스모크)만 거짓말을 했다.
+- **검증된 해결책**:
+  - 정책 어휘는 **하나**: 트레이는 `blackwall_core::recover::ConflictPolicy`를 그대로 쓴다(`name()`/`parse()`/`CHOICES`). 한국어 라벨만 트레이 쪽(`conflict_label`)에 둔다 — 두 개의 enum을 만들면 CLI와 UI가 서로 다른 답을 갖게 된다.
+  - `RecoverRequestModel.on_conflict`는 **드라이런에도** `--on-conflict <policy>`를 항상 붙인다(기본값도 명시). 인자 벡터에 있는 플래그가 "화면의 선택이 프로세스에 닿았다"의 증거다.
+  - 덤프는 **두 값을 따로** 찍는다: `on_conflict=<화면의 선택> label=<한국어> applied=<서비스가 실제로 쓴 정책>`. 사용자가 결과를 보는 중에 라디오를 바꾸면 두 값이 달라지고, 그 사실이 화면에도 문장으로 나온다(`↳ 마지막 실행은 --on-conflict skip 로 수행되었습니다`).
+  - 결과 수치도 **셋으로 분리**: `renamed` / `conflict_skipped` / `already_present`. "복구 5건"이 두 개는 기존 파일을 교체했고 하나는 건너뛴 것을 숨기면 안 된다.
+  - 검증: 트레이 단위 테스트 5개(인자 벡터, 기본값=안전, 라벨 3개 구분, 세 수치 분리, 정책 변경이 미리보기를 버리지 않음) + `options` 파싱 테스트(오타는 `skip, rename, overwrite`를 나열하는 사용 오류) + `run_recover` 회귀 테스트 + Windows 스모크(`--print-recover --on-conflict skip|overwrite`가 `applied=`까지 일치, 오타 exit 2, `output_dir`이 LOCALAPPDATA 아래).
+- **재발 방지 주의사항**: UI에 선택 항목을 추가할 때 ① 그 값이 **명령줄/프로토콜에 도달**하는지 ② 헤드리스 덤프가 **화면과 같은 값**을 찍는지(뷰를 요청에서 시작하라) ③ 결과 문서가 "무엇을 했는지"를 **선택과 분리해서** 보고하는지 ④ 기본값이 안전한 쪽인지 ⑤ 오타가 조용히 기본값이 되지 않는지 확인하십시오.
+
+### [KH-108] 재개 체크포인트는 최적화이므로 크기를 정해야 한다 — 상한과 묶음 쓰기
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `crates/blackwall-core/src/recover.rs`(`CHECKPOINT_MAX_ENTRIES`, `CheckpointCadence`, `RecoveryCheckpoint::record`)
+- **상황 / 증상**: `recover_checkpoint.json`은 **파일 하나를 끝낼 때마다** `tmp` → `rename` + `sync_all`로 다시 쓰였다. 항목이 파일 수만큼 늘어나므로 ① 크기가 파일 수에 **비례**하고(30만 파일이면 수십 MB — 위저드가 읽는 4 MiB 상한을 넘는다) ② 총 쓰기량이 **제곱**이 된다(12,000 파일 배치 = 12,000회 fsync + 매번 커지는 문서). "복구가 끝나면 지워지는 파일"이 아니라 한 번의 복구 동안 사용자의 디스크를 갉아먹는 파일이었다.
+- **검증된 해결책**:
+  - **상한**: 최근 `CHECKPOINT_MAX_ENTRIES = 10_000`개만 유지하고 `completed_at_ms`가 오래된 것부터 버린다. 안전한 이유는 체크포인트의 계약 자체다: 항목은 **최적화**일 뿐이고, 신뢰하기 전에 매번 디스크로 재증명한다(암호문 크기·mtime + 평문 SHA-256). 버려진 항목은 "그 파일을 다시 한다"는 뜻이며 **데이터 손실이 아니다**. 10,000개 ≈ 3 MB로 위저드의 4 MiB 읽기 한도 안에 남는다.
+  - **묶음 쓰기**: `CheckpointCadence`(순수, 시간을 주입받음)가 `32개 또는 1초` 중 먼저 오는 쪽에서 쓴다. **예외는 항상 강제**: 배치 시작(진행 0/N), 사용자 중단 직전(알림이 Stop을 돌려준 뒤), 여유 공간 부족으로 멈출 때, 배치 완료. `--resume`이 "이미 한 일을 다시 하지 않는다"는 약속을 지키는 지점이 바로 이 강제 쓰기다.
+  - 검증: 상한 테스트(10,257개 기록 → 10,000개, 최신 유지·최고 오래된 것 제거, 직렬화 크기 < 4 MiB), cadence 테스트(개수/시간/없음), 0바이트 체크포인트 로드(경고 + 처음부터), 그리고 기존 중단·재개 테스트가 그대로 통과(중단 시점의 체크포인트가 모든 완료 파일을 담는다).
+- **재발 방지 주의사항**: "진행 상황을 파일에 기록"할 때 ① 항목 수에 상한이 있는가 ② 쓰기 빈도가 작업량에 **제곱**으로 비례하지 않는가 ③ 상한을 넘겨 버린 정보가 **정확성**을 해치지 않는가(최적화 vs 권위) ④ 중단·완료 시점에 강제 쓰기가 있는가를 확인하십시오.
+
+### [KH-109] 경로는 `PathBuf`가 아니라 정체성으로 비교하라 — verbatim 접두사와 대소문자가 살아있는 사건을 지운다
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `crates/blackwall-core/src/{links,retention,recover}.rs`, `crates/blackwall-svc/src/hygiene.rs`
+- **상황 / 증상**: 보존 정리는 "지금 쓰고 있는 사건 폴더는 절대 지우지 않는다"를 `entry.path != path`로 판정했다. 그런데 같은 폴더가 `read_dir`에서는 `C:\ProgramData\...\inc_1-42`, `robust::long_path`를 거친 쪽에서는 `\\?\C:\ProgramData\...\inc_1-42`로 도착한다. 문자열 비교는 이 둘을 **다른 폴더**로 보므로, 시계 보정 등으로 오래된 것처럼 보이는 순간 **응답이 쓰고 있는 폴더를 지울 수 있다**. (실제로는 `grace_ms` 1시간과 `incident_min_keep` 5가 먼저 막지만, 두 겹의 방어 중 하나가 눈이 먼 상태였다.)
+- **검증된 해결책**:
+  - `links::path_key(path)` 하나로 통일: 소문자 + `/` 구분자 + `\\?\` 접두사 제거. `recover::normalise_path`(체크포인트용)가 이것을 위임 호출하므로 **두 곳이 같은 답**을 낸다.
+  - 대소문자를 항상 접는 이유: POSIX에서는 다른 폴더가 같아 보일 수 있지만, 이 키를 쓰는 두 호출자(체크포인트·보존)는 모두 **무언가를 유지하는** 판단에 쓴다. 과잉 일치는 "더 지키는" 쪽으로 틀린다.
+  - 테스트: `\\?\c:\programdata\...\INC_...-6`을 in_use로 주고 `C:\ProgramData\...\inc_...-6`이 계획에서 빠지는지 단정.
+- **재발 방지 주의사항**: 경로 동등성 판단이 **삭제·건너뛰기**를 좌우한다면 ① 두 경로가 어디서 왔는가(`read_dir` vs `long_path` vs JSON) ② 접두사·구분자·대소문자를 정규화하는 **단일 함수**를 쓰는가 ③ 틀렸을 때 어느 쪽이 안전한가를 확인하십시오.
+
+### [KH-110] 지울 수 없는 아티팩트는 "지웠거나 이름을 대라" — 0바이트 인덱스와 읽기 전용 덤프
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `crates/blackwall-core/src/retention.rs`(`apply`, `Entry::read`), `scripts/ci-smoke-windows.ps1`
+- **상황 / 증상**: 보존 정리는 6시간마다 **무인으로** 돈다. 그런데 사건 폴더 안에는 전원이 꺼지며 남은 **0바이트 `incident.json`/`key_candidates.json`/`recover_checkpoint.json`**, 복원 도구가 되살린 **읽기 전용 덤프**가 있을 수 있고, AV가 덤프 핸들을 잡고 있을 수도 있다. 하나가 `?`로 실패하면 나머지 격리가 무한정 자란다 — `--prune-only`가 막으려던 바로 그 실패다.
+- **검증된 해결책**:
+  - `apply`는 **항목 단위**로 실패를 모은다(`errors`), 이미 없어진 것은 성공으로 센다. 지울 수 없는 폴더 하나는 로그 한 줄이고, 나머지는 계속 지운다.
+  - **0바이트 인덱스 파일은 판정에 쓰이지 않는다**: 사건 폴더의 나이는 폴더의 mtime이고, `Entry::read`는 링크만 거부한다. 스모크가 0바이트 3종을 가진 오래된 폴더 7개를 만들어 "가장 오래된 2개가 사라지고 5개가 남는다"를 단정한다.
+  - **읽기 전용 덤프**는 플랫폼에 따라 결과가 다르다(러스트의 `remove_dir_all`은 Windows에서 POSIX 삭제 + `IGNORE_READONLY_ATTRIBUTE`를 시도한다). 그래서 스모크는 결과를 고정하지 않고 **규칙**을 단정한다: "전부 지웠거나(removed=2, errors=0) 전부 거부했고 이름을 댔거나(errors=2, exit=1)" — 어느 쪽이든 **조용히 건너뛰는 경우는 없다**. 단위 테스트는 같은 규칙을 권한 있는 계정(루트/시스템)에서도 거짓 통과하지 않도록 **장애물 자체를 프로브**해 분기한다.
+- **재발 방지 주의사항**: 무인 정리 패스를 만들 때 ① 실패가 패스를 멈추지 않는가 ② 실패가 **보고**되는가(exit 코드 포함) ③ 손상된 메타데이터가 판정을 막지 않는가 ④ 플랫폼별로 결과가 달라질 수 있는 부분을 "규칙"으로 단정했는가를 확인하십시오.
