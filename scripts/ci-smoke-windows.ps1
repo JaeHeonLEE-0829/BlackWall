@@ -1023,7 +1023,11 @@ function Invoke-MsiUnpackCheck {
         Write-Summary ("[smoke] MSI shortcuts: count=" + $shortcuts.Count + " names=" + ($shortcutNames -join ","))
         Assert-True -Condition ($shortcuts.Count -eq 1) -Message ("the package carries exactly one shortcut (found " + $shortcuts.Count + ")") | Out-Null
         if ($shortcuts.Count -ge 1) {
-            Assert-True -Condition ($shortcuts[0].Name -eq "BlackWall") -Message ("the shortcut is named BlackWall (found " + $shortcuts[0].Name + ")") | Out-Null
+            # MSI stores a shortcut name as `short|long` when the long name is not 8.3-safe
+            # (the Shortcut table's Name is a Filename column), so compare the long half.
+            $shortcutName = $shortcuts[0].Name
+            if ($shortcutName.Contains("|")) { $shortcutName = $shortcutName.Substring($shortcutName.LastIndexOf("|") + 1) }
+            Assert-True -Condition ($shortcutName -eq "BlackWall") -Message ("the shortcut is named BlackWall (found " + $shortcuts[0].Name + ")") | Out-Null
             Assert-True -Condition ($shortcuts[0].Target -match 'blackwall-tray\.exe') -Message ("the shortcut targets blackwall-tray.exe (found " + $shortcuts[0].Target + ")") | Out-Null
             Assert-True -Condition (-not ($shortcuts[0].Target -match 'blackwall-svc')) -Message "the shortcut never targets the service binary" | Out-Null
             Assert-True -Condition ($shortcuts[0].WkDir -match 'INSTALLFOLDER') -Message ("the shortcut starts the tray in its install folder (found " + $shortcuts[0].WkDir + ")") | Out-Null
@@ -2358,7 +2362,8 @@ try {
     if ($null -eq $ipcLog) { $ipcLog = "" }
     # Every new high-water mark is logged once, so the *largest* line is the peak: the first one
     # says active=1 (the very first connection is a peak of one).
-    $peakLines = [regex]::Matches($ipcLog, 'ipc_concurrency_peak active=(\d+) limit=(\d+)')
+    # The service log is `... level=info msg="ipc_concurrency_peak" active=N limit=8`.
+    $peakLines = [regex]::Matches($ipcLog, 'ipc_concurrency_peak" active=(\d+) limit=(\d+)')
     $peakActive = 0
     $peakLimit = 0
     foreach ($peakMatch in $peakLines) {

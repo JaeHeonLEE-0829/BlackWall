@@ -377,4 +377,20 @@ mod tests {
             code.len()
         );
     }
+
+    #[test]
+    fn every_authored_installer_string_fits_the_package_code_page() {
+        // WIX0311 (found in wave 14's first Windows run): a string in an authored element must be
+        // representable in the MSI database's code page — 1252 unless `Package/@Codepage` says
+        // otherwise — and a Korean `Description` on the Start-menu shortcut failed the build
+        // with 311 instead of producing a package. Comments may say anything; attributes may not.
+        let code = wxs_code();
+        if let Some(line) = code.lines().find(|line| !line.is_ascii()) {
+            panic!(
+                "an authored element carries non-ASCII text, which the package's code page \
+                 cannot hold (WIX0311): {}",
+                line.trim()
+            );
+        }
+    }
 }

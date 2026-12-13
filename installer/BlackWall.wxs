@@ -350,6 +350,11 @@
          shortcut a *companion* of the value, so an uninstall removes both (`RemoveFolder`
          deletes the folder only when it is empty, which it is once the shortcut is gone).
 
+         Every string that lands in the MSI database must be representable in its code page
+         (1252 unless `Package/@Codepage` says otherwise), so the shortcut's text is English
+         like the rest of the package's properties: a Korean `Description` fails the build with
+         WIX0311 rather than producing a package Windows Installer cannot read (wave 14).
+
          `Advertise` is deliberately left off (WiX's default is "no"): an advertised shortcut
          runs the MSI's own install/repair logic when pressed, which needs the package next to
          the machine and shows a Windows Installer dialog when the package has moved. Users
@@ -358,7 +363,7 @@
       <Component Id="StartMenuShortcut" Guid="*" Directory="ProgramMenuBlackWall" Bitness="always64">
         <Shortcut Id="StartMenuTrayShortcut"
                   Name="BlackWall"
-                  Description="BlackWall 트레이 — 보호 상태와 [오탐: 재개] / [프로세스 종료]"
+                  Description="BlackWall tray: protection status, false-positive resume and process terminate"
                   Target="[INSTALLFOLDER]blackwall-tray.exe"
                   WorkingDirectory="INSTALLFOLDER" />
         <RemoveFolder Id="RemoveProgramMenuBlackWall" Directory="ProgramMenuBlackWall" On="uninstall" />
