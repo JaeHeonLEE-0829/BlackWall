@@ -105,17 +105,12 @@ impl Logger {
     }
 
     fn write(&self, level: &str, event: &str, fields: &[(&str, String)]) {
-        let mut line = format!(
-            "[svc] t={:.3}s level={level} msg=\"{event}\"",
-            self.start.elapsed().as_secs_f64()
+        let line = format_line(
+            &format!("{:.3}s", self.start.elapsed().as_secs_f64()),
+            level,
+            event,
+            fields,
         );
-        for (key, value) in fields {
-            if value.contains(' ') || value.contains('=') || value.is_empty() {
-                line.push_str(&format!(" {key}=\"{}\"", sanitize(value)));
-            } else {
-                line.push_str(&format!(" {key}={}", sanitize(value)));
-            }
-        }
 
         println!("{line}");
         if let Some(file) = &self.file {
@@ -125,6 +120,55 @@ impl Logger {
             }
         }
     }
+}
+
+/// One line of the log file, in the shape every reader of it expects.
+///
+/// Split out of [`Logger::write`] so the one caller that has no logger — the SCM stop thread,
+/// which outlives a force-finished service loop (hardening wave 16) — writes the *same* shape
+/// instead of its own private one.
+fn format_line(stamp: &str, level: &str, event: &str, fields: &[(&str, String)]) -> String {
+    let mut line = format!("[svc] t={stamp} level={level} msg=\"{}\"", sanitize(event));
+    for (key, value) in fields {
+        if value.contains(' ') || value.contains('=') || value.is_empty() {
+            line.push_str(&format!(" {key}=\"{}\"", sanitize(value)));
+        } else {
+            line.push_str(&format!(" {key}={}", sanitize(value)));
+        }
+    }
+    line
+}
+
+/// Appends one event line to `path` without a [`Logger`] and without rotating the file.
+///
+/// `t=-` says the clock is not this logger's: the caller is a thread that was started before the
+/// service loop and has no monotonic origin to report. Every other field is the usual shape, so
+/// a later reader (and `--support-bundle`) finds the line by its message name like any other.
+///
+/// Nothing here is fatal: a log that cannot be written must never turn into an exit path of its
+/// own (the caller is already handling one failing shutdown).
+pub fn append_event(
+    path: &std::path::Path,
+    level: &str,
+    event: &str,
+    fields: &[(&str, String)],
+) -> std::io::Result<()> {
+    let path = path.to_path_buf();
+    // The same door-guard as `Logger::new`: a link where the log belongs is refused, because a
+    // SYSTEM-token append through a link is a write primitive.
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    if let Ok(Some(kind)) = blackwall_core::links::link_at(&path) {
+        return Err(link_refused(&path, kind));
+    }
+    let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+    let line = format_line("-", level, event, fields);
+    file.write_all(line.as_bytes())?;
+    file.write_all(b"\n")?;
+    file.flush()
 }
 
 fn sanitize(value: &str) -> String {
@@ -252,6 +296,71 @@ mod tests {
             b"untouched",
             "the link target must not be appended to"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_line_can_be_appended_without_a_logger() {
+        // Hardening wave 16: the SCM stop thread writes `shutdown_join_timeout` itself, because
+        // a force-finished service loop leaves it holding no logger and its stderr goes nowhere
+        // under the SCM. The line has to look like every other one and has to append.
+        let dir = std::env::temp_dir().join(format!(
+            "bw_svc_log_append_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("logs").join("blackwall-svc.log");
+
+        append_event(
+            &path,
+            "error",
+            "shutdown_join_timeout",
+            &[
+                ("reason", "stop".to_string()),
+                ("flush", "steps=3/7 complete=false".to_string()),
+            ],
+        )
+        .expect("append");
+        append_event(&path, "info", "ready", &[]).expect("append");
+
+        let text = std::fs::read_to_string(&path).expect("log");
+        assert_eq!(text.lines().count(), 2, "appended, never truncated: {text}");
+        assert!(
+            text.contains("level=error msg=\"shutdown_join_timeout\""),
+            "{text}"
+        );
+        assert!(text.contains("t=-"), "{text}");
+        // A value with spaces and `=` is quoted, exactly like the logger's own fields.
+        assert!(
+            text.contains("flush=\"steps=3/7 complete=false\""),
+            "{text}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_append_through_a_link_is_refused_and_the_target_is_untouched() {
+        let dir = std::env::temp_dir().join(format!(
+            "bw_svc_log_append_link_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let target = dir.join("target.txt");
+        std::fs::write(&target, b"untouched").expect("target");
+        let link = dir.join("blackwall-svc.log");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        let err = append_event(&link, "info", "ready", &[]).expect_err("a link must be refused");
+        assert!(err.to_string().contains("blackwall-svc.log"), "{err}");
+        assert_eq!(std::fs::read(&target).expect("target"), b"untouched");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

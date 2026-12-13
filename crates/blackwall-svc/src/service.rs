@@ -167,6 +167,26 @@ fn run_service() -> windows_service::Result<()> {
             .lock()
             .map(|guard| guard.report())
             .unwrap_or_else(|_| "reason=- steps=0/7 complete=false".to_string());
+        // This thread has no logger, and its stderr goes nowhere under the SCM — so the one
+        // line that explains a force-finished flush used to exist only in a console nobody
+        // reads. Write it into the service log the support bundle collects (hardening wave
+        // 16); a failure to write it cannot change what happens next.
+        let options = service_options();
+        if let Some(path) = crate::config::effective_log_file(&options) {
+            let _ = crate::logging::append_event(
+                &path,
+                "error",
+                "shutdown_join_timeout",
+                &[
+                    ("reason", reason.to_string()),
+                    ("flush", summary.clone()),
+                    (
+                        "exit_code",
+                        crate::shutdown::EXIT_FLUSH_OVER_BUDGET.to_string(),
+                    ),
+                ],
+            );
+        }
         eprintln!(
             "[svc] shutdown_join_timeout reason={} flush={}",
             reason, summary

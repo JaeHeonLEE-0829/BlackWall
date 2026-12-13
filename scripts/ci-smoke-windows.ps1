@@ -2361,19 +2361,34 @@ try {
     if (Test-Path $svcLog) { $ipcLog = Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue }
     if ($null -eq $ipcLog) { $ipcLog = "" }
     # Every new high-water mark is logged once, so the *largest* line is the peak: the first one
-    # says active=1 (the very first connection is a peak of one).
-    # The service log is `... level=info msg="ipc_concurrency_peak" active=N limit=8`.
-    $peakLines = [regex]::Matches($ipcLog, 'ipc_concurrency_peak" active=(\d+) limit=(\d+)')
+    # says active=1 (the very first connection is a peak of one). Since wave 16 there are two
+    # pools, so the line names its lane and each pool is asserted against **its own** limit — a
+    # control-lane line arriving last must not be read as "the shared pool is four now".
+    # The service log is `... msg="ipc_concurrency_peak" active=N limit=8 lane=main`.
+    $peakLines = [regex]::Matches($ipcLog, 'ipc_concurrency_peak" active=(\d+) limit=(\d+) lane=(\w+)')
     $peakActive = 0
-    $peakLimit = 0
+    $peakLimit = 8
+    $controlPeak = 0
+    $controlLimit = 0
+    $mainPeakLines = 0
     foreach ($peakMatch in $peakLines) {
         $active = [int]$peakMatch.Groups[1].Value
-        if ($active -gt $peakActive) { $peakActive = $active }
-        $peakLimit = [int]$peakMatch.Groups[2].Value
+        $limit = [int]$peakMatch.Groups[2].Value
+        $lane = $peakMatch.Groups[3].Value
+        if ($lane -eq "control") {
+            if ($active -gt $controlPeak) { $controlPeak = $active }
+            $controlLimit = $limit
+        } else {
+            $mainPeakLines = $mainPeakLines + 1
+            if ($active -gt $peakActive) { $peakActive = $active }
+            $peakLimit = $limit
+        }
     }
-    Write-Summary ("[smoke] concurrency: peak_lines=" + $peakLines.Count + " peak=" + $peakActive + " limit=" + $peakLimit)
+    Write-Summary ("[smoke] concurrency: peak_lines=" + $peakLines.Count + " main_peak=" + $peakActive + " main_limit=" + $peakLimit + " control_peak=" + $controlPeak + " control_limit=" + $controlLimit)
     Assert-True -Condition ($peakLines.Count -ge 1) -Message "the service logged that it served several connections at once (ipc_concurrency_peak)" | Out-Null
-    Assert-True -Condition ($peakLimit -eq 8) -Message ("the pool is the documented eight instances (log says " + $peakLimit + ")") | Out-Null
+    Assert-True -Condition ($mainPeakLines -ge 2) -Message ("the shared lane recorded more than its first connection (" + $mainPeakLines + " peak lines)") | Out-Null
+    Assert-True -Condition ($peakLimit -eq 8) -Message ("the shared pool is the documented eight instances (log says " + $peakLimit + ")") | Out-Null
+    Assert-True -Condition ($controlLimit -eq 4) -Message ("the reserved control lane is the documented four instances (log says " + $controlLimit + ")") | Out-Null
     Assert-True -Condition ($peakActive -ge 2) -Message ("at least two connections were served at once (peak " + $peakActive + ")") | Out-Null
     Assert-True -Condition ($peakActive -le $peakLimit) -Message ("the peak never exceeded the pool (" + $peakActive + " of " + $peakLimit + ")") | Out-Null
 
@@ -2444,6 +2459,129 @@ try {
     }
     Write-Summary ("[smoke] silent peers evicted under pressure: " + $evictedUnderPressure)
     Assert-True -Condition ($evictedUnderPressure -ge 1) -Message ("the eviction counter rose under pressure (" + $evictedUnderPressure + ")") | Out-Null
+
+    # 10c-D. Hardening wave 16: the *sustained* reconnect flood.
+    #
+    #        Wave 15 made a full pool drain in 300 ms, which is enough for eight peers that stay
+    #        connected. It is not enough for a client that reconnects the instant it is evicted:
+    #        when a worker frees an instance, the kernel gives it to whoever calls `CreateFileW`
+    #        first, and a loop beats a process that has to be scheduled. So the service now serves
+    #        the same requests on a second pipe name, `\\.\pipe\BlackWallIPCControl`, and the
+    #        tray prefers it. This block proves the point the only way that counts: ten real
+    #        reconnecting processes hammering the shared pipe while `--status-latency` measures
+    #        the tray's own path, and the line it reports says which lane answered.
+    $floodDeadline = (Get-Date).AddSeconds(14).ToString("yyyy-MM-ddTHH:mm:ss")
+    $floodScript = Join-Path $env:TEMP ("bw_flood_" + $stamp + ".ps1")
+    $floodBody = @'
+param([string]$PipeName, [string]$Deadline, [int]$HoldMs, [string]$CountPath)
+$limit = [datetime]::Parse($Deadline)
+$connected = 0
+while ((Get-Date) -lt $limit) {
+    $pipe = $null
+    try {
+        $pipe = New-Object System.IO.Pipes.NamedPipeClientStream(".", $PipeName, [System.IO.Pipes.PipeDirection]::InOut)
+        $pipe.Connect(200)
+        $connected = $connected + 1
+    } catch {
+    }
+    Start-Sleep -Milliseconds $HoldMs
+    if ($null -ne $pipe) { try { $pipe.Dispose() } catch { } }
+}
+Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
+'@
+    Set-Content -LiteralPath $floodScript -Value $floodBody -Encoding ASCII
+    $floodProcs = @()
+    $floodCountFiles = @()
+    try {
+        foreach ($floodIndex in 1..10) {
+            $countPath = Join-Path $env:TEMP ("bw_flood_" + $stamp + "_" + $floodIndex + ".count")
+            if (Test-Path -LiteralPath $countPath) { Remove-Item -LiteralPath $countPath -Force -ErrorAction SilentlyContinue }
+            $floodArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $floodScript, "BlackWallIPC", $floodDeadline, "250", $countPath)
+            $proc = Start-Process -FilePath "powershell.exe" -ArgumentList (ConvertTo-ArgumentLine $floodArgs) -PassThru -WindowStyle Hidden
+            if ($null -ne $proc) {
+                $floodProcs += $proc
+                $floodCountFiles += $countPath
+            }
+        }
+        Write-Summary ("[smoke] reconnect flood: " + $floodProcs.Count + " processes on BlackWallIPC for 14s")
+        Start-Sleep -Seconds 2
+
+        # The user's own path, measured the way wave 14 taught us to measure it (one process,
+        # several reads) — with `--pipe auto`, which is what the tray itself uses.
+        $laneSamples = @()
+        foreach ($laneSample in 1..2) {
+            $laneProbe = Invoke-Tray -TrayArgs @("--status-latency", "--repeat", "5", "--pipe", "auto")
+            $laneSamples += $laneProbe.Output.Trim()
+            Write-Summary ("[smoke] latency during the reconnect flood: exit=" + $laneProbe.ExitCode + " | " + $laneProbe.Output.Trim())
+            Assert-True -Condition ($laneProbe.ExitCode -eq 0) -Message ("the tray answers while ten clients reconnect against the shared pipe (got " + $laneProbe.ExitCode + ")") | Out-Null
+            Assert-True -Condition ($laneProbe.Output.Contains("lane=control")) -Message ("the answer came from the reserved control lane (" + $laneProbe.Output.Trim() + ")") | Out-Null
+        }
+        $floodWorstMs = 0
+        $floodReported = $false
+        foreach ($laneSampleText in $laneSamples) {
+            $laneMax = [regex]::Match($laneSampleText, 'max_ms=(\d+)')
+            if ($laneMax.Success) {
+                $floodReported = $true
+                if ([int]$laneMax.Groups[1].Value -gt $floodWorstMs) { $floodWorstMs = [int]$laneMax.Groups[1].Value }
+            }
+        }
+        Assert-True -Condition $floodReported -Message "the flood probe reported a read time" | Out-Null
+        Write-Summary ("[smoke] latency during the reconnect flood: worst read = " + $floodWorstMs + " ms (lane=control)")
+        # A tray that had to win the race for a shared instance would measure the flake as a lost
+        # connection (exit 4) or a retry sleep (>= 100 ms per attempt). 800 ms is loose enough
+        # for a loaded runner and tight enough that "the flood reached the lane" fails it.
+        Assert-True -Condition ($floodWorstMs -lt 800) -Message ("a reconnecting flood does not delay the control lane (worst " + $floodWorstMs + " ms)") | Out-Null
+
+        # Let the flood end by itself, then look at what the two lanes did.
+        $floodWait = (Get-Date).AddSeconds(25)
+        while ((Get-Date) -lt $floodWait -and (@($floodProcs | Where-Object { -not $_.HasExited }).Count -gt 0)) {
+            Start-Sleep -Milliseconds 250
+        }
+        $floodConnections = 0
+        foreach ($countPath in $floodCountFiles) {
+            if (Test-Path -LiteralPath $countPath) {
+                $countText = (Get-Content -LiteralPath $countPath -Raw -ErrorAction SilentlyContinue)
+                if ($null -ne $countText -and $countText.Trim() -ne "") {
+                    $floodConnections = $floodConnections + [int]$countText.Trim()
+                }
+            }
+        }
+        Write-Summary ("[smoke] reconnect flood: connections made = " + $floodConnections)
+        # Each round trip is at least a connect + a 250 ms hold, so 14 s of ten processes is far
+        # more than twenty connections if the flood really ran. Fewer means the flood never
+        # reached the pipe and the latency numbers above measured nothing.
+        Assert-True -Condition ($floodConnections -ge 20) -Message ("the flood really reconnected (" + $floodConnections + " connections)") | Out-Null
+
+        # The shared lane is still there after the storm: the flood exercised it, it did not
+        # replace it.
+        $mainProbe = Invoke-Tray -TrayArgs @("--status-latency", "--repeat", "3", "--pipe", "main")
+        Write-Summary ("[smoke] shared lane after the flood: exit=" + $mainProbe.ExitCode + " | " + $mainProbe.Output.Trim())
+        Assert-True -Condition ($mainProbe.ExitCode -eq 0) -Message ("the shared lane answers after the reconnect flood (got " + $mainProbe.ExitCode + ")") | Out-Null
+        Assert-True -Condition ($mainProbe.Output.Contains("lane=main")) -Message "--pipe main used the shared lane" | Out-Null
+    } finally {
+        foreach ($proc in $floodProcs) {
+            try { if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } } catch { }
+        }
+        Start-Sleep -Milliseconds 400
+    }
+    Remove-Item -LiteralPath $floodScript -Force -ErrorAction SilentlyContinue
+    foreach ($countPath in $floodCountFiles) { Remove-Item -LiteralPath $countPath -Force -ErrorAction SilentlyContinue }
+    Start-Sleep -Milliseconds 500
+    $ipcLog = ""
+    if (Test-Path $svcLog) { $ipcLog = Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue }
+    if ($null -eq $ipcLog) { $ipcLog = "" }
+    Assert-True -Condition ($ipcLog.Contains('msg="ipc_control_lane_started"')) -Message "the service started a reserved control lane and said so (ipc_control_lane_started)" | Out-Null
+    Assert-True -Condition ($ipcLog.Contains("lane=control")) -Message "the control lane is a pool of its own, named in its log lines" | Out-Null
+    $offenceMax = 0
+    foreach ($offenceLine in [regex]::Matches($ipcLog, 'msg="ipc_silent_evicted".*offences=(\d+)')) {
+        $seen = [int]$offenceLine.Groups[1].Value
+        if ($seen -gt $offenceMax) { $offenceMax = $seen }
+    }
+    Write-Summary ("[smoke] reconnect penalty: highest offence count = " + $offenceMax)
+    # A flood is one process reconnecting, so the same pid shows up again and again: the ledger
+    # has to notice, or a reconnect loop keeps the full budget on every attempt.
+    Assert-True -Condition ($offenceMax -ge 2) -Message ("the service counted a repeat offender (highest offences=" + $offenceMax + ")") | Out-Null
+    Assert-True -Condition ($ipcLog.Contains('msg="ipc_reconnect_penalty"')) -Message "the service logged the shortened probation (ipc_reconnect_penalty)" | Out-Null
 
     # 10c-1. Crash history (hardening wave 11). A service that dies and is restarted by the
     #           SCM looks exactly like a working one from the notification area, and a service
@@ -3434,9 +3572,22 @@ try {
             Assert-True -Condition (Test-Path -LiteralPath $bundleManifest) -Message "the manifest exists" | Out-Null
             $bundleLog = @(Get-ChildItem -LiteralPath $bundleDir -Recurse -File -Filter *.log)
             Assert-True -Condition ($bundleLog.Count -ge 1) -Message ("the service log was tailed into the bundle (" + $bundleLog.Count + " log file(s))") | Out-Null
-            foreach ($bundleFile in @("doctor.json", "service-recovery.json", "incidents.json", "manifest.json")) {
+            foreach ($bundleFile in @("doctor.json", "service-recovery.json", "incidents.json", "manifest.json", "intel-state.json", "logs/highlights.json")) {
                 Assert-True -Condition (Test-Path -LiteralPath (Join-Path $bundleDir $bundleFile)) -Message ("the bundle holds " + $bundleFile) | Out-Null
             }
+            # Hardening wave 16: a bundle that only carries the 400-line tail can miss the one
+            # `ipc_silent_evicted` line from the flood above. The index counts the whole log, so
+            # "did the service ever collapse its silence budget under pressure?" is answerable
+            # from the folder alone.
+            $bundleIntel = Get-Content -LiteralPath (Join-Path $bundleDir "intel-state.json") -Raw -Encoding UTF8 | ConvertFrom-Json
+            Assert-True -Condition ($null -ne $bundleIntel.degraded) -Message "intel-state.json answers 'is this machine degraded?' in both directions" | Out-Null
+            $bundleHighlights = Get-Content -LiteralPath (Join-Path $bundleDir "logs\highlights.json") -Raw -Encoding UTF8 | ConvertFrom-Json
+            Assert-True -Condition (@($bundleHighlights.markers).Count -ge 10) -Message (("the log index lists every diagnostic marker (" + @($bundleHighlights.markers).Count + ")")) | Out-Null
+            $laneMarker = @($bundleHighlights.markers) | Where-Object { $_.marker -eq "ipc_control_lane_started" }
+            Assert-True -Condition ($null -ne $laneMarker -and [int]$laneMarker.count -ge 1) -Message "the index finds the control lane start-up line in the whole log" | Out-Null
+            $idleMarker = @($bundleHighlights.markers) | Where-Object { $_.marker -eq "ipc_silent_evicted" }
+            Assert-True -Condition ($null -ne $idleMarker -and [int]$idleMarker.count -ge 1) -Message ("the index counts the silent peers the flood above evicted (" + [int]$idleMarker.count + ")") | Out-Null
+            Write-Summary ("[smoke] bundle log index: markers=" + @($bundleHighlights.markers).Count + " present=" + $bundleHighlights.markers_present + " evicted=" + [int]$idleMarker.count)
             $bundleDoctor = Get-Content -LiteralPath (Join-Path $bundleDir "doctor.json") -Raw -Encoding UTF8 | ConvertFrom-Json
             Assert-True -Condition (@($bundleDoctor.checks).Count -eq 14) -Message ("the bundle's doctor report has all fourteen checks (got " + @($bundleDoctor.checks).Count + ")") | Out-Null
             Assert-True -Condition ([int]$bundleDoctor.fixed -eq 0) -Message "exporting a bundle repaired nothing (fixed=0)" | Out-Null

@@ -21,6 +21,24 @@ use crate::scorer::{Severity, Signal};
 
 /// Name of the service pipe (`\\.\pipe\BlackWallIPC`).
 pub const PIPE_NAME: &str = r"\\.\pipe\BlackWallIPC";
+/// Name of the **control** pipe (`\\.\pipe\BlackWallIPCControl`), hardening wave 16.
+///
+/// Same framing, same requests, same dispatcher as [`PIPE_NAME`] — a second name whose
+/// instance pool no flood can share. An unelevated process can connect to the documented pipe
+/// as often as it likes (the DACL allows the interactive user, because the tray itself is not
+/// elevated). With one pool, a client that reconnects in a tight loop takes the instance the
+/// tray would have used, and *no* server-side budget wins that race: the kernel hands a freed
+/// instance to whoever calls `CreateFileW` first. Two pools that do not compete is the answer
+/// that does not depend on winning a race.
+///
+/// The tray and the headless CLI try this lane first and fall back to [`PIPE_NAME`], so a
+/// service build without the lane, or a non-Windows host, still answers.
+pub const CONTROL_PIPE_NAME: &str = r"\\.\pipe\BlackWallIPCControl";
+/// The order a client connects in: the reserved control lane first, the shared lane second.
+///
+/// Both names answer the same requests, so the order is a *priority* statement, not a protocol
+/// difference. It lives here, next to the names, so a client and a test agree on it.
+pub const CONNECT_ORDER: [&str; 2] = [CONTROL_PIPE_NAME, PIPE_NAME];
 /// IPC schema version carried in [`StatusSnapshot`].
 ///
 /// * `1` — alert / status / user action (Milestone 2).
@@ -766,6 +784,22 @@ mod tests {
     fn pipe_name_matches_design() {
         assert_eq!(PIPE_NAME, r"\\.\pipe\BlackWallIPC");
         assert_eq!(PROTOCOL_VERSION, 2);
+    }
+
+    #[test]
+    fn the_connect_order_puts_the_reserved_lane_first_and_both_names_are_pipes() {
+        // Hardening wave 16: the tray must reach the lane a flood cannot fill before the lane a
+        // flood can. Both names are machine-local and distinct, or the "second name" would be
+        // the first one again.
+        assert_eq!(CONNECT_ORDER, [CONTROL_PIPE_NAME, PIPE_NAME]);
+        assert_ne!(CONTROL_PIPE_NAME, PIPE_NAME);
+        for name in CONNECT_ORDER {
+            assert!(
+                name.starts_with(r"\\.\pipe\"),
+                "{name} is not a named-pipe path"
+            );
+        }
+        assert!(CONTROL_PIPE_NAME.contains("Control"));
     }
 
     #[test]

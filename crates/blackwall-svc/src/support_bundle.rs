@@ -7,10 +7,16 @@
 //! | file | what it holds | where it comes from |
 //! | :--- | :--- | :--- |
 //! | `manifest.json` | schema, when, host, every file with its SHA-256, what was refused and why | this run |
-//! | `doctor.json` | the twelve checks, **with repair switched off** | [`crate::doctor::check_all`] |
+//! | `doctor.json` | the fourteen checks, **with repair switched off** | [`crate::doctor::check_all`] |
 //! | `service-recovery.json` | the SCM ladder BlackWall asks for, and what the SCM holds now | [`crate::scm_hardening`] |
 //! | `logs/<name>` | the last [`MAX_LOG_LINES`] lines of the service log(s) | the log file, tailed |
+//! | `logs/highlights.json` | **count and newest line** of every diagnostic marker in the *whole* log (wave 16) | the log file, scanned |
 //! | `rules-rollback.json` | the last rule-bundle rollback record | `<intel>\rules\rollback.json` |
+//! | `rules-applied.json` | the audit of the rule bundle that is running | `<intel>\rules\applied.json` |
+//! | `intel-state.json` | whether intel is **degraded**, its marker, and the IOC database's size (wave 16) | `<intel>\intel_degraded.json`, `<intel>\*.db` |
+//! | `crash-state.json` | the crash ledger (unclean exits, loop detection) (wave 16) | `<data>\crash_state.json` |
+//! | `host-isolation.json` | a host that was left isolated, and why (wave 16) | `<quarantine>\state\host_isolation.json` |
+//! | `recover-checkpoint.json` | a resume checkpoint that exists, when a folder was named (wave 16) | `--recover-checkpoint DIR` |
 //! | `incidents.json` | the newest incidents: who was frozen, the score breakdown, the key **count** | `<quarantine>\<epoch>_<pid>\incident.json` |
 //! | `allowlist.json` | the user's allowlist as metadata (path, digest, date) | `allowlist.json` |
 //!
@@ -27,8 +33,17 @@
 //!    cannot rename a corrupt database or re-create a decoy. (The doctor's writability probe
 //!    may create the data folder when it is missing, which is the question that check asks.)
 //!    A bundle describes; it does not fix.
-//! 4. **Bounded.** Logs are tailed to a byte cap and a line cap, at most
-//!    [`MAX_INCIDENTS`] incidents are summarised, and no directory is walked recursively.
+//! 4. **Bounded.** Logs are tailed to a byte cap and a line cap, every copied document is
+//!    capped at [`MAX_DOCUMENT_BYTES`] (a state file larger than that is a symptom, and the
+//!    manifest says so instead of loading it), at most [`MAX_INCIDENTS`] incidents are
+//!    summarised, and no directory is walked recursively.
+//!
+//! Hardening wave 16 added the last five files and the log index, because wave 15 gave the
+//! service a set of states that only exist in a log line or a marker file: a degraded intel
+//! store, a collapsed IPC silence budget, an evicted silent peer, a reconnect penalty, and a
+//! shutdown that ran out of budget. A bundle that carried only the log tail could miss all of
+//! them (400 lines of an incident scroll a marker away in seconds), which is exactly the
+//! question the user is asked to send the bundle for.
 
 use std::path::{Path, PathBuf};
 
@@ -43,7 +58,12 @@ use crate::doctor::{self, DoctorEnv};
 use crate::scm_hardening;
 
 /// Version of `manifest.json` and of the bundle layout.
-pub const BUNDLE_SCHEMA_VERSION: u32 = 1;
+///
+/// * `1` — doctor, SCM recovery, logs, rollback record, incidents, allowlist.
+/// * `2` — adds `intel-state.json`, `crash-state.json`, `host-isolation.json`,
+///   `recover-checkpoint.json`, `rules-applied.json` and `logs/highlights.json` (wave 16), so a
+///   reader can tell a bundle that says "no degraded marker" from one that never looked.
+pub const BUNDLE_SCHEMA_VERSION: u32 = 2;
 /// Folder name prefix; the rest is a UTC `YYYYMMDD-HHMMSS` stamp.
 pub const BUNDLE_PREFIX: &str = "blackwall-support-";
 /// The file that explains the rest of the folder.
@@ -60,14 +80,73 @@ pub const INCIDENTS_FILE: &str = "incidents.json";
 pub const ALLOWLIST_FILE: &str = "allowlist.json";
 /// Copy of the rule-bundle rollback record.
 pub const ROLLBACK_FILE: &str = "rules-rollback.json";
+/// Copy of the rule bundle that is actually running (`rules/applied.json`).
+pub const RULES_APPLIED_FILE: &str = "rules-applied.json";
+/// Whether the intel store is degraded, plus the marker that says why.
+pub const INTEL_STATE_FILE: &str = "intel-state.json";
+/// Copy of the crash ledger (`crash_state.json`).
+pub const CRASH_STATE_FILE: &str = "crash-state.json";
+/// Copy of the host-isolation marker (`host_isolation.json`).
+pub const ISOLATION_FILE: &str = "host-isolation.json";
+/// Copy of a resume checkpoint, when the user named its folder.
+pub const RECOVER_CHECKPOINT_FILE: &str = "recover-checkpoint.json";
+/// Index of the diagnostic markers found in the whole log, not just its tail.
+pub const LOG_HIGHLIGHTS_FILE: &str = "logs/highlights.json";
 /// Placeholder written over any secret-looking field.
 pub const REDACTED: &str = "**redacted**";
 /// Upper bound on the bytes read from one log file.
 pub const MAX_LOG_BYTES: u64 = 512 * 1024;
 /// Upper bound on the lines kept from one log file.
 pub const MAX_LOG_LINES: usize = 400;
+/// Upper bound on the bytes scanned for [`DIAGNOSTIC_MARKERS`] in one log file.
+///
+/// The service log rotates at 8 MiB, so one full file is always inside this cap: the index
+/// describes the log the service is writing, not a fraction of it. It is a cap rather than a
+/// promise because a hand-copied file can be any size.
+pub const MAX_LOG_SCAN_BYTES: u64 = 8 * 1024 * 1024;
+/// How much of the newest marker line is kept (a log line can be a path dump).
+pub const MAX_HIGHLIGHT_LINE_CHARS: usize = 300;
+/// Upper bound on one copied diagnostic document.
+///
+/// The files this covers are a few hundred bytes each (`crash_state.json`, a degraded marker,
+/// an allowlist). Four MiB is generous for all of them together and stops a corrupt or hostile
+/// file from being loaded into the service's memory just because a user asked for a bundle.
+pub const MAX_DOCUMENT_BYTES: u64 = 4 * 1024 * 1024;
+/// How many bundles may share one second before the name gets a suffix.
+pub const MAX_BUNDLES_PER_STAMP: u32 = 100;
 /// How many incidents are summarised (newest first).
 pub const MAX_INCIDENTS: usize = 5;
+/// Log message names the index counts.
+///
+/// Two kinds of entry live here, and both are plain substrings of a log line:
+///
+/// * the **message names** of the states that only exist as a log line or a marker (an evicted
+///   silent peer, a degraded intel store, a shutdown that ran out of budget), and
+/// * **flag fragments** that split one message into the two things an operator needs to tell
+///   apart (`pressure=true` is a flood; the same eviction without it is one slow client).
+///
+/// The list is data, not behaviour: adding a name here changes the index and nothing else, and
+/// a name that never appears is reported with `count=0` instead of being left out — "this log
+/// has no shutdown_join_timeout" is an answer, and a missing row is not.
+pub const DIAGNOSTIC_MARKERS: &[&str] = &[
+    "ipc_server_started",
+    "ipc_control_lane_started",
+    "ipc_lane_failed",
+    "ipc_over_capacity",
+    "ipc_concurrency_peak",
+    "ipc_idle_budget",
+    "ipc_silent_evicted",
+    "pressure=true",
+    "ipc_reconnect_penalty",
+    "ipc_frame_rejected",
+    "intel_degraded",
+    "intel_db_recovered",
+    "shutdown_join_timeout",
+    "steps=",
+    "crash_loop",
+    "decoy_healed",
+    "allowlist_hash_mismatch",
+];
 /// Field names whose string values are never exported.
 ///
 /// `key_hex` is the recovered AES key; the rest are credentials a future feature might add.
@@ -108,6 +187,17 @@ pub struct SupportSources {
     pub doctor: DoctorEnv,
     /// Service name whose recovery ladder is reported.
     pub service_name: String,
+    /// `<data>\crash_state.json` — the crash ledger (wave 16).
+    pub crash_state: PathBuf,
+    /// `<quarantine>\state\host_isolation.json` — a host that was left isolated (wave 16).
+    pub isolation_state: PathBuf,
+    /// `<intel>\rules\applied.json` — the rule bundle that is running (wave 16).
+    pub rules_applied: PathBuf,
+    /// `--recover-checkpoint DIR`: the resume checkpoint file, when a folder was named.
+    ///
+    /// `None` is not "missing": it means the user did not say which folder they resumed into,
+    /// and the bundle says so in `not_applicable` instead of guessing a path.
+    pub recover_checkpoint: Option<PathBuf>,
 }
 
 impl SupportSources {
@@ -153,10 +243,20 @@ impl SupportSources {
         }
         dedupe_paths(&mut log_files);
 
+        let quarantine_state_dir = crate::isolation::state_dir(&quarantine_root);
         Self {
             output_dir,
             platform: std::env::consts::OS.to_string(),
             elevated: crate::authz::process_is_elevated(),
+            crash_state: blackwall_core::crash::path_in(&data_dir),
+            isolation_state: quarantine_state_dir.join(crate::isolation::STATE_FILE),
+            rules_applied: intel_dir
+                .join(blackwall_intel::RULES_SUBDIR)
+                .join(blackwall_intel::updater::APPLIED_FILE),
+            recover_checkpoint: options
+                .recover_checkpoint
+                .as_ref()
+                .map(|dir| dir.join(blackwall_core::recover::CHECKPOINT_FILE)),
             data_dir,
             quarantine_root,
             allowlist_file: options
@@ -236,6 +336,11 @@ pub struct BundleReport {
     pub skipped_links: Vec<String>,
     /// Paths that did not exist, so the reader knows what is missing rather than wrong.
     pub missing: Vec<String>,
+    /// Files this export deliberately did not collect, and why.
+    ///
+    /// A bundle that silently omits something is worse than one that names it: the reader
+    /// cannot tell "there was nothing to collect" from "this version never looked" (wave 16).
+    pub not_applicable: Vec<String>,
     /// Problems that did not stop the export.
     pub warnings: Vec<String>,
 }
@@ -259,8 +364,7 @@ impl BundleReport {
 /// the digest of a file that already exists. A half-written bundle then has no manifest, which
 /// is the honest description of a half-written bundle.
 pub fn collect(sources: &SupportSources, now_ms: u64) -> Result<BundleReport, String> {
-    let stamp = stamp_utc(now_ms);
-    let directory = sources.output_dir.join(format!("{BUNDLE_PREFIX}{stamp}"));
+    let directory = unique_bundle_directory(&sources.output_dir, now_ms)?;
     std::fs::create_dir_all(directory.join(LOGS_SUBDIR))
         .map_err(|err| format!("{}: {err}", directory.display()))?;
 
@@ -275,6 +379,7 @@ pub fn collect(sources: &SupportSources, now_ms: u64) -> Result<BundleReport, St
         redacted: 0,
         skipped_links: Vec::new(),
         missing: Vec::new(),
+        not_applicable: Vec::new(),
         warnings: Vec::new(),
     };
 
@@ -308,14 +413,15 @@ pub fn collect(sources: &SupportSources, now_ms: u64) -> Result<BundleReport, St
         &mut report,
     )?;
 
-    // 3. Logs, tailed.
+    // 3. Logs, tailed, and an index of the markers the tail may have scrolled past.
     for log in &sources.log_files {
         collect_log(log, &directory, &mut report);
     }
+    collect_log_highlights(&sources.log_files, &directory, &mut report);
     if report
         .files
         .iter()
-        .all(|file| !file.name.starts_with(LOGS_SUBDIR))
+        .all(|file| !file.name.starts_with(LOGS_SUBDIR) || file.name == LOG_HIGHLIGHTS_FILE)
     {
         report.warnings.push(format!(
             "no service log was found — looked for {}; the service writes {} by default \
@@ -376,7 +482,72 @@ pub fn collect(sources: &SupportSources, now_ms: u64) -> Result<BundleReport, St
         )?;
     }
 
-    // 7. The manifest, last, describing everything above.
+    // 7. The rule bundle that is running (wave 16). The rollback record above says a bundle
+    //    was rejected; this says which one is in force — two different questions.
+    collect_json_copy(
+        &sources.rules_applied,
+        &directory,
+        RULES_APPLIED_FILE,
+        "rule bundle application record",
+        &mut report,
+    );
+
+    // 8. Whether intel is degraded, and the marker that says why (wave 16).
+    //
+    //    Written even when there is no marker: `degraded: false` is the answer to "is this
+    //    machine protecting without its IOC store?", and a file that only exists in the bad
+    //    case cannot give it.
+    let intel_state = intel_state_document(sources);
+    write_document(
+        &directory,
+        INTEL_STATE_FILE,
+        &intel_state,
+        &sources.intel_dir.display().to_string(),
+        0,
+        Some(
+            "degraded=true means the service is protecting without its IOC store; the marker \
+             beside it says which failure caused it"
+                .to_string(),
+        ),
+        &mut report,
+    )?;
+
+    // 9. The crash ledger: "protection keeps dying" versus "protection stopped" (wave 16).
+    collect_json_copy(
+        &sources.crash_state,
+        &directory,
+        CRASH_STATE_FILE,
+        "crash ledger",
+        &mut report,
+    );
+
+    // 10. A host that is still isolated. The user's report is usually "the internet is gone",
+    //     and this file is the difference between a firewall problem and BlackWall's own filter.
+    collect_json_copy(
+        &sources.isolation_state,
+        &directory,
+        ISOLATION_FILE,
+        "host isolation marker",
+        &mut report,
+    );
+
+    // 11. A resume checkpoint, only when the user named its folder: a checkpoint is written to
+    //     the folder the user chose, so there is no default to guess (wave 16).
+    match &sources.recover_checkpoint {
+        Some(path) => collect_json_copy(
+            path,
+            &directory,
+            RECOVER_CHECKPOINT_FILE,
+            "recovery resume checkpoint",
+            &mut report,
+        ),
+        None => report.not_applicable.push(format!(
+            "{RECOVER_CHECKPOINT_FILE}: no folder was named (a resume checkpoint lives in the \
+             folder the user resumed into, so pass `--recover-checkpoint DIR` to include it)"
+        )),
+    }
+
+    // 12. The manifest, last, describing everything above.
     let manifest = manifest_document(sources, &report);
     let path = directory.join(MANIFEST_FILE);
     let bytes =
@@ -407,9 +578,272 @@ fn manifest_document(sources: &SupportSources, report: &BundleReport) -> Value {
         ),
         "skipped_links": report.skipped_links,
         "missing": report.missing,
+        "not_applicable": report.not_applicable,
         "warnings": report.warnings,
         "collected_with": "blackwall-svc --support-bundle",
     })
+}
+
+/// The folder one export writes into.
+///
+/// The name is a UTC second, so two exports started in the same second — a user double-clicking,
+/// or a script that exports while the tray also does — would otherwise land in the same folder
+/// and mix two bundles' files under one manifest. A taken name gets `-2`, `-3`, … and an existing
+/// folder is never reused: a support bundle is evidence, and evidence is never merged.
+pub fn unique_bundle_directory(output_dir: &Path, now_ms: u64) -> Result<PathBuf, String> {
+    let stamp = stamp_utc(now_ms);
+    let first = output_dir.join(format!("{BUNDLE_PREFIX}{stamp}"));
+    if !first.exists() {
+        return Ok(first);
+    }
+    for index in 2..=MAX_BUNDLES_PER_STAMP {
+        let candidate = output_dir.join(format!("{BUNDLE_PREFIX}{stamp}-{index}"));
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    Err(format!(
+        "{}: {MAX_BUNDLES_PER_STAMP} bundles already exist for {stamp}; \
+         nothing was overwritten — move or delete the old ones and try again",
+        output_dir.display()
+    ))
+}
+
+/// Whether the intel store is degraded, with the marker that says why (wave 16).
+///
+/// Two answers in one document, because the question a support engineer asks is "is this machine
+/// still detecting with its IOC store?" and the file that answers it only exists when the answer
+/// is *no*. The marker itself is copied verbatim (redacted like every other document) so the
+/// failure reason, its detail and its timestamp travel with the bundle.
+fn intel_state_document(sources: &SupportSources) -> Value {
+    let marker_path = crate::intel::degraded_marker_path(&sources.intel_dir);
+    let marker_text = read_regular_limited(&marker_path, MAX_DOCUMENT_BYTES);
+    let marker = match marker_text {
+        Ok(Some((_, truncated))) if truncated => json!({
+            "present": true,
+            "path": marker_path.display().to_string(),
+            "error": format!("the marker is larger than {MAX_DOCUMENT_BYTES} bytes"),
+        }),
+        Ok(Some((bytes, _))) => {
+            let text = blackwall_core::robust::decode_artifact(&bytes);
+            match serde_json::from_str::<Value>(&text.text) {
+                Ok(mut value) => {
+                    let redacted = redact_secrets(&mut value);
+                    json!({
+                        "present": true,
+                        "path": marker_path.display().to_string(),
+                        "document": value,
+                        "redacted_fields": redacted,
+                    })
+                }
+                Err(err) => json!({
+                    "present": true,
+                    "path": marker_path.display().to_string(),
+                    "error": format!("the marker is not valid JSON ({err})"),
+                }),
+            }
+        }
+        Ok(None) => json!({ "present": false }),
+        Err(reason) => json!({ "present": true, "error": reason }),
+    };
+
+    let database_path = sources.intel_dir.join(blackwall_intel::DB_FILE_NAME);
+    let database = match std::fs::metadata(&database_path) {
+        Ok(metadata) if metadata.is_file() => json!({
+            "path": database_path.display().to_string(),
+            "present": true,
+            "bytes": metadata.len(),
+        }),
+        Ok(_) => json!({
+            "path": database_path.display().to_string(),
+            "present": false,
+            "note": "a link or folder is where the database belongs, not a file",
+        }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => json!({
+            "path": database_path.display().to_string(),
+            "present": false,
+            "note": "absent: the service is running with an in-memory store or has not started",
+        }),
+        Err(err) => json!({
+            "path": database_path.display().to_string(),
+            "present": false,
+            "error": err.to_string(),
+        }),
+    };
+
+    let degraded = marker
+        .get("present")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    json!({
+        "intel_dir": sources.intel_dir.display().to_string(),
+        "degraded": degraded,
+        "degraded_marker": marker,
+        "database": database,
+        "rules_applied": sources.rules_applied.display().to_string(),
+        "note": "degraded=true means canaries and entropy still protect while IOC lookups do not",
+    })
+}
+
+/// One marker's tally across a log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogHighlight {
+    /// The substring that was counted.
+    pub marker: String,
+    /// How many lines contained it.
+    pub count: u64,
+    /// The newest matching line, trimmed to [`MAX_HIGHLIGHT_LINE_CHARS`] characters.
+    pub last_line: Option<String>,
+    /// 1-based line number of the newest match.
+    pub last_line_number: u64,
+}
+
+impl LogHighlight {
+    /// The document shape the bundle writes.
+    fn to_json(&self) -> Value {
+        json!({
+            "marker": self.marker,
+            "count": self.count,
+            "last_line_number": self.last_line_number,
+            "last_line": self.last_line,
+        })
+    }
+}
+
+/// Counts every [`DIAGNOSTIC_MARKERS`] entry in `bytes`.
+///
+/// Pure over its input so the index is tested without a service: the interesting cases are a
+/// marker that only appears *before* the log tail, a marker that never appears (which must be
+/// reported as `count=0`, not omitted), and a line that carries two markers (`pressure=true`
+/// belongs to the `ipc_silent_evicted` line it was written on).
+pub fn scan_highlights(bytes: &[u8]) -> Vec<LogHighlight> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut highlights: Vec<LogHighlight> = DIAGNOSTIC_MARKERS
+        .iter()
+        .map(|marker| LogHighlight {
+            marker: (*marker).to_string(),
+            count: 0,
+            last_line: None,
+            last_line_number: 0,
+        })
+        .collect();
+
+    for (index, line) in text.lines().enumerate() {
+        for highlight in highlights.iter_mut() {
+            if line.contains(highlight.marker.as_str()) {
+                highlight.count += 1;
+                highlight.last_line_number = index as u64 + 1;
+                highlight.last_line = Some(trim_chars(line, MAX_HIGHLIGHT_LINE_CHARS));
+            }
+        }
+    }
+    highlights
+}
+
+/// The first `limit` characters of `text`, with a marker when something was cut.
+fn trim_chars(text: &str, limit: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= limit {
+        return trimmed.to_string();
+    }
+    let mut out: String = trimmed.chars().take(limit).collect();
+    out.push('\u{2026}');
+    out
+}
+
+/// Writes `logs/highlights.json`: what the *whole* log says about the states wave 15 and 16 added.
+///
+/// The tailed log in the same folder answers "what was happening at the end"; this index answers
+/// "did it ever happen", which a 400-line tail cannot: an incident writes a hundred lines a
+/// second, so the one `intel_degraded` line from start-up is long gone by the time the user is
+/// asked for a bundle.
+fn collect_log_highlights(log_files: &[PathBuf], directory: &Path, report: &mut BundleReport) {
+    let mut scanned: Vec<Value> = Vec::new();
+    // One tally per marker across every log file: a rotated pair is one history.
+    let mut totals: Vec<LogHighlight> = DIAGNOSTIC_MARKERS
+        .iter()
+        .map(|marker| LogHighlight {
+            marker: (*marker).to_string(),
+            count: 0,
+            last_line: None,
+            last_line_number: 0,
+        })
+        .collect();
+
+    for log in log_files {
+        let bytes = match read_regular_limited(log, MAX_LOG_SCAN_BYTES) {
+            Ok(Some((bytes, truncated))) => {
+                scanned.push(json!({
+                    "path": log.display().to_string(),
+                    "bytes": bytes.len(),
+                    "truncated": truncated,
+                }));
+                bytes
+            }
+            Ok(None) => continue,
+            Err(reason) => {
+                report
+                    .warnings
+                    .push(format!("{reason} — the log index skipped this file"));
+                continue;
+            }
+        };
+
+        for (total, found) in totals.iter_mut().zip(scan_highlights(&bytes)) {
+            total.count += found.count;
+            if found.last_line.is_some() {
+                total.last_line = found.last_line;
+                total.last_line_number = found.last_line_number;
+            }
+        }
+    }
+
+    let document = json!({
+        "note": "counts over the whole log, not the tail: a marker that never appeared is reported with count=0",
+        "markers_total": DIAGNOSTIC_MARKERS.len(),
+        "markers_present": totals.iter().filter(|entry| entry.count > 0).count(),
+        "logs_scanned": scanned,
+        "markers": totals.iter().map(LogHighlight::to_json).collect::<Vec<_>>(),
+    });
+    if let Err(err) = write_document(
+        directory,
+        LOG_HIGHLIGHTS_FILE,
+        &document,
+        "service log(s)",
+        0,
+        Some("an index of the diagnostic markers, so a short tail cannot hide one".to_string()),
+        report,
+    ) {
+        report.warnings.push(err);
+    }
+}
+
+/// Reads `path` only when it is a plain file, refusing to load more than `limit` bytes.
+///
+/// `Ok(Some((bytes, truncated)))`: `truncated` is true when the file was larger than the cap and
+/// the first `limit` bytes are what came back. The caller decides whether a truncated document is
+/// usable; nothing here allocates the file's real size, which is the point — a 2 GiB file at
+/// `<data>\crash_state.json` must not be loaded to find out that it is not a crash ledger.
+pub fn read_regular_limited(path: &Path, limit: u64) -> Result<Option<(Vec<u8>, bool)>, String> {
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("{}: {err}", path.display())),
+    };
+    // A link's metadata is the link's own; `read_regular` is what refuses to follow one.
+    if metadata.is_dir() {
+        return Err(format!("{}: is a folder, not a file", path.display()));
+    }
+    let truncated = metadata.len() > limit;
+    let bytes = match read_regular(path)? {
+        Some(bytes) => bytes,
+        None => return Ok(None),
+    };
+    if truncated {
+        Ok(Some((bytes[..limit as usize].to_vec(), true)))
+    } else {
+        Ok(Some((bytes, false)))
+    }
 }
 
 fn write_document(
@@ -438,7 +872,6 @@ fn write_document(
 }
 
 /// Replaces every secret-looking string with [`REDACTED`], returning how many were replaced.
-///
 /// Recursive over objects and arrays so a nested `candidates[].key_hex` is caught. The field
 /// name decides, not the shape of the value: a hex string is indistinguishable from a digest,
 /// and redacting digests would make the bundle useless for the question it exists to answer.
@@ -536,14 +969,31 @@ fn collect_log(log: &Path, directory: &Path, report: &mut BundleReport) {
 }
 
 /// The last `max_lines` lines of `bytes`, never reading more than `max_bytes` from the end.
+///
+/// When the budget starts the slice in the middle of a file, the first line is a fragment and is
+/// dropped: a bundle whose log begins with `...monitor probe ...` looks like a corrupt file to the
+/// person reading it, and every whole line is still there (wave 16).
 fn tail_lines(bytes: &[u8], max_bytes: u64, max_lines: usize) -> Vec<u8> {
     let mut start = bytes.len().saturating_sub(max_bytes as usize);
     // Never start in the middle of a UTF-8 sequence: the tail is text, not a byte stream.
     while start < bytes.len() && start > 0 && (bytes[start] & 0xC0) == 0x80 {
         start += 1;
     }
-    let slice = &bytes[start..];
+    let mut slice = &bytes[start..];
+    if start > 0 {
+        match slice.iter().position(|byte| *byte == b'\n') {
+            Some(offset) => slice = &slice[offset + 1..],
+            // One line longer than the whole budget: half a line is not a log.
+            None => slice = &[],
+        }
+    }
     let mut lines: Vec<&[u8]> = slice.split(|byte| *byte == b'\n').collect();
+    // A file that ends with a newline splits into a trailing empty element. Count it as the
+    // newline it is, not as one of the `max_lines` lines, or "the last 400 lines" would be 399.
+    let ends_with_newline = matches!(lines.last(), Some(last) if last.is_empty());
+    if ends_with_newline {
+        lines.pop();
+    }
     if lines.len() > max_lines {
         lines = lines.split_off(lines.len() - max_lines);
     }
@@ -553,6 +1003,9 @@ fn tail_lines(bytes: &[u8], max_bytes: u64, max_lines: usize) -> Vec<u8> {
             out.push(b'\n');
         }
         out.extend_from_slice(line);
+    }
+    if ends_with_newline && !lines.is_empty() {
+        out.push(b'\n');
     }
     out
 }
@@ -564,8 +1017,8 @@ fn collect_json_copy(
     label: &str,
     report: &mut BundleReport,
 ) {
-    let bytes = match read_regular(source) {
-        Ok(Some(bytes)) => bytes,
+    let (bytes, truncated) = match read_regular_limited(source, MAX_DOCUMENT_BYTES) {
+        Ok(Some(found)) => found,
         Ok(None) => {
             report.missing.push(source.display().to_string());
             return;
@@ -576,6 +1029,16 @@ fn collect_json_copy(
             return;
         }
     };
+    if truncated {
+        // Not copied and not loaded whole: a diagnostic file this large is itself the finding,
+        // and a truncated JSON document would only add a second, fake error to the report.
+        report.warnings.push(format!(
+            "{}: {label} is larger than {MAX_DOCUMENT_BYTES} bytes, so it was not copied — a \
+             state file this size is a symptom worth reporting as it is",
+            source.display()
+        ));
+        return;
+    }
     // Read through the tolerant reader the service uses, so a BOM or UTF-16 record is
     // described instead of copied as undecodable bytes (KH-055).
     let text = blackwall_core::robust::decode_artifact(&bytes);
@@ -977,6 +1440,9 @@ pub fn run(options: &CliOptions, output_dir: &Path) -> u8 {
                 for link in &report.skipped_links {
                     println!("skipped_link={link}");
                 }
+                for note in &report.not_applicable {
+                    println!("not_collected={note}");
+                }
                 for warning in &report.warnings {
                     println!("warning={warning}");
                 }
@@ -1138,13 +1604,77 @@ mod tests {
         )
         .expect("allowlist");
 
-        // A service log with more lines than the cap.
+        // A service log with more lines than the cap, and the wave-15/16 markers **before** the
+        // tail: a real log is the same way — a start-up marker is written once and then buried
+        // under a hundred lines a second, which is why the bundle carries an index (wave 16).
         let log = data.join("svc.log");
         let mut text = String::new();
+        text.push_str("[svc] t=0.010s level=info msg=\"ipc_server_started\" lane=main pipe=main instances=8\n");
+        text.push_str(
+            "[svc] t=0.011s level=info msg=\"ipc_control_lane_started\" lane=control instances=4\n",
+        );
+        text.push_str("[svc] t=0.400s level=warn msg=\"ipc_silent_evicted\" budget_ms=300 pressure=true active=6 lane=main pid=88 offences=2\n");
+        text.push_str("[svc] t=0.700s level=warn msg=\"ipc_silent_evicted\" budget_ms=75 pressure=true active=7 lane=main pid=88 offences=3\n");
+        text.push_str("[svc] t=1.200s level=error msg=\"intel_degraded\" reason=corrupt detail=\"not a database\"\n");
+        text.push_str("[svc] t=2.000s level=error msg=\"shutdown_join_timeout\" reason=stop flush=\"steps=3/7 complete=false\"\n");
         for index in 0..(MAX_LOG_LINES + 50) {
             text.push_str(&format!("[svc] t={index}ms level=info msg=\"ready\"\n"));
         }
         std::fs::write(&log, text).expect("log");
+
+        // The state files wave 16 added to the bundle.
+        std::fs::write(intel.join(blackwall_intel::DB_FILE_NAME), vec![0u8; 4096])
+            .expect("intel db");
+        std::fs::write(
+            crate::intel::degraded_marker_path(&intel),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "schema_version": 1,
+                "reason": "corrupt",
+                "detail": "file is not a database",
+                "since_ms": 1_765_000_000_000u64,
+                "source": "open"
+            }))
+            .expect("degraded marker"),
+        )
+        .expect("degraded marker");
+        std::fs::write(
+            rules.join(blackwall_intel::updater::APPLIED_FILE),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "at_ms": 1,
+                "bundle": "blackwall-rules-2026-12-14",
+                "rules": 12,
+                "sha256": "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899"
+            }))
+            .expect("applied"),
+        )
+        .expect("applied");
+        std::fs::write(
+            blackwall_core::crash::path_in(&data),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "schema_version": 1,
+                "unclean_exits": 2,
+                "last_start_ms": 1_765_000_000_000u64,
+                "consecutive_without_clean_exit": 1
+            }))
+            .expect("crash ledger"),
+        )
+        .expect("crash ledger");
+        let isolation_dir = crate::isolation::state_dir(&quarantine);
+        std::fs::create_dir_all(&isolation_dir).expect("isolation dir");
+        std::fs::write(
+            isolation_dir.join(crate::isolation::STATE_FILE),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "schema_version": 1,
+                "active": true,
+                "engaged_at_ms": 1_765_000_000_000u64,
+                "reason": "ransomware detected",
+                "source": "tray",
+                "filter_count": 9,
+                "service_pid": 4242
+            }))
+            .expect("isolation marker"),
+        )
+        .expect("isolation marker");
 
         let mut doctor = DoctorEnv {
             platform: std::env::consts::OS.to_string(),
@@ -1175,6 +1705,11 @@ mod tests {
             log_files: vec![log],
             doctor,
             service_name: "BlackWall".to_string(),
+            crash_state: blackwall_core::crash::path_in(&data),
+            isolation_state: crate::isolation::state_dir(&data.join("Quarantine"))
+                .join(crate::isolation::STATE_FILE),
+            rules_applied: rules.join(blackwall_intel::updater::APPLIED_FILE),
+            recover_checkpoint: None,
         };
         (sources, root)
     }
@@ -1580,5 +2115,296 @@ mod tests {
         assert_eq!(value["candidates"][2]["auth_key"], REDACTED);
         assert!(value["token"].is_null(), "a null secret stays null");
         assert_eq!(value["candidates"][1]["note"], "keys are not copied");
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Hardening wave 16: the states that only exist in a marker file or a log line
+    // -----------------------------------------------------------------------------------
+
+    fn bundle_names(report: &BundleReport) -> Vec<String> {
+        report.files.iter().map(|file| file.name.clone()).collect()
+    }
+
+    #[test]
+    fn a_bundle_carries_the_state_files_wave_15_and_16_added() {
+        let (sources, root) = fixture("wave16_state");
+        let report = collect(&sources, 1_765_000_000_000).expect("bundle");
+        let directory = PathBuf::from(&report.directory);
+        let names = bundle_names(&report);
+
+        for expected in [
+            INTEL_STATE_FILE,
+            CRASH_STATE_FILE,
+            ISOLATION_FILE,
+            RULES_APPLIED_FILE,
+            LOG_HIGHLIGHTS_FILE,
+        ] {
+            assert!(
+                names.iter().any(|name| name == expected),
+                "{expected} is missing from {names:?}"
+            );
+            assert!(directory.join(expected).is_file(), "{expected}");
+        }
+
+        // The intel answer is in both directions: degraded, and the marker that says why.
+        let intel: serde_json::Value =
+            serde_json::from_str(&read_bundle_text(&directory, INTEL_STATE_FILE)).expect("json");
+        assert_eq!(intel["degraded"], true);
+        assert_eq!(intel["degraded_marker"]["document"]["reason"], "corrupt");
+        assert_eq!(intel["database"]["present"], true);
+        assert_eq!(intel["database"]["bytes"], 4096);
+
+        // A host left isolated is the file that explains "the internet is gone".
+        let isolation: serde_json::Value =
+            serde_json::from_str(&read_bundle_text(&directory, ISOLATION_FILE)).expect("json");
+        assert_eq!(isolation["active"], true);
+        assert_eq!(isolation["reason"], "ransomware detected");
+
+        // The crash ledger and the applied rule bundle travel as documents.
+        let crash: serde_json::Value =
+            serde_json::from_str(&read_bundle_text(&directory, CRASH_STATE_FILE)).expect("json");
+        assert_eq!(crash["unclean_exits"], 2);
+        let applied: serde_json::Value =
+            serde_json::from_str(&read_bundle_text(&directory, RULES_APPLIED_FILE)).expect("json");
+        assert_eq!(applied["rules"], 12);
+
+        // The manifest describes all five, with digests that match the files on disk.
+        let manifest: serde_json::Value =
+            serde_json::from_str(&read_bundle_text(&directory, MANIFEST_FILE)).expect("manifest");
+        assert_eq!(manifest["schema_version"], BUNDLE_SCHEMA_VERSION);
+        for file in manifest["files"].as_array().expect("files") {
+            let name = file["name"].as_str().expect("name");
+            assert!(
+                directory.join(name).is_file(),
+                "{name} is listed but missing"
+            );
+        }
+
+        // A checkpoint nobody named a folder for is *said*, not silently omitted.
+        assert_eq!(
+            report.not_applicable.len(),
+            1,
+            "{:?}",
+            report.not_applicable
+        );
+        assert!(report.not_applicable[0].contains(RECOVER_CHECKPOINT_FILE));
+        assert!(report.not_applicable[0].contains("--recover-checkpoint"));
+        assert_eq!(manifest["not_applicable"][0], report.not_applicable[0]);
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn the_log_index_finds_a_marker_that_the_tailed_log_has_scrolled_past() {
+        let (sources, root) = fixture("wave16_highlights");
+        let report = collect(&sources, 1_765_000_000_000).expect("bundle");
+        let directory = PathBuf::from(&report.directory);
+
+        // The tail is the last 400 lines of a 450-line log: the markers at the top are gone.
+        let tail_name = report
+            .files
+            .iter()
+            .find(|file| file.name.starts_with("logs/") && file.name != LOG_HIGHLIGHTS_FILE)
+            .expect("a log was tailed")
+            .name
+            .clone();
+        let tail = read_bundle_text(&directory, &tail_name);
+        assert!(!tail.contains("shutdown_join_timeout"), "{tail}");
+        assert!(!tail.contains("intel_degraded"), "{tail}");
+
+        let highlights: serde_json::Value =
+            serde_json::from_str(&read_bundle_text(&directory, LOG_HIGHLIGHTS_FILE)).expect("json");
+        let marker = |name: &str| -> serde_json::Value {
+            highlights["markers"]
+                .as_array()
+                .expect("markers")
+                .iter()
+                .find(|entry| entry["marker"] == name)
+                .unwrap_or_else(|| panic!("{name} is not in the index"))
+                .clone()
+        };
+
+        assert_eq!(marker("ipc_silent_evicted")["count"], 2);
+        assert_eq!(marker("pressure=true")["count"], 2);
+        assert_eq!(marker("intel_degraded")["count"], 1);
+        assert_eq!(marker("shutdown_join_timeout")["count"], 1);
+        assert_eq!(marker("ipc_control_lane_started")["count"], 1);
+        // A marker that never appeared is reported with count=0, not left out: "this log has
+        // no reconnect penalty" is an answer, and a missing row is not.
+        assert_eq!(marker("ipc_reconnect_penalty")["count"], 0);
+        assert!(marker("ipc_reconnect_penalty")["last_line"].is_null());
+        assert_eq!(
+            highlights["markers"].as_array().expect("markers").len(),
+            DIAGNOSTIC_MARKERS.len()
+        );
+        assert!(highlights["markers_present"].as_u64().unwrap_or(0) >= 5);
+        assert_eq!(highlights["logs_scanned"][0]["truncated"], false);
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_checkpoint_is_collected_when_its_folder_is_named() {
+        let (mut sources, root) = fixture("wave16_checkpoint");
+        let folder = root.join("restore");
+        std::fs::create_dir_all(&folder).expect("folder");
+        let checkpoint = folder.join(blackwall_core::recover::CHECKPOINT_FILE);
+        std::fs::write(
+            &checkpoint,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "schema_version": 1,
+                "scanned": 120,
+                "applied": 40,
+                "skipped": 0
+            }))
+            .expect("checkpoint"),
+        )
+        .expect("checkpoint");
+
+        sources.recover_checkpoint = Some(checkpoint.clone());
+        let report = collect(&sources, 1_765_000_000_000).expect("bundle");
+        let directory = PathBuf::from(&report.directory);
+        assert!(
+            report.not_applicable.is_empty(),
+            "{:?}",
+            report.not_applicable
+        );
+        let checkpoint_doc: serde_json::Value =
+            serde_json::from_str(&read_bundle_text(&directory, RECOVER_CHECKPOINT_FILE))
+                .expect("json");
+        assert_eq!(checkpoint_doc["applied"], 40);
+
+        // A folder was named but the checkpoint is not there: that is `missing`, not a silent
+        // omission and not a failure of the export.
+        sources.recover_checkpoint = Some(folder.join("never-written.json"));
+        let report = collect(&sources, 1_765_000_001_000).expect("bundle");
+        assert!(report
+            .missing
+            .iter()
+            .any(|path| path.ends_with("never-written.json")));
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn an_oversized_state_file_is_named_and_not_loaded() {
+        // A 2 GiB `crash_state.json` is not a crash ledger, and loading it to find that out is
+        // the outage the bundle exists to diagnose (wave 16).
+        let (sources, root) = fixture("wave16_oversize");
+        let path = sources.crash_state.clone();
+        let oversized = vec![b'x'; (MAX_DOCUMENT_BYTES + 16) as usize];
+        std::fs::write(&path, &oversized).expect("oversized ledger");
+
+        let report = collect(&sources, 1_765_000_000_000).expect("bundle");
+        let directory = PathBuf::from(&report.directory);
+        assert!(!directory.join(CRASH_STATE_FILE).exists());
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("larger than") && warning.contains("crash_state")),
+            "{:?}",
+            report.warnings
+        );
+        // The rest of the bundle is still built: one oversized file is not a failed export.
+        assert!(directory.join(MANIFEST_FILE).is_file());
+        assert!(directory.join(DOCTOR_FILE).is_file());
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn two_bundles_in_the_same_second_do_not_share_a_folder() {
+        // The folder name is a UTC second. A user double-clicking `--support-bundle` (or a
+        // script exporting while the tray does) must get two folders, never one folder with
+        // two runs' files under one manifest.
+        let (sources, root) = fixture("wave16_collision");
+        let first = collect(&sources, 1_765_000_000_000).expect("first");
+        let second = collect(&sources, 1_765_000_000_000).expect("second");
+        assert_ne!(first.directory, second.directory);
+        assert!(second.directory.ends_with("-2"), "{}", second.directory);
+
+        let first_dir = PathBuf::from(&first.directory);
+        let second_dir = PathBuf::from(&second.directory);
+        for (report, directory) in [(&first, &first_dir), (&second, &second_dir)] {
+            let manifest: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(directory.join(MANIFEST_FILE)).expect("manifest"),
+            )
+            .expect("manifest json");
+            let listed = manifest["files"].as_array().expect("files").len();
+            assert_eq!(listed, report.files.len());
+            assert_eq!(
+                manifest["files"].as_array().expect("files")[0]["name"],
+                DOCTOR_FILE
+            );
+        }
+        // Both bundles describe the same machine, and neither run's manifest lists the other's
+        // files: a shared folder would show up as a doubled file list.
+        assert_eq!(first.files.len(), second.files.len());
+        let mut first_names = bundle_names(&first);
+        let mut second_names = bundle_names(&second);
+        first_names.sort();
+        second_names.sort();
+        assert_eq!(first_names, second_names);
+        assert_eq!(first.generated_at_ms, second.generated_at_ms);
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_tail_that_starts_in_the_middle_of_a_line_drops_the_fragment() {
+        let bytes = b"first-line\nsecond-line\nthird-line\n";
+        // Everything: unchanged, no fragment to drop.
+        assert_eq!(tail_lines(bytes, 1_024, 100), bytes.to_vec());
+        // A budget that cuts inside `first-line`: the fragment goes, both whole lines stay.
+        assert_eq!(
+            tail_lines(bytes, 25, 100),
+            b"second-line\nthird-line\n".to_vec()
+        );
+        // One line longer than the whole budget: half a line is not a log line.
+        let one_long = b"x".repeat(200);
+        assert!(tail_lines(&one_long, 50, 100).is_empty());
+        // A line budget still applies to a tail that starts on a line boundary.
+        assert_eq!(
+            tail_lines(bytes, 1_024, 2),
+            b"second-line\nthird-line\n".to_vec()
+        );
+    }
+
+    #[test]
+    fn the_marker_index_is_a_pure_function_of_the_log_bytes() {
+        let log = b"a msg=\"ipc_idle_budget\" budget_ms=300\nb\nc msg=\"ipc_idle_budget\" budget_ms=75 pressure=true\n";
+        let highlights = scan_highlights(log);
+        let find = |name: &str| highlights.iter().find(|entry| entry.marker == name);
+        let budget = find("ipc_idle_budget").expect("ipc_idle_budget");
+        assert_eq!(budget.count, 2);
+        assert_eq!(budget.last_line_number, 3);
+        assert!(budget
+            .last_line
+            .as_deref()
+            .unwrap_or("")
+            .contains("budget_ms=75"));
+        let pressure = find("pressure=true").expect("pressure=true");
+        assert_eq!(pressure.count, 1, "the flag is counted where it appears");
+        assert_eq!(
+            scan_highlights(b"")
+                .iter()
+                .map(|entry| entry.count)
+                .sum::<u64>(),
+            0
+        );
+        // Nothing is cut to make a count: a whole line is kept, up to the documented cap.
+        let long_log = format!(
+            "msg=\"intel_degraded\" {}\n",
+            "y".repeat(MAX_HIGHLIGHT_LINE_CHARS * 2)
+        );
+        let found = scan_highlights(long_log.as_bytes());
+        let entry = found
+            .iter()
+            .find(|entry| entry.marker == "intel_degraded")
+            .expect("intel_degraded");
+        let kept = entry.last_line.clone().expect("a line was kept");
+        assert_eq!(kept.chars().count(), MAX_HIGHLIGHT_LINE_CHARS + 1, "{kept}");
+        assert!(kept.ends_with('\u{2026}'));
     }
 }

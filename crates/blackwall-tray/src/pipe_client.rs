@@ -104,6 +104,76 @@ impl std::error::Error for TransportError {}
 pub trait PipeTransport {
     /// Sends `request` and returns the reply frame body (without the length prefix).
     fn round_trip(&mut self, request: &IpcMessage) -> Result<IpcMessage, TransportError>;
+
+    /// Which lane answered (`control`, `main`, `scripted`, `none`).
+    ///
+    /// Reported by `--status-latency` so a smoke assertion can say *which* pipe answered a
+    /// measurement instead of assuming the one it flooded (hardening wave 16).
+    fn lane(&self) -> &'static str {
+        "unknown"
+    }
+}
+
+/// Which IPC lane a headless command talks to (hardening wave 16).
+///
+/// The service serves the same requests on two pipe names: the reserved control lane
+/// (`\\.\pipe\BlackWallIPCControl`) and the shared lane (`\\.\pipe\BlackWallIPC`). `Auto`
+/// — what the tray itself uses — tries the reserved lane first, so a flood of the documented
+/// pipe cannot delay the user's own status read or resume decision. `Main` and `Control`
+/// exist so the Windows smoke can measure each lane on its own, which is how "the flood hit
+/// the shared lane and the control lane still answered" becomes an observation instead of a
+/// claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipeChoice {
+    /// Reserved lane first, shared lane second.
+    Auto,
+    /// Only the reserved lane (`--pipe control`).
+    Control,
+    /// Only the shared lane (`--pipe main`).
+    Main,
+}
+
+impl PipeChoice {
+    /// Parses `auto`, `control` or `main` (case-insensitive).
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "control" => Some(Self::Control),
+            "main" => Some(Self::Main),
+            _ => None,
+        }
+    }
+
+    /// The choice as the CLI spells it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Control => "control",
+            Self::Main => "main",
+        }
+    }
+
+    /// The pipe names to try, in order.
+    pub fn lanes(self) -> &'static [&'static str] {
+        const CONTROL_ONLY: [&str; 1] = [blackwall_core::ipc::CONTROL_PIPE_NAME];
+        const MAIN_ONLY: [&str; 1] = [blackwall_core::ipc::PIPE_NAME];
+        match self {
+            Self::Auto => &blackwall_core::ipc::CONNECT_ORDER,
+            Self::Control => &CONTROL_ONLY,
+            Self::Main => &MAIN_ONLY,
+        }
+    }
+}
+
+/// The lane a pipe name belongs to, as the report spells it.
+pub fn lane_of(name: &str) -> &'static str {
+    if name == blackwall_core::ipc::CONTROL_PIPE_NAME {
+        "control"
+    } else if name == blackwall_core::ipc::PIPE_NAME {
+        "main"
+    } else {
+        "unknown"
+    }
 }
 
 /// Reply to a user action.
@@ -125,6 +195,11 @@ impl<T: PipeTransport> PipeClient<T> {
     /// Wraps an already-connected transport.
     pub fn new(transport: T) -> Self {
         Self { transport }
+    }
+
+    /// Which lane this client is connected to (`control`, `main`, ...).
+    pub fn lane(&self) -> &'static str {
+        self.transport.lane()
     }
 
     /// Reads the current status snapshot, retrying a **read** up to `attempts` times.
@@ -254,6 +329,10 @@ impl PipeTransport for UnavailableTransport {
             "the BlackWall service pipe exists on Windows only".to_string(),
         ))
     }
+
+    fn lane(&self) -> &'static str {
+        "none"
+    }
 }
 
 #[cfg(windows)]
@@ -261,7 +340,7 @@ pub use windows_impl::WindowsPipeTransport;
 
 #[cfg(windows)]
 mod windows_impl {
-    use blackwall_core::ipc::{IpcMessage, PIPE_NAME};
+    use blackwall_core::ipc::IpcMessage;
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{
         CloseHandle, ERROR_ACCESS_DENIED, ERROR_IO_PENDING, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
@@ -284,6 +363,13 @@ mod windows_impl {
     /// `CreateFileW` inside that window would otherwise be reported as "the service is
     /// gone" — exactly the one flake a CI run saw (KH-018).
     const CONNECT_ATTEMPTS: usize = 12;
+    /// Attempts spent on the **reserved** lane before the shared lane is tried (`auto`).
+    ///
+    /// The reserved lane answers in microseconds when the service is running, because only
+    /// the tray and the headless CLI use it — a few attempts distinguish "not there" from
+    /// "there but busy" without spending the whole budget before the fallback
+    /// (hardening wave 16).
+    const CONNECT_LANE_ATTEMPTS: usize = 4;
     /// Upper bound of one `WaitNamedPipeW`, in milliseconds.
     const CONNECT_WAIT_MS: u32 = 100;
     /// Extra pause between attempts: `WaitNamedPipeW` returns immediately when the pipe
@@ -312,17 +398,53 @@ mod windows_impl {
     pub struct WindowsPipeTransport {
         handle: OwnedHandle,
         event: OwnedHandle,
+        lane: &'static str,
     }
 
     impl WindowsPipeTransport {
-        /// Connects to `\\.\pipe\BlackWallIPC`, waiting briefly if every instance is busy.
+        /// Connects to the reserved control lane first, then the shared lane (wave 16).
         pub fn connect() -> Result<Self, TransportError> {
-            let mut wide: Vec<u16> = PIPE_NAME.encode_utf16().collect();
+            Self::connect_via(super::PipeChoice::Auto)
+        }
+
+        /// Connects to the lanes `choice` names, in the order it names them.
+        ///
+        /// A lane that refuses the token (`ERROR_ACCESS_DENIED`) is a verdict and stops the
+        /// search: both lanes carry the same SDDL, so the second one would refuse as well.
+        /// Any other failure — one busy lane (`ERROR_PIPE_BUSY`), or the name missing entirely
+        /// because an older service build has no control lane — moves on to the next name.
+        pub fn connect_via(choice: super::PipeChoice) -> Result<Self, TransportError> {
+            let mut last: Option<TransportError> = None;
+            for name in choice.lanes() {
+                let attempts = if choice == super::PipeChoice::Auto {
+                    CONNECT_LANE_ATTEMPTS
+                } else {
+                    CONNECT_ATTEMPTS
+                };
+                match Self::connect_one(name, attempts) {
+                    Ok(transport) => return Ok(transport),
+                    Err(err @ TransportError::AccessDenied(_)) => return Err(err),
+                    Err(err) => last = Some(err),
+                }
+            }
+            Err(last.unwrap_or_else(|| {
+                TransportError::Unavailable("no pipe lane was tried".to_string())
+            }))
+        }
+
+        /// Which lane this connection came up on (`control`, `main`).
+        pub fn lane(&self) -> &'static str {
+            self.lane
+        }
+
+        /// Tries one pipe name up to `attempts` times.
+        fn connect_one(name: &'static str, attempts: usize) -> Result<Self, TransportError> {
+            let mut wide: Vec<u16> = name.encode_utf16().collect();
             wide.push(0);
 
-            let mut last_error = String::from("no attempt was made");
+            let mut last_error = format!("{name}: no attempt was made");
 
-            for attempt in 0..CONNECT_ATTEMPTS {
+            for attempt in 0..attempts.max(1) {
                 // SAFETY: NUL-terminated name and plain Win32 arguments.
                 let handle = unsafe {
                     CreateFileW(
@@ -341,11 +463,20 @@ mod windows_impl {
                         // One manual-reset event, reused by every operation of this
                         // connection; each operation resets it first.
                         // SAFETY: no name, no attributes; the handle is owned here.
-                        let event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
-                            .map_err(|err| TransportError::Io(format!("CreateEventW: {err}")))?;
+                        let event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) };
+                        let event = match event {
+                            Ok(event) => event,
+                            Err(err) => {
+                                // The handle is closed by `OwnedHandle` as it is dropped
+                                // here: a connection we cannot use is not left open.
+                                drop(OwnedHandle(handle));
+                                return Err(TransportError::Io(format!("CreateEventW: {err}")));
+                            }
+                        };
                         return Ok(Self {
                             handle: OwnedHandle(handle),
                             event: OwnedHandle(event),
+                            lane: super::lane_of(name),
                         });
                     }
                     Err(err) => {
@@ -356,12 +487,10 @@ mod windows_impl {
                         if code == ACCESS_DENIED_HRESULT
                             || code == ERROR_ACCESS_DENIED.to_hresult().0
                         {
-                            return Err(TransportError::AccessDenied(format!(
-                                "{PIPE_NAME}: {err}"
-                            )));
+                            return Err(TransportError::AccessDenied(format!("{name}: {err}")));
                         }
-                        last_error = format!("{err}");
-                        if attempt + 1 == CONNECT_ATTEMPTS {
+                        last_error = format!("{name}: {err}");
+                        if attempt + 1 == attempts {
                             break;
                         }
                         // Waits for a busy instance to free up; returns immediately when the
@@ -374,7 +503,7 @@ mod windows_impl {
             }
 
             Err(TransportError::Unavailable(format!(
-                "{PIPE_NAME}: {last_error} (after {CONNECT_ATTEMPTS} attempts)"
+                "{last_error} (after {attempts} attempts)"
             )))
         }
 
@@ -408,6 +537,10 @@ mod windows_impl {
     }
 
     impl PipeTransport for WindowsPipeTransport {
+        fn lane(&self) -> &'static str {
+            self.lane
+        }
+
         fn round_trip(&mut self, request: &IpcMessage) -> Result<IpcMessage, TransportError> {
             let frame = request
                 .to_frame()
@@ -470,6 +603,58 @@ mod windows_impl {
 mod tests {
     use super::*;
     use blackwall_core::ipc::{FrozenProcess, IpcMessage, StatusSnapshot};
+
+    // -----------------------------------------------------------------------------------
+    // Hardening wave 16: which lane a read uses
+    // -----------------------------------------------------------------------------------
+
+    #[test]
+    fn the_pipe_choice_lists_the_names_it_will_try_in_order() {
+        // `auto` is the tray's own order: reserved lane, then the shared one. The two
+        // single-lane choices exist so a smoke assertion can name the lane it measured.
+        assert_eq!(
+            PipeChoice::Auto.lanes().to_vec(),
+            vec![
+                blackwall_core::ipc::CONTROL_PIPE_NAME,
+                blackwall_core::ipc::PIPE_NAME
+            ]
+        );
+        assert_eq!(
+            PipeChoice::Control.lanes().to_vec(),
+            vec![blackwall_core::ipc::CONTROL_PIPE_NAME]
+        );
+        assert_eq!(
+            PipeChoice::Main.lanes().to_vec(),
+            vec![blackwall_core::ipc::PIPE_NAME]
+        );
+
+        // A lane name that could be confused for the other would silently make the fallback
+        // a second attempt at the same pipe.
+        assert_ne!(PipeChoice::Control.lanes()[0], PipeChoice::Main.lanes()[0]);
+    }
+
+    #[test]
+    fn the_pipe_choice_parses_the_cli_spelling_and_reports_a_lane() {
+        assert_eq!(PipeChoice::parse("auto"), Some(PipeChoice::Auto));
+        assert_eq!(PipeChoice::parse(" Control "), Some(PipeChoice::Control));
+        assert_eq!(PipeChoice::parse("MAIN"), Some(PipeChoice::Main));
+        assert_eq!(PipeChoice::parse("both"), None);
+        assert_eq!(PipeChoice::parse(""), None);
+
+        for choice in [PipeChoice::Auto, PipeChoice::Control, PipeChoice::Main] {
+            assert_eq!(PipeChoice::parse(choice.name()), Some(choice));
+        }
+
+        assert_eq!(lane_of(blackwall_core::ipc::CONTROL_PIPE_NAME), "control");
+        assert_eq!(lane_of(blackwall_core::ipc::PIPE_NAME), "main");
+        assert_eq!(lane_of(r"\\.\pipe\SomethingElse"), "unknown");
+    }
+
+    #[test]
+    fn a_transport_that_was_never_usable_names_no_lane() {
+        // `--status` on Linux prints `lane=none`; a missing lane must not read as "control".
+        assert_eq!(UnavailableTransport.lane(), "none");
+    }
 
     #[derive(Default)]
     struct ScriptedTransport {

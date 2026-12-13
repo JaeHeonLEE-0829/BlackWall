@@ -81,6 +81,22 @@ pub fn privilege(_pipe: ()) -> ClientPrivilege {
     ClientPrivilege::Unknown
 }
 
+/// Asks the OS which process is on the other end of `pipe` (hardening wave 16).
+///
+/// The id is only used to *recognise a repeat offender* — a client whose connections keep
+/// being dropped for silence — so an unreadable or absent id is `None`, which simply means
+/// "no penalty" (the connect-time budgets still apply).
+#[cfg(windows)]
+pub fn client_pid(pipe: windows::Win32::Foundation::HANDLE) -> Option<u32> {
+    imp::client_pid(pipe)
+}
+
+/// The client process id is unknown off Windows (there is no pipe there).
+#[cfg(not(windows))]
+pub fn client_pid(_pipe: ()) -> Option<u32> {
+    None
+}
+
 /// `true` when **this** process holds an elevated token.
 ///
 /// The doctor uses it as the precondition for the ETW `Kernel-Process` session and for
@@ -123,15 +139,23 @@ mod imp {
         }
     }
 
-    /// `true` when the client behind `pipe` holds an elevated token.
-    pub fn privilege(pipe: HANDLE) -> ClientPrivilege {
+    /// The process id on the other end of `pipe`, when the OS will say.
+    pub fn client_pid(pipe: HANDLE) -> Option<u32> {
         let mut client_pid: u32 = 0;
         // SAFETY: `pipe` is a connected server instance and `client_pid` is a valid
         // out-parameter.
         if unsafe { GetNamedPipeClientProcessId(pipe, &mut client_pid) }.is_err() || client_pid == 0
         {
-            return ClientPrivilege::Unknown;
+            return None;
         }
+        Some(client_pid)
+    }
+
+    /// `true` when the client behind `pipe` holds an elevated token.
+    pub fn privilege(pipe: HANDLE) -> ClientPrivilege {
+        let Some(client_pid) = client_pid(pipe) else {
+            return ClientPrivilege::Unknown;
+        };
 
         // SAFETY: plain Win32 call; the handle is closed by the guard.
         let process =

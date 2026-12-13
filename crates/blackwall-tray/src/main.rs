@@ -106,8 +106,10 @@ fn main() -> ExitCode {
             std::thread::sleep(std::time::Duration::from_millis(*millis));
             ExitCode::SUCCESS
         }
-        Command::Status => print_status(&mut report),
-        Command::StatusLatency { repeat } => print_status_latency(&mut report, *repeat),
+        Command::Status => print_status(&mut report, options.pipe),
+        Command::StatusLatency { repeat } => {
+            print_status_latency(&mut report, *repeat, options.pipe)
+        }
         Command::Action(action) => send_action(&mut report, action),
         Command::Tray => return run_tray(),
     };
@@ -286,27 +288,44 @@ fn print_elevation_plan(report: &mut String) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// `--status-latency [--repeat N]`: how long one status round trip takes, measured in-process.
+/// `--status-latency [--repeat N] [--pipe LANE]`: how long one status round trip takes,
+/// measured in-process.
 ///
 /// `--status` answers the same question but pays for a process start, which is most of what a
 /// caller would measure. This mode reads the pipe `repeat` times in one process and reports the
 /// distribution, so "does a held silent client delay the service?" can be asserted on the IPC
 /// path itself instead of on a runner's process spawn time (hardening wave 14).
-fn print_status_latency(report: &mut String, repeat: u32) -> ExitCode {
+///
+/// Since wave 16 the line also names the lane that answered. A measurement taken while the
+/// shared pipe is flooded only means something if it says the reserved control lane answered
+/// it — otherwise "the flood missed" and "the lane held" look identical.
+fn print_status_latency(
+    report: &mut String,
+    repeat: u32,
+    pipe: pipe_client::PipeChoice,
+) -> ExitCode {
     let repeat = repeat.clamp(1, 50);
     let mut readings: Vec<u128> = Vec::new();
     let mut failures = 0u32;
+    let mut lanes: Vec<&'static str> = Vec::new();
     for _ in 0..repeat {
         let watch = std::time::Instant::now();
         // One attempt per read: a retry would hide exactly the delay this probe looks for.
-        let result = with_client(|client| client.status_with_retry(1).map_err(describe));
+        let mut lane = "none";
+        let result = with_client(pipe, |client| {
+            lane = client.lane();
+            client.status_with_retry(1).map_err(describe)
+        });
         let elapsed = watch.elapsed().as_millis();
+        if !lanes.contains(&lane) {
+            lanes.push(lane);
+        }
         match result {
             Ok(_) => readings.push(elapsed),
             Err(_) => failures += 1,
         }
     }
-    report.push_str(&latency_line(&readings, failures, repeat));
+    report.push_str(&latency_line(&readings, failures, repeat, &lanes));
     if failures == 0 {
         ExitCode::SUCCESS
     } else {
@@ -315,17 +334,22 @@ fn print_status_latency(report: &mut String, repeat: u32) -> ExitCode {
 }
 
 /// The one-line report of a latency probe (pure, so its arithmetic is tested).
-fn latency_line(readings: &[u128], failures: u32, repeat: u32) -> String {
+fn latency_line(readings: &[u128], failures: u32, repeat: u32, lanes: &[&'static str]) -> String {
+    let lane = if lanes.is_empty() {
+        "none".to_string()
+    } else {
+        lanes.join(",")
+    };
     if readings.is_empty() {
         return format!(
-            "status_latency repeat={repeat} ok=0 failed={failures} no_read_completed\n"
+            "status_latency repeat={repeat} ok=0 failed={failures} no_read_completed lane={lane}\n"
         );
     }
     let total: u128 = readings.iter().sum();
     let min = readings.iter().copied().min().unwrap_or(0);
     let max = readings.iter().copied().max().unwrap_or(0);
     format!(
-        "status_latency repeat={repeat} ok={} failed={failures} min_ms={min} max_ms={max} avg_ms={}\n",
+        "status_latency repeat={repeat} ok={} failed={failures} min_ms={min} max_ms={max} avg_ms={} lane={lane}\n",
         readings.len(),
         total / readings.len() as u128
     )
@@ -477,8 +501,8 @@ fn print_close_selftest(report: &mut String) -> ExitCode {
 }
 
 /// Prints the service status snapshot as JSON.
-fn print_status(report: &mut String) -> ExitCode {
-    match fetch_status() {
+fn print_status(report: &mut String, pipe: pipe_client::PipeChoice) -> ExitCode {
+    match fetch_status_via(pipe) {
         Ok(status) => match serde_json::to_string_pretty(&status) {
             Ok(json) => {
                 report.push_str(&json);
@@ -590,10 +614,17 @@ fn live_state() -> TrayState {
 /// before the reply. Retrying a read is harmless — unlike a user action, which is never
 /// retried automatically.
 fn fetch_status() -> Result<blackwall_core::ipc::StatusSnapshot, String> {
+    fetch_status_via(pipe_client::PipeChoice::Auto)
+}
+
+/// Reads the status snapshot through the lanes `pipe` names, retrying a few times.
+fn fetch_status_via(
+    pipe: pipe_client::PipeChoice,
+) -> Result<blackwall_core::ipc::StatusSnapshot, String> {
     const ATTEMPTS: usize = 3;
     let mut last = "service unreachable".to_string();
     for attempt in 0..ATTEMPTS {
-        match with_client(|client| client.status_with_retry(1).map_err(describe)) {
+        match with_client(pipe, |client| client.status_with_retry(1).map_err(describe)) {
             Ok(status) => return Ok(status),
             Err(message) => {
                 last = message;
@@ -624,20 +655,25 @@ fn live_state_checked() -> Result<TrayState, String> {
 }
 
 fn send(action: &UserAction) -> Result<ActionReply, String> {
-    with_client(|client| client.action(action).map_err(describe))
+    with_client(pipe_client::PipeChoice::Auto, |client| {
+        client.action(action).map_err(describe)
+    })
 }
 
 #[cfg(windows)]
 fn with_client<T>(
+    pipe: pipe_client::PipeChoice,
     use_client: impl FnOnce(&mut PipeClient<pipe_client::WindowsPipeTransport>) -> Result<T, String>,
 ) -> Result<T, String> {
-    let transport = pipe_client::WindowsPipeTransport::connect().map_err(|err| err.to_string())?;
+    let transport =
+        pipe_client::WindowsPipeTransport::connect_via(pipe).map_err(|err| err.to_string())?;
     let mut client = PipeClient::new(transport);
     use_client(&mut client)
 }
 
 #[cfg(not(windows))]
 fn with_client<T>(
+    _pipe: pipe_client::PipeChoice,
     _use_client: impl FnOnce(&mut PipeClient<pipe_client::UnavailableTransport>) -> Result<T, String>,
 ) -> Result<T, String> {
     Err("the BlackWall service pipe is only reachable on Windows".to_string())
@@ -649,17 +685,31 @@ mod tests {
 
     #[test]
     fn a_latency_probe_reports_min_max_and_average() {
-        let line_with_readings = latency_line(&[3, 9, 6], 0, 3);
+        let line_with_readings = latency_line(&[3, 9, 6], 0, 3, &["control"]);
         assert!(
             line_with_readings.contains("repeat=3 ok=3 failed=0 min_ms=3 max_ms=9 avg_ms=6"),
             "{line_with_readings}"
         );
+        assert!(
+            line_with_readings.contains("lane=control"),
+            "the line says which lane answered: {line_with_readings}"
+        );
         assert!(line_with_readings.ends_with('\n'));
 
         // A probe that never got an answer must say so instead of printing zeroes.
-        let empty = latency_line(&[], 5, 5);
+        let empty = latency_line(&[], 5, 5, &[]);
         assert!(empty.contains("ok=0 failed=5 no_read_completed"), "{empty}");
         assert!(empty.contains("repeat=5"), "{empty}");
+        assert!(empty.contains("lane=none"), "{empty}");
+    }
+
+    #[test]
+    fn a_latency_probe_names_every_lane_it_used() {
+        // `--pipe auto` falls back to the shared lane when the control lane is missing (an
+        // older service), so the report must be able to say both lanes answered — a single
+        // lane name would hide the fallback.
+        let mixed = latency_line(&[1, 2], 0, 2, &["control", "main"]);
+        assert!(mixed.contains("lane=control,main"), "{mixed}");
     }
 
     #[test]
@@ -667,7 +717,7 @@ mod tests {
         // `min()`/`max()` on an empty slice are `None`; the guard above is what keeps the report
         // from showing `max_ms=0`, which would read as "instant" (KH-052: a number on screen is
         // a measurement, not a default).
-        let line_without_readings = latency_line(&[], 2, 2);
+        let line_without_readings = latency_line(&[], 2, 2, &["none"]);
         assert!(
             !line_without_readings.contains("max_ms"),
             "{line_without_readings}"

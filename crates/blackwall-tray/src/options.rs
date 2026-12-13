@@ -26,6 +26,8 @@ use std::path::PathBuf;
 use blackwall_core::ipc::UserAction;
 use blackwall_core::recover::ConflictPolicy;
 
+use crate::pipe_client::PipeChoice;
+
 /// What the process should do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -119,6 +121,12 @@ pub struct Options {
     /// report should not have to own the child's stdout pipe: with `--out` the file is the
     /// report and stdout stays empty (KH-054).
     pub out: Option<PathBuf>,
+    /// Which IPC lane `--status` / `--status-latency` talk to (`--pipe`, wave 16).
+    ///
+    /// `Auto` is what the tray uses: the reserved control lane first. `main` and `control`
+    /// exist so the Windows smoke can measure one lane at a time — a measurement that does not
+    /// say which pipe answered cannot tell "the flood missed" from "the lane held".
+    pub pipe: PipeChoice,
 }
 
 /// Usage text.
@@ -128,7 +136,8 @@ blackwall-tray - BlackWall system tray UI
 USAGE:
     blackwall-tray                       Show the tray icon (default)
     blackwall-tray --status              Print the service status as JSON
-    blackwall-tray --status-latency [--repeat N]  Measure N status round trips (default 5)
+    blackwall-tray --status-latency [--repeat N] [--pipe auto|control|main]
+                                         Measure N status round trips (default 5)
     blackwall-tray --print-menu          Print the context menu the user would see
     blackwall-tray --print-dashboard     Print the dashboard view model (no window)
     blackwall-tray --print-recover <DIR> [--scan-dir <DIR>] [--on-conflict rename|skip|overwrite]
@@ -149,6 +158,8 @@ USAGE:
     blackwall-tray --help
 
     --out <PATH>             Write the report to PATH instead of stdout (any command).
+    --pipe <LANE>            With --status/--status-latency: which pipe to read
+                             (auto = reserved control lane first, then the shared lane).
     --on-conflict <POLICY>   With --print-recover: what a taken plaintext name means
                              (rename, skip, overwrite; default rename).
 
@@ -178,6 +189,7 @@ where
     let mut on_conflict: Option<ConflictPolicy> = None;
     let mut print_doctor = false;
     let mut out: Option<PathBuf> = None;
+    let mut pipe: Option<PipeChoice> = None;
     let mut repeat: Option<u32> = None;
     let mut iter = args.into_iter();
 
@@ -205,6 +217,13 @@ where
                     .parse::<u32>()
                     .map_err(|_| format!("--repeat expects a count, got '{value}'"))?;
                 repeat = Some(parsed);
+            }
+            "--pipe" => {
+                let value = take_value(&flag, inline, &mut iter)?;
+                let parsed = PipeChoice::parse(&value).ok_or_else(|| {
+                    format!("--pipe expects auto, control or main, got '{value}'")
+                })?;
+                pipe = Some(parsed);
             }
             "--print-menu" => set_once(&mut command, Command::PrintMenu, &flag)?,
             "--print-dashboard" => set_once(&mut command, Command::PrintDashboard, &flag)?,
@@ -301,6 +320,7 @@ where
         return Ok(Options {
             command: Command::Help,
             out: None,
+            pipe: PipeChoice::Auto,
         });
     }
 
@@ -321,10 +341,12 @@ where
                     on_conflict: on_conflict.unwrap_or_default(),
                 },
                 out,
+                pipe: PipeChoice::Auto,
             }),
             (None, true) if scan_dir.is_none() && on_conflict.is_none() => Ok(Options {
                 command: Command::PrintDoctor,
                 out,
+                pipe: PipeChoice::Auto,
             }),
             (None, true) if on_conflict.is_some() => {
                 Err("--on-conflict only applies to --print-recover".to_string())
@@ -355,7 +377,24 @@ where
     };
 
     let command = apply_repeat(command, repeat)?;
-    Ok(Options { command, out })
+    let pipe = apply_pipe(command.clone(), pipe)?;
+    Ok(Options { command, out, pipe })
+}
+
+/// Folds `--pipe` into the command it belongs to.
+///
+/// Only the two read commands that open the pipe take it. Every other command either opens
+/// no pipe (usage, selftests) or is a user action, which must go through the same lane the
+/// tray uses — a diagnostic flag that could move an `[오탐: 재개]` to a lane of the caller's
+/// choosing would be a way to bypass a busy control lane, however harmless it looks.
+fn apply_pipe(command: Command, pipe: Option<PipeChoice>) -> Result<PipeChoice, String> {
+    match (command, pipe) {
+        (Command::Status, Some(choice)) | (Command::StatusLatency { .. }, Some(choice)) => {
+            Ok(choice)
+        }
+        (_, Some(_)) => Err("--pipe only applies to --status and --status-latency".to_string()),
+        (_, None) => Ok(PipeChoice::Auto),
+    }
 }
 
 /// Default number of reads a `--status-latency` probe takes.
@@ -737,6 +776,48 @@ mod tests {
             "--status-latency".to_string(),
             "--repeat".to_string(),
             "many".to_string()
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn the_pipe_lane_flag_is_parsed_for_the_two_read_commands_only() {
+        // Hardening wave 16: which lane a read uses is a diagnostic choice, spelled the same
+        // way as `--repeat` and refused everywhere it could change a decision.
+        let latency = parse([
+            "--status-latency".to_string(),
+            "--pipe".to_string(),
+            "main".to_string(),
+        ])
+        .expect("parse");
+        assert_eq!(latency.pipe, PipeChoice::Main);
+
+        let status = parse(["--status".to_string(), "--pipe=control".to_string()]).expect("parse");
+        assert_eq!(status.pipe, PipeChoice::Control);
+
+        // The default is the lane the tray itself uses.
+        let default = parse(["--status".to_string()]).expect("parse");
+        assert_eq!(default.pipe, PipeChoice::Auto);
+
+        assert!(parse([
+            "--status".to_string(),
+            "--pipe".to_string(),
+            "both".to_string()
+        ])
+        .is_err());
+        // A user action must go through the same lane the tray uses: a flag that could move
+        // `[오탐: 재개]` to a lane of the caller's choosing is not a diagnostic.
+        assert!(parse([
+            "--action".to_string(),
+            "host-unisolate".to_string(),
+            "--pipe".to_string(),
+            "main".to_string()
+        ])
+        .is_err());
+        assert!(parse([
+            "--print-menu".to_string(),
+            "--pipe".to_string(),
+            "control".to_string()
         ])
         .is_err());
     }

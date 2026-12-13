@@ -1,4 +1,4 @@
-//! `\\.\pipe\BlackWallIPC` server.
+//! `\\.\pipe\BlackWallIPC` server, in two lanes.
 //!
 //! The tray talks to the service over a framed JSON pipe (KH-008). The pipe is created
 //! with an SDDL security descriptor so only `SYSTEM`, `Administrators` and the
@@ -13,9 +13,20 @@
 //!   elevated (TDD 3.4.A), and the reply is an [`ActionResult`](blackwall_core::ipc::ActionResult)
 //!   saying whether the decision was executed or refused.
 //!
+//! Since hardening wave 16 the same two requests are answered on **two pipe names**: the
+//! shared lane ([`blackwall_core::ipc::PIPE_NAME`]) with [`IPC_MAX_CONCURRENT`] instances, and
+//! the reserved **control lane** ([`blackwall_core::ipc::CONTROL_PIPE_NAME`]) with
+//! [`CONTROL_INSTANCES`] of its own. The tray prefers the control lane. The reason is a race
+//! that no budget can win: an unelevated process may connect to the shared pipe as often as it
+//! likes, and when a worker frees an instance the kernel gives it to whoever calls
+//! `CreateFileW` first — a client reconnecting in a tight loop beats a tray that has to be
+//! scheduled. Two pools that do not compete is the answer that does not depend on winning that
+//! race; the silence penalties below are the second line of defence for a flood aimed at one
+//! lane on purpose.
+//!
 //! The whole request path (`parse_request` → [`crate::authz`] → [`ActionDispatcher`] →
 //! reply frame) lives in platform-independent functions, so it is exercised on Linux with
-//! a mock dispatcher; the Windows section below only adds the pipe itself.
+//! a mock dispatcher; the Windows section below only adds the pipes.
 
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -94,6 +105,48 @@ pub const IPC_HEADROOM_RESERVE: usize = 2;
 pub const IPC_IDLE_TIMEOUT_PRESSURE_MS: u64 = 300;
 /// How often the receive loop looks for bytes (and at the clock).
 const IPC_POLL_MS: u64 = 10;
+/// Workers on the **reserved control lane** (hardening wave 16).
+///
+/// The tray and the headless CLI are its only clients, so four instances is already more than
+/// the number of processes that legitimately ask at once (the tray, a dashboard action, a
+/// `--status` from a script). It is a separate pool, not extra capacity for the shared lane:
+/// a flood of [`blackwall_core::ipc::PIPE_NAME`] cannot take one of these.
+pub const CONTROL_INSTANCES: usize = 4;
+/// Probation for a client whose earlier connection was dropped for silence.
+///
+/// A real client writes its frame within microseconds of connecting (the tray, `--status`, the
+/// recovery wizard); 150 ms is generous for that and short enough that a client that
+/// reconnects in a loop spends most of its time being evicted rather than occupying a worker.
+pub const SILENCE_PENALTY_FIRST_MS: u64 = 150;
+/// Probation for a client that has now been dropped twice (or more).
+///
+/// Repeating the offence is the signature of a reconnect loop rather than a slow start, so the
+/// budget halves again. It is a *budget*, not a ban: a client that starts speaking is served
+/// normally on the very next attempt, which is what keeps a mistaken penalty harmless.
+pub const SILENCE_PENALTY_REPEAT_MS: u64 = 75;
+/// How many offending process ids the ledger keeps.
+///
+/// A flood that respawns a process per connection would otherwise grow this map without
+/// bound; 256 ids is far more than the interactive session has processes worth penalising.
+pub const SILENCE_LEDGER_MAX: usize = 256;
+/// How long an offence is remembered.
+///
+/// A minute is long enough to cover a reconnect loop and short enough that a program that was
+/// once dropped (a slow `--status` during a freeze) is not treated as hostile afterwards.
+pub const SILENCE_LEDGER_TTL_MS: u64 = 60_000;
+
+/// The probation a client gets before its first byte.
+///
+/// `base_ms` is the pool's rule ([`idle_budget_for`]); `penalty_ms` is the client's own history
+/// ([`SilenceLedger::penalty_ms`]). The penalty can only shorten a budget, never extend it: a
+/// recorded offence must never make a stranger *harder* to evict than the pool already makes
+/// it.
+pub fn probation_ms(base_ms: u64, penalty_ms: Option<u64>) -> u64 {
+    match penalty_ms {
+        Some(penalty) => base_ms.min(penalty),
+        None => base_ms,
+    }
+}
 
 /// How long a client may stay silent before its instance is dropped, given how full the pool is.
 ///
@@ -114,6 +167,105 @@ pub fn idle_budget_for(active: usize, limit: usize) -> u64 {
         IPC_IDLE_TIMEOUT_PRESSURE_MS.min(IPC_IDLE_TIMEOUT_MS)
     } else {
         IPC_IDLE_TIMEOUT_MS
+    }
+}
+
+/// One client's recent silence, keyed by process id (hardening wave 16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SilenceEntry {
+    pid: u32,
+    offences: u32,
+    last_ms: u64,
+}
+
+/// What the service remembers about clients it had to drop for silence.
+///
+/// This is the *second* line of defence (the first is the reserved lane). It exists because a
+/// flood aimed at one lane on purpose would still meet the same race: the sender reconnects the
+/// instant its connection is dropped. Shortening its probation each time does not win that race
+/// either — but it bounds how long an unelevated process can hold a worker, and it leaves a
+/// trail (`offences=`) that tells a reconnect storm apart from one slow client.
+///
+/// The ledger is shared by both lanes: a process that floods the shared pipe and then tries the
+/// control lane is the same client, and its history should follow it. A poisoned lock is read
+/// through rather than panicking: losing a penalty must never take the IPC down (KH-125).
+#[derive(Debug, Default)]
+pub struct SilenceLedger {
+    entries: std::sync::Mutex<Vec<SilenceEntry>>,
+}
+
+impl SilenceLedger {
+    /// An empty ledger.
+    pub fn new() -> Self {
+        Self {
+            entries: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<SilenceEntry>> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Records one silence eviction and returns how many this pid now has on record.
+    pub fn record(&self, pid: u32, now_ms: u64) -> u32 {
+        let mut entries = self.lock();
+        Self::prune(&mut entries, now_ms);
+        if let Some(entry) = entries.iter_mut().find(|entry| entry.pid == pid) {
+            entry.offences = entry.offences.saturating_add(1);
+            entry.last_ms = now_ms;
+            return entry.offences;
+        }
+        entries.push(SilenceEntry {
+            pid,
+            offences: 1,
+            last_ms: now_ms,
+        });
+        if entries.len() > SILENCE_LEDGER_MAX {
+            // The oldest id is the one least likely to come back; the newest keeps its record.
+            entries.sort_by_key(|entry| entry.last_ms);
+            entries.remove(0);
+        }
+        1
+    }
+
+    /// The probation this pid's next connection gets, when it has a history.
+    pub fn penalty_ms(&self, pid: u32, now_ms: u64) -> Option<u64> {
+        let mut entries = self.lock();
+        Self::prune(&mut entries, now_ms);
+        entries.iter().find(|entry| entry.pid == pid).map(|entry| {
+            if entry.offences >= 2 {
+                SILENCE_PENALTY_REPEAT_MS
+            } else {
+                SILENCE_PENALTY_FIRST_MS
+            }
+        })
+    }
+
+    /// How many silence evictions this pid has on record right now.
+    pub fn offences(&self, pid: u32, now_ms: u64) -> u32 {
+        let mut entries = self.lock();
+        Self::prune(&mut entries, now_ms);
+        entries
+            .iter()
+            .find(|entry| entry.pid == pid)
+            .map(|entry| entry.offences)
+            .unwrap_or(0)
+    }
+
+    /// Ids currently on record (expired entries are pruned by the next timed lookup).
+    pub fn len(&self) -> usize {
+        self.lock().len()
+    }
+
+    /// `true` when nothing is on record.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn prune(entries: &mut Vec<SilenceEntry>, now_ms: u64) {
+        entries.retain(|entry| now_ms.saturating_sub(entry.last_ms) <= SILENCE_LEDGER_TTL_MS);
     }
 }
 
@@ -563,7 +715,6 @@ mod imp {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
-    use blackwall_core::ipc::PIPE_NAME;
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{
         CloseHandle, GetLastError, LocalFree, ERROR_BROKEN_PIPE, ERROR_NO_DATA,
@@ -584,12 +735,34 @@ mod imp {
     use crate::logging::Logger;
 
     use super::{
-        now_ms, reply_for, reply_for_request, Connections, PipeServer, PIPE_BUFFER_BYTES,
-        PIPE_INSTANCES, PIPE_SDDL,
+        now_ms, reply_for, reply_for_request, Connections, PipeServer, SilenceLedger,
+        CONTROL_INSTANCES, IPC_MAX_CONCURRENT, PIPE_BUFFER_BYTES, PIPE_SDDL,
     };
 
     /// SDDL revision 1.
     const SDDL_REVISION_1: u32 = 1;
+
+    /// One pipe name and the pool that serves it.
+    #[derive(Debug, Clone, Copy)]
+    struct Lane {
+        name: &'static str,
+        label: &'static str,
+        instances: usize,
+    }
+
+    /// The lanes, shared lane first so the documented pipe is up as early as possible.
+    const LANES: [Lane; 2] = [
+        Lane {
+            name: blackwall_core::ipc::PIPE_NAME,
+            label: "main",
+            instances: IPC_MAX_CONCURRENT,
+        },
+        Lane {
+            name: blackwall_core::ipc::CONTROL_PIPE_NAME,
+            label: "control",
+            instances: CONTROL_INSTANCES,
+        },
+    ];
 
     struct OwnedHandle(HANDLE);
 
@@ -632,42 +805,80 @@ mod imp {
         Ok(PipeServer { stop })
     }
 
-    /// Owns the serving pool (hardening wave 14).
+    /// Owns both serving pools (hardening waves 14 and 16).
     ///
-    /// [`super::IPC_MAX_CONCURRENT`] worker threads each run their own
+    /// Each lane spawns its own worker threads, and every worker runs its own
     /// create → accept → serve → close loop. That is the whole concurrency design: a worker
-    /// blocked on a client is not a worker accepting clients, and `CreateNamedPipeW` is told
-    /// the same number as its instance cap, so the ninth connection is refused by the kernel
+    /// blocked on a client is not a worker accepting clients, and `CreateNamedPipeW` is told the
+    /// same number as its instance cap, so a connection past the cap is refused by the kernel
     /// (the tray retries a read) instead of queueing behind someone else's request.
     ///
-    /// Before wave 14 there was one thread and one instance: `--status` during an incident
-    /// waited for whichever client was being served, and a client that never read its reply
-    /// could hold the only instance forever.
+    /// Wave 14 gave the shared lane eight workers, which made six silent peers harmless. Wave 15
+    /// collapsed every silent client's budget once six of the eight were in use, so a full pool
+    /// drained in 300 ms. Wave 16 adds the second pool: eight is also the number an unelevated
+    /// stranger can occupy by reconnecting, and a reconnect loop wins the race for a freed
+    /// instance against any client that is merely scheduled. The control lane is not shared with
+    /// that stranger, so the tray's own `--status` / `[오탐: 재개]` does not depend on winning it.
     fn run(stop: Arc<AtomicBool>, dispatcher: Arc<dyn ActionDispatcher>, logger: Arc<Logger>) {
-        let connections = Arc::new(Connections::new(super::IPC_MAX_CONCURRENT));
-        logger.info(
-            "ipc_server_started",
-            &[
-                ("instances", connections.limit().to_string()),
-                ("request_cap", super::IPC_MAX_REQUEST_BYTES.to_string()),
-            ],
-        );
+        // One ledger for both lanes: a client that floods one pipe and tries the other is the
+        // same process, and its history should follow it.
+        let ledger = Arc::new(SilenceLedger::new());
+        let mut workers = Vec::new();
 
-        let mut workers = Vec::with_capacity(connections.limit());
-        for index in 0..connections.limit() {
-            let stop = stop.clone();
-            let dispatcher = dispatcher.clone();
-            let worker_logger = logger.clone();
-            let connections = connections.clone();
-            match std::thread::Builder::new()
-                .name(format!("bw-ipc-{index}"))
-                .spawn(move || worker(stop, dispatcher, worker_logger, connections))
-            {
-                Ok(handle) => workers.push(handle),
-                Err(err) => logger.warn(
-                    "ipc_worker_spawn_failed",
-                    &[("index", index.to_string()), ("detail", err.to_string())],
-                ),
+        for lane in LANES {
+            let connections = Arc::new(Connections::new(lane.instances));
+            logger.info(
+                if lane.label == "control" {
+                    "ipc_control_lane_started"
+                } else {
+                    "ipc_server_started"
+                },
+                &[
+                    ("lane", lane.label.to_string()),
+                    ("pipe", lane.name.to_string()),
+                    ("instances", connections.limit().to_string()),
+                    ("request_cap", super::IPC_MAX_REQUEST_BYTES.to_string()),
+                ],
+            );
+
+            let spawned_before = workers.len();
+            for index in 0..connections.limit() {
+                let stop = stop.clone();
+                let dispatcher = dispatcher.clone();
+                let worker_logger = logger.clone();
+                let connections = connections.clone();
+                let ledger = ledger.clone();
+                match std::thread::Builder::new()
+                    .name(format!("bw-ipc-{}-{index}", lane.label))
+                    .spawn(move || {
+                        worker(stop, dispatcher, worker_logger, connections, lane, ledger)
+                    }) {
+                    Ok(handle) => workers.push(handle),
+                    Err(err) => logger.warn(
+                        "ipc_worker_spawn_failed",
+                        &[
+                            ("lane", lane.label.to_string()),
+                            ("index", index.to_string()),
+                            ("detail", err.to_string()),
+                        ],
+                    ),
+                }
+            }
+
+            if workers.len() == spawned_before {
+                // A lane with no worker keeps its name but answers nobody. That is worth an
+                // error line per lane: the control lane failing is a degraded tray, and the
+                // shared lane failing is a tray that cannot ask anything at all.
+                logger.error(
+                    "ipc_lane_failed",
+                    &[
+                        ("lane", lane.label.to_string()),
+                        (
+                            "detail",
+                            "no serving thread could be created for this lane".to_string(),
+                        ),
+                    ],
+                );
             }
         }
 
@@ -703,8 +914,10 @@ mod imp {
         dispatcher: Arc<dyn ActionDispatcher>,
         logger: Arc<Logger>,
         connections: Arc<Connections>,
+        lane: Lane,
+        ledger: Arc<SilenceLedger>,
     ) {
-        let mut wide: Vec<u16> = PIPE_NAME.encode_utf16().collect();
+        let mut wide: Vec<u16> = lane.name.encode_utf16().collect();
         wide.push(0);
 
         // Each worker converts the SDDL itself: `SECURITY_ATTRIBUTES` holds a raw pointer and
@@ -738,7 +951,14 @@ mod imp {
         let secured = descriptor_guard.is_some();
 
         while !stop.load(Ordering::SeqCst) {
-            let Some(listening) = arm_instance(&wide, &attributes, secured, &stop, &logger) else {
+            let Some(listening) = arm_instance(
+                &wide,
+                &attributes,
+                secured,
+                lane.instances as u32,
+                &stop,
+                &logger,
+            ) else {
                 break;
             };
 
@@ -754,6 +974,7 @@ mod imp {
                 logger.warn(
                     "ipc_over_capacity",
                     &[
+                        ("lane", lane.label.to_string()),
                         ("limit", connections.limit().to_string()),
                         ("refused", connections.refused().to_string()),
                     ],
@@ -766,6 +987,7 @@ mod imp {
                     &[
                         ("active", connections.active().to_string()),
                         ("limit", connections.limit().to_string()),
+                        ("lane", lane.label.to_string()),
                     ],
                 );
             }
@@ -775,6 +997,8 @@ mod imp {
                 dispatcher.as_ref(),
                 &logger,
                 connections.as_ref(),
+                ledger.as_ref(),
+                lane.label,
             );
 
             // SAFETY: disconnects this instance before the guard closes it.
@@ -793,11 +1017,12 @@ mod imp {
         wide: &[u16],
         attributes: &SECURITY_ATTRIBUTES,
         secured: bool,
+        instances: u32,
         stop: &AtomicBool,
         logger: &Arc<Logger>,
     ) -> Option<OwnedHandle> {
         loop {
-            match create_instance(wide, attributes, secured) {
+            match create_instance(wide, attributes, secured, instances) {
                 Ok(handle) => return Some(OwnedHandle(handle)),
                 Err(err) => {
                     logger.warn(
@@ -813,11 +1038,16 @@ mod imp {
         }
     }
 
-    /// Creates one instance of the service pipe.
+    /// Creates one instance of one lane's pipe.
+    ///
+    /// `instances` is the lane's own cap. Every instance of the same pipe name must declare the
+    /// same maximum — mixing them makes `CreateNamedPipeW` fail — which is why the number travels
+    /// with the lane rather than being one global constant.
     fn create_instance(
         wide: &[u16],
         attributes: &SECURITY_ATTRIBUTES,
         secured: bool,
+        instances: u32,
     ) -> windows::core::Result<HANDLE> {
         // SAFETY: name is NUL-terminated; the security attributes outlive the call.
         let handle = unsafe {
@@ -825,7 +1055,7 @@ mod imp {
                 PCWSTR(wide.as_ptr()),
                 FILE_FLAGS_AND_ATTRIBUTES(PIPE_ACCESS_DUPLEX.0),
                 NAMED_PIPE_MODE(PIPE_TYPE_BYTE.0 | PIPE_READMODE_BYTE.0 | PIPE_WAIT.0),
-                PIPE_INSTANCES,
+                instances.max(1),
                 PIPE_BUFFER_BYTES,
                 PIPE_BUFFER_BYTES,
                 1_000,
@@ -862,12 +1092,16 @@ mod imp {
         dispatcher: &dyn ActionDispatcher,
         logger: &Arc<Logger>,
         connections: &super::Connections,
+        ledger: &super::SilenceLedger,
+        lane: &'static str,
     ) {
         // The client's own token decides whether a control action may run. This is read
         // per request: an unelevated tray cannot gain rights by reusing a connection.
         let privilege = authz::privilege(handle);
+        // The client's own history decides how long its silence is tolerated, not who it is.
+        let client = authz::client_pid(handle);
 
-        let outcome = receive_request(handle, logger, connections);
+        let outcome = receive_request(handle, logger, connections, ledger, client, lane);
         let frame = match outcome {
             Received::Request(request) => {
                 reply_for_request(request, dispatcher, privilege, now_ms())
@@ -875,12 +1109,18 @@ mod imp {
             // A whole frame whose body was not valid JSON: answer the health check instead
             // of going silent (the client reports a protocol mismatch).
             Received::Malformed(detail) => {
-                logger.warn("ipc_frame_malformed", &[("detail", detail)]);
+                logger.warn(
+                    "ipc_frame_malformed",
+                    &[("detail", detail), ("lane", lane.to_string())],
+                );
                 reply_for(&[], dispatcher, privilege, now_ms())
             }
             // A silent, half-written, oversized or closed connection: nothing to answer.
             Received::Rejected(detail) => {
-                logger.warn("ipc_frame_rejected", &[("detail", detail)]);
+                logger.warn(
+                    "ipc_frame_rejected",
+                    &[("detail", detail), ("lane", lane.to_string())],
+                );
                 return;
             }
         };
@@ -992,13 +1232,17 @@ mod imp {
         handle: HANDLE,
         logger: &Arc<Logger>,
         connections: &super::Connections,
+        ledger: &super::SilenceLedger,
+        client: Option<u32>,
+        lane: &'static str,
     ) -> Received {
         let mut reader = blackwall_core::ipc::FrameReader::new();
         let mut watch = super::ReceiveWatch::new(std::time::Instant::now());
         let mut chunk = vec![0u8; super::IPC_READ_CHUNK_BYTES];
         // The budget this connection is currently being held to. Logged when it shrinks, so a
-        // flood leaves an explained trail instead of a mystery (hardening wave 15).
+        // flood leaves an explained trail instead of a mystery (hardening waves 15 and 16).
         let mut applied_budget_ms = super::IPC_IDLE_TIMEOUT_MS;
+        let client_text = client.map(|pid| pid.to_string()).unwrap_or_default();
 
         loop {
             match reader.try_decode() {
@@ -1023,8 +1267,12 @@ mod imp {
             }
 
             // Anti-starvation (wave 15): the silence budget is decided per tick from how full
-            // the pool is, not once when the client connected.
-            let budget_ms = connections.idle_budget_ms();
+            // the pool is, not once when the client connected. Reconnect probation (wave 16)
+            // sits on top: a process that has already been dropped for silence gets a much
+            // shorter budget than the pool would give a stranger.
+            let base_ms = connections.idle_budget_ms();
+            let penalty_ms = client.and_then(|pid| ledger.penalty_ms(pid, super::now_ms()));
+            let budget_ms = super::probation_ms(base_ms, penalty_ms);
             if budget_ms != applied_budget_ms {
                 applied_budget_ms = budget_ms;
                 logger.info(
@@ -1034,6 +1282,9 @@ mod imp {
                         ("base_ms", super::IPC_IDLE_TIMEOUT_MS.to_string()),
                         ("active", connections.active().to_string()),
                         ("limit", connections.limit().to_string()),
+                        ("pool_ms", base_ms.to_string()),
+                        ("lane", lane.to_string()),
+                        ("pid", client_text.clone()),
                     ],
                 );
             }
@@ -1049,6 +1300,12 @@ mod imp {
                     // A client that connected and said nothing: the cheapest way to occupy a
                     // worker, and therefore the one this budget exists for.
                     connections.record_eviction(under_pressure);
+                    // Remember it: if this process comes back silent again, its next
+                    // connection is dropped in a fraction of this budget.
+                    let offences = match client {
+                        Some(pid) => ledger.record(pid, super::now_ms()),
+                        None => 0,
+                    };
                     logger.warn(
                         "ipc_silent_evicted",
                         &[
@@ -1060,14 +1317,30 @@ mod imp {
                                 "evicted_under_pressure",
                                 connections.evicted_under_pressure().to_string(),
                             ),
+                            ("lane", lane.to_string()),
+                            ("pid", client_text.clone()),
+                            ("offences", offences.to_string()),
                         ],
                     );
+                    if offences >= 2 {
+                        // The signature of a reconnect loop rather than a slow start.
+                        logger.warn(
+                            "ipc_reconnect_penalty",
+                            &[
+                                ("lane", lane.to_string()),
+                                ("pid", client_text.clone()),
+                                ("offences", offences.to_string()),
+                                ("budget_ms", super::SILENCE_PENALTY_REPEAT_MS.to_string()),
+                            ],
+                        );
+                    }
                 }
                 logger.warn(
                     "ipc_client_timeout",
                     &[
                         ("buffered", reader.buffered().to_string()),
                         ("budget_ms", budget_ms.to_string()),
+                        ("lane", lane.to_string()),
                     ],
                 );
                 return Received::Rejected(format!(
@@ -1803,5 +2076,141 @@ mod tests {
             !connections.under_pressure(),
             "pressure follows the live count, not a past peak"
         );
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Hardening wave 16: a reserved lane, and a probation for clients that keep reconnecting
+    // -----------------------------------------------------------------------------------
+
+    #[test]
+    fn the_control_lane_is_a_pool_of_its_own_and_stays_small() {
+        // The lane exists so a flood of the shared pipe cannot take it. Two properties make
+        // that true and neither is obvious from the call site: it has its own instances (a
+        // separate pool), and it is small (every instance is a 64 KiB kernel buffer and a
+        // thread, so "reserve" must not turn into "double").
+        assert_eq!(CONTROL_INSTANCES, 4, "the documented size of the reserve");
+        const {
+            // One instance would make a single stuck client a denial of the lane, and a
+            // reserve larger than the lane it protects is not a reserve.
+            assert!(CONTROL_INSTANCES >= 2);
+            assert!(CONTROL_INSTANCES < IPC_MAX_CONCURRENT);
+            assert!(CONTROL_INSTANCES * 64 * 1024 <= 1024 * 1024);
+        }
+    }
+
+    #[test]
+    fn a_penalty_can_only_shorten_the_pool_budget() {
+        assert_eq!(probation_ms(IPC_IDLE_TIMEOUT_MS, None), IPC_IDLE_TIMEOUT_MS);
+        assert_eq!(
+            probation_ms(IPC_IDLE_TIMEOUT_PRESSURE_MS, None),
+            IPC_IDLE_TIMEOUT_PRESSURE_MS
+        );
+        assert_eq!(
+            probation_ms(IPC_IDLE_TIMEOUT_MS, Some(SILENCE_PENALTY_FIRST_MS)),
+            SILENCE_PENALTY_FIRST_MS
+        );
+        // A penalty larger than the pool's own budget must not extend it: a recorded offence
+        // may never make a client harder to evict than the pool already makes it.
+        assert_eq!(
+            probation_ms(IPC_IDLE_TIMEOUT_PRESSURE_MS, Some(IPC_IDLE_TIMEOUT_MS)),
+            IPC_IDLE_TIMEOUT_PRESSURE_MS
+        );
+        const {
+            assert!(SILENCE_PENALTY_REPEAT_MS < SILENCE_PENALTY_FIRST_MS);
+            assert!(SILENCE_PENALTY_FIRST_MS < IPC_IDLE_TIMEOUT_PRESSURE_MS);
+            assert!(SILENCE_PENALTY_FIRST_MS > 0);
+        }
+    }
+
+    #[test]
+    fn the_ledger_shortens_the_budget_of_a_client_that_keeps_coming_back_silent() {
+        let ledger = SilenceLedger::new();
+        let t0 = 1_000_000u64;
+        assert!(ledger.is_empty());
+        assert_eq!(
+            ledger.penalty_ms(4242, t0),
+            None,
+            "a first visit is not an offence"
+        );
+
+        assert_eq!(ledger.record(4242, t0), 1);
+        assert_eq!(
+            ledger.penalty_ms(4242, t0),
+            Some(SILENCE_PENALTY_FIRST_MS),
+            "the first offence shortens the next connection"
+        );
+        assert_eq!(ledger.record(4242, t0 + 10), 2);
+        assert_eq!(
+            ledger.penalty_ms(4242, t0 + 10),
+            Some(SILENCE_PENALTY_REPEAT_MS),
+            "a second offence in the same minute is a loop, not a slow start"
+        );
+        assert_eq!(ledger.record(4242, t0 + 20), 3);
+        assert_eq!(
+            ledger.penalty_ms(4242, t0 + 20),
+            Some(SILENCE_PENALTY_REPEAT_MS),
+            "the penalty does not shrink to zero: it stays at the repeat budget"
+        );
+
+        // Another client is unaffected: the ledger is per process id, not global.
+        assert_eq!(ledger.penalty_ms(99, t0 + 20), None);
+        assert_eq!(ledger.len(), 1);
+    }
+
+    #[test]
+    fn an_offence_is_forgotten_after_a_minute() {
+        // A program that was dropped once during a freeze must not be treated as hostile for
+        // the rest of the session.
+        let ledger = SilenceLedger::new();
+        let t0 = 5_000_000u64;
+        ledger.record(7, t0);
+        assert!(ledger.penalty_ms(7, t0 + SILENCE_LEDGER_TTL_MS).is_some());
+        assert_eq!(ledger.penalty_ms(7, t0 + SILENCE_LEDGER_TTL_MS + 1), None);
+        assert!(
+            ledger.is_empty(),
+            "the expired entry is pruned on the next look"
+        );
+
+        // A clock that steps backwards must not panic or resurrect an entry.
+        assert_eq!(ledger.penalty_ms(7, t0.saturating_sub(1_000)), None);
+    }
+
+    #[test]
+    fn the_ledger_keeps_at_most_the_documented_number_of_ids() {
+        // A flood that spawns a process per connection must not grow this map without bound.
+        let ledger = SilenceLedger::new();
+        let t0 = 9_000_000u64;
+        for index in 0..(SILENCE_LEDGER_MAX as u32 + 20) {
+            ledger.record(index + 1, t0 + u64::from(index));
+        }
+        assert_eq!(ledger.len(), SILENCE_LEDGER_MAX);
+        // The newest ids are the ones that survive; the oldest is the least likely to return.
+        assert!(ledger
+            .penalty_ms(SILENCE_LEDGER_MAX as u32 + 20, t0 + 300)
+            .is_some());
+        assert_eq!(ledger.penalty_ms(1, t0 + 300), None);
+    }
+
+    #[test]
+    fn the_ledger_survives_a_flood_from_several_threads() {
+        // The ledger is consulted and written from every worker of both lanes at once, so its
+        // counter arithmetic has to be right under contention — a lost update would mean a
+        // reconnect loop keeps its full budget forever.
+        let ledger = std::sync::Arc::new(SilenceLedger::new());
+        let t0 = 12_000_000u64;
+        let mut threads = Vec::new();
+        for _ in 0..8 {
+            let ledger = ledger.clone();
+            threads.push(std::thread::spawn(move || {
+                for _ in 0..25 {
+                    ledger.record(4242, t0);
+                }
+            }));
+        }
+        for thread in threads {
+            thread.join().expect("thread");
+        }
+        assert_eq!(ledger.offences(4242, t0), 200);
+        assert_eq!(ledger.penalty_ms(4242, t0), Some(SILENCE_PENALTY_REPEAT_MS));
     }
 }
