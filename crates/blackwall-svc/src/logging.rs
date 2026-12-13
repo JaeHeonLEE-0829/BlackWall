@@ -358,6 +358,8 @@ mod tests {
         let link = dir.join("blackwall-svc.log");
         #[cfg(unix)]
         std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&target, &link).expect("symlink");
         let err = append_event(&link, "info", "ready", &[]).expect_err("a link must be refused");
         assert!(err.to_string().contains("blackwall-svc.log"), "{err}");
         assert_eq!(std::fs::read(&target).expect("target"), b"untouched");
