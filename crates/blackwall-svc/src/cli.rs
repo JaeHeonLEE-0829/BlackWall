@@ -175,7 +175,8 @@ pub struct CliOptions {
     /// The tray's `[손상 파일 자동 복구]` runs `--doctor` through `ShellExecuteExW runas`,
     /// which hands the parent no pipe: the elevated child writes one file and the tray reads
     /// it back with a link and size guard (hardening wave 13). Atomic (temp + rename) so a
-    /// reader never sees half a document.
+    /// reader never sees half a document. `--allowlist-remove` uses the same contract for the
+    /// `[허용 목록에서 제거]` button (hardening wave 14).
     pub out: Option<PathBuf>,
     /// Run one abuse.ch Tier 1 sync at start-up (service mode does this by default).
     pub feed_sync: bool,
@@ -332,8 +333,9 @@ OPTIONS:
                              no links followed, and nothing repaired.
     --no-repair              With --doctor: report corrupt files but repair nothing.
     --repair                 With --doctor: repair (the default; explicit for clarity).
-    --out <PATH>             Write the report to PATH instead of stdout (--doctor, and the
-                             tray's elevated repair, which cannot receive a pipe).
+    --out <PATH>             Write the report to PATH instead of stdout (--doctor and
+                             --allowlist-remove: the elevated repair and the [허용 목록에서 제거]
+                             button run through runas, which hands the parent no pipe).
     --decoy-heal-check DIR   Re-create the decoys missing from DIR (as the service does every 5 s).
     --exclusion-check IMAGE  Would this process image be excluded from freezing? (OS/AV/sync/self)
     --allowlist-check IMAGE  What does the allowlist (--allowlist-file) say about IMAGE?

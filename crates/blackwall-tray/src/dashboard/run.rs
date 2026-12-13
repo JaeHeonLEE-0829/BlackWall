@@ -670,6 +670,186 @@ pub fn run_doctor_from_out(path: &Path) -> DoctorView {
     }
 }
 
+/// How one `[허용 목록에서 제거]` run ended (hardening wave 14).
+///
+/// Four answers, not two, because they need four different sentences on screen: the entry was
+/// removed, it was never there, the file itself could not be read (nothing was changed), or
+/// the user declined the UAC prompt (also nothing was changed, and not an error). `Failed` is
+/// reserved for "the tray could not get an answer at all".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AllowlistOutcome {
+    /// The decision was removed; `entries` is what the allowlist holds now.
+    Removed {
+        /// Digest of the file that was approved, when the entry carried one.
+        removed_sha256: Option<String>,
+        /// Entries left in the file.
+        entries: u64,
+    },
+    /// The path had no decision (pressing the button twice is safe).
+    NotListed {
+        /// Entries left in the file.
+        entries: u64,
+    },
+    /// There is no allowlist file at all, so there was nothing to remove.
+    NoFile,
+    /// The allowlist exists but could not be read: nothing was written.
+    Damaged(String),
+    /// The user declined the UAC prompt: nothing changed.
+    Declined,
+    /// The elevated run was still going when the bounded wait ran out.
+    StillRunning(String),
+    /// The removal could not be attempted or answered.
+    Failed(String),
+}
+
+impl AllowlistOutcome {
+    /// The one line the tray shows for this outcome.
+    ///
+    /// Written as an instruction, not as a status code: the user pressed a button during an
+    /// incident and needs to know what is true now.
+    pub fn message(&self, image: &str) -> String {
+        let name = crate::model::image_name(image);
+        match self {
+            AllowlistOutcome::Removed { entries, .. } => format!(
+                "허용 목록에서 제거했습니다: {name} — 이제 이 경로의 프로그램은 다시 차단 대상입니다 \
+                 (정상 프로그램이었다면 [오탐: 재개]로 지금 실행 중인 파일을 승인할 수 있습니다. \
+                 허용 목록 {entries}건)"
+            ),
+            AllowlistOutcome::NotListed { entries } => format!(
+                "허용 목록에 이 경로의 결정이 없었습니다: {name} (파일은 그대로, 허용 목록 {entries}건)"
+            ),
+            AllowlistOutcome::NoFile => format!(
+                "허용 목록 파일이 없어 제거할 결정이 없었습니다: {name}"
+            ),
+            AllowlistOutcome::Damaged(reason) => format!(
+                "허용 목록 파일을 읽을 수 없어 아무것도 바꾸지 않았습니다: {reason} — \
+                 관리자 명령 창에서 `blackwall-svc --doctor --repair`로 손상된 목록을 따로 \
+                 보관하고 새 목록을 시작할 수 있습니다."
+            ),
+            AllowlistOutcome::Declined => elevate::ALLOWLIST_DECLINED_NOTICE.to_string(),
+            AllowlistOutcome::StillRunning(message) => message.clone(),
+            AllowlistOutcome::Failed(error) => {
+                format!("허용 목록에서 제거하지 못했습니다: {error}")
+            }
+        }
+    }
+
+    /// `true` when the allowlist changed.
+    pub fn removed(&self) -> bool {
+        matches!(self, AllowlistOutcome::Removed { .. })
+    }
+
+    /// `true` when the run failed loudly (the tray paints it red).
+    pub fn is_failure(&self) -> bool {
+        matches!(
+            self,
+            AllowlistOutcome::Failed(_) | AllowlistOutcome::Damaged(_)
+        )
+    }
+}
+
+/// Runs `--allowlist-remove` the way the user's token and the requested pass allow.
+///
+/// The decision is [`elevate::allowlist_plan`], which is pure and tested; this function only
+/// performs it and folds every way it can end. Both paths answer through the same `--out`
+/// document (read back with the link and size guard of [`elevate::read_out`]), because the
+/// elevated child has no pipe to its parent.
+pub fn allowlist_outcome(
+    runner: &dyn Runner,
+    launcher: &dyn ElevatedLauncher,
+    program: &Path,
+    image: &str,
+    already_elevated: bool,
+    out_dir: &Path,
+    stamp: u64,
+) -> AllowlistOutcome {
+    let out_path = elevate::allowlist_out_path(out_dir, stamp, std::process::id());
+    let launch =
+        elevate::allowlist_plan(already_elevated, out_dir, stamp, std::process::id(), image);
+    let text = match &launch {
+        elevate::Launch::Direct { args } => match runner.run(program, args) {
+            Ok(output) => {
+                let read = elevate::read_out(&out_path);
+                // The path is the tray's own (`allowlist_plan` built it under
+                // `%LOCALAPPDATA%\BlackWall\temp`), so the report is removed once read —
+                // exactly what the elevated branch's `finish` does. A stale document must
+                // never be read as a later answer.
+                let _ = std::fs::remove_file(&out_path);
+                match read {
+                    Ok(text) => text,
+                    Err(err) => {
+                        // The child exited but said nothing: its own stderr is the only answer,
+                        // and its exit code says which failure it was.
+                        return if output.code == 0 {
+                            AllowlistOutcome::Failed(format!(
+                                "blackwall-svc exited 0 without writing its report ({err})"
+                            ))
+                        } else {
+                            AllowlistOutcome::Failed(output.describe_failure())
+                        };
+                    }
+                }
+            }
+            Err(err) => return AllowlistOutcome::Failed(err),
+        },
+        elevate::Launch::Elevated { out_path, args } => {
+            let outcome = launcher.launch(program, args, elevate::timeout());
+            match elevate::finish(out_path, outcome) {
+                elevate::ElevatedAnswer::Document(text) => text,
+                elevate::ElevatedAnswer::Declined => return AllowlistOutcome::Declined,
+                elevate::ElevatedAnswer::StillRunning(message) => {
+                    return AllowlistOutcome::StillRunning(message)
+                }
+                elevate::ElevatedAnswer::Failed(error) => return AllowlistOutcome::Failed(error),
+            }
+        }
+    };
+    parse_allowlist_outcome(&text)
+}
+
+/// Turns the service's removal document into an [`AllowlistOutcome`].
+///
+/// The document is the service's own schema (`status` = `removed` / `not_listed` / `no_file` /
+/// `unreadable`), so the tray never guesses: a status it does not know is a failure that says
+/// so, not a cheerful "done".
+pub fn parse_allowlist_outcome(text: &str) -> AllowlistOutcome {
+    let document: Value = match serde_json::from_str(text.trim()) {
+        Ok(document) => document,
+        Err(err) => {
+            return AllowlistOutcome::Failed(format!(
+                "allowlist-remove JSON: {err} ({})",
+                text.trim().chars().take(160).collect::<String>()
+            ))
+        }
+    };
+    let status = document
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let entries = document.get("entries").and_then(Value::as_u64).unwrap_or(0);
+    match status {
+        "removed" => AllowlistOutcome::Removed {
+            removed_sha256: document
+                .get("removed_sha256")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            entries,
+        },
+        "not_listed" => AllowlistOutcome::NotListed { entries },
+        "no_file" => AllowlistOutcome::NoFile,
+        "unreadable" => AllowlistOutcome::Damaged(
+            document
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("the allowlist file could not be read")
+                .to_string(),
+        ),
+        other => AllowlistOutcome::Failed(format!(
+            "the service answered with an unknown allowlist status ({other:?})"
+        )),
+    }
+}
+
 /// Runs the recovery assistant and builds the tab's view model.
 pub fn run_recover(
     runner: &dyn Runner,
@@ -1393,6 +1573,221 @@ mod tests {
         assert_eq!(output.code, 0, "the child exited by itself: {output:?}");
         assert!(output.stdout.contains("stopped"), "{output:?}");
         assert!(flag.is_file(), "the guard created the file for the child");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Hardening wave 14: the `[허용 목록에서 제거]` answer
+    // -----------------------------------------------------------------------------------
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "bw_tray_allow_{}_{}_{}",
+            std::process::id(),
+            name,
+            std::time::SystemTime::now()
+                .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        dir
+    }
+
+    #[test]
+    fn every_removal_status_becomes_the_right_sentence() {
+        let removed = parse_allowlist_outcome(
+            r#"{"status":"removed","listed":true,"removed":true,"entries":2,"removed_sha256":"ab12"}"#,
+        );
+        assert_eq!(
+            removed,
+            AllowlistOutcome::Removed {
+                removed_sha256: Some("ab12".to_string()),
+                entries: 2
+            }
+        );
+        assert!(removed.removed());
+        assert!(!removed.is_failure());
+        let message = removed.message(r"C:\Apps\agent.exe");
+        assert!(
+            message.contains("agent.exe") && message.contains("차단 대상"),
+            "{message}"
+        );
+        assert!(message.contains("허용 목록 2건"), "{message}");
+
+        let not_listed =
+            parse_allowlist_outcome(r#"{"status":"not_listed","listed":false,"entries":3}"#);
+        assert_eq!(not_listed, AllowlistOutcome::NotListed { entries: 3 });
+        assert!(!not_listed.removed());
+        assert!(not_listed
+            .message("C:\\Apps\\agent.exe")
+            .contains("결정이 없었습니다"));
+
+        assert_eq!(
+            parse_allowlist_outcome(r#"{"status":"no_file","entries":0}"#),
+            AllowlistOutcome::NoFile
+        );
+
+        let damaged = parse_allowlist_outcome(
+            r#"{"status":"unreadable","removed":false,"error":"the file is not JSON"}"#,
+        );
+        assert_eq!(
+            damaged,
+            AllowlistOutcome::Damaged("the file is not JSON".to_string())
+        );
+        assert!(
+            damaged.is_failure(),
+            "a damaged file must not look like a success"
+        );
+        assert!(damaged
+            .message("C:\\Apps\\agent.exe")
+            .contains("아무것도 바꾸지 않았습니다"));
+    }
+
+    #[test]
+    fn an_unknown_or_unparsable_answer_is_a_failure_not_a_success() {
+        // A future service that grows a new status must not make the button say "removed".
+        let unknown = parse_allowlist_outcome(r#"{"status":"moved_to_quarantine"}"#);
+        assert!(unknown.is_failure(), "{unknown:?}");
+        assert!(!unknown.removed());
+        let garbage = parse_allowlist_outcome("not json at all");
+        match garbage {
+            AllowlistOutcome::Failed(message) => {
+                assert!(message.contains("allowlist-remove JSON"), "{message}")
+            }
+            other => panic!("expected a failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_elevated_removal_runs_the_service_directly_and_reads_its_file() {
+        let dir = temp_dir("direct_removed");
+        let document = r#"{"status":"removed","entries":0,"removed_sha256":"cd34"}"#;
+        let out = dir.join(format!("allowlist-remove-99-{}.json", std::process::id()));
+        std::fs::write(&out, document).expect("write");
+        let runner = Fake::ok("");
+        let launcher = FakeLauncher::new(ElevationOutcome::Failed("must not be used".to_string()));
+        let outcome = allowlist_outcome(
+            &runner,
+            &launcher,
+            Path::new("blackwall-svc.exe"),
+            r"C:\Apps\agent.exe",
+            true,
+            &dir,
+            99,
+        );
+        assert_eq!(
+            outcome,
+            AllowlistOutcome::Removed {
+                removed_sha256: Some("cd34".to_string()),
+                entries: 0
+            }
+        );
+        assert!(
+            !launcher.called(),
+            "an elevated tray must remove the decision directly"
+        );
+        let calls = runner.calls.borrow();
+        let args = &calls.last().expect("one run").1;
+        assert_eq!(args[0], "--allowlist-remove");
+        assert!(args.contains(&"--out".to_string()));
+        assert!(args.contains(&out.display().to_string()));
+        assert!(
+            !out.exists(),
+            "the direct run's report is removed after reading (no stale answer survives)"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_standard_users_removal_goes_through_uac_and_answers_from_the_file() {
+        let dir = temp_dir("elevated_removed");
+        let launcher = FakeLauncher::new(ElevationOutcome::Finished {
+            exit_code: 0,
+            elapsed_ms: 1200,
+        })
+        .writing(r#"{"status":"removed","entries":1,"removed_sha256":"ef56"}"#);
+        let runner = Fake::ok("must not be used");
+        let outcome = allowlist_outcome(
+            &runner,
+            &launcher,
+            Path::new("blackwall-svc.exe"),
+            r"C:\Apps\agent.exe",
+            false,
+            &dir,
+            3,
+        );
+        assert!(outcome.removed(), "{outcome:?}");
+        assert!(launcher.called(), "a standard user needs the shell's runas");
+        assert!(
+            runner.calls.borrow().is_empty(),
+            "the child must not run unelevated as well"
+        );
+        // The temporary report is the tray's own file: it is removed after reading.
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .expect("dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(leftovers.is_empty(), "left behind: {leftovers:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_declined_removal_is_a_notice_and_changes_nothing() {
+        let dir = temp_dir("declined");
+        let launcher = FakeLauncher::new(ElevationOutcome::Declined);
+        let runner = Fake::ok("must not be used");
+        let outcome = allowlist_outcome(
+            &runner,
+            &launcher,
+            Path::new("blackwall-svc.exe"),
+            r"C:\Apps\agent.exe",
+            false,
+            &dir,
+            4,
+        );
+        assert_eq!(outcome, AllowlistOutcome::Declined);
+        assert!(!outcome.removed());
+        assert!(!outcome.is_failure(), "declining is not an error");
+        assert!(outcome
+            .message(r"C:\Apps\agent.exe")
+            .contains("허용 목록은 그대로"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_direct_run_that_says_nothing_is_a_failure() {
+        let dir = temp_dir("silent_child");
+        let runner = Fake {
+            output: Ok(CommandOutput {
+                code: 2,
+                stdout: String::new(),
+                stderr: "cannot write allowlist.json".to_string(),
+                timed_out: false,
+                cancelled: false,
+            }),
+            calls: RefCell::new(Vec::new()),
+        };
+        let launcher = FakeLauncher::new(ElevationOutcome::Failed("unused".to_string()));
+        let outcome = allowlist_outcome(
+            &runner,
+            &launcher,
+            Path::new("blackwall-svc.exe"),
+            r"C:\Apps\agent.exe",
+            true,
+            &dir,
+            5,
+        );
+        match &outcome {
+            AllowlistOutcome::Failed(message) => {
+                assert!(message.contains("allowlist.json"), "{message}")
+            }
+            other => panic!("expected a failure, got {other:?}"),
+        }
+        assert!(outcome
+            .message(r"C:\Apps\agent.exe")
+            .contains("제거하지 못했습니다"));
         std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -88,6 +88,7 @@ fn main() -> ExitCode {
         Command::PrintDoctor => print_doctor(&mut report),
         Command::ElevationPlan => print_elevation_plan(&mut report),
         Command::DoctorFromOut(path) => print_doctor_from_out(&mut report, path),
+        Command::AllowlistRemove(image) => print_allowlist_remove(&mut report, image),
         Command::PrintNotify => print_notify(&mut report),
         Command::NotifySelftest => print_notify_selftest(&mut report),
         Command::ReconnectSelftest => print_reconnect_selftest(&mut report),
@@ -106,6 +107,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Command::Status => print_status(&mut report),
+        Command::StatusLatency { repeat } => print_status_latency(&mut report, *repeat),
         Command::Action(action) => send_action(&mut report, action),
         Command::Tray => return run_tray(),
     };
@@ -268,7 +270,93 @@ fn print_elevation_plan(report: &mut String) -> ExitCode {
             launch.args().join(" ")
         ));
     }
+    // Hardening wave 14: the same decision table for `[허용 목록에서 제거]`. Printed with a
+    // placeholder path: the point is the *decision* (does this machine need UAC?) and the
+    // command shape, both of which the smoke test asserts against the runner's real token
+    // while a UAC prompt remains impossible to automate (KH-113).
+    let sample_image = r"C:\Apps\agent.exe";
+    let allowlist =
+        elevate::allowlist_plan(elevated, &temp, stamp, std::process::id(), sample_image);
+    report.push_str(&format!(
+        "plan allowlist_remove runas={} out={} args={}\n",
+        allowlist.needs_elevation(),
+        elevate::allowlist_out_path(&temp, stamp, std::process::id()).display(),
+        allowlist.args().join(" ")
+    ));
     ExitCode::SUCCESS
+}
+
+/// `--status-latency [--repeat N]`: how long one status round trip takes, measured in-process.
+///
+/// `--status` answers the same question but pays for a process start, which is most of what a
+/// caller would measure. This mode reads the pipe `repeat` times in one process and reports the
+/// distribution, so "does a held silent client delay the service?" can be asserted on the IPC
+/// path itself instead of on a runner's process spawn time (hardening wave 14).
+fn print_status_latency(report: &mut String, repeat: u32) -> ExitCode {
+    let repeat = repeat.clamp(1, 50);
+    let mut readings: Vec<u128> = Vec::new();
+    let mut failures = 0u32;
+    for _ in 0..repeat {
+        let watch = std::time::Instant::now();
+        // One attempt per read: a retry would hide exactly the delay this probe looks for.
+        let result = with_client(|client| client.status_with_retry(1).map_err(describe));
+        let elapsed = watch.elapsed().as_millis();
+        match result {
+            Ok(_) => readings.push(elapsed),
+            Err(_) => failures += 1,
+        }
+    }
+    report.push_str(&latency_line(&readings, failures, repeat));
+    if failures == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(EXIT_UNAVAILABLE)
+    }
+}
+
+/// The one-line report of a latency probe (pure, so its arithmetic is tested).
+fn latency_line(readings: &[u128], failures: u32, repeat: u32) -> String {
+    if readings.is_empty() {
+        return format!(
+            "status_latency repeat={repeat} ok=0 failed={failures} no_read_completed\n"
+        );
+    }
+    let total: u128 = readings.iter().sum();
+    let min = readings.iter().copied().min().unwrap_or(0);
+    let max = readings.iter().copied().max().unwrap_or(0);
+    format!(
+        "status_latency repeat={repeat} ok={} failed={failures} min_ms={min} max_ms={max} avg_ms={}\n",
+        readings.len(),
+        total / readings.len() as u128
+    )
+}
+
+/// `--allowlist-remove <IMAGE>`: drop one approval, elevated when the token requires it.
+///
+/// This is the headless twin of the dashboard's `[허용 목록에서 제거]` button — the same plan,
+/// the same command, the same report file — so the Windows smoke test can run the real path on
+/// a runner that is already elevated (direct run) and assert the document the tray would read.
+fn print_allowlist_remove(report: &mut String, image: &std::path::Path) -> ExitCode {
+    let image = image.display().to_string();
+    let outcome = dashboard::run::allowlist_outcome(
+        &dashboard::run::ProcessRunner,
+        &dashboard::run::ShellLauncher,
+        &dashboard::run::svc_program(),
+        &image,
+        elevate::is_elevated(),
+        &paths::temp_dir(),
+        elevate::now_ms(),
+    );
+    report.push_str(&format!("allowlist_remove outcome={:?}\n", outcome));
+    report.push_str(&format!("{}\n", outcome.message(&image)));
+    if outcome.removed() {
+        ExitCode::SUCCESS
+    } else if outcome.is_failure() {
+        ExitCode::from(EXIT_UNAVAILABLE)
+    } else {
+        // Declined, not listed, already gone: nothing changed and nothing is broken.
+        ExitCode::from(EXIT_REFUSED)
+    }
 }
 
 /// Prints the view model of a doctor document an elevated run left on disk.
@@ -553,4 +641,36 @@ fn with_client<T>(
     _use_client: impl FnOnce(&mut PipeClient<pipe_client::UnavailableTransport>) -> Result<T, String>,
 ) -> Result<T, String> {
     Err("the BlackWall service pipe is only reachable on Windows".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_latency_probe_reports_min_max_and_average() {
+        let line_with_readings = latency_line(&[3, 9, 6], 0, 3);
+        assert!(
+            line_with_readings.contains("repeat=3 ok=3 failed=0 min_ms=3 max_ms=9 avg_ms=6"),
+            "{line_with_readings}"
+        );
+        assert!(line_with_readings.ends_with('\n'));
+
+        // A probe that never got an answer must say so instead of printing zeroes.
+        let empty = latency_line(&[], 5, 5);
+        assert!(empty.contains("ok=0 failed=5 no_read_completed"), "{empty}");
+        assert!(empty.contains("repeat=5"), "{empty}");
+    }
+
+    #[test]
+    fn a_latency_probe_never_claims_zero_when_it_measured_nothing() {
+        // `min()`/`max()` on an empty slice are `None`; the guard above is what keeps the report
+        // from showing `max_ms=0`, which would read as "instant" (KH-052: a number on screen is
+        // a measurement, not a default).
+        let line_without_readings = latency_line(&[], 2, 2);
+        assert!(
+            !line_without_readings.contains("max_ms"),
+            "{line_without_readings}"
+        );
+    }
 }

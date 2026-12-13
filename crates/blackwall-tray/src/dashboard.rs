@@ -292,6 +292,15 @@ pub enum DashboardAction {
         /// Target process.
         pid: u32,
     },
+    /// Drop one allowlisted path's approval (`blackwall-svc --allowlist-remove`).
+    ///
+    /// The overview tab offers this next to a `allowlist_hash_mismatch` freeze, because the
+    /// banner's other branch ("do not resume this, keep a record") used to end in a command line
+    /// the user had to type by hand, with administrator rights (hardening wave 14).
+    RemoveFromAllowlist {
+        /// The path the user approved, as `incident.json` recorded it.
+        image: String,
+    },
     /// Host-wide isolation toggle.
     SetHostIsolation {
         /// `true` to isolate.
@@ -336,6 +345,9 @@ impl DashboardAction {
                 pid: *pid,
                 group_id: Some(u64::from(*pid)),
             }),
+            // The removal is not an IPC action: it writes `allowlist.json` under
+            // `%ProgramData%`, which needs elevation and a child process.
+            Self::RemoveFromAllowlist { .. } => None,
             Self::SetHostIsolation { isolate } => Some(if *isolate {
                 UserAction::HostIsolate {
                     reason: Some("dashboard: one-click host isolation".to_string()),
@@ -718,6 +730,41 @@ impl DoctorJob {
     }
 }
 
+/// The `[허용 목록에서 제거]` worker: same shape as [`DoctorJob`], but its answer is a
+/// [`run::AllowlistOutcome`].
+///
+/// Kept apart from [`Job`] because its payload is not a document and its failure modes are not
+/// errors: a declined UAC prompt or an already-removed path are answers the tab has to say in
+/// words (hardening wave 14).
+#[cfg(windows)]
+struct AllowlistJob {
+    rx: std::sync::mpsc::Receiver<run::AllowlistOutcome>,
+    image: String,
+}
+
+#[cfg(windows)]
+impl AllowlistJob {
+    fn spawn(image: String, work: impl FnOnce() -> run::AllowlistOutcome + Send + 'static) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(work());
+        });
+        Self { rx, image }
+    }
+
+    fn poll(&self) -> Option<run::AllowlistOutcome> {
+        match self.rx.try_recv() {
+            Ok(result) => Some(result),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Some(run::AllowlistOutcome::Failed(
+                    "허용 목록 제거 작업이 예기치 않게 중단되었습니다".to_string(),
+                ))
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 struct DashboardApp {
     tab: Tab,
@@ -730,6 +777,7 @@ struct DashboardApp {
     doctor_job: Option<DoctorJob>,
     bundle_job: Option<Job>,
     recover_job: Option<Job>,
+    allowlist_job: Option<AllowlistJob>,
     status_job: Option<StatusJob>,
     last_refresh: std::time::Instant,
     last_action: Option<String>,
@@ -767,6 +815,7 @@ impl DashboardApp {
             doctor_job: None,
             bundle_job: None,
             recover_job: None,
+            allowlist_job: None,
             status_job: None,
             last_refresh: std::time::Instant::now(),
             last_action: None,
@@ -860,6 +909,43 @@ impl DashboardApp {
                 &run::ShellLauncher,
                 &program,
                 repair,
+                elevated,
+                &out_dir,
+                stamp,
+            )
+        }));
+    }
+
+    /// Removes one stale allowlist approval on a worker thread (`[허용 목록에서 제거]`).
+    ///
+    /// `allowlist.json` lives under `%ProgramData%\BlackWall`, which `Users` may not write, so
+    /// the command goes through UAC for a standard user (`ShellExecuteExW runas`) and runs
+    /// directly when the tray already holds an elevated token. The answer comes back from a
+    /// file — the elevated child has no pipe to us — and every way it can end is a sentence for
+    /// the user, not an error dialog (hardening wave 14).
+    fn start_allowlist_remove(&mut self, image: String) {
+        if self.allowlist_job.is_some() {
+            return;
+        }
+        let program = run::svc_program();
+        let elevated = crate::elevate::is_elevated();
+        let out_dir = crate::paths::temp_dir();
+        let stamp = crate::elevate::now_ms();
+        let name = crate::model::image_name(&image);
+        self.footer = Some(if elevated {
+            format!("허용 목록에서 {name} 항목을 제거하는 중… (관리자 권한)")
+        } else {
+            format!(
+                "허용 목록에서 {name} 항목을 제거하는 중… (관리자 권한 승인 창이 뜨면 [예]를 눌러 주십시오)"
+            )
+        });
+        let worker_image = image.clone();
+        self.allowlist_job = Some(AllowlistJob::spawn(image, move || {
+            run::allowlist_outcome(
+                &run::ProcessRunner,
+                &run::ShellLauncher,
+                &program,
+                &worker_image,
                 elevated,
                 &out_dir,
                 stamp,
@@ -989,6 +1075,25 @@ impl DashboardApp {
             }
         }
 
+        if let Some(job) = &self.allowlist_job {
+            if let Some(outcome) = job.poll() {
+                // The sentence is the whole result: removed / not listed / no file / damaged /
+                // declined / still running. A declined prompt is not an error, and a damaged
+                // file is not a silent success — each says what is true now.
+                let message = outcome.message(&job.image);
+                self.footer = Some(message.clone());
+                self.last_action = Some(message);
+                if outcome.removed() {
+                    // The allowlist changed under the running service: ask for a fresh
+                    // snapshot so the numbers on screen are the new ones. (The service reads
+                    // `allowlist.json` per decision, so nothing else has to be told.)
+                    self.refresh();
+                }
+                self.allowlist_job = None;
+                self.rebuild();
+            }
+        }
+
         // While the apply pass runs, its resume checkpoint is the live progress: read it on
         // this thread (it is small and local) and show it, so a folder of a thousand files
         // is not a frozen window with a spinner.
@@ -1062,6 +1167,12 @@ impl DashboardApp {
             DashboardAction::DoctorRescan => self.start_doctor(false),
             DashboardAction::DoctorRepair => self.start_doctor(true),
             DashboardAction::DoctorSupportBundle => self.start_support_bundle(),
+            // The button that says "do not resume this — drop the stale approval". It is not an
+            // IPC action: it writes the allowlist under %ProgramData%, so it needs a child
+            // process and (for a standard user) a UAC prompt (hardening wave 14).
+            DashboardAction::RemoveFromAllowlist { ref image } => {
+                self.start_allowlist_remove(image.clone());
+            }
             DashboardAction::DoctorExport => {
                 self.footer = Some(match self.doctor.export() {
                     Ok(path) => format!("진단 JSON을 저장했습니다: {}", path.display()),
@@ -1380,6 +1491,10 @@ mod tests {
             DashboardAction::DoctorRescan,
             DashboardAction::DoctorRepair,
             DashboardAction::DoctorExport,
+            DashboardAction::DoctorSupportBundle,
+            DashboardAction::RemoveFromAllowlist {
+                image: r"C:\Apps\agent.exe".to_string(),
+            },
         ] {
             assert!(action.to_user_action().is_none(), "{action:?}");
         }

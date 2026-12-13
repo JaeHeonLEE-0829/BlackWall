@@ -33,6 +33,15 @@ pub enum Command {
     Tray,
     /// Print the service status snapshot as JSON and exit.
     Status,
+    /// Measure status round trips from inside this process (`--status-latency`).
+    ///
+    /// The Windows smoke test uses it to prove that a held silent pipe client does not delay
+    /// the tray's reads: `--status` would include a process start, which is not the thing being
+    /// measured (hardening wave 14).
+    StatusLatency {
+        /// How many reads to take (clamped to 1..=50).
+        repeat: u32,
+    },
     /// Send one user action and print its result.
     Action(UserAction),
     /// Print the context menu model (live state when the service answers).
@@ -87,6 +96,14 @@ pub enum Command {
     InstanceStatus,
     /// Hold the single-instance lock for N milliseconds, then exit (harness only).
     InstanceHold(u64),
+    /// Remove one path's approval from the allowlist (`--allowlist-remove <IMAGE>`).
+    ///
+    /// The same decision the dashboard's `[허용 목록에서 제거]` button takes: elevated through
+    /// `ShellExecuteExW runas` when this process is not elevated, direct when it is, and the
+    /// answer read back from a `--out` file either way. Headless so the Windows smoke test can
+    /// exercise the real command, the real quoting and the real document on a runner whose
+    /// token happens to be elevated (hardening wave 14).
+    AllowlistRemove(PathBuf),
     /// Print usage.
     Help,
 }
@@ -111,6 +128,7 @@ blackwall-tray - BlackWall system tray UI
 USAGE:
     blackwall-tray                       Show the tray icon (default)
     blackwall-tray --status              Print the service status as JSON
+    blackwall-tray --status-latency [--repeat N]  Measure N status round trips (default 5)
     blackwall-tray --print-menu          Print the context menu the user would see
     blackwall-tray --print-dashboard     Print the dashboard view model (no window)
     blackwall-tray --print-recover <DIR> [--scan-dir <DIR>] [--on-conflict rename|skip|overwrite]
@@ -118,6 +136,7 @@ USAGE:
     blackwall-tray --print-doctor        Run --doctor and print its view model
     blackwall-tray --elevation-plan      Print whether a repair needs UAC, and where it writes
     blackwall-tray --doctor-from-out <P> Print the view model of an elevated --doctor --out file
+    blackwall-tray --allowlist-remove <P> Drop PATH's approval from allowlist.json (UAC when needed)
     blackwall-tray --print-notify        Print the balloon notifications this moment would raise
     blackwall-tray --notify-selftest     Print the scripted notification sequence (rate limiting)
     blackwall-tray --reconnect-selftest  Print the scripted service reconnect sequence
@@ -159,6 +178,7 @@ where
     let mut on_conflict: Option<ConflictPolicy> = None;
     let mut print_doctor = false;
     let mut out: Option<PathBuf> = None;
+    let mut repeat: Option<u32> = None;
     let mut iter = args.into_iter();
 
     while let Some(arg) = iter.next() {
@@ -170,6 +190,22 @@ where
         match flag.as_str() {
             "--help" | "-h" => help = true,
             "--status" => set_once(&mut command, Command::Status, &flag)?,
+            "--status-latency" => {
+                set_once(
+                    &mut command,
+                    Command::StatusLatency {
+                        repeat: DEFAULT_LATENCY_REPEAT,
+                    },
+                    &flag,
+                )?;
+            }
+            "--repeat" => {
+                let value = take_value(&flag, inline, &mut iter)?;
+                let parsed = value
+                    .parse::<u32>()
+                    .map_err(|_| format!("--repeat expects a count, got '{value}'"))?;
+                repeat = Some(parsed);
+            }
             "--print-menu" => set_once(&mut command, Command::PrintMenu, &flag)?,
             "--print-dashboard" => set_once(&mut command, Command::PrintDashboard, &flag)?,
             "--print-doctor" => print_doctor = true,
@@ -191,6 +227,17 @@ where
             "--taskbar-selftest" => set_once(&mut command, Command::TaskbarSelftest, &flag)?,
             "--close-selftest" => set_once(&mut command, Command::CloseSelftest, &flag)?,
             "--instance-status" => set_once(&mut command, Command::InstanceStatus, &flag)?,
+            "--allowlist-remove" => {
+                let value = take_value(&flag, inline, &mut iter)?;
+                if value.trim().is_empty() {
+                    return Err("--allowlist-remove expects an image path".to_string());
+                }
+                set_once(
+                    &mut command,
+                    Command::AllowlistRemove(PathBuf::from(value)),
+                    &flag,
+                )?;
+            }
             "--instance-hold" => {
                 let value = take_value(&flag, inline, &mut iter)?;
                 let millis = value
@@ -307,7 +354,23 @@ where
         }
     };
 
+    let command = apply_repeat(command, repeat)?;
     Ok(Options { command, out })
+}
+
+/// Default number of reads a `--status-latency` probe takes.
+pub const DEFAULT_LATENCY_REPEAT: u32 = 5;
+
+/// Folds `--repeat` into the command it belongs to.
+fn apply_repeat(command: Command, repeat: Option<u32>) -> Result<Command, String> {
+    match (command, repeat) {
+        (Command::StatusLatency { .. }, Some(count)) => Ok(Command::StatusLatency {
+            repeat: count.clamp(1, 50),
+        }),
+        (Command::StatusLatency { repeat }, None) => Ok(Command::StatusLatency { repeat }),
+        (_, Some(_)) => Err("--repeat only applies to --status-latency".to_string()),
+        (command, None) => Ok(command),
+    }
 }
 
 fn set_once(command: &mut Option<Command>, value: Command, flag: &str) -> Result<(), String> {
@@ -630,5 +693,72 @@ mod tests {
             Command::Help
         );
         assert!(!USAGE.is_empty());
+    }
+
+    #[test]
+    fn the_latency_probe_is_parsed_with_its_repeat_count() {
+        let default = parse(["--status-latency".to_string()]).expect("parse");
+        assert_eq!(
+            default.command,
+            Command::StatusLatency {
+                repeat: DEFAULT_LATENCY_REPEAT
+            }
+        );
+        let explicit = parse([
+            "--status-latency".to_string(),
+            "--repeat".to_string(),
+            "12".to_string(),
+        ])
+        .expect("parse");
+        assert_eq!(explicit.command, Command::StatusLatency { repeat: 12 });
+        // A harness that asks for a thousand reads must not hold the tray for a minute.
+        let clamped = parse([
+            "--status-latency".to_string(),
+            "--repeat".to_string(),
+            "0".to_string(),
+        ])
+        .expect("parse");
+        assert_eq!(clamped.command, Command::StatusLatency { repeat: 1 });
+        let too_many = parse([
+            "--status-latency".to_string(),
+            "--repeat".to_string(),
+            "5000".to_string(),
+        ])
+        .expect("parse");
+        assert_eq!(too_many.command, Command::StatusLatency { repeat: 50 });
+        // `--repeat` belongs to the probe and nowhere else.
+        assert!(parse([
+            "--status".to_string(),
+            "--repeat".to_string(),
+            "3".to_string()
+        ])
+        .is_err());
+        assert!(parse([
+            "--status-latency".to_string(),
+            "--repeat".to_string(),
+            "many".to_string()
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn a_headless_allowlist_removal_takes_exactly_one_path() {
+        let parsed = parse([
+            "--allowlist-remove".to_string(),
+            r"C:\Apps\agent.exe".to_string(),
+        ])
+        .expect("parse");
+        assert_eq!(
+            parsed.command,
+            Command::AllowlistRemove(PathBuf::from(r"C:\Apps\agent.exe"))
+        );
+        assert!(parse(["--allowlist-remove".to_string()]).is_err());
+        // One command at a time: the removal starts a child process of its own.
+        assert!(parse([
+            "--allowlist-remove".to_string(),
+            r"C:\Apps\agent.exe".to_string(),
+            "--status".to_string()
+        ])
+        .is_err());
     }
 }

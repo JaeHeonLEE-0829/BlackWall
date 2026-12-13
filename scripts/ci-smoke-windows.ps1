@@ -613,6 +613,24 @@ function Invoke-StaticChecks {
         Assert-True -Condition (-not $trayLaunchAction) -Message "no custom action launches the tray (an MSI-launched tray would run elevated)" | Out-Null
         $elevationInPackage = $wxsCode -match 'requireAdministrator|highestAvailable|requestedExecutionLevel'
         Assert-True -Condition (-not $elevationInPackage) -Message "the package never asks for elevation on the tray's behalf" | Out-Null
+
+        # Hardening wave 14: the Start-menu entry. After an upgrade the tray does not come back
+        # until the next logon (an elevated MSI cannot start an unelevated Session 1 process),
+        # so the user needs a visible, working way to bring the icon back with their own token.
+        # The entry must point at the tray, must live under the all-users Start menu, must be
+        # removed on uninstall, and must never be advertised (an advertised shortcut runs the
+        # MSI's repair, not the tray).
+        Assert-True -Condition ($wxsCode -match '<StandardDirectory Id="ProgramMenuFolder">') -Message "the package authors a Start-menu folder under ProgramMenuFolder" | Out-Null
+        $startMenuShortcut = [regex]::Match($wxsCode, '(?s)<Shortcut[^>]*/>')
+        Assert-True -Condition $startMenuShortcut.Success -Message "the package creates a Start-menu shortcut" | Out-Null
+        if ($startMenuShortcut.Success) {
+            $shortcutTag = $startMenuShortcut.Value
+            Assert-True -Condition ($shortcutTag -match 'Target="\[INSTALLFOLDER\]blackwall-tray\.exe"') -Message "the Start-menu entry launches blackwall-tray.exe" | Out-Null
+            Assert-True -Condition (-not ($shortcutTag -match 'blackwall-svc')) -Message "the Start-menu entry never launches the service binary" | Out-Null
+            Assert-True -Condition (-not ($shortcutTag -match 'Advertise="yes"')) -Message "the Start-menu entry is not an advertised shortcut (it must not run the MSI's repair)" | Out-Null
+        }
+        Assert-True -Condition ($wxsCode -match 'RemoveFolder[^>]*Directory="ProgramMenuBlackWall"[^>]*On="uninstall"') -Message "uninstall removes the Start-menu folder" | Out-Null
+        Assert-True -Condition ($wxsCode -match '<ComponentGroupRef Id="StartMenuComponents" />') -Message "a feature installs the Start-menu component group" | Out-Null
     }
 
 }
@@ -775,6 +793,21 @@ function Test-MsiAclTable {
     return @{ Table = $table; Rows = $rows }
 }
 
+function Test-MsiShortcutTable {
+    # Reads the Start-menu entry out of a built MSI (hardening wave 14).
+    #
+    # The `.wxs` assertions in `Invoke-StaticChecks` prove the source; this proves the shortcut
+    # survived `wix build` into the `Shortcut` table, which is what Windows Installer actually
+    # processes. The target column is a **formatted** string (`[INSTALLFOLDER]...`), so it can be
+    # asserted without knowing where the folder resolved to on this machine.
+    #
+    # An administrative install (`msiexec /a`) may or may not materialise the `.lnk` in the
+    # image — the Shortcut table is processed by the shell, not by the copy — so the table is the
+    # authority and the `.lnk` (when present) is only reported.
+    param([string]$MsiPath = "")
+    return @(Read-MsiTable -MsiPath $MsiPath -Table "Shortcut" -Columns @("Shortcut", "Directory_", "Name", "Target", "WkDir"))
+}
+
 function Invoke-MsiUnpackCheck {
     # downloads contains the binaries, in the layout the service expects — a `<File Source>`
     # that points at the wrong folder or a `<ifdef>` that silently drops a component builds
@@ -925,6 +958,16 @@ function Invoke-MsiUnpackCheck {
         $expectedPayload = 5
         $payloadNote = "two executables plus sys/inf/cat"
     }
+    # A Start-menu shortcut may appear in the image as a `.lnk` (hardening wave 14); it is the
+    # only additional file a correct package can produce, and its presence is checked against
+    # the Shortcut table below.
+    $shortcutFiles = @($payload | Where-Object { $_.Extension -eq ".lnk" })
+    Assert-True -Condition ($shortcutFiles.Count -le 1) -Message ("the package holds at most one .lnk (found " + $shortcutFiles.Count + ")") | Out-Null
+    if ($shortcutFiles.Count -gt 0) {
+        Write-Summary ("[smoke] MSI unpack: Start-menu shortcut materialised at " + $shortcutFiles[0].FullName)
+        Assert-True -Condition ($shortcutFiles[0].Name -eq "BlackWall.lnk") -Message ("the shortcut is named BlackWall.lnk (found " + $shortcutFiles[0].Name + ")") | Out-Null
+    }
+    $payload = @($payload | Where-Object { $_.Extension -ne ".lnk" })
     Assert-True -Condition ($payload.Count -le $expectedPayload) -Message ("the package holds only the expected files (" + $payload.Count + " payload file(s) found, at most " + $expectedPayload + " expected: " + $payloadNote + ")") | Out-Null
 
     # Hardening wave 12: the data folder ACL inside the package. `util:PermissionEx` compiles
@@ -969,6 +1012,24 @@ function Invoke-MsiUnpackCheck {
             Assert-True -Condition (@($systemMasks | Where-Object { ($_ -band [int64]0x10000000) -eq 0 }).Count -eq 0) -Message ("the system account holds GENERIC_ALL on every data folder (masks " + ($systemMasks -join ",") + ")") | Out-Null
         }
         if ($lockRows.Count -gt 0) { Write-Summary ("[smoke] MSI ACL row: object=" + $lockRows[0].$objectColumn + " user=" + $lockRows[0].User + " attributes=" + $lockRows[0].Attributes + " permission=" + $lockRows[0].Permission + " table=" + $lockRows[0].Table) }
+    }
+
+    # Hardening wave 14: the Start-menu shortcut inside the package. The `.wxs` audit proves the
+    # source; this reads the table the Windows Installer will process, so a component that lost
+    # its shortcut (or one that targets the service) fails here instead of on the user's PC.
+    try {
+        $shortcuts = @(Test-MsiShortcutTable -MsiPath $MsiPath)
+        $shortcutNames = @($shortcuts | ForEach-Object { $_.Name })
+        Write-Summary ("[smoke] MSI shortcuts: count=" + $shortcuts.Count + " names=" + ($shortcutNames -join ","))
+        Assert-True -Condition ($shortcuts.Count -eq 1) -Message ("the package carries exactly one shortcut (found " + $shortcuts.Count + ")") | Out-Null
+        if ($shortcuts.Count -ge 1) {
+            Assert-True -Condition ($shortcuts[0].Name -eq "BlackWall") -Message ("the shortcut is named BlackWall (found " + $shortcuts[0].Name + ")") | Out-Null
+            Assert-True -Condition ($shortcuts[0].Target -match 'blackwall-tray\.exe') -Message ("the shortcut targets blackwall-tray.exe (found " + $shortcuts[0].Target + ")") | Out-Null
+            Assert-True -Condition (-not ($shortcuts[0].Target -match 'blackwall-svc')) -Message "the shortcut never targets the service binary" | Out-Null
+            Assert-True -Condition ($shortcuts[0].WkDir -match 'INSTALLFOLDER') -Message ("the shortcut starts the tray in its install folder (found " + $shortcuts[0].WkDir + ")") | Out-Null
+        }
+    } catch {
+        Assert-True -Condition $false -Message ("the MSI carries a Shortcut table (" + $_.Exception.Message + ")") | Out-Null
     }
 
     Remove-DirectoryWithRetry -Path $unpackRoot
@@ -2125,6 +2186,21 @@ try {
     Assert-True -Condition ($rescanRunas -eq $false) -Message "a read-only rescan never asks for elevation" | Out-Null
     Assert-True -Condition ($repairRunas -eq (-not $tokenElevated)) -Message ("a repair asks for UAC exactly when the tray is not elevated (token=" + $tokenElevated + ", runas=" + $repairRunas + ")") | Out-Null
     Assert-True -Condition ($planRun.Output.Contains("--repair")) -Message "the repair plan spells out --repair for the elevated child" | Out-Null
+    # Hardening wave 14: the same decision table for `[허용 목록에서 제거]`. It is checked against
+    # the runner's real token exactly like the repair is, because a UAC prompt cannot be answered
+    # in CI (KH-113) — and the command shape (`--allowlist-remove <path> --json --out <file>`) is
+    # what the elevated child will actually run.
+    $allowlistPlanLine = ""
+    foreach ($planLine in ($planRun.Output -split "`r?`n")) {
+        if ($planLine -like "plan allowlist_remove *") { $allowlistPlanLine = $planLine }
+    }
+    $allowlistRunas = $null
+    if ($allowlistPlanLine -match "runas=(true|false)") { $allowlistRunas = ($matches[1] -eq "true") }
+    Write-Summary ("[smoke] allowlist plan: " + $allowlistPlanLine)
+    Assert-True -Condition ($null -ne $allowlistRunas) -Message "the plan says whether removing an allowlist entry needs UAC" | Out-Null
+    Assert-True -Condition ($allowlistRunas -eq (-not $tokenElevated)) -Message ("the removal asks for UAC exactly when the tray is not elevated (token=" + $tokenElevated + ", runas=" + $allowlistRunas + ")") | Out-Null
+    Assert-True -Condition ($allowlistPlanLine.Contains("--allowlist-remove")) -Message "the removal plan names the service command it will run" | Out-Null
+    Assert-True -Condition ($allowlistPlanLine.Contains("--out")) -Message "the removal plan writes its answer to a file (runas gives the parent no pipe)" | Out-Null
     Remove-DirectoryWithRetry -Path $elevOutDir
 
     # (e) The tray never asks Windows for elevation. The MSI cannot start an unelevated
@@ -2194,6 +2270,107 @@ try {
     Assert-True -Condition ($ipcLog.Contains("ipc_frame_rejected")) -Message "the service logged the rejected hostile frames (ipc_frame_rejected)" | Out-Null
     Assert-True -Condition ($ipcLog.Contains("ipc_frame_malformed")) -Message "the service logged the garbage frame (ipc_frame_malformed)" | Out-Null
     Assert-True -Condition ($ipcLog.Contains("ipc_client_timeout")) -Message "the service dropped the silent client on its idle deadline (ipc_client_timeout)" | Out-Null
+
+    # 10c-A. Hardening wave 14: a silent client must not be able to *hold* the service.
+    #        Until this wave the server served one instance at a time, so one silent peer made
+    #        every status read wait for its 2 s idle budget — and a peer that asked a question
+    #        and never read the answer held the only instance for the life of the process (the
+    #        reply flush had no deadline). Eight connections are served at once now: six peers
+    #        held open, doing nothing, must leave `--status` answering immediately. The service's
+    #        own `ipc_concurrency_peak` line is the second proof — it is only written when more
+    #        than one connection is really being served.
+    $heldPeers = @()
+    try {
+        # A baseline first, then the same probe with six silent peers held open. The probe reads
+        # the pipe several times **in one process**, so what is measured is the IPC round trip,
+        # not a process start (which is most of what `--status` would measure).
+        $baseline = Invoke-Tray -TrayArgs @("--status-latency", "--repeat", "3")
+        Write-Summary ("[smoke] latency baseline: exit=" + $baseline.ExitCode + " | " + $baseline.Output.Trim())
+        Assert-True -Condition ($baseline.ExitCode -eq 0) -Message ("--status-latency answers with no peers held (got " + $baseline.ExitCode + ")") | Out-Null
+        Assert-True -Condition ($baseline.Output.Contains("status_latency")) -Message "the latency probe prints its own report line" | Out-Null
+
+        # Each sample opens its own six peers: the idle budget (2 s) drops a silent connection,
+        # so peers opened in one round are gone by the next one, and a measurement must not be
+        # taken against a pool that has already drained.
+        $probeLines = @()
+        foreach ($sample in 1..2) {
+            $samplePeers = @()
+            foreach ($peerIndex in 1..6) {
+                $peer = New-Object System.IO.Pipes.NamedPipeClientStream(".", "BlackWallIPC", [System.IO.Pipes.PipeDirection]::InOut)
+                $peer.Connect(4000)
+                $samplePeers += $peer
+            }
+            $heldPeers = $samplePeers
+            Write-Summary ("[smoke] holding " + $samplePeers.Count + " silent pipe clients open (sample " + $sample + ")")
+            $heldProbe = Invoke-Tray -TrayArgs @("--status-latency", "--repeat", "3")
+            $probeLines += $heldProbe.Output.Trim()
+            Write-Summary ("[smoke] latency with 6 silent peers held: exit=" + $heldProbe.ExitCode + " | " + $heldProbe.Output.Trim())
+            Assert-True -Condition ($heldProbe.ExitCode -eq 0) -Message ("the probe answers 0 while " + $samplePeers.Count + " silent peers are held (got " + $heldProbe.ExitCode + ", " + $heldProbe.Output.Trim() + ")") | Out-Null
+            foreach ($peer in $samplePeers) { try { $peer.Dispose() } catch { } }
+            $heldPeers = @()
+        }
+        $worstMs = 0
+        $reported = $false
+        foreach ($probeLine in $probeLines) {
+            $heldMax = [regex]::Match($probeLine, 'max_ms=(\d+)')
+            if ($heldMax.Success) {
+                $reported = $true
+                if ([int]$heldMax.Groups[1].Value -gt $worstMs) { $worstMs = [int]$heldMax.Groups[1].Value }
+            }
+        }
+        Write-Summary ("[smoke] latency with 6 silent peers held: worst read = " + $worstMs + " ms")
+        # 0 ms is a legitimate answer (a local pipe round trip is sub-millisecond); the point is
+        # that a serialised service could only answer after the 2 s idle budget.
+        Assert-True -Condition $reported -Message "the held-peer probe reported a read time" | Out-Null
+        Assert-True -Condition ($worstMs -lt 500) -Message ("a held silent client does not delay the pipe (worst read " + $worstMs + " ms of 3 per sample)") | Out-Null
+
+        # Past the cap the service must still recover: only eight connections are served at
+        # once, so ten more silent peers are refused by the kernel (ERROR_PIPE_BUSY) or wait
+        # for a worker, and once their peers time out the pipe answers again.
+        $extraPeers = @()
+        $busy = 0
+        foreach ($peerIndex in 1..10) {
+            $peer = New-Object System.IO.Pipes.NamedPipeClientStream(".", "BlackWallIPC", [System.IO.Pipes.PipeDirection]::InOut)
+            try {
+                $peer.Connect(1500)
+                $extraPeers += $peer
+            } catch {
+                $busy = $busy + 1
+                try { $peer.Dispose() } catch { }
+            }
+        }
+        Write-Summary ("[smoke] beyond the cap: connected=" + $extraPeers.Count + " busy=" + $busy + " (8 instances)")
+        $recoveredAfterFlood = $false
+        $floodDeadline = (Get-Date).AddSeconds(20)
+        while ((Get-Date) -lt $floodDeadline) {
+            $probe = Invoke-Tray -TrayArgs @("--status")
+            if ($probe.ExitCode -eq 0) { $recoveredAfterFlood = $true; break }
+            Start-Sleep -Milliseconds 500
+        }
+        Assert-True -Condition $recoveredAfterFlood -Message "the pipe answers again after a flood of silent peers (the idle budget frees the workers)" | Out-Null
+        foreach ($peer in $extraPeers) { try { $peer.Dispose() } catch { } }
+    } finally {
+        foreach ($peer in $heldPeers) { try { $peer.Dispose() } catch { } }
+        Start-Sleep -Milliseconds 300
+    }
+    $ipcLog = ""
+    if (Test-Path $svcLog) { $ipcLog = Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue }
+    if ($null -eq $ipcLog) { $ipcLog = "" }
+    # Every new high-water mark is logged once, so the *largest* line is the peak: the first one
+    # says active=1 (the very first connection is a peak of one).
+    $peakLines = [regex]::Matches($ipcLog, 'ipc_concurrency_peak active=(\d+) limit=(\d+)')
+    $peakActive = 0
+    $peakLimit = 0
+    foreach ($peakMatch in $peakLines) {
+        $active = [int]$peakMatch.Groups[1].Value
+        if ($active -gt $peakActive) { $peakActive = $active }
+        $peakLimit = [int]$peakMatch.Groups[2].Value
+    }
+    Write-Summary ("[smoke] concurrency: peak_lines=" + $peakLines.Count + " peak=" + $peakActive + " limit=" + $peakLimit)
+    Assert-True -Condition ($peakLines.Count -ge 1) -Message "the service logged that it served several connections at once (ipc_concurrency_peak)" | Out-Null
+    Assert-True -Condition ($peakLimit -eq 8) -Message ("the pool is the documented eight instances (log says " + $peakLimit + ")") | Out-Null
+    Assert-True -Condition ($peakActive -ge 2) -Message ("at least two connections were served at once (peak " + $peakActive + ")") | Out-Null
+    Assert-True -Condition ($peakActive -le $peakLimit) -Message ("the peak never exceeded the pool (" + $peakActive + " of " + $peakLimit + ")") | Out-Null
 
     # 10c-1. Crash history (hardening wave 11). A service that dies and is restarted by the
     #           SCM looks exactly like a working one from the notification area, and a service
@@ -2864,6 +3041,77 @@ try {
     Assert-True -Condition ($damagedRun.ExitCode -ne 0) -Message "a damaged allowlist is a failure, not a silent rewrite" | Out-Null
     Assert-True -Condition ($damagedHashBefore -eq $damagedHashAfter) -Message "the damaged file is left exactly as it was" | Out-Null
 
+    # 10d-undecies-bis. Hardening wave 14: `--allowlist-remove --out` — the answer an elevated
+    #                   child can give. The tray's `[허용 목록에서 제거]` button runs this command
+    #                   through `runas` for a standard user, which hands the parent no pipe, so
+    #                   the report has to be a file: complete, atomic, and stdout must stay empty.
+    $removeOutList = Join-Path $removeDir "allowlist-out.json"
+    $removeOutDocument = @{
+        version = 1
+        entries = @(@{ image_path = $dropExe; added_at_ms = 3 })
+    } | ConvertTo-Json -Depth 4
+    Set-Content -LiteralPath $removeOutList -Value $removeOutDocument -Encoding UTF8
+    $removeOutPath = Join-Path $removeDir "remove-report.json"
+    $removeOutRun = Invoke-Svc -SvcArgs @("--allowlist-remove", $dropExe, "--allowlist-file", $removeOutList, "--json", "--out", $removeOutPath) -Label "allowlist-remove-out"
+    Assert-True -Condition ($removeOutRun.ExitCode -eq 0) -Message ("--allowlist-remove --out exited 0 (got " + $removeOutRun.ExitCode + ")") | Out-Null
+    Assert-True -Condition ($removeOutRun.Output.Trim().Length -eq 0) -Message ("--out leaves stdout empty (got " + $removeOutRun.Output.Trim().Length + " chars)") | Out-Null
+    Assert-True -Condition (Test-Path -LiteralPath $removeOutPath) -Message ("--out wrote the report file (" + $removeOutPath + ")") | Out-Null
+    if (Test-Path -LiteralPath $removeOutPath) {
+        $removeOutText = Get-Content -Path $removeOutPath -Raw -Encoding UTF8
+        $removeOutJson = ConvertFrom-JsonDocument -Text $removeOutText
+        Assert-True -Condition ($null -ne $removeOutJson) -Message "the report file holds one JSON document" | Out-Null
+        if ($null -ne $removeOutJson) {
+            $removeOutStatus = [string](Get-JsonField -Document $removeOutJson -Name "status")
+            Assert-True -Condition ($removeOutStatus -eq "removed") -Message ("the file says the entry was removed (got " + $removeOutStatus + ")") | Out-Null
+        }
+        $outLeftovers = @(Get-ChildItem -Path $removeDir -Filter "remove-report.json.tmp-*" -ErrorAction SilentlyContinue)
+        Assert-True -Condition ($outLeftovers.Count -eq 0) -Message ("the report is written atomically, with no .tmp file left behind (" + $outLeftovers.Count + ")") | Out-Null
+    }
+
+    # 10d-undecies-ter. The tray's own path: `blackwall-tray --allowlist-remove <PATH>` is the
+    #                    headless twin of the dashboard button — same plan, same command, same
+    #                    report file, same sentence. `ProgramData` is redirected so the runner's
+    #                    real (or absent) allowlist is never touched.
+    $scopeRoot = Join-Path $removeDir "scope"
+    $scopeData = Join-Path $scopeRoot "BlackWall"
+    New-Item -ItemType Directory -Path $scopeData -Force | Out-Null
+    $scopeExe = Join-Path $scopeRoot "stale-agent.exe"
+    Copy-Item -LiteralPath $simExe -Destination $scopeExe -Force
+    $scopeList = Join-Path $scopeData "allowlist.json"
+    $scopeDocument = @{
+        version = 1
+        entries = @(@{ image_path = $scopeExe; added_at_ms = 4 })
+    } | ConvertTo-Json -Depth 4
+    Set-Content -LiteralPath $scopeList -Value $scopeDocument -Encoding UTF8
+    $savedProgramData = $env:ProgramData
+    try {
+        $env:ProgramData = $scopeRoot
+        $trayRemoveRun = Invoke-Tray -TrayArgs @("--allowlist-remove", $scopeExe)
+    } finally {
+        $env:ProgramData = $savedProgramData
+    }
+    Write-Summary ("[smoke] tray --allowlist-remove: exit=" + $trayRemoveRun.ExitCode + " | " + ($trayRemoveRun.Output -replace "`r?`n", " | "))
+    Assert-True -Condition ($trayRemoveRun.ExitCode -eq 0) -Message ("the tray removal exits 0 when the entry was removed (got " + $trayRemoveRun.ExitCode + ")") | Out-Null
+    Assert-True -Condition ($trayRemoveRun.Output.Contains("outcome=Removed")) -Message ("the tray reports the service's own verdict (outcome=Removed)") | Out-Null
+    if (Test-Path -LiteralPath $scopeList) {
+        $scopeAfter = Get-Content -Path $scopeList -Raw -Encoding UTF8 | ConvertFrom-Json
+        $scopeEntries = @(Get-JsonField -Document $scopeAfter -Name "entries")
+        Write-Summary ("[smoke] tray --allowlist-remove left " + $scopeEntries.Count + " entries")
+        Assert-True -Condition ($scopeEntries.Count -eq 0) -Message ("the approval is gone from the allowlist (" + $scopeEntries.Count + " entries left)") | Out-Null
+    } else {
+        Assert-True -Condition $false -Message "the redirected allowlist file still exists after the removal" | Out-Null
+    }
+    # Pressing it again is an answer, not a failure: the entry is simply not there.
+    try {
+        $env:ProgramData = $scopeRoot
+        $trayRemoveAgain = Invoke-Tray -TrayArgs @("--allowlist-remove", $scopeExe)
+    } finally {
+        $env:ProgramData = $savedProgramData
+    }
+    Assert-True -Condition ($trayRemoveAgain.Output.Contains("outcome=NotListed")) -Message "a second press reports NotListed instead of an error" | Out-Null
+    $tempLeftovers = @(Get-ChildItem -Path (Join-Path $env:LOCALAPPDATA "BlackWall\temp") -Filter "allowlist-remove-*" -ErrorAction SilentlyContinue)
+    Assert-True -Condition ($tempLeftovers.Count -eq 0) -Message ("no removal report is left in the tray's temp folder (" + $tempLeftovers.Count + ")") | Out-Null
+
     # 10d-duodecies. Hardening wave 7: links inside a folder are doors out of it.
     #
     #      `mklink /J` needs no privilege, so the runner can build the two shapes that used to
@@ -3359,6 +3607,13 @@ try {
     Assert-True -Condition ($dashboardRun.Output.Contains("button id=dashboard:resume:" + $simPid + " enabled=true")) -Message "dashboard offers the false-positive resume button" | Out-Null
     Assert-True -Condition ($dashboardRun.Output.Contains("button id=dashboard:terminate:" + $simPid + " enabled=true")) -Message "dashboard offers the terminate button" | Out-Null
     Assert-True -Condition ($dashboardRun.Output.Contains("button id=dashboard:host_toggle enabled=true")) -Message "dashboard offers the host isolation toggle" | Out-Null
+    # Hardening wave 14: the allowlist action is always in the bar (its id is stable) and is
+    # enabled only when the newest incident says a path the user approved is now a different
+    # binary. This run's incident is an ordinary freeze, so the button must be *disabled* — a
+    # button that cannot name what it removes would be a lie (KH-052).
+    # (The label is Korean and this script is read as UTF-8 by the job, but the assertion stays
+    #  on the stable id and the state: a label is a translation, an id is a contract.)
+    Assert-True -Condition ($dashboardRun.Output.Contains("button id=dashboard:allowlist-remove:" + $simPid + " enabled=false")) -Message "dashboard keeps the allowlist button, disabled, for an ordinary freeze" | Out-Null
     # 12b-bis. The approved three-tab layout: the tab strip, the threat banner, the 2x2 cards
     #          and the response timeline, all built from the live snapshot plus incident.json.
     Assert-True -Condition ($dashboardRun.Output.Contains("tab id=overview active=true")) -Message "dashboard shows the protection tab as active" | Out-Null

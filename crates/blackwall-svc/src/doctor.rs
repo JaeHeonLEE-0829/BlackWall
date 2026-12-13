@@ -1928,7 +1928,10 @@ pub fn run(options: &CliOptions) -> u8 {
 /// The rename is the moment the file becomes the report; a tray that reads the path at any
 /// other time either sees the previous file or the complete new one. The temporary file is
 /// removed on failure so a repaired run never leaves a `.tmp-…` behind in the user's folder.
-fn write_report(path: &Path, text: &str) -> std::io::Result<()> {
+///
+/// Shared with `--allowlist-remove --out` (hardening wave 14): one atomic-report helper, one
+/// contract for every command an elevated child has to answer through a file.
+pub(crate) fn write_report(path: &Path, text: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }

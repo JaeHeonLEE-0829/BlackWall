@@ -174,7 +174,8 @@ impl AllowlistRow {
             note.push_str(&format!(" ({evidence})"));
         }
         note.push_str(
-            " 허용 목록에서 이 경로를 빼려면 `blackwall-svc --allowlist-remove`를 사용하십시오.",
+            " 허용 목록에서 이 경로를 빼려면 [허용 목록에서 제거]를 누르십시오 \
+             (`blackwall-svc --allowlist-remove \"<경로>\"`).",
         );
         note
     }

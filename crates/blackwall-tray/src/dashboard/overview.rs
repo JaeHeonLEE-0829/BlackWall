@@ -302,6 +302,13 @@ pub fn build_view_with(state: &TrayState, inputs: &DashboardInputs<'_>) -> Dashb
     let target = incidents.first();
     let target_pid = target.map(|row| row.pid);
     let quarantine = target.and_then(IncidentRow::quarantine_dir);
+    // The one button that is about the allowlist rather than the process: it exists only when
+    // the newest incident says a path the user had approved is now a different binary.
+    // Leaving it enabled with no path to remove would be a button that lies (KH-052).
+    let allowlist_entry = inputs
+        .incident
+        .and_then(|incident| incident.allowlist.as_ref())
+        .filter(|row| row.is_hash_mismatch() && !row.image_path.is_empty());
     let buttons = vec![
         ActionButton::new(
             format!("dashboard:resume:{}", target_pid.unwrap_or(0)),
@@ -322,6 +329,21 @@ pub fn build_view_with(state: &TrayState, inputs: &DashboardInputs<'_>) -> Dashb
                 pid: target_pid.unwrap_or(0),
             },
             Tone::Bad,
+        ),
+        // Hardening wave 14: the honest second half of the "hash mismatch" banner. The user
+        // who decides "this is not an update, do not resume it" gets a button that removes the
+        // stale approval, instead of a `blackwall-svc --allowlist-remove` line to retype with
+        // administrator rights.
+        ActionButton::new(
+            format!("dashboard:allowlist-remove:{}", target_pid.unwrap_or(0)),
+            "허용 목록에서 제거".to_string(),
+            allowlist_entry.is_some() && state.connected,
+            DashboardAction::RemoveFromAllowlist {
+                image: allowlist_entry
+                    .map(|row| row.image_path.clone())
+                    .unwrap_or_default(),
+            },
+            Tone::Warn,
         ),
         ActionButton::new(
             "dashboard:host_toggle",
@@ -1298,10 +1320,13 @@ mod tests {
             },
         );
         assert_eq!(view.banner.as_ref().expect("banner").note, None);
+        // The allowlist button keeps its place in the action bar (the smoke dump asserts the
+        // id) but an ordinary freeze offers no allowlist action: it must be disabled, because
+        // there is no path to remove and a button that cannot say what it removes is a lie.
+        let text = view.render_text();
         assert!(
-            !view.render_text().contains("allowlist"),
-            "{}",
-            view.render_text()
+            !text.contains("enabled=true label=허용 목록에서 제거"),
+            "an ordinary incident offers no allowlist action: {text}"
         );
     }
 
@@ -1358,17 +1383,92 @@ mod tests {
         let mut state = TrayState::disconnected("pipe unavailable");
         state.apply_error("pipe unavailable");
         let view = build_view(&state);
-        assert!(!view.buttons[0].enabled);
-        assert!(!view.buttons[1].enabled);
-        assert!(!view.buttons[2].enabled);
+        assert!(!view.buttons[0].enabled, "resume needs the service");
+        assert!(!view.buttons[1].enabled, "terminate needs the service");
         assert!(
-            view.buttons[3].enabled,
+            !view.buttons[2].enabled,
+            "removing an allowlist decision needs the service (and an incident that says which path)"
+        );
+        assert!(!view.buttons[3].enabled, "host isolation needs the service");
+        assert!(
+            view.buttons[4].enabled,
             "the recovery wizard works without a live service"
         );
-        assert!(view.buttons[4].enabled, "close is always possible");
+        assert!(view.buttons[5].enabled, "close is always possible");
         assert_eq!(view.status_rows[0].tone, Tone::Warn);
         assert_eq!(view.cards[3].badge.text, "확인 불가");
         assert!(view.render_text().contains("error=pipe unavailable"));
+    }
+
+    #[test]
+    fn the_allowlist_button_is_offered_only_for_a_hash_mismatch_incident() {
+        // Hardening wave 14: the second branch of the mismatch banner ("do not resume this") is
+        // now a button. It must carry the path the incident recorded — and it must be absent
+        // (disabled and empty) when the newest incident is an ordinary freeze, or the user
+        // would be pressing a button that cannot say what it removes.
+        let incident = incident::parse(
+            r#"{
+                "schema_version": 1, "pid": 4242, "image_path": "C:\\x\\sim_4242.exe",
+                "score": 100, "severity": "critical", "frozen": true, "latency_ms": 12,
+                "detected_at_ms": 1000, "generated_at_ms": 1500,
+                "signals": [{"code": "canary_modify", "weight": 100, "occurrences": 1}],
+                "allowlist": {
+                    "status": "hash_mismatch",
+                    "image_path": "C:\\Apps\\agent.exe",
+                    "expected_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "actual_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "note": "허용 목록 경로에서 바이너리 해시가 변경되어 차단됨"
+                },
+                "response_steps": ["suspend:4242:ok"]
+            }"#,
+        )
+        .expect("parse");
+        let view = build_view_with(
+            &connected(status(vec![frozen(4242, 100, 1_500)], false)),
+            &DashboardInputs {
+                incident: Some(&incident),
+                ..DashboardInputs::default()
+            },
+        );
+
+        let button = view
+            .buttons
+            .iter()
+            .find(|button| button.id == "dashboard:allowlist-remove:4242")
+            .expect("the mismatch offers a way to drop the stale approval");
+        assert!(button.enabled);
+        assert_eq!(button.label, "허용 목록에서 제거");
+        assert_eq!(
+            button.action,
+            DashboardAction::RemoveFromAllowlist {
+                image: r"C:\Apps\agent.exe".to_string()
+            }
+        );
+        assert_eq!(
+            action_for("dashboard:allowlist-remove:4242", &view.buttons),
+            Some(DashboardAction::RemoveFromAllowlist {
+                image: r"C:\Apps\agent.exe".to_string()
+            })
+        );
+
+        // An ordinary freeze (no allowlist section) keeps the button, disabled and nameless.
+        let plain = build_view_with(
+            &connected(status(vec![frozen(4242, 100, 1_500)], false)),
+            &DashboardInputs::default(),
+        );
+        let button = plain
+            .buttons
+            .iter()
+            .find(|button| button.id == "dashboard:allowlist-remove:4242")
+            .expect("the slot is stable; the smoke dump asserts the id");
+        assert!(
+            !button.enabled,
+            "nothing to remove: the button does nothing"
+        );
+        assert_eq!(
+            action_for("dashboard:allowlist-remove:4242", &plain.buttons),
+            None
+        );
     }
 
     #[test]

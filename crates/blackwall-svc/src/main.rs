@@ -280,11 +280,17 @@ fn allowlist_check(image: &Path, list_file: &Path, json_output: bool) -> u8 {
 /// `--allowlist-remove <PATH>`: drop one path's decision from the allowlist file.
 ///
 /// The logic lives in [`crate::allowlist::remove_from_file`] so it is the same parser,
-/// comparison and atomic write the running service uses; this function only prints it. Exit
+/// comparison and atomic write the running service uses; this function only reports it. Exit
 /// code 0 means "the answer is readable" — including "that path was not listed" (a script
 /// that removes twice must not fail the second time), 2 means the file itself could not be
 /// read or written and nothing was changed.
-fn allowlist_remove(image: &Path, list_file: &Path, json_output: bool) -> u8 {
+///
+/// `--out <PATH>` writes the same document stdout would carry to a file instead, atomically.
+/// That is not a convenience: the tray's `[허용 목록에서 제거]` button is a **named-pipe-less**
+/// elevated child (`ShellExecuteExW runas`) for a standard user, and the only way it can learn
+/// *what* happened — removed, not listed, no file, damaged file — is a file it can read back
+/// under the same link and size guard as the elevated doctor (hardening wave 14, KH-111).
+fn allowlist_remove(image: &Path, list_file: &Path, json_output: bool, out: Option<&Path>) -> u8 {
     let outcome = match crate::allowlist::remove_from_file(list_file, image) {
         Ok(outcome) => outcome,
         Err(reason) => {
@@ -296,10 +302,10 @@ fn allowlist_remove(image: &Path, list_file: &Path, json_output: bool) -> u8 {
                     "removed": false,
                     "error": reason,
                 });
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&document).unwrap_or_default()
-                );
+                let text = serde_json::to_string_pretty(&document).unwrap_or_default();
+                if !emit_report(&text, out) {
+                    return EXIT_CONFIG;
+                }
             } else {
                 eprintln!("allowlist_remove status=unreadable error={reason}");
                 eprintln!(
@@ -307,6 +313,16 @@ fn allowlist_remove(image: &Path, list_file: &Path, json_output: bool) -> u8 {
                      `blackwall-svc --doctor --repair` to set a damaged allowlist aside (a copy \
                      is kept) and start a clean one."
                 );
+                if let Some(path) = out {
+                    let text = format!(
+                        "image={}\nallowlist_file={}\nstatus=unreadable\nremoved=false\nerror={reason}\n",
+                        image.display(),
+                        list_file.display()
+                    );
+                    if !emit_report(&text, Some(path)) {
+                        return EXIT_CONFIG;
+                    }
+                }
             }
             return EXIT_CONFIG;
         }
@@ -319,7 +335,7 @@ fn allowlist_remove(image: &Path, list_file: &Path, json_output: bool) -> u8 {
     } else {
         "no_file"
     };
-    if json_output {
+    let text = if json_output {
         let removed = outcome.removed.as_ref();
         let document = serde_json::json!({
             "image": image.display().to_string(),
@@ -332,31 +348,54 @@ fn allowlist_remove(image: &Path, list_file: &Path, json_output: bool) -> u8 {
             "removed_added_at_ms": removed.map(|entry| entry.added_at_ms),
             "notes": outcome.notes,
         });
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&document).unwrap_or_default()
-        );
+        serde_json::to_string_pretty(&document).unwrap_or_default()
     } else {
-        println!("image={}", image.display());
-        println!("allowlist_file={}", list_file.display());
-        println!("status={status}");
-        println!("removed={}", outcome.removed_something());
-        println!("entries={}", outcome.remaining);
+        let mut text = String::new();
+        text.push_str(&format!("image={}\n", image.display()));
+        text.push_str(&format!("allowlist_file={}\n", list_file.display()));
+        text.push_str(&format!("status={status}\n"));
+        text.push_str(&format!("removed={}\n", outcome.removed_something()));
+        text.push_str(&format!("entries={}\n", outcome.remaining));
         if let Some(entry) = &outcome.removed {
-            println!("removed_sha256={}", entry.sha256.as_deref().unwrap_or("-"));
-            println!("removed_added_at_ms={}", entry.added_at_ms);
+            text.push_str(&format!(
+                "removed_sha256={}\n",
+                entry.sha256.as_deref().unwrap_or("-")
+            ));
+            text.push_str(&format!("removed_added_at_ms={}\n", entry.added_at_ms));
         }
         for note in &outcome.notes {
-            println!("note={note}");
+            text.push_str(&format!("note={note}\n"));
         }
         if !outcome.removed_something() {
-            println!(
+            text.push_str(
                 "nothing to remove: this path has no allowlist decision (the file was left \
-                 untouched)"
+                 untouched)\n",
             );
         }
+        text
+    };
+    if !emit_report(&text, out) {
+        return crate::recover_cli::EXIT_USAGE;
     }
     0
+}
+
+/// Writes one report to `out` (atomically) or stdout; `false` when the file could not be
+/// written (the caller turns that into a non-zero exit code).
+fn emit_report(text: &str, out: Option<&Path>) -> bool {
+    match out {
+        Some(path) => match crate::doctor::write_report(path, text) {
+            Ok(()) => true,
+            Err(err) => {
+                eprintln!("[svc] cannot write {}: {err}", path.display());
+                false
+            }
+        },
+        None => {
+            println!("{text}");
+            true
+        }
+    }
 }
 
 /// `--service-hardening`: apply (or read back) the SCM recovery contract.
@@ -515,7 +554,12 @@ fn main() -> ExitCode {
             .allowlist_file
             .clone()
             .unwrap_or_else(config::default_allowlist_path);
-        return ExitCode::from(allowlist_remove(&image, &list_file, options.json));
+        return ExitCode::from(allowlist_remove(
+            &image,
+            &list_file,
+            options.json,
+            options.out.as_deref(),
+        ));
     }
 
     // One-shot: what BlackWall asks the SCM to do after a failure (and, on Windows, applying
@@ -1950,5 +1994,110 @@ mod tests {
             snapshot.protocol_version,
             blackwall_core::ipc::PROTOCOL_VERSION
         );
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Hardening wave 14: `--allowlist-remove --out`, the answer an elevated child can give
+    // -----------------------------------------------------------------------------------
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "bw_main_{}_{}_{}",
+            std::process::id(),
+            name,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        dir
+    }
+
+    fn allowlist_with_one_entry(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        let file = dir.join("allowlist.json");
+        let image = dir.join("agent.exe");
+        std::fs::write(&image, b"not really a binary").expect("write image");
+        let digest = blackwall_core::recover::sha256_hex(&std::fs::read(&image).expect("read"));
+        let document = format!(
+            r#"{{"version":1,"entries":[{{"image_path":"{}","sha256":"{digest}","added_at_ms":1}}]}}"#,
+            image.display().to_string().replace('\\', "\\\\")
+        );
+        std::fs::write(&file, document).expect("write allowlist");
+        (file, image)
+    }
+
+    #[test]
+    fn allowlist_remove_writes_its_document_to_out_instead_of_stdout() {
+        // The tray's `[허용 목록에서 제거]` runs this command through `runas` for a standard
+        // user, which hands the parent no pipe. The answer therefore has to be readable from
+        // a file — and the file must be the *complete* document, not a partial write.
+        let dir = temp_dir("remove_out");
+        let (file, image) = allowlist_with_one_entry(&dir);
+        let out = dir.join("remove.json");
+
+        let code = allowlist_remove(&image, &file, true, Some(&out));
+        assert_eq!(code, 0, "the answer is readable");
+        assert!(out.is_file(), "the report must exist at --out");
+        let text = std::fs::read_to_string(&out).expect("read out");
+        let document: serde_json::Value = serde_json::from_str(&text).expect("json");
+        assert_eq!(document["status"], "removed");
+        assert_eq!(document["removed"], true);
+        assert_eq!(document["entries"], 0);
+        // Atomic: no `.tmp-<pid>` sibling is left behind.
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .expect("dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "left behind: {leftovers:?}");
+    }
+
+    #[test]
+    fn allowlist_remove_reports_a_path_that_was_never_listed() {
+        // Removing twice must not fail the second time (a user pressing the button again after
+        // an interrupted run), and the document still has to say what happened.
+        let dir = temp_dir("remove_twice");
+        let (file, image) = allowlist_with_one_entry(&dir);
+        let first = dir.join("first.json");
+        let second = dir.join("second.json");
+        assert_eq!(allowlist_remove(&image, &file, true, Some(&first)), 0);
+        assert_eq!(allowlist_remove(&image, &file, true, Some(&second)), 0);
+        let document: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&second).expect("read")).expect("json");
+        assert_eq!(document["status"], "not_listed");
+        assert_eq!(document["removed"], false);
+    }
+
+    #[test]
+    fn a_damaged_allowlist_is_reported_and_never_rewritten() {
+        let dir = temp_dir("remove_damaged");
+        let file = dir.join("allowlist.json");
+        std::fs::write(&file, b"{ this is not json").expect("write");
+        let out = dir.join("damaged.json");
+
+        let code = allowlist_remove(&dir.join("agent.exe"), &file, true, Some(&out));
+        assert_eq!(code, EXIT_CONFIG, "a damaged file is exit 2");
+        let text = std::fs::read_to_string(&out).expect("the refusal is still documented");
+        let document: serde_json::Value = serde_json::from_str(&text).expect("json");
+        assert_eq!(document["status"], "unreadable");
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("read"),
+            "{ this is not json",
+            "a file that cannot be read is never overwritten"
+        );
+    }
+
+    #[test]
+    fn an_unwritable_out_path_is_a_usage_failure_not_a_silent_success() {
+        // The tray reads this file: a run that removed the entry but could not say so would
+        // look like a failure and invite a second, confusing attempt.
+        let dir = temp_dir("remove_bad_out");
+        let (file, image) = allowlist_with_one_entry(&dir);
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, b"not a folder").expect("write");
+        let code = allowlist_remove(&image, &file, true, Some(&blocker.join("nested.json")));
+        assert_eq!(code, crate::recover_cli::EXIT_USAGE);
     }
 }

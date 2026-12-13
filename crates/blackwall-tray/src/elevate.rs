@@ -59,6 +59,9 @@ pub const MAX_OUT_BYTES: u64 = 4 * 1024 * 1024;
 /// The user-facing sentence for a declined UAC prompt.
 pub const DECLINED_NOTICE: &str = "관리자 권한 승인을 취소했습니다 — 수리는 실행하지 않았고, 보호 상태는 그대로입니다. [전체 다시 점검]은 관리자 권한 없이 실행됩니다.";
 
+/// The user-facing sentence for a declined UAC prompt on `[허용 목록에서 제거]`.
+pub const ALLOWLIST_DECLINED_NOTICE: &str = "관리자 권한 승인을 취소했습니다 — 허용 목록은 그대로이고, 그 경로의 프로그램은 계속 차단됩니다. 보호 상태는 바뀌지 않았습니다.";
+
 /// How long to wait for the elevated child.
 pub fn timeout() -> Duration {
     std::env::var(TIMEOUT_ENV)
@@ -139,6 +142,55 @@ pub fn doctor_args(repair: bool, out: Option<&Path>) -> Vec<String> {
         args.push(path.display().to_string());
     }
     args
+}
+
+/// Arguments for one `--allowlist-remove` run (hardening wave 14).
+///
+/// The image path is **one** argument: it is quoted later, as a whole, by
+/// [`quote_parameters`] — a Korean or spaced path must arrive at the elevated child as a
+/// single token, not as two arguments it would read as a path and a flag.
+///
+/// `--out` is always present, even when the child runs as an ordinary child of the tray: one
+/// contract for both paths means one parser, one failure mode, and no branch that is only
+/// exercised on a machine where the tray happens to be elevated.
+pub fn allowlist_args(image: &str, out: &Path) -> Vec<String> {
+    vec![
+        "--allowlist-remove".to_string(),
+        image.to_string(),
+        "--json".to_string(),
+        "--out".to_string(),
+        out.display().to_string(),
+    ]
+}
+
+/// The report file one allowlist removal writes.
+///
+/// Per run (stamp) and per process (pid), so two presses, or two tray instances, can never
+/// read each other's answer — the same rule the doctor's report follows.
+pub fn allowlist_out_path(out_dir: &Path, stamp: u64, pid: u32) -> PathBuf {
+    out_dir.join(format!("allowlist-remove-{stamp}-{pid}.json"))
+}
+
+/// Decides what one allowlist removal needs.
+///
+/// Unlike the doctor there is no read-only variant: removing a decision writes
+/// `%ProgramData%\BlackWall\allowlist.json`, which `Users` may not write since wave 12. So an
+/// unelevated tray always asks the shell for `runas`, and an already elevated tray runs the
+/// same command as an ordinary child. Both write their answer to the same kind of file.
+pub fn allowlist_plan(
+    already_elevated: bool,
+    out_dir: &Path,
+    stamp: u64,
+    pid: u32,
+    image: &str,
+) -> Launch {
+    let out_path = allowlist_out_path(out_dir, stamp, pid);
+    let args = allowlist_args(image, &out_path);
+    if already_elevated {
+        Launch::Direct { args }
+    } else {
+        Launch::Elevated { args, out_path }
+    }
 }
 
 /// One Windows command-line argument, quoted the way `CommandLineToArgvW` reads it.
@@ -564,6 +616,88 @@ mod tests {
         let first = plan(true, false, dir, 1, 100);
         let second = plan(true, false, dir, 2, 100);
         assert_ne!(first.out_path(), second.out_path());
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Hardening wave 14: `[허용 목록에서 제거]` — the command, its file, and a declined prompt
+    // -----------------------------------------------------------------------------------
+
+    #[test]
+    fn removing_an_allowlist_entry_from_a_standard_user_asks_for_runas() {
+        let dir = Path::new(r"C:\Users\me\AppData\Local\BlackWall\temp");
+        let launch = allowlist_plan(false, dir, 1_765_500_000_000, 4242, r"C:\Apps\agent.exe");
+        assert!(
+            launch.needs_elevation(),
+            "%ProgramData%\\BlackWall\\allowlist.json is not writable by Users (wave 12), so \
+             the removal has to be elevated"
+        );
+        let out = launch.out_path().expect("an out file").to_path_buf();
+        assert_eq!(
+            out,
+            dir.join("allowlist-remove-1765500000000-4242.json"),
+            "the report is per run and per process"
+        );
+        assert_eq!(
+            launch.args(),
+            vec![
+                "--allowlist-remove",
+                r"C:\Apps\agent.exe",
+                "--json",
+                "--out",
+                out.display().to_string().as_str()
+            ]
+        );
+    }
+
+    #[test]
+    fn an_already_elevated_tray_removes_the_entry_directly() {
+        let dir = Path::new(r"C:\Temp");
+        let launch = allowlist_plan(true, dir, 5, 7, r"C:\Apps\agent.exe");
+        assert!(!launch.needs_elevation());
+        // The direct run writes a report file too (`Launch::out_path` is a doctor concept —
+        // a rescan has no file — so the removal path names it explicitly).
+        let out = allowlist_out_path(dir, 5, 7);
+        assert!(launch.args().contains(&out.display().to_string()));
+        // The same argv as the elevated path: one parser, one failure mode.
+        assert_eq!(launch.args(), allowlist_args(r"C:\Apps\agent.exe", &out));
+        assert!(
+            !launch.args().iter().any(|arg| arg == "--doctor"),
+            "the removal command must not carry doctor flags"
+        );
+    }
+
+    #[test]
+    fn a_korean_path_with_a_space_reaches_the_elevated_child_as_one_argument() {
+        // The user's program can live under a Korean profile folder with a space in it; a
+        // misquoted `lpParameters` would hand the elevated `--allowlist-remove` two arguments
+        // and remove nothing (or the wrong entry).
+        let dir = Path::new(r"C:\Temp");
+        let image = r"C:\사용자\내 문서\Backup\agent.exe";
+        let launch = allowlist_plan(false, dir, 1, 2, image);
+        let parameters = quote_parameters(launch.args());
+        // One quoted token between the flag and the next switch: that is what
+        // `CommandLineToArgvW` hands the elevated child as argv[2].
+        assert!(
+            parameters
+                .contains("--allowlist-remove \"C:\\사용자\\내 문서\\Backup\\agent.exe\" --json"),
+            "{parameters}"
+        );
+    }
+
+    #[test]
+    fn a_declined_allowlist_removal_leaves_no_report_and_says_so() {
+        // A declined prompt is the user's right and changes nothing; the button must say that
+        // instead of showing a red error, and no half-run report may survive to be read as a
+        // later answer.
+        let dir = temp_dir("allowlist_declined");
+        let out = dir.join("allowlist-remove.json");
+        std::fs::write(&out, br#"{"status":"removed"}"#).expect("stale file");
+
+        let answer = finish(&out, ElevationOutcome::Declined);
+        assert_eq!(answer, ElevatedAnswer::Declined);
+        assert!(!out.exists(), "a stale report is cleaned up");
+        assert!(ALLOWLIST_DECLINED_NOTICE.contains("허용 목록은 그대로"));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
