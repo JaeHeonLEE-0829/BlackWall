@@ -135,6 +135,15 @@
 | [KH-113](#kh-113-uac-프롬프트는-자동화할-수-없다--결정-표를-순수-함수로-꺼내-실기-토큰에-대고-단정하라) | UAC 프롬프트는 자동화할 수 없다 — 결정 표를 순수 함수로 꺼내 실기 토큰에 대고 단정하라 | `crates/blackwall-tray/src/{elevate,dashboard/run}.rs`, `crates/blackwall-tray/src/main.rs`(`--elevation-plan`) | `#tooling` `#hardening` `#ui` | 2026-12-13 |
 | [KH-114](#kh-114-상승된-msi는-비승격-세션-1-프로세스를-띄울-수-없다--제약을-문서화하고-매니페스트를-ci가-검사한다) | 상승된 MSI는 비승격 세션 1 프로세스를 띄울 수 없다 — 제약을 문서화하고 매니페스트를 CI가 검사한다 | `installer/BlackWall.wxs`, `scripts/ci-smoke-windows.ps1` | `#installer` `#tray` `#security` | 2026-12-13 |
 | [KH-115](#kh-115-단위-테스트가-programdata를-만지면-그-테스트는-러너의-상태를-검사한다) | 단위 테스트가 `%ProgramData%`를 만지면 그 테스트는 러너의 상태를 검사한다 | `crates/blackwall-svc/src/preflight.rs`(tests) | `#tooling` `#vm-test` `#rust` | 2026-12-13 |
+| [KH-116](#kh-116-동시성은-스레드를-늘린-것이-아니라-한-숫자다--풀-인스턴스-상한-세는-자가-같은-값) | 동시성은 스레드를 늘린 것이 아니라 한 숫자다 — 풀·인스턴스 상한·세는 자가 같은 값 | `crates/blackwall-svc/src/pipe_server.rs` | `#win32` `#performance` `#hardening` | 2026-12-13 |
+| [KH-117](#kh-117-flushfilebuffers에는-데드라인이-없다--답이-전달됐는지는-클라이언트가-닫는-것으로-본다) | `FlushFileBuffers`에는 데드라인이 없다 — 답이 전달됐는지는 클라이언트가 닫는 것으로 본다 | `crates/blackwall-svc/src/pipe_server.rs`(`deliver`, `wait_for_client_close`) | `#win32` `#hardening` `#rust` | 2026-12-13 |
+| [KH-118](#kh-118-요청-크기-예산은-프로토콜-상한과-따로-정한다--동시-연결-수가-메모리-상한을-정한다) | 요청 크기 예산은 프로토콜 상한과 따로 정한다 — 동시 연결 수가 메모리 상한을 정한다 | `crates/blackwall-svc/src/pipe_server.rs`(`IPC_MAX_REQUEST_BYTES`) | `#win32` `#performance` `#hardening` | 2026-12-13 |
+| [KH-119](#kh-119-지연을-재는-도구는-프로세스-시작-시간을-빼고-재야-한다---status-latency) | 지연을 재는 도구는 프로세스 시작 시간을 빼고 재야 한다 — `--status-latency` | `crates/blackwall-tray/src/main.rs`, `options.rs`, `scripts/ci-smoke-windows.ps1` | `#tooling` `#vm-test` `#hardening` | 2026-12-13 |
+| [KH-120](#kh-120-허용-목록-제거도---out-파일로-답한다--runas는-파이프를-주지-않기-때문) | 허용 목록 제거도 `--out` 파일로 답한다 — runas는 파이프를 주지 않기 때문 | `crates/blackwall-svc/src/main.rs`, `crates/blackwall-tray/src/{elevate,dashboard/run,overview}.rs` | `#security` `#ui` `#hardening` | 2026-12-13 |
+| [KH-121](#kh-121-msi의-바로가기는-wxs가-아니라-shortcut-테이블로-검증하라--관리자-설치의-lnk는-도구에-따라-없다) | MSI의 바로가기는 `.wxs`가 아니라 `Shortcut` 테이블로 검증하라 — 관리자 설치의 `.lnk`는 도구에 따라 없다 | `installer/BlackWall.wxs`, `scripts/ci-smoke-windows.ps1`(`Test-MsiShortcutTable`) | `#installer` `#tooling` `#hardening` | 2026-12-13 |
+| [KH-122](#kh-122-이-스모크-스크립트의-어서션에-한글을-쓰지-마라--bom-없는-utf-8을-ansi로-읽는다) | 이 스모크 스크립트의 어서션에 한글을 쓰지 마라 — BOM 없는 UTF-8을 ANSI로 읽는다 | `scripts/ci-smoke-windows.ps1` | `#tooling` `#vm-test` | 2026-12-13 |
+
+---
 
 ---
 
@@ -1720,3 +1729,91 @@
   - 테스트 헬퍼에서 **검사 대상 폴더를 전부** 임시 루트 안으로 지정한다(`intel_dir`, `allowlist_file`, `quarantine_dir`). 기본값에 기대는 설정은 단위 테스트에서 금지.
   - 증상이 **환경 의존**이라 재현이 안 될 때는 ① 그 테스트가 만지지 않은 경로가 있는가 ② CI 러너에서만 존재하는 폴더·ACL이 있는가를 먼저 본다. 이번에는 실패 메시지가 경로를 그대로 알려 줬다.
 - **재발 방지 주의사항**: "건강하다"를 단정하는 테스트를 쓸 때 ① 그 판정이 읽는 모든 경로가 테스트가 만든 것인가 ② 기본값이 머신 전역 경로로 해석되는 설정을 쓰지 않았는가 ③ 러너 이미지가 바뀌어도 같은 답이 나오는가를 확인하십시오.
+
+### [KH-116] 동시성은 스레드를 늘린 것이 아니라 한 숫자다 — 풀·인스턴스 상한·세는 자가 같은 값
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/pipe_server.rs`(`IPC_MAX_CONCURRENT`, `PIPE_INSTANCES`, `Connections`, `worker`)
+- **태그**: `#win32` `#performance` `#hardening`
+- **상황 / 증상**: 서비스가 Named Pipe 인스턴스를 **하나씩 순차로** 서비스했고, 파이프 DACL은 모든 대화형 사용자에게 연결을 허용한다. 그래서 ① 아무것도 쓰지 않는 클라이언트가 단일 서빙 스레드를 자기 idle 예산(2초) 동안 잡았고, ② 그 순간 트레이의 `[오탐: 재개]`/`[프로세스 종료]`/`--status`가 그 뒤에 줄을 섰다. 랜섬웨어 동결 중이라면 정확히 사용자가 기다릴 수 없는 순간이다.
+- **원인**: `ConnectNamedPipe`는 **블로킹**이라 "여러 연결을 동시에 받는" 방법이 하나뿐이다 — 인스턴스마다 기다리는 스레드. 인스턴스를 미리 만들어 두고(`CreateNamedPipeW`) 한 스레드가 순서대로 `ConnectNamedPipe`를 부르는 구조는, 연결된 클라이언트를 **서비스하기 전까지** 다음 인스턴스에 `ConnectNamedPipe`를 걸 수 없어서 동시성이 생기지 않는다(클라이언트는 연결은 되지만 응답은 순차).
+- **검증된 해결책**:
+  - `IPC_MAX_CONCURRENT = 8`개의 워커 스레드가 각자 **create → ConnectNamedPipe → serve → DisconnectNamedPipe → close** 루프를 돈다. 8개 중 하나가 클라이언트를 서비스하는 동안 나머지 7개는 `ConnectNamedPipe`에서 기다리므로 다음 요청은 즉시 받힌다.
+  - `CreateNamedPipeW`의 `nMaxInstances`도 **같은 8**로 준다. 9번째 연결은 커널이 `ERROR_PIPE_BUSY`로 거절하고, 트레이는 읽기 요청을 재시도한다(KH-018·KH-057) — 즉 "줄 세우기"가 아니라 "지금은 안 됨"이 된다.
+  - 워커 수를 인위적으로 늘리면 상한이 저절로 올라가므로, `Connections` 카운터(`try_enter`/`Slot`)가 **같은 규칙을 테스트 가능한 곳에** 한 번 더 적는다. 슬롯을 못 얻은 워커는 그 연결을 **응답 없이 닫는다**(상한을 넘겨 서비스하는 것보다 낫다).
+  - Wave 13의 **다음 인스턴스 선-arm**(KH-018)은 풀에서는 불필요하다: 다른 워커들이 이미 이름을 살려 두고 있고, 워커당 인스턴스를 2개 잡으면 커널 버퍼가 두 배가 된다.
+- **재발 방지 주의사항**: "동시 접속 지원"을 스레드 개수만 늘려 주장하지 마십시오. ① 인스턴스 상한과 서비스 동시성이 **같은 숫자**인가 ② 그 숫자가 어디에 적혀 있고 테스트가 그것을 아는가 ③ 상한을 넘은 연결이 **조용히 사라지는가, 답을 받는가**(여기서는 커널의 BUSY + 클라이언트 재시도) ④ 스레드마다 잡는 커널/유저 버퍼가 예산 안인가를 확인하십시오.
+
+### [KH-117] `FlushFileBuffers`에는 데드라인이 없다 — 답이 전달됐는지는 클라이언트가 닫는 것으로 본다
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/pipe_server.rs`(`deliver`, `client_state`, `wait_for_client_close`, `IPC_REPLY_DRAIN_MS`)
+- **태그**: `#win32` `#hardening` `#rust`
+- **상황 / 증상**: KH-066 이후 서버는 응답을 `WriteFile`한 뒤 **`FlushFileBuffers`**를 호출해 "클라이언트가 다 읽을 때까지" 기다렸다. 그 호출에는 **타임아웃 인자도, 취소 경로도** 없다. 질문만 하고 답을 읽지 않는 클라이언트 하나가 그 스레드를 **프로세스 수명 내내** 잡을 수 있었고, 스레드가 하나뿐이던 시절에는 그것이 곧 "비승격 프로세스가 IPC 전체를 멈출 수 있다"였다.
+- **검증된 해결책**:
+  - 전달을 **기다리지 않고 관찰**한다: 우리 클라이언트는 한 프레임을 읽고 **즉시 파이프를 닫으므로**, 서버는 `PeekNamedPipe`로 그 닫힘을 본다(`ERROR_BROKEN_PIPE` / `ERROR_PIPE_NOT_CONNECTED` / `ERROR_NO_DATA`).
+  - 대기는 `IPC_REPLY_DRAIN_MS`(1.5초)로 유한하다. 시간이 지나면 그 인스턴스만 버리고 워커는 다음 클라이언트를 받는다. `ipc_reply_undelivered`가 그 사실을 남긴다.
+  - KH-066의 교훈(닫기 전에 전달)은 유지된다: 닫힘을 **본 뒤에** `DisconnectNamedPipe`하므로 정상 클라이언트의 응답은 버려지지 않는다. 버려지는 것은 **읽지 않는** 클라이언트의 응답뿐이다.
+  - 판정 로직은 클로저 주입(`wait_for_client_close`)으로 꺼내 Linux에서 세 가지 종결(닫힘/영원히 열림/조회 불가)을 모두 테스트한다.
+- **재발 방지 주의사항**: "전달 보장"을 `FlushFileBuffers`처럼 **데드라인 없는 API**로 구현했다면, 그 보장은 상대가 협조할 때만 성립한다. ① 상한이 있는가 ② 상한이 지났을 때 무엇을 잃는지 문장으로 말할 수 있는가 ③ 그 손실이 액션(부작용) 응답인지 읽기 응답인지 구분했는가(KH-057)를 확인하십시오.
+
+### [KH-118] 요청 크기 예산은 프로토콜 상한과 따로 정한다 — 동시 연결 수가 메모리 상한을 정한다
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/pipe_server.rs`(`IPC_MAX_REQUEST_BYTES`, `IPC_READ_CHUNK_BYTES`, `request_over_budget`)
+- **태그**: `#win32` `#performance` `#hardening`
+- **상황 / 증상**: 프로토콜의 `MAX_FRAME_BYTES`(1 MiB)는 **응답**(동결 프로세스 목록이 길어질 수 있다)을 위한 값이다. 그 상한을 요청에도 그대로 쓰면, 동시 연결 8개가 각각 1 MiB 프레임을 조립하는 동안 서비스가 8 MiB를 붙들 수 있다. 상시 RAM 예산이 25MB인 제품에서 그것은 "폭주가 OOM을 만든다"는 뜻이다.
+- **검증된 해결책**:
+  - **요청 예산은 따로**: `IPC_MAX_REQUEST_BYTES = 64 KiB`(실제 요청은 1 KiB 안팎). 읽기마다 `request_over_budget(buffered)`를 검사해 넘으면 **본문을 더 읽기 전에** 거절하고 로그를 남긴다.
+  - 읽기 청크도 16 KiB로 줄여 연결당 유저 공간 버퍼를 작게 유지한다(`PIPE_BUFFER_BYTES` 64 KiB는 **커널** 파이프 버퍼로 유지 — 작은 응답이 블로킹 없이 복사되게 하려면 필요하다).
+  - 불변식을 **컴파일 타임**에 단정한다: `IPC_MAX_REQUEST_BYTES < MAX_FRAME_BYTES`, `IPC_READ_CHUNK_BYTES <= IPC_MAX_REQUEST_BYTES`, `IPC_MAX_REQUEST_BYTES * IPC_MAX_CONCURRENT <= 1 MiB`. 동시성을 바꾸는 사람이 예산도 같이 보게 된다.
+- **재발 방지 주의사항**: 프레임/메시지 상한을 하나만 두면 그것은 **가장 큰 합법 메시지**를 기준으로 정해지고, 동시성은 그 위에 곱해진다. ① 요청과 응답의 상한이 같은가 ② 상한 × 동시성이 메모리 예산 안인가 ③ 그 곱을 테스트가 아는가를 확인하십시오.
+
+### [KH-119] 지연을 재는 도구는 프로세스 시작 시간을 빼고 재야 한다 — `--status-latency`
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `crates/blackwall-tray/src/main.rs`(`print_status_latency`, `latency_line`), `options.rs`(`--status-latency`, `--repeat`), `scripts/ci-smoke-windows.ps1`
+- **태그**: `#tooling` `#vm-test` `#hardening`
+- **상황 / 증상**: "무언 클라이언트가 붙어 있어도 `--status`가 500ms 안에 답하는가"를 CI에서 재려 했더니, `--status` 한 번은 **프로세스 시작 + DLL 로드 + 파이프 왕복**이다. 러너가 느린 날에는 파이프가 멀쩡해도 500ms를 넘고, 반대로 파이프가 순차 서비스로 돌아가도 측정이 흔들린다. 프로세스 시작 시간이 측정 대상을 덮는다.
+- **검증된 해결책**:
+  - `blackwall-tray --status-latency [--repeat N]`(기본 5, 1~50 클램프)를 추가해 **한 프로세스 안에서** N번 왕복하고 `min_ms`/`max_ms`/`avg_ms`를 한 줄로 출력한다. 재시도 없이 1회 시도만 잰다 — 재시도는 찾으려는 지연을 숨긴다.
+  - 스모크는 ① 기준선(피어 없음) ② 무언 피어 6개를 붙든 상태 각각에서 `max_ms < 500`을 단정하고, 0ms는 **정상**(로컬 파이프는 1ms 미만)으로 취급한다.
+  - 집계 문장은 순수 함수(`latency_line`)로 꺼내 테스트한다 — 측정이 하나도 없을 때 `max_ms=0`(즉 "즉시")을 출력하지 않는 것까지.
+- **재발 방지 주의사항**: 성능 주장을 프로세스 실행 시간으로 재면 그 숫자는 **무엇을 재는지 모르는 숫자**다. ① 측정 대상(파이프/자식/DB)별로 한 프로세스 안에서 반복하는 모드를 만들었는가 ② 재시도를 끈 상태로 쟀는가 ③ "0ms"가 가능한 정상값인지 아닌지를 구분했는가를 확인하십시오.
+
+### [KH-120] 허용 목록 제거도 `--out` 파일로 답한다 — runas는 파이프를 주지 않기 때문
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/main.rs`(`allowlist_remove`, `emit_report`), `crates/blackwall-svc/src/doctor.rs`(`write_report`), `crates/blackwall-tray/src/{elevate,dashboard/run,dashboard/overview,dashboard}.rs`
+- **태그**: `#security` `#ui` `#hardening`
+- **상황 / 증상**: `allowlist_hash_mismatch` 배너의 두 번째 갈래("재개하지 마십시오")는 사용자를 **관리자 권한 명령 창에서 `blackwall-svc --allowlist-remove "<경로>"`를 직접 타이핑하는 일**로 보냈다. `%ProgramData%\BlackWall\allowlist.json`은 Wave 12 이후 `Users` 쓰기 불가이므로 승격이 필요하고, 트레이에는 그 버튼이 없었다.
+- **검증된 해결책**:
+  - `--allowlist-remove`에 **`--out <PATH>`**를 추가한다(`--doctor`와 같은 원자적 temp+rename, stdout은 비어 있음). 트레이의 `[허용 목록에서 제거]`는 표준 사용자일 때 `ShellExecuteExW runas`로 이 명령을 띄우고, **파이프가 없으므로 파일로** 답을 받는다(KH-111의 같은 규칙). 이미 승격된 트레이는 같은 명령을 자식 프로세스로 직접 실행한다 — **두 경로의 argv와 파일 계약이 같아서** 파서·실패 모드가 하나다.
+  - 트레이는 답을 `elevate::read_out`(링크 거부·4 MiB 상한)으로 읽고, 자기 임시 파일은 읽은 뒤 지운다(`finish`와 같은 규칙). 결과는 두 가지가 아니라 **여섯 가지 문장**이다: Removed(남은 건수 포함) / NotListed / NoFile / Damaged / Declined(오류 아님) / StillRunning.
+  - 버튼은 **최신 사건이 `hash_mismatch`일 때만** 활성화된다. 제거할 경로를 말할 수 없는 버튼은 거짓말이다(KH-052).
+  - 헤드리스 쌍둥이 `blackwall-tray --allowlist-remove <PATH>`를 두어 스모크가 **실제 경로**(계획 → 자식 → 문서 → 문장)를 승격된 러너에서 그대로 검증한다. 스모크는 `ProgramData` 환경 변수를 임시 폴더로 돌려 러너의 실제 목록을 건드리지 않는다(`default_allowlist_path`가 `ProgramData`를 읽는다).
+- **재발 방지 주의사항**: 승격이 필요한 쓰기 기능을 만들 때 ① 답을 **파일**로 받는 계약이 있는가 ② 그 파일을 읽는 쪽에 링크·크기 가드가 있는가 ③ 취소(거부)·시간 초과·손상 파일이 각각 **다른 문장**인가 ④ 실패를 성공처럼 보이게 하는 기본값(`status` 미상 → "완료")이 없는가를 확인하십시오.
+
+### [KH-121] MSI의 바로가기는 `.wxs`가 아니라 `Shortcut` 테이블로 검증하라 — 관리자 설치의 `.lnk`는 도구에 따라 없다
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `installer/BlackWall.wxs`(`StartMenuComponents`), `scripts/ci-smoke-windows.ps1`(`Test-MsiShortcutTable`), `crates/blackwall-svc/src/install_layout.rs`
+- **태그**: `#installer` `#tooling` `#hardening`
+- **상황 / 증상**: 시작 메뉴 바로가기를 추가하고 `msiexec /a`(관리자 설치)로 뜯어 `.lnk`가 나오는지로 검증하려 했다. 관리자 설치는 **파일을 복사하는** 단계이고 `.lnk` 생성은 셸/Shortcut 테이블 처리에 달려 있어, 이미지에 `.lnk`가 **있을 수도 없을 수도** 있다. `.lnk` 유무로 단정하면 도구 버전에 따라 빨간 실행이 난다.
+- **검증된 해결책**:
+  - 권위는 **`Shortcut` 테이블**이다: `WindowsInstaller.Installer` COM으로 `SELECT Shortcut, Directory_, Name, Target, WkDir FROM Shortcut`을 읽어 `Target`이 `[INSTALLFOLDER]blackwall-tray.exe`인지 단정한다(포맷 문자열이라 설치 경로를 몰라도 된다).
+  - `.lnk`는 **있으면 보고**, 있으면 이름(`BlackWall.lnk`)과 **최대 1개**만 단정한다. 페이로드 개수 계산에서는 `.lnk`를 빼고 센다(패키지 내용 검사는 "예상 밖 파일"을 잡는 검사이므로).
+  - `.wxs` 감사(정적)는 별도로 유지한다: `ProgramMenuFolder` 아래 폴더, `Target`이 트레이, `Advertise` 없음, `RemoveFolder On="uninstall"`, 그리고 **Feature가 그 ComponentGroup을 참조**하는지(참조 없는 fragment는 컴파일되고 설치되지 않는다).
+  - 비광고(non-advertised) 바로가기는 컴포넌트의 **key path가 될 수 없다** — HKCU 마커 값을 key path로 두는 WiX 표준 패턴을 쓴다.
+- **재발 방지 주의사항**: 패키지 산출물을 "설치해 보지 않고" 검증할 때 ① 그 사실의 **권위 있는 표**(MSI 테이블)를 읽었는가 ② 파일 시스템 부산물에 의존하는 단정은 **있을 때만** 검사하는가 ③ `Feature`→`ComponentGroup`→`Component` 사슬이 닫혀 있는가를 확인하십시오.
+
+### [KH-122] 이 스모크 스크립트의 어서션에 한글을 쓰지 마라 — BOM 없는 UTF-8을 ANSI로 읽는다
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `scripts/ci-smoke-windows.ps1`
+- **태그**: `#tooling` `#vm-test`
+- **상황 / 증상**: 대시보드 버튼을 `... enabled=false label=허용 목록에서 제거`로 단정하려 했다. 이 파일은 **BOM 없는 UTF-8**이고 Windows PowerShell 5.1은 그런 파일을 시스템 ANSI 코드페이지로 읽는다 — 문자열 리터럴이 깨져 비교가 실패하고, 실패 원인은 "버튼이 없다"로 보인다.
+- **검증된 해결책**:
+  - 어서션은 **ASCII 식별자와 상태**로만 쓴다(`button id=dashboard:allowlist-remove:<pid> enabled=false`). 라벨은 번역이고 id는 계약이다 — 화면 문구를 검증해야 한다면 트레이가 `--out`으로 쓰는 UTF-8 파일을 `Get-Content -Encoding UTF8`으로 읽어 비교한다.
+  - 이 파일의 한글은 **주석에만** 둔다(깨져도 실행에는 영향이 없다).
+- **재발 방지 주의사항**: PowerShell 5.1이 읽는 스크립트에서 비ASCII를 **동작**에 쓰려면 ① 파일에 BOM을 넣었는가 ② 아니면 ASCII만 쓰는가 ③ 명령 출력과 비교할 때 그 출력의 인코딩을 명시했는가를 확인하십시오.
