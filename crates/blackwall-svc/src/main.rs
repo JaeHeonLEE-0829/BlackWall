@@ -41,6 +41,7 @@ mod firewall;
 mod flt_port;
 mod freezer;
 mod hygiene;
+mod install_layout;
 mod instance;
 mod intel;
 mod isolation;

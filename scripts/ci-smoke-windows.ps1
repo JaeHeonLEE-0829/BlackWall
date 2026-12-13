@@ -62,7 +62,16 @@
          files (a numbered neighbour for a taken name, `skip` leaving the folder alone, and a
          second run that writes no third copy), and `crash_state.json` — written by a real
          console run, read by the doctor's fourteenth check, which must call an unresolved
-         restart loop a FAIL and retire it after a clean shutdown.
+         restart loop a FAIL and retire it after a clean shutdown,
+     16. hardening wave 12: the data folder ACL — eighteen `util:PermissionEx` rows in the
+         `.wxs` (six folders x SYSTEM/Administrators full, Users read-only, all inheritable)
+         and the same rows read back out of the built MSI through `MsiLockPermissionsEx`, so
+         a package that lost them fails here and not on the user's PC; the recovery wizard's
+         collision policy end to end (`--print-recover --on-conflict skip|overwrite` must
+         appear in the argument vector *and* in the document the service echoes, and a typo
+         must be a usage error); and the retention pass on damaged artifacts (0-byte
+         `incident.json`/`key_candidates.json`/`recover_checkpoint.json`, a read-only dump
+         that must be either freed or named in the errors, never skipped silently).
 
     PowerShell 5.1 compatible by design (KH-004): no `&&`, no `??`, no ternary, explicit
     `-Encoding utf8`, and every native call checked through `$LASTEXITCODE`.
@@ -558,6 +567,26 @@ function Invoke-StaticChecks {
         Assert-True -Condition ($wxsCode -match 'MajorUpgrade[^>]*Schedule="afterInstallValidate"') -Message "the old version is removed before the new one is installed (the old uninstall cannot delete the new service)" | Out-Null
         Assert-True -Condition ($wxsCode -match 'ServiceControl[^>]*Remove="uninstall"') -Message "uninstall deregisters the service instead of leaving an orphan registration" | Out-Null
         Assert-True -Condition ($wxsCode -match 'ServiceControl[^>]*Wait="yes"') -Message "the installer waits for the service to stop (a killed service strands suspended processes)" | Out-Null
+
+        # Hardening wave 12: the data folder's ACL. `%ProgramData%\BlackWall` holds the
+        # allowlist, the rule bundles and the intelligence database, so a standard user who
+        # could write there could decide what BlackWall protects. Every data folder carries
+        # an explicit, inheritable ACL: SYSTEM and Administrators full, Users read-only.
+        # The Rust test `install_layout` asserts the same table; this one runs against the
+        # source the MSI is actually built from in this job.
+        $aclEntries = [regex]::Matches($wxsCode, '<util:PermissionEx[^>]*/>')
+        Assert-True -Condition ($aclEntries.Count -eq 18) -Message ("six data folders x three accounts carry a PermissionEx ACL (found " + $aclEntries.Count + ")") | Out-Null
+        $usersWrite = @($aclEntries | Where-Object {
+            $_.Value -match 'User="Users"' -and $_.Value -match 'GenericAll="yes"|GenericWrite="yes"|Write="yes"|CreateFile="yes"|CreateChild="yes"|Append="yes"|Delete="yes"|DeleteChild="yes"|ChangePermission="yes"|TakeOwnership="yes"'
+        })
+        Assert-True -Condition ($usersWrite.Count -eq 0) -Message ("no data folder grants Users a write right (found " + $usersWrite.Count + ")") | Out-Null
+        $usersRead = @($aclEntries | Where-Object { $_.Value -match 'User="Users"' -and $_.Value -match 'Read="yes"' })
+        Assert-True -Condition ($usersRead.Count -eq 6) -Message ("all six data folders let the unelevated tray read the quarantine's JSON (found " + $usersRead.Count + ")") | Out-Null
+        $systemFull = @($aclEntries | Where-Object { $_.Value -match 'User="SYSTEM"' -and $_.Value -match 'GenericAll="yes"' })
+        Assert-True -Condition ($systemFull.Count -eq 6) -Message ("the service owns all six data folders (found " + $systemFull.Count + ")") | Out-Null
+        $inheritable = @($aclEntries | Where-Object { $_.Value -match 'Inheritable="yes"' })
+        Assert-True -Condition ($inheritable.Count -eq 18) -Message ("every ACL entry is inheritable, so incident folders created later inherit it (found " + $inheritable.Count + ")") | Out-Null
+        Assert-True -Condition (-not $wxsCode.ToLower().Contains("localappdata")) -Message "the package owns no per-user folder (the tray writes under LOCALAPPDATA itself)" | Out-Null
         # The polite half of the tray close only works because the tray answers WM_CLOSE:
         # `--close-selftest` proves it at run time, this pins the source that makes it possible.
         $closeWindowSource = Join-Path $repoRoot "crates\blackwall-tray\src\close_window.rs"
@@ -656,8 +685,44 @@ function Invoke-MsiBuild {
     $script:msiPath = $msiOutput
 }
 
+function Test-MsiLockPermissions {
+    # Reads the `MsiLockPermissionsEx` table out of a built MSI.
+    #
+    # `util:PermissionEx` does not become a property of the package by itself: it compiles into
+    # this table, which a deferred custom action applies at install time. The `.wxs` assertions
+    # in Invoke-InstallerAudit prove the *source*; this proves the entry survived the build
+    # (a WiX version that silently ignored the element would fail here, not on the user's PC).
+    #
+    # The COM API is `WindowsInstaller.Installer`, late-bound: PowerShell cannot call its
+    # methods directly, so every call goes through InvokeMember. The SQL is single-quoted
+    # because PowerShell has no backslash escapes and a backtick inside a double-quoted string
+    # would be read as an escape (KH-063).
+    param([string]$MsiPath = "")
+    $rows = @()
+    try {
+        $installer = New-Object -ComObject WindowsInstaller.Installer
+        $database = $installer.GetType().InvokeMember("OpenDatabase", "InvokeMethod", $null, $installer, @($MsiPath, 0))
+        $query = 'SELECT `LockObject`, `Table`, `SDDLText` FROM `MsiLockPermissionsEx`'
+        $view = $database.GetType().InvokeMember("OpenView", "InvokeMethod", $null, $database, @($query))
+        $view.GetType().InvokeMember("Execute", "InvokeMethod", $null, $view, $null) | Out-Null
+        while ($true) {
+            $record = $view.GetType().InvokeMember("Fetch", "InvokeMethod", $null, $view, $null)
+            if ($null -eq $record) { break }
+            $row = @{}
+            $row["LockObject"] = [string]$record.GetType().InvokeMember("StringData", "GetProperty", $null, $record, @(1))
+            $row["Table"] = [string]$record.GetType().InvokeMember("StringData", "GetProperty", $null, $record, @(2))
+            $row["Sddl"] = [string]$record.GetType().InvokeMember("StringData", "GetProperty", $null, $record, @(3))
+            $rows += [pscustomobject]$row
+        }
+        $view.GetType().InvokeMember("Close", "InvokeMethod", $null, $view, $null) | Out-Null
+    } catch {
+        Write-Summary ("[smoke] MsiLockPermissionsEx is unreadable: " + $_.Exception.Message)
+        return $null
+    }
+    return $rows
+}
+
 function Invoke-MsiUnpackCheck {
-    # A `wix build` proves the MSI compiles. It does **not** prove that the package the user
     # downloads contains the binaries, in the layout the service expects — a `<File Source>`
     # that points at the wrong folder or a `<ifdef>` that silently drops a component builds
     # cleanly and installs nothing useful.
@@ -808,6 +873,29 @@ function Invoke-MsiUnpackCheck {
         $payloadNote = "two executables plus sys/inf/cat"
     }
     Assert-True -Condition ($payload.Count -le $expectedPayload) -Message ("the package holds only the expected files (" + $payload.Count + " payload file(s) found, at most " + $expectedPayload + " expected: " + $payloadNote + ")") | Out-Null
+
+    # Hardening wave 12: the data folder ACL inside the package. `util:PermissionEx` compiles
+    # into `MsiLockPermissionsEx`, and that table is what the installer applies to
+    # `%ProgramData%\BlackWall`. 18 rows = six folders x three accounts; six distinct lock
+    # objects = six folders. Whether the ACL really lands on the folder needs a real install
+    # (scripts/vm-test/run-e2e.ps1 asserts the DACL there), but a package that lost the table
+    # would install a data folder any standard user could edit.
+    $lockRows = Test-MsiLockPermissions -MsiPath $MsiPath
+    if ($null -eq $lockRows) {
+        Assert-True -Condition $false -Message "the MSI carries the data folder ACL (MsiLockPermissionsEx table)" | Out-Null
+    } else {
+        $lockObjects = @($lockRows | ForEach-Object { $_.LockObject } | Sort-Object -Unique)
+        Write-Summary ("[smoke] MSI ACL: " + $lockRows.Count + " PermissionEx row(s), " + $lockObjects.Count + " folder(s): " + ($lockObjects -join ","))
+        Assert-True -Condition ($lockRows.Count -eq 18) -Message ("the package carries six folders x three accounts of ACL rows (found " + $lockRows.Count + ")") | Out-Null
+        Assert-True -Condition ($lockObjects.Count -eq 6) -Message ("the ACL rows cover six distinct data folders (found " + $lockObjects.Count + ")") | Out-Null
+        $emptySddl = @($lockRows | Where-Object { [string]::IsNullOrWhiteSpace($_.Sddl) })
+        Assert-True -Condition ($emptySddl.Count -eq 0) -Message "no ACL row is empty" | Out-Null
+        # BUILTIN\Users must appear (the unelevated tray reads the quarantine's JSON), and the
+        # SI SID spelling is accepted as well as the alias: both are the same account.
+        $usersRows = @($lockRows | Where-Object { $_.Sddl -match ';;;BU\)' -or $_.Sddl -match ';;;S-1-5-32-545\)' })
+        Assert-True -Condition ($usersRows.Count -eq 6) -Message ("every data folder has an ACL row for BUILTIN\Users (found " + $usersRows.Count + ")") | Out-Null
+        if ($lockRows.Count -gt 0) { Write-Summary ("[smoke] MSI ACL sample: " + $lockRows[0].LockObject + " -> " + $lockRows[0].Sddl) }
+    }
 
     Remove-DirectoryWithRetry -Path $unpackRoot
 }
@@ -1482,6 +1570,35 @@ try {
         # usage error the user sees immediately rather than a silent choice between them.
         $contradiction = Invoke-Svc -SvcArgs @("--recover", $latest.FullName, "--overwrite", "--on-conflict", "skip", "--json") -Label "recover-conflict-contradiction"
         Assert-True -Condition ($contradiction.ExitCode -eq 2) -Message ("--overwrite with --on-conflict skip is refused as a usage error (exit " + $contradiction.ExitCode + ")") | Out-Null
+
+        # 10b-quinque. Conflict policy in the wizard (hardening wave 12).
+        #
+        #   Wave 11 taught the *service* three answers; the user still had no way to choose
+        #   one, because the recovery tab sent no flag and the default was invisible. The tab
+        #   now has a radio group, and the headless dump proves the chain end to end: the
+        #   chosen policy must appear in the argument vector the tray builds AND in the
+        #   document the service echoes back (`applied=`). A window is not needed for either.
+        $policyDefault = Invoke-TrayExpect -TrayArgs @("--print-recover", $latest.FullName) -Expected "recover on_conflict="
+        Assert-True -Condition ($policyDefault.ExitCode -eq 0) -Message ("blackwall-tray --print-recover exited 0 (got " + $policyDefault.ExitCode + ")") | Out-Null
+        Assert-True -Condition ($policyDefault.Output.Contains("recover on_conflict=rename")) -Message "the wizard's default conflict policy is rename (the safe answer)" | Out-Null
+        Assert-True -Condition ($policyDefault.Output.Contains("applied=rename")) -Message "the service confirms it ran the wizard's default policy" | Out-Null
+        Assert-True -Condition ($policyDefault.Output.Contains("renamed=0 conflict_skipped=0 already_present=0")) -Message "a dry run renames, skips and duplicates nothing" | Out-Null
+        Assert-True -Condition ($policyDefault.Output.Contains("label=")) -Message "the dump carries the label the radio group shows" | Out-Null
+        # The plaintext goes where the *unelevated* tray may write: LOCALAPPDATA, never the
+        # shared ProgramData folder whose ACL gives Users read only (hardening wave 12).
+        Assert-True -Condition ($policyDefault.Output -match "(?i)output_dir=.*AppData\\Local\\BlackWall\\Recovered") -Message ("the wizard's default output folder is under LOCALAPPDATA: " + ((($policyDefault.Output -split "`r?`n") | Where-Object { $_.StartsWith("output_dir=") }) -join " | ")) | Out-Null
+        Assert-True -Condition (-not ($policyDefault.Output -match "(?i)output_dir=.*ProgramData")) -Message "the wizard never defaults to a folder a standard user cannot write" | Out-Null
+        Write-Summary ("[smoke] tray conflict policy: " + ((($policyDefault.Output -split "`r?`n") | Where-Object { $_.StartsWith("recover on_conflict=") }) -join " | "))
+        foreach ($policy in @("skip", "overwrite")) {
+            $chosen = Invoke-TrayExpect -TrayArgs @("--print-recover", $latest.FullName, "--on-conflict", $policy) -Expected ("recover on_conflict=" + $policy)
+            Assert-True -Condition ($chosen.ExitCode -eq 0) -Message ("--print-recover --on-conflict " + $policy + " exited 0 (got " + $chosen.ExitCode + ")") | Out-Null
+            Assert-True -Condition ($chosen.Output.Contains("recover on_conflict=" + $policy)) -Message ("the wizard carries the chosen policy: " + $policy) | Out-Null
+            Assert-True -Condition ($chosen.Output.Contains("applied=" + $policy)) -Message ("the service ran the policy the wizard chose: " + $policy) | Out-Null
+            Write-Summary ("[smoke] tray conflict policy " + $policy + ": " + ((($chosen.Output -split "`r?`n") | Where-Object { $_.StartsWith("recover on_conflict=") }) -join " | "))
+        }
+        # A typo is a usage error with the list of answers, never a silent fall back to rename.
+        $badPolicy = Invoke-Tray -TrayArgs @("--print-recover", $latest.FullName, "--on-conflict", "keep")
+        Assert-True -Condition ($badPolicy.ExitCode -eq 2) -Message ("--on-conflict with an unknown policy is a usage error (exit " + $badPolicy.ExitCode + ")") | Out-Null
     }
 
     # 10b-ter. Extreme-condition resilience (hardening wave 1): a damaged key file and a file
@@ -3411,6 +3528,71 @@ try {
     Assert-True -Condition (-not (Test-Path -LiteralPath (Join-Path $retentionRoot "blackwall_intel.db.corrupt-1700000000004"))) -Message "the oldest backup was removed and the newest three were kept" | Out-Null
     Write-Summary ("[smoke] retention workspace kept for inspection: " + $retentionRoot)
 
+    # 17b. Extreme-condition pruning (hardening wave 12): the files a damaged incident folder
+    #      hands back. A 0-byte `incident.json`, a 0-byte `key_candidates.json` and a 0-byte
+    #      `recover_checkpoint.json` are what a power cut leaves behind, and none of them may
+    #      stop the retention pass: the folder is still a folder, its age is still its age, and
+    #      "bounded disk" cannot depend on the metadata inside.
+    $damagedQuarantine = Join-Path $retentionRoot "QuarantineDamaged"
+    New-Item -ItemType Directory -Path $damagedQuarantine -Force | Out-Null
+    # Seven ancient folders, each holding the three 0-byte files a power cut leaves behind.
+    # The policy keeps the newest five incidents, so exactly the two oldest must go.
+    for ($i = 1; $i -le 7; $i++) {
+        $damagedDir = Join-Path $damagedQuarantine ("16100000000" + $i + "-" + $i)
+        New-Item -ItemType Directory -Path $damagedDir -Force | Out-Null
+        foreach ($emptyName in @("incident.json", "key_candidates.json", "recover_checkpoint.json")) {
+            [System.IO.File]::WriteAllBytes((Join-Path $damagedDir $emptyName), [byte[]]@())
+        }
+        # Older by index: #1 is the oldest and is removed first.
+        (Get-Item -LiteralPath $damagedDir).LastWriteTime = $ancient.AddDays(-$i)
+    }
+    $damagedOldest = Join-Path $damagedQuarantine "161000000001-1"
+    $damagedSecond = Join-Path $damagedQuarantine "161000000002-2"
+    $damagedPrune = Invoke-Svc -SvcArgs @("--prune-only", "--json", "--quarantine-dir", $damagedQuarantine) -Label "prune-damaged"
+    $damagedDocument = ConvertFrom-JsonDocument -Text $damagedPrune.Output
+    Assert-True -Condition ($damagedPrune.ExitCode -eq 0) -Message ("--prune-only on a folder of 0-byte artifacts exits 0 (got " + $damagedPrune.ExitCode + ")") | Out-Null
+    if ($null -ne $damagedDocument) {
+        $damagedRemoved = Get-JsonField -Document $damagedDocument -Name "removed"
+        $damagedErrors = @(Get-JsonField -Document $damagedDocument -Name "errors")
+        Write-Summary ("[smoke] prune damaged: removed=" + $damagedRemoved + " errors=" + $damagedErrors.Count)
+        Assert-True -Condition ($damagedRemoved -eq 2) -Message ("the two oldest 0-byte incident folders were pruned (removed=" + $damagedRemoved + ")") | Out-Null
+        Assert-True -Condition ($damagedErrors.Count -eq 0) -Message "pruning a 0-byte incident folder is not an error" | Out-Null
+    }
+    Assert-True -Condition (-not (Test-Path -LiteralPath $damagedOldest)) -Message "the oldest folder is gone despite its 0-byte incident.json" | Out-Null
+    Assert-True -Condition (-not (Test-Path -LiteralPath $damagedSecond)) -Message "the second oldest folder is gone too" | Out-Null
+    $damagedLeft = @(Get-ChildItem -LiteralPath $damagedQuarantine -Directory -ErrorAction SilentlyContinue)
+    Assert-True -Condition ($damagedLeft.Count -eq 5) -Message ("five damaged incidents remain, inside the policy's floor (" + $damagedLeft.Count + ")") | Out-Null
+
+    # A read-only artifact (a restore tool can bring that attribute back with the file) must
+    # never be skipped *silently*: either the folder is freed or the pass says it could not.
+    # Which of the two happens depends on the file system and on how the Rust runtime deletes
+    # read-only files, so the assertion is the rule, not one particular outcome.
+    $readOnlyQuarantine = Join-Path $retentionRoot "QuarantineReadOnly"
+    New-Item -ItemType Directory -Path $readOnlyQuarantine -Force | Out-Null
+    for ($i = 1; $i -le 7; $i++) {
+        $readOnlyDir = Join-Path $readOnlyQuarantine ("16200000000" + $i + "-" + $i)
+        New-Item -ItemType Directory -Path $readOnlyDir -Force | Out-Null
+        $lockedPath = Join-Path $readOnlyDir "fast_rw_dump.bin"
+        [System.IO.File]::WriteAllBytes($lockedPath, [System.Text.Encoding]::UTF8.GetBytes("dump"))
+        (Get-Item -LiteralPath $lockedPath).IsReadOnly = $true
+        (Get-Item -LiteralPath $readOnlyDir).LastWriteTime = $ancient.AddDays(-$i)
+    }
+    $readOnlyPrune = Invoke-Svc -SvcArgs @("--prune-only", "--json", "--quarantine-dir", $readOnlyQuarantine) -Label "prune-readonly"
+    $readOnlyDocument = ConvertFrom-JsonDocument -Text $readOnlyPrune.Output
+    if ($null -ne $readOnlyDocument) {
+        $readOnlyRemoved = Get-JsonField -Document $readOnlyDocument -Name "removed"
+        $readOnlyErrors = @(Get-JsonField -Document $readOnlyDocument -Name "errors")
+        $readOnlyLeft = @(Get-ChildItem -LiteralPath $readOnlyQuarantine -Directory -ErrorAction SilentlyContinue).Count
+        Write-Summary ("[smoke] prune read-only: removed=" + $readOnlyRemoved + " errors=" + $readOnlyErrors.Count + " left=" + $readOnlyLeft + " exit=" + $readOnlyPrune.ExitCode)
+        $freedEverything = ($readOnlyRemoved -eq 2 -and $readOnlyErrors.Count -eq 0 -and $readOnlyLeft -eq 5)
+        $reportedEveryRefusal = ($readOnlyRemoved -eq 0 -and $readOnlyErrors.Count -eq 2 -and $readOnlyLeft -eq 7)
+        Assert-True -Condition ($freedEverything -or $reportedEveryRefusal) -Message "a read-only artifact is either freed or named in the errors (removed=$readOnlyRemoved errors=$($readOnlyErrors.Count) left=$readOnlyLeft)" | Out-Null
+        $expectedExit = 0
+        if ($reportedEveryRefusal) { $expectedExit = 1 }
+        Assert-True -Condition ($readOnlyPrune.ExitCode -eq $expectedExit) -Message ("--prune-only exits " + $expectedExit + " when it could " + $(if ($expectedExit -eq 0) { "free" } else { "not free" }) + " the read-only artifacts (got " + $readOnlyPrune.ExitCode + ")") | Out-Null
+        foreach ($errorLine in $readOnlyErrors) { Write-Summary ("[smoke] prune read-only error: " + $errorLine) }
+    }
+
     # 18. A second service on the same data folder must not fight the first one: it reports a
     #     duplicate and exits successfully (a failure exit would make the SCM restart it).
     if ($null -ne $script:svcProcess -and -not $script:svcProcess.HasExited) {
@@ -3489,7 +3671,7 @@ finally {
 
     if ($script:failures -eq 0) {
         Write-Summary ("[smoke] packaging: driver staged in the MSI=" + $script:msiDriverStaged + " msi_bytes=" + $script:msiBytes + " driver_dir=" + $script:driverStagingDir)
-        Write-Summary "[smoke] RESULT: PASS - canary detection, suspension, dump, key recovery, the AES recovery assistant (dry run + byte-identical files), the extreme-condition recovery resilience (BOM, 0-byte and truncated key files, a file held open by another program, Korean/spaced names), the fourteen doctor checks, the offline feed-sync fallback, the WFP emergency escape (--unisolate deleting another process's filters and the live service reconciling), the retention/disk guard (--prune-only), the single-instance guards for service and tray, the installer upgrade/uninstall audit, kernel ETW attribution, the decoy watchdog freeze, the three-tab dashboard view model (protection cards, threat banner, timeline, recovery wizard, doctor tab), the recovery selection (--recover-only), the resumable recovery batch (--resume twice, a deleted output redone, a truncated checkpoint survived, JSONL progress on stderr), the free-space gate (a real GetDiskFreeSpaceExW plan and a rehearsed full disk refusing with exit 5 before writing a byte), the shell-restart recovery of both tray icons (TaskbarCreated re-add, folded broadcast, storm, balloon repair), the firewall-engine check and the escape hatch reporting BFE state, the doctor cleaning a stale isolation and leaving a locked database alone, the MSI unpacked content (both binaries byte-identical to the release build, the driver staged, no user data), the installer close handshake (WM_CLOSE stops the tray loop), the three --on-conflict policies (numbered neighbour, skip, no third copy on a rerun), the crash-history ledger and its FAIL/WARN/PASS doctor check, and the tray IPC actions (resume/terminate/host isolation) verified"
+        Write-Summary "[smoke] RESULT: PASS - canary detection, suspension, dump, key recovery, the AES recovery assistant (dry run + byte-identical files), the extreme-condition recovery resilience (BOM, 0-byte and truncated key files, a file held open by another program, Korean/spaced names), the fourteen doctor checks, the offline feed-sync fallback, the WFP emergency escape (--unisolate deleting another process's filters and the live service reconciling), the retention/disk guard (--prune-only) including 0-byte and read-only quarantine artifacts, the single-instance guards for service and tray, the installer upgrade/uninstall audit, the ProgramData ACL (18 PermissionEx rows in the source and in the built MSI), kernel ETW attribution, the decoy watchdog freeze, the three-tab dashboard view model (protection cards, threat banner, timeline, recovery wizard, doctor tab), the recovery selection (--recover-only), the resumable recovery batch (--resume twice, a deleted output redone, a truncated checkpoint survived, JSONL progress on stderr), the free-space gate (a real GetDiskFreeSpaceExW plan and a rehearsed full disk refusing with exit 5 before writing a byte), the shell-restart recovery of both tray icons (TaskbarCreated re-add, folded broadcast, storm, balloon repair), the firewall-engine check and the escape hatch reporting BFE state, the doctor cleaning a stale isolation and leaving a locked database alone, the MSI unpacked content (both binaries byte-identical to the release build, the driver staged, no user data), the installer close handshake (WM_CLOSE stops the tray loop), the three --on-conflict policies (numbered neighbour, skip, no third copy on a rerun), the wizard's on-conflict choice reaching the service, the crash-history ledger and its FAIL/WARN/PASS doctor check, and the tray IPC actions (resume/terminate/host isolation) verified"
     } else {
         Write-Summary ("[smoke] RESULT: FAIL - " + $script:failures + " assertion(s) failed")
     }

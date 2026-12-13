@@ -35,6 +35,7 @@ mod instance;
 mod model;
 mod notify;
 mod options;
+mod paths;
 mod pipe_client;
 mod reconnect;
 mod taskbar;
@@ -78,9 +79,11 @@ fn main() -> ExitCode {
         }
         Command::PrintMenu => print_menu(&mut report),
         Command::PrintDashboard => print_dashboard(&mut report),
-        Command::PrintRecover { incident, scan } => {
-            print_recover(&mut report, incident, scan.as_deref())
-        }
+        Command::PrintRecover {
+            incident,
+            scan,
+            on_conflict,
+        } => print_recover(&mut report, incident, scan.as_deref(), *on_conflict),
         Command::PrintDoctor => print_doctor(&mut report),
         Command::PrintNotify => print_notify(&mut report),
         Command::NotifySelftest => print_notify_selftest(&mut report),
@@ -190,10 +193,13 @@ fn print_recover(
     report: &mut String,
     incident: &std::path::Path,
     scan: Option<&std::path::Path>,
+    on_conflict: blackwall_core::recover::ConflictPolicy,
 ) -> ExitCode {
     let runner = dashboard::run::ProcessRunner;
     let program = dashboard::run::svc_program();
-    let mut wizard = dashboard::RecoverView::new().with_incident(&incident.display().to_string());
+    let mut wizard = dashboard::RecoverView::new()
+        .with_incident(&incident.display().to_string())
+        .with_on_conflict(on_conflict);
     if let Some(scan) = scan {
         wizard = wizard.with_scan_dir(&scan.display().to_string());
     }

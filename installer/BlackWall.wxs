@@ -65,6 +65,41 @@
       `config.json` and everything in `Quarantine`; `RemoveFolder` only deletes a directory
       that is empty, and no component claims those files. `%LOCALAPPDATA%\BlackWall`
       (including `Recovered`) is not part of the MSI at all.
+
+  Data folder ACL (hardening wave 12):
+
+    `%ProgramData%\BlackWall` is the trust boundary of this product. It holds the allowlist
+    (which programs may never be frozen), the rule bundles, the threat-intelligence database
+    and the quarantine. A standard user who could *write* there could clear the allowlist and
+    have BlackWall freeze — or fail to freeze — whatever they liked, or plant a rule bundle.
+    The inherited `ProgramData` ACL is not a promise: it is whatever the machine's policy says,
+    and on a default install it grants `Users` "create folders / append data" on the root.
+
+    So every data folder this package creates carries an explicit, inheritable ACL:
+
+    | account | rights | why |
+    | `SYSTEM` | full | the service writes quarantine, `intel.db`, rules, staging |
+    | `Administrators` | full | repair, support bundles, uninstall, `allowlist-remove` |
+    | `Users` | read + execute | the *unelevated tray* opens `incident.json` and `key_candidates.json` in the quarantine, and the doctor reads the service log |
+
+    `Users` is deliberately read-only, and that is a contract with
+    `crates/blackwall-tray/src/paths.rs`: everything the tray **creates** (recovered
+    plaintext, doctor exports, support bundles, its lock) goes to `%LOCALAPPDATA%\BlackWall`,
+    where the user owns the folder. A tray write path that quietly needed `%ProgramData%`
+    would work for the administrator who tested it and fail with `ACCESS_DENIED` for the user
+    who needs it.
+
+    Two properties of this phrasing matter:
+
+    * `util:PermissionEx` **replaces** the object's DACL with the listed entries (no
+      `Append`), so an inherited "CREATOR OWNER: full" cannot survive on these folders.
+    * `Inheritable="yes"` is written out explicitly. Each of the six folders carries its own
+      copy of the policy rather than relying on the parent's ACE to propagate into folders
+      the Windows Installer created *earlier in the same install*.
+
+    Group names (`SYSTEM`, `Administrators`, `Users`) rather than localized display names:
+    these are the SAM account names of the built-in groups and do not change with the display
+    language, which is what keeps the package working on a Korean Windows.
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
@@ -259,7 +294,14 @@
          proof that the folder was authored, not created by the service). -->
     <ComponentGroup Id="DataFolderComponents">
       <Component Id="DataRootComponent" Guid="*" Directory="ProgramDataBlackWall" Bitness="always64">
-        <CreateFolder />
+        <CreateFolder>
+          <!-- ACL: SYSTEM/Administrators full, Users read-only (see "Data folder ACL"). -->
+          <util:PermissionEx User="SYSTEM" GenericAll="yes" Inheritable="yes" />
+          <util:PermissionEx User="Administrators" GenericAll="yes" Inheritable="yes" />
+          <util:PermissionEx User="Users" Read="yes" Traverse="yes" ReadAttributes="yes"
+                             ReadExtendedAttributes="yes" ReadPermission="yes"
+                             Synchronize="yes" Inheritable="yes" />
+        </CreateFolder>
         <RegistryValue Id="DataDirRegistry"
                        Root="HKLM"
                        Key="SOFTWARE\BlackWall"
@@ -270,7 +312,14 @@
       </Component>
 
       <Component Id="QuarantineComponent" Guid="*" Directory="QuarantineFolder" Bitness="always64">
-        <CreateFolder />
+        <CreateFolder>
+          <!-- ACL: SYSTEM/Administrators full, Users read-only (see "Data folder ACL"). -->
+          <util:PermissionEx User="SYSTEM" GenericAll="yes" Inheritable="yes" />
+          <util:PermissionEx User="Administrators" GenericAll="yes" Inheritable="yes" />
+          <util:PermissionEx User="Users" Read="yes" Traverse="yes" ReadAttributes="yes"
+                             ReadExtendedAttributes="yes" ReadPermission="yes"
+                             Synchronize="yes" Inheritable="yes" />
+        </CreateFolder>
         <RemoveFolder Id="RemoveQuarantineFolder" On="uninstall" />
         <RegistryValue Id="QuarantineDirRegistry"
                        Root="HKLM"
@@ -282,7 +331,14 @@
       </Component>
 
       <Component Id="IntelComponent" Guid="*" Directory="IntelFolder" Bitness="always64">
-        <CreateFolder />
+        <CreateFolder>
+          <!-- ACL: SYSTEM/Administrators full, Users read-only (see "Data folder ACL"). -->
+          <util:PermissionEx User="SYSTEM" GenericAll="yes" Inheritable="yes" />
+          <util:PermissionEx User="Administrators" GenericAll="yes" Inheritable="yes" />
+          <util:PermissionEx User="Users" Read="yes" Traverse="yes" ReadAttributes="yes"
+                             ReadExtendedAttributes="yes" ReadPermission="yes"
+                             Synchronize="yes" Inheritable="yes" />
+        </CreateFolder>
         <RemoveFolder Id="RemoveIntelFolder" On="uninstall" />
         <RegistryValue Id="IntelDirRegistry"
                        Root="HKLM"
@@ -294,7 +350,14 @@
       </Component>
 
       <Component Id="ProtectedComponent" Guid="*" Directory="ProtectedFolder" Bitness="always64">
-        <CreateFolder />
+        <CreateFolder>
+          <!-- ACL: SYSTEM/Administrators full, Users read-only (see "Data folder ACL"). -->
+          <util:PermissionEx User="SYSTEM" GenericAll="yes" Inheritable="yes" />
+          <util:PermissionEx User="Administrators" GenericAll="yes" Inheritable="yes" />
+          <util:PermissionEx User="Users" Read="yes" Traverse="yes" ReadAttributes="yes"
+                             ReadExtendedAttributes="yes" ReadPermission="yes"
+                             Synchronize="yes" Inheritable="yes" />
+        </CreateFolder>
         <RemoveFolder Id="RemoveProtectedFolder" On="uninstall" />
         <RegistryValue Id="ProtectedDirRegistry"
                        Root="HKLM"
@@ -306,7 +369,14 @@
       </Component>
 
       <Component Id="StagingComponent" Guid="*" Directory="StagingFolder" Bitness="always64">
-        <CreateFolder />
+        <CreateFolder>
+          <!-- ACL: SYSTEM/Administrators full, Users read-only (see "Data folder ACL"). -->
+          <util:PermissionEx User="SYSTEM" GenericAll="yes" Inheritable="yes" />
+          <util:PermissionEx User="Administrators" GenericAll="yes" Inheritable="yes" />
+          <util:PermissionEx User="Users" Read="yes" Traverse="yes" ReadAttributes="yes"
+                             ReadExtendedAttributes="yes" ReadPermission="yes"
+                             Synchronize="yes" Inheritable="yes" />
+        </CreateFolder>
         <RemoveFolder Id="RemoveStagingFolder" On="uninstall" />
         <RegistryValue Id="StagingDirRegistry"
                        Root="HKLM"
@@ -318,7 +388,14 @@
       </Component>
 
       <Component Id="RulesComponent" Guid="*" Directory="RulesFolder" Bitness="always64">
-        <CreateFolder />
+        <CreateFolder>
+          <!-- ACL: SYSTEM/Administrators full, Users read-only (see "Data folder ACL"). -->
+          <util:PermissionEx User="SYSTEM" GenericAll="yes" Inheritable="yes" />
+          <util:PermissionEx User="Administrators" GenericAll="yes" Inheritable="yes" />
+          <util:PermissionEx User="Users" Read="yes" Traverse="yes" ReadAttributes="yes"
+                             ReadExtendedAttributes="yes" ReadPermission="yes"
+                             Synchronize="yes" Inheritable="yes" />
+        </CreateFolder>
         <RemoveFolder Id="RemoveRulesFolder" On="uninstall" />
         <RegistryValue Id="RulesDirRegistry"
                        Root="HKLM"

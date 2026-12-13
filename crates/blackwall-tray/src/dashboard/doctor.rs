@@ -468,12 +468,12 @@ pub fn id_title(id: &str) -> &'static str {
 }
 
 /// Folder exports go to (`%LOCALAPPDATA%\BlackWall\exports`).
+///
+/// Decided in [`crate::paths`] together with every other folder the tray creates: a standard
+/// user cannot write under `%ProgramData%`, so an export there would fail with
+/// `ACCESS_DENIED` exactly when the user is collecting evidence for a support request.
 pub fn export_dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("BlackWall")
-        .join("exports")
+    crate::paths::exports_dir()
 }
 
 /// Writes `document` into `dir` as `doctor-YYYYMMDD-HHMMSS.json`.
@@ -488,11 +488,7 @@ pub fn export_to(dir: &Path, document: &str, now_ms: u64) -> Result<PathBuf, Str
 ///
 /// The bundle command appends `blackwall-support-<stamp>` itself, so this is the parent.
 pub fn support_bundle_dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("BlackWall")
-        .join("support")
+    crate::paths::support_dir()
 }
 
 /// `doctor-20261212-175834` for a Unix epoch millisecond stamp (UTC).

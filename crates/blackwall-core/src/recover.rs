@@ -1076,10 +1076,11 @@ fn is_false(value: &bool) -> bool {
 /// `\\?\C:\Users\…` after a `canonicalize()`, and with `/` after a JSON round trip
 /// (KH-030). A resume checkpoint has to recognise all three as one file, or it would either
 /// redo finished work or — worse — skip a *different* file that happens to sort next.
+///
+/// The implementation lives in [`links::path_key`] because the retention pass needs the same
+/// answer for the incident folder it must never delete while the service writes into it.
 pub fn normalise_path(path: &Path) -> String {
-    let text = path.to_string_lossy();
-    let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
-    text.replace('\\', "/").to_lowercase()
+    links::path_key(path)
 }
 
 /// `true` when `path`'s file name ends with one of [`ENCRYPTED_SUFFIXES`].
@@ -1514,6 +1515,33 @@ fn analyse_file(path: &Path, bytes: &[u8], keys: &[KeyCandidate]) -> FileRecover
 pub const CHECKPOINT_FILE: &str = "recover_checkpoint.json";
 /// Schema version of the checkpoint document.
 pub const CHECKPOINT_SCHEMA_VERSION: u32 = 1;
+/// Upper bound on the entries one checkpoint keeps (`hardening wave 12`).
+///
+/// The checkpoint is rewritten while a batch runs, so its size is not a detail: it decides
+/// how much disk one batch occupies and how much work every rewrite costs. A document folder
+/// with 300 000 encrypted files would otherwise produce a checkpoint of tens of megabytes —
+/// past the 4 MiB the recovery wizard is willing to read, and rewritten (with `sync_all`) after
+/// every single file, which turns a linear batch into a quadratic one.
+///
+/// Keeping the newest entries is safe by construction: an entry is only ever an optimisation,
+/// and every entry is re-proved against the disk before it is trusted (see
+/// [`RecoveryCheckpoint::proof`]). Trimming therefore costs *time* — a file whose entry was
+/// dropped is simply decrypted again — and never data. 10 000 entries of about 300 bytes keep
+/// the document near 3 MB, inside the wizard's read limit.
+pub const CHECKPOINT_MAX_ENTRIES: usize = 10_000;
+/// How many finished files may be recorded between two checkpoint writes.
+///
+/// Same reasoning as [`CHECKPOINT_MAX_ENTRIES`]: one `tmp` → `rename` + `sync_all` per file is
+/// an fsync per file, which at 5 ms is a minute of pure checkpoint I/O for a 12 000-file batch.
+/// Batching the writes loses at most this many entries if the process is killed dead (not
+/// stopped: [`ProgressControl::Stop`] forces a write before the batch ends), and a lost entry
+/// is re-proved by redoing the file.
+pub const CHECKPOINT_SAVE_EVERY_FILES: usize = 32;
+/// Longest a run may go without refreshing the checkpoint, in milliseconds.
+///
+/// This is the wizard's progress bar, not safety: it polls this file while the child runs, so
+/// the interval is what the visible "진행 12/40" can lag by.
+pub const CHECKPOINT_SAVE_INTERVAL_MS: u64 = 1_000;
 
 /// One file a previous run finished.
 ///
@@ -1699,6 +1727,10 @@ impl RecoveryCheckpoint {
     }
 
     /// Adds or replaces the entry for one encrypted file.
+    ///
+    /// When the document is full, the oldest entries are dropped first (see
+    /// [`CHECKPOINT_MAX_ENTRIES`]). "Oldest" is `completed_at_ms`, not position, because a
+    /// resumed batch appends to a document that was written by an earlier run.
     pub fn record(&mut self, entry: CheckpointEntry) {
         let key = normalise_path(Path::new(&entry.encrypted_path));
         match self
@@ -1708,6 +1740,16 @@ impl RecoveryCheckpoint {
         {
             Some(existing) => *existing = entry,
             None => self.entries.push(entry),
+        }
+        if self.entries.len() > CHECKPOINT_MAX_ENTRIES {
+            // Partial selection is not worth a dependency: sort once when the cap is crossed,
+            // then keep the front. The sort is O(n log n) on 10 000 items and happens once per
+            // finished file *after* the cap, which is nothing next to decrypting one file.
+            // A checkpoint written by an older binary may be over the cap by more than one;
+            // truncation handles that case the same way.
+            self.entries
+                .sort_by_key(|entry| std::cmp::Reverse(entry.completed_at_ms));
+            self.entries.truncate(CHECKPOINT_MAX_ENTRIES);
         }
     }
 
@@ -2504,6 +2546,50 @@ pub fn plan_space(
     space::forecast(&target, body_bytes, files, policy, probe)
 }
 
+/// When a running batch should write its checkpoint again.
+///
+/// Pure and injectable (the time is passed in), because the cadence is a decision the tests
+/// can state: `32 files or one second, whichever comes first, and always before the batch
+/// ends`. The alternative — one `tmp` → `rename` + `fsync` per file — is correct and quadratic
+/// in the size of the document, which is exactly what a 12 000-file recovery would feel.
+#[derive(Debug)]
+struct CheckpointCadence {
+    last_save_ms: u64,
+    unsaved: usize,
+}
+
+impl CheckpointCadence {
+    fn new(now_ms: u64) -> Self {
+        Self {
+            last_save_ms: now_ms,
+            unsaved: 0,
+        }
+    }
+
+    /// One finished file was recorded in memory.
+    fn recorded(&mut self) {
+        self.unsaved += 1;
+    }
+
+    /// `true` when the recorded work is worth a write now.
+    fn due(&self, now_ms: u64) -> bool {
+        self.unsaved > 0
+            && (self.unsaved >= CHECKPOINT_SAVE_EVERY_FILES
+                || now_ms.saturating_sub(self.last_save_ms) >= CHECKPOINT_SAVE_INTERVAL_MS)
+    }
+
+    /// `true` when something is recorded that is not on disk yet.
+    fn pending(&self) -> bool {
+        self.unsaved > 0
+    }
+
+    /// The checkpoint was written.
+    fn saved(&mut self, now_ms: u64) {
+        self.unsaved = 0;
+        self.last_save_ms = now_ms;
+    }
+}
+
 /// Writes the checkpoint, downgrading a failure to a warning that is said only once.
 fn save_checkpoint(checkpoint: &RecoveryCheckpoint, path: &Path, warnings: &mut Vec<String>) {
     if let Err(err) = checkpoint.save(path) {
@@ -2647,6 +2733,7 @@ pub fn apply_scan_guarded(
     if let (Some(saved), Some(path)) = (checkpoint.as_ref(), checkpoint_path.as_ref()) {
         save_checkpoint(saved, path, &mut report.checkpoint_warnings);
     }
+    let mut cadence = CheckpointCadence::new(now_ms());
 
     // A stop that arrives before the first file (the user pressed `[복구 중단]` while the
     // folder was still being scanned) has to end the batch here: otherwise one file would be
@@ -2975,7 +3062,13 @@ pub fn apply_scan_guarded(
                     completed_at_ms: now_ms(),
                 });
                 checkpoint.updated_at_ms = now_ms();
-                save_checkpoint(checkpoint, path, &mut report.checkpoint_warnings);
+                // A stop is honoured only after the checkpoint is on disk; a write between
+                // files (this cadence) is what makes every interruption resumable.
+                cadence.recorded();
+                if cadence.due(now_ms()) {
+                    save_checkpoint(checkpoint, path, &mut report.checkpoint_warnings);
+                    cadence.saved(now_ms());
+                }
             }
         }
         counters.done += 1;
@@ -2992,6 +3085,15 @@ pub fn apply_scan_guarded(
                         plan.target.display(),
                         space::human_bytes(plan.margin_bytes)
                     ));
+                    // The note promises the checkpoint holds what is done: write the pending
+                    // entries before leaving, or the promise is the batch's last lie.
+                    if let (Some(path), Some(checkpoint)) = (&checkpoint_path, checkpoint.as_mut())
+                    {
+                        if cadence.pending() {
+                            save_checkpoint(checkpoint, path, &mut report.checkpoint_warnings);
+                            cadence.saved(now_ms());
+                        }
+                    }
                     report_progress(notify, &counters, ProgressPhase::Stopped, None);
                     break;
                 }
@@ -2999,6 +3101,12 @@ pub fn apply_scan_guarded(
         }
         if report_progress(notify, &counters, ProgressPhase::File, Some(name)) {
             report.stopped = true;
+            if let (Some(path), Some(checkpoint)) = (&checkpoint_path, checkpoint.as_mut()) {
+                if cadence.pending() {
+                    save_checkpoint(checkpoint, path, &mut report.checkpoint_warnings);
+                    cadence.saved(now_ms());
+                }
+            }
             report_progress(notify, &counters, ProgressPhase::Stopped, None);
             break;
         }
@@ -3008,6 +3116,11 @@ pub fn apply_scan_guarded(
         if !report.stopped {
             checkpoint.complete = true;
             checkpoint.updated_at_ms = now_ms();
+            save_checkpoint(checkpoint, path, &mut report.checkpoint_warnings);
+        } else if cadence.pending() {
+            // The batch stopped between two cadence writes: whatever is recorded but not yet on
+            // disk would otherwise be redone by `--resume`, which is exactly the "it forgot"
+            // behaviour the checkpoint exists to prevent.
             save_checkpoint(checkpoint, path, &mut report.checkpoint_warnings);
         }
     }
@@ -4302,6 +4415,103 @@ mod tests {
             resume: true,
             ..ApplyOptions::default()
         }
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Hardening wave 12: the checkpoint is an optimisation, so it must also stay small
+    // -----------------------------------------------------------------------------------
+
+    #[test]
+    fn a_checkpoint_of_hundreds_of_thousands_of_files_stays_bounded() {
+        // The document is rewritten while a batch runs, so its size is what a year of
+        // recoveries would quietly turn into hundreds of megabytes of JSON. Keeping the newest
+        // entries costs at most *time* on resume (the dropped entries are re-proved by redoing
+        // the file) and never a file.
+        let mut checkpoint = RecoveryCheckpoint::new(
+            Path::new(r"C:\Users\me\Documents"),
+            "fp".to_string(),
+            300_000,
+            1_700_000_000_000,
+        );
+        let total = CHECKPOINT_MAX_ENTRIES + 257;
+        for index in 0..total {
+            checkpoint.record(CheckpointEntry {
+                encrypted_path: format!(r"C:\Users\me\Documents\document_{index:06}.docx.locked"),
+                encrypted_bytes: 4_096,
+                encrypted_modified_ms: Some(1_700_000_000_000 + index as u64),
+                output_path: format!(r"C:\Users\me\BlackWall\Recovered\document_{index:06}.docx"),
+                plaintext_sha256: "a".repeat(64),
+                plaintext_bytes: 4_000,
+                status: "verified".to_string(),
+                key_index: Some(0),
+                backup_path: None,
+                completed_at_ms: 1_700_000_000_000 + index as u64,
+            });
+        }
+
+        assert_eq!(checkpoint.done_count(), CHECKPOINT_MAX_ENTRIES);
+        let newest = format!("document_{:06}.docx.locked", total - 1);
+        let oldest = "document_000000.docx.locked".to_string();
+        assert!(checkpoint
+            .entries
+            .iter()
+            .any(|entry| entry.encrypted_path.ends_with(&newest)));
+        assert!(
+            checkpoint
+                .entries
+                .iter()
+                .all(|entry| !entry.encrypted_path.ends_with(&oldest)),
+            "the oldest entry was trimmed first"
+        );
+
+        // And the file it becomes stays inside what the wizard is willing to read.
+        let text = serde_json::to_string(&checkpoint).expect("serialise");
+        assert!(
+            text.len() < 4 * 1024 * 1024,
+            "the checkpoint is {} bytes, past the 4 MiB the wizard reads",
+            text.len()
+        );
+    }
+
+    #[test]
+    fn the_save_cadence_batches_writes_but_never_loses_the_end_of_a_batch() {
+        let mut cadence = CheckpointCadence::new(1_000);
+        assert!(!cadence.due(1_000), "nothing recorded yet");
+        for _ in 0..(CHECKPOINT_SAVE_EVERY_FILES - 1) {
+            cadence.recorded();
+        }
+        assert!(
+            !cadence.due(1_500),
+            "fewer files than the batch size, inside the second"
+        );
+        assert!(cadence.pending());
+        cadence.saved(1_500);
+        assert!(!cadence.pending());
+        assert!(!cadence.due(9_000), "nothing recorded since the write");
+
+        // The clock eventually wins, so the progress bar moves during a slow batch.
+        cadence.recorded();
+        assert!(
+            cadence.due(1_500 + CHECKPOINT_SAVE_INTERVAL_MS),
+            "a second passed with one recorded file"
+        );
+
+        // The count wins even inside a second.
+        for _ in 0..CHECKPOINT_SAVE_EVERY_FILES {
+            cadence.recorded();
+        }
+        assert!(cadence.due(1_501));
+    }
+
+    #[test]
+    fn a_zero_byte_checkpoint_is_reported_and_the_batch_starts_over() {
+        let dir = temp_dir("checkpoint-empty");
+        let path = RecoveryCheckpoint::path_in(&dir);
+        fs::write(&path, b"").expect("write an empty checkpoint");
+        let (checkpoint, warnings) = RecoveryCheckpoint::load(&path);
+        assert!(checkpoint.is_none(), "an empty file proves nothing");
+        assert!(!warnings.is_empty(), "the user is told why");
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

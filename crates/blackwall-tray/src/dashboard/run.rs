@@ -578,7 +578,13 @@ pub fn run_recover(
     program: &Path,
     request: &RecoverRequestModel,
 ) -> RecoverView {
-    let view = RecoverView::new().with_incident(&request.incident_dir.to_string_lossy());
+    // The view starts from the request, not from its own defaults: `--print-recover
+    // --on-conflict skip` builds the request outside any window, and a dump that then said
+    // `on_conflict=rename` while `applied=skip` would be reporting two different policies for
+    // one run.
+    let view = RecoverView::new()
+        .with_incident(&request.incident_dir.to_string_lossy())
+        .with_on_conflict(request.on_conflict);
     let view = match &request.scan_dir {
         Some(dir) => view.with_scan_dir(&dir.to_string_lossy()),
         None => view,
@@ -764,6 +770,7 @@ mod tests {
             resume: false,
             // A dry run never watches a stop file; an apply pass does (see the wizard).
             stop_file: None,
+            on_conflict: blackwall_core::recover::ConflictPolicy::Rename,
         };
         let view = run_recover(&fake, Path::new("blackwall-svc.exe"), &request);
         let args = fake.last_args();
@@ -777,6 +784,43 @@ mod tests {
             .windows(2)
             .any(|pair| pair[0] == "--recover-scan" && pair[1].ends_with("Documents")));
         assert!(view.loaded);
+        assert_eq!(
+            view.on_conflict,
+            blackwall_core::recover::ConflictPolicy::Rename,
+            "the view starts from the request's policy"
+        );
+    }
+
+    #[test]
+    fn a_headless_run_reports_the_policy_it_was_started_with() {
+        // `--print-recover --on-conflict skip` builds the request outside any window. The view
+        // must carry that policy into the dump; before this, the run said `on_conflict=rename`
+        // (the view's default) next to `applied=skip` (the service's echo) — two different
+        // policies reported for one run.
+        let fake = Fake::ok(
+            r#"{"schema_version":1,"incident_dir":"C:\\q","scan_dir":"C:\\q","dry_run":true,
+                "on_conflict":"skip","key_candidates":0,"files_scanned":0,"verified":0,
+                "probable":0,"unmatched":0,"written":0,"files":[],"warnings":[]}"#,
+        );
+        let request = RecoverRequestModel {
+            incident_dir: PathBuf::from(r"C:\q"),
+            scan_dir: None,
+            dry_run: true,
+            output_dir: None,
+            only: Vec::new(),
+            resume: true,
+            stop_file: None,
+            on_conflict: blackwall_core::recover::ConflictPolicy::Skip,
+        };
+        let view = run_recover(&fake, Path::new("blackwall-svc.exe"), &request);
+        assert_eq!(
+            view.on_conflict,
+            blackwall_core::recover::ConflictPolicy::Skip
+        );
+        assert_eq!(view.applied_policy.as_deref(), Some("skip"));
+        let printed = view.render_text();
+        assert!(printed.contains("on_conflict=skip"), "{printed}");
+        assert!(printed.contains("applied=skip"), "{printed}");
     }
 
     #[test]

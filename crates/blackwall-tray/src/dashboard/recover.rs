@@ -30,6 +30,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use blackwall_core::recover::ConflictPolicy;
+
 use super::incident::{bytes_label, INCIDENT_FILE};
 use super::{ActionButton, Badge, DashboardAction, Tone};
 use crate::model::image_name;
@@ -115,6 +117,12 @@ pub struct RecoverRequestModel {
     pub resume: bool,
     /// File whose appearance stops the batch between files (`--stop-file`).
     pub stop_file: Option<PathBuf>,
+    /// What to do when the plaintext's own name is already taken (`--on-conflict`).
+    ///
+    /// Carried on the request even for a dry run: the service echoes the policy it would
+    /// use, which is how `--print-recover` and the Windows smoke test see that the choice on
+    /// screen is the choice that reaches the child process.
+    pub on_conflict: ConflictPolicy,
 }
 
 impl RecoverRequestModel {
@@ -147,6 +155,10 @@ impl RecoverRequestModel {
             args.push("--stop-file".to_string());
             args.push(stop.display().to_string());
         }
+        // Always explicit, even for the default: the flag in the argument vector is the
+        // evidence that the radio button on screen reached the process that writes files.
+        args.push("--on-conflict".to_string());
+        args.push(self.on_conflict.name().to_string());
         args
     }
 
@@ -301,6 +313,23 @@ pub struct RecoverView {
     pub unmatched: usize,
     /// Files written by the last apply.
     pub written: usize,
+    /// Files written under a new name because their own name was taken (`--on-conflict
+    /// rename`, the default).
+    pub renamed: usize,
+    /// Files left alone because their own name was taken (`--on-conflict skip`).
+    pub conflict_skipped: usize,
+    /// Files whose plaintext was already on disk with the same bytes, so nothing was written.
+    pub already_present: usize,
+    /// What to do when the plaintext's own name is already taken.
+    ///
+    /// The user's choice, not the last run's: it is what the *next* run will do, and the radio
+    /// buttons exist so it is never a hidden default.
+    pub on_conflict: ConflictPolicy,
+    /// The policy the service reported it actually ran with (the document's echo).
+    ///
+    /// Kept apart from [`Self::on_conflict`] so a run started with `skip` still says `skip`
+    /// after the user has moved the radio to `overwrite` for the next one.
+    pub applied_policy: Option<String>,
     /// Files that could not be read or written (each row says why).
     pub failed: usize,
     /// Candidate keys the service tried.
@@ -366,6 +395,11 @@ impl RecoverView {
             probable: 0,
             unmatched: 0,
             written: 0,
+            renamed: 0,
+            conflict_skipped: 0,
+            already_present: 0,
+            on_conflict: ConflictPolicy::Rename,
+            applied_policy: None,
             failed: 0,
             key_candidates: 0,
             keys: Vec::new(),
@@ -455,6 +489,10 @@ impl RecoverView {
         self.files.clear();
         self.keys.clear();
         self.written = 0;
+        self.renamed = 0;
+        self.conflict_skipped = 0;
+        self.already_present = 0;
+        self.applied_policy = None;
         self.failed = 0;
         self.verified = 0;
         self.probable = 0;
@@ -479,6 +517,38 @@ impl RecoverView {
         self.scan_auto = false;
         self.scan_note = "사용자가 지정한 대상 폴더".to_string();
         self
+    }
+
+    /// Chooses what a taken name means for the next run (`--on-conflict`).
+    ///
+    /// Nothing is invalidated on purpose: a dry run writes nothing, so the preview the user
+    /// is looking at stays valid, and pressing `[선택 파일 복구 실행]` afterwards simply uses
+    /// the new answer.
+    pub fn set_on_conflict(&mut self, policy: ConflictPolicy) {
+        self.on_conflict = policy;
+        self.rebuild_buttons();
+    }
+
+    /// Builder form of [`Self::set_on_conflict`].
+    pub fn with_on_conflict(mut self, policy: ConflictPolicy) -> Self {
+        self.set_on_conflict(policy);
+        self
+    }
+
+    /// One sentence about the chosen collision policy (the hint under the radio group).
+    pub fn conflict_hint(&self) -> String {
+        match self.on_conflict {
+            ConflictPolicy::Rename => {
+                "기존 파일은 그대로 두고 `이름 (recovered 1).확장자`로 나란히 저장합니다."
+                    .to_string()
+            }
+            ConflictPolicy::Skip => {
+                "이름이 이미 있으면 그 파일은 건너뜁니다 (기존 파일을 건드리지 않음).".to_string()
+            }
+            ConflictPolicy::Overwrite => {
+                "이름이 이미 있으면 기존 파일을 교체합니다 — 되돌릴 수 없습니다.".to_string()
+            }
+        }
     }
 
     /// Marks the next run as an apply pass (or back to a preview).
@@ -531,6 +601,7 @@ impl RecoverView {
             // Only an apply pass can be stopped: a preview writes nothing, and the stop file
             // would be a promise the dry run cannot keep.
             stop_file: if apply { self.stop_flag_path() } else { None },
+            on_conflict: self.on_conflict,
         })
     }
 
@@ -573,6 +644,12 @@ impl RecoverView {
         self.probable = number(document, "probable");
         self.unmatched = number(document, "unmatched");
         self.written = number(document, "written");
+        self.renamed = number(document, "renamed");
+        self.conflict_skipped = number(document, "conflict_skipped");
+        self.already_present = number(document, "already_present");
+        // The policy the child actually ran with. `None` for documents written before the
+        // flag existed (an older installed service), which is why the field is optional.
+        self.applied_policy = text(document, "on_conflict").filter(|value| !value.is_empty());
         self.failed = number(document, "failed");
         self.key_candidates = number(document, "key_candidates");
         self.already_done = number(document, "already_done");
@@ -916,7 +993,33 @@ impl RecoverView {
                 self.already_done
             ));
         }
+        line.push_str(&self.conflict_tail());
         line
+    }
+
+    /// ` · 이름 바꿔 저장 2건 · 이름 충돌로 건너뜀 1건 · 이미 있음 1건`
+    ///
+    /// The three counts are separate facts and must not be folded into `written`: "복구 5건"
+    /// with two of them replacing the user's own copies means something very different from
+    /// five files landing under new names, and `skip` writes nothing at all.
+    pub fn conflict_tail(&self) -> String {
+        let mut tail = String::new();
+        if self.renamed > 0 {
+            tail.push_str(&format!(" · 이름 바꿔 저장 {}건", self.renamed));
+        }
+        if self.conflict_skipped > 0 {
+            tail.push_str(&format!(
+                " · 이름 충돌로 건너뜀 {}건",
+                self.conflict_skipped
+            ));
+        }
+        if self.already_present > 0 {
+            tail.push_str(&format!(
+                " · 이미 있음 {}건 (덮지 않음)",
+                self.already_present
+            ));
+        }
+        tail
     }
 
     /// Hint under the action bar (also what the mockup shows next to the buttons).
@@ -972,6 +1075,19 @@ impl RecoverView {
             self.already_done,
             self.resumed,
             super::one_line(self.checkpoint.as_deref().unwrap_or("-"))
+        ));
+        // The conflict policy appears twice on purpose: the choice on screen (`on_conflict`)
+        // and the policy the service said it ran with (`on_conflict_applied`). They differ
+        // only after the user changes the radio while looking at an older result — and a
+        // report that hid that difference would let an apply pass use a policy nobody chose.
+        out.push_str(&format!(
+            "recover on_conflict={} label={} applied={} renamed={} conflict_skipped={} already_present={}\n",
+            self.on_conflict.name(),
+            super::one_line(conflict_label(self.on_conflict)),
+            self.applied_policy.as_deref().unwrap_or("-"),
+            self.renamed,
+            self.conflict_skipped,
+            self.already_present
         ));
         out.push_str(&format!("recover links skipped={}\n", self.skipped_links));
         if let Some(notice) = self.link_notice() {
@@ -1114,6 +1230,7 @@ impl RecoverView {
                 self.already_done
             ));
         }
+        tail.push_str(&self.conflict_tail());
         if self.dry_run {
             format!(
                 "복구 대상 암호화 파일 (Dry-Run 미리보기 완료 — 복구 가능 {}건 · 손상 {}건){tail}",
@@ -1194,6 +1311,25 @@ impl RecoverView {
     }
 }
 
+/// `이름 바꿔 저장 (안전)` — the Korean name of a collision policy.
+///
+/// The flag value comes from [`ConflictPolicy::name`] (one vocabulary shared with the service
+/// CLI and the JSON document); only the wording the user reads is decided here.
+pub fn conflict_label(policy: ConflictPolicy) -> &'static str {
+    match policy {
+        ConflictPolicy::Rename => "이름 바꿔 저장 (안전)",
+        ConflictPolicy::Skip => "건너뛰기 (기존 파일 유지)",
+        ConflictPolicy::Overwrite => "덮어쓰기 (기존 파일 교체)",
+    }
+}
+
+/// The three choices in the order the radio group shows them: the safe one first.
+pub const CONFLICT_CHOICES: [ConflictPolicy; 3] = [
+    ConflictPolicy::Rename,
+    ConflictPolicy::Skip,
+    ConflictPolicy::Overwrite,
+];
+
 /// Outcome pill for one `--recover` status.
 pub fn badge_for(status: &str) -> Badge {
     match status {
@@ -1214,14 +1350,14 @@ pub fn key_preview(hex: &str) -> String {
 }
 
 /// Where recovered files go by default: the user's own profile, never ProgramData.
+///
+/// `%LOCALAPPDATA%\BlackWall\Recovered\<incident>` — a folder the unelevated tray may create,
+/// next to the rest of what it writes (see [`crate::paths`]).
 pub fn default_output_dir(incident: &Path) -> PathBuf {
-    let root = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
     // Separator-agnostic on purpose: the folder name of a Windows path must still be found
     // when the unit tests run on Linux (KH-030).
     let name = super::file_safe(&image_name(&incident.to_string_lossy()));
-    root.join("BlackWall").join("Recovered").join(name)
+    crate::paths::recovered_root().join(name)
 }
 
 fn file_detail(file: &Value) -> String {
@@ -1324,6 +1460,47 @@ pub fn draw(ui: &mut eframe::egui::Ui, view: &mut RecoverView) {
                     .size(11.5)
                     .color(rgb(theme::MUTED)),
             );
+        }
+
+        // 1b. What a taken name means. A radio group, not a dropdown: three options that
+        // differ in what can be destroyed all fit on one line, and "the safe one is already
+        // chosen" is visible without opening anything.
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("이름 충돌 시")
+                    .size(12.0)
+                    .color(rgb(theme::MUTED)),
+            );
+            for policy in CONFLICT_CHOICES {
+                // Changing the answer while a batch is running would only affect the *next*
+                // run, so the control is held still until the child is gone.
+                ui.add_enabled_ui(!view.stage.running(), |ui| {
+                    ui.radio_value(&mut view.on_conflict, policy, conflict_label(policy));
+                });
+            }
+        });
+        let tone = match view.on_conflict {
+            ConflictPolicy::Overwrite => Tone::Warn.rgb(),
+            _ => theme::MUTED,
+        };
+        ui.label(
+            RichText::new(view.conflict_hint())
+                .size(11.5)
+                .color(rgb(tone)),
+        );
+        if let Some(applied) = &view.applied_policy {
+            // Only interesting when it differs from the radio: that is the case where the
+            // numbers below belong to a different policy than the one now selected.
+            if applied != view.on_conflict.name() {
+                ui.label(
+                    RichText::new(format!(
+                        "↳ 마지막 실행은 `--on-conflict {applied}` 로 수행되었습니다"
+                    ))
+                    .size(11.5)
+                    .color(rgb(theme::MUTED)),
+                );
+            }
         }
 
         ui.add_space(6.0);
@@ -1604,6 +1781,124 @@ mod tests {
             .is_some_and(|dir| !dir.display().to_string().is_empty()));
     }
 
+    // -----------------------------------------------------------------------------------
+    // Hardening wave 12: the collision policy is a choice on screen, not a hidden default
+    // -----------------------------------------------------------------------------------
+
+    #[test]
+    fn the_chosen_conflict_policy_reaches_the_argument_vector() {
+        let mut view = RecoverView::new().with_incident(r"C:\q\inc_1");
+        view.apply_document(&document(), String::new(), false);
+
+        // Default: the safe answer, and it is written out rather than left implicit.
+        let request = view.request(true).expect("request");
+        assert_eq!(request.on_conflict, ConflictPolicy::Rename);
+        assert!(request
+            .args()
+            .windows(2)
+            .any(|pair| pair[0] == "--on-conflict" && pair[1] == "rename"));
+
+        for policy in [ConflictPolicy::Skip, ConflictPolicy::Overwrite] {
+            view.set_on_conflict(policy);
+            let request = view.request(true).expect("request");
+            assert_eq!(request.on_conflict, policy);
+            let args = request.args();
+            let at = args
+                .iter()
+                .position(|arg| arg == "--on-conflict")
+                .expect("--on-conflict is always passed");
+            assert_eq!(args[at + 1], policy.name());
+        }
+    }
+
+    #[test]
+    fn the_safe_policy_is_the_default_and_comes_first() {
+        assert_eq!(ConflictPolicy::default(), ConflictPolicy::Rename);
+        assert_eq!(CONFLICT_CHOICES[0], ConflictPolicy::Rename);
+        assert_eq!(RecoverView::new().on_conflict, ConflictPolicy::Rename);
+        // Three distinct labels: a radio group where two options read the same is a trap.
+        let labels: Vec<&str> = CONFLICT_CHOICES
+            .iter()
+            .copied()
+            .map(conflict_label)
+            .collect();
+        assert_eq!(labels.len(), 3);
+        assert!(labels[0].contains("안전"), "{labels:?}");
+        assert!(labels[2].contains("교체"), "{labels:?}");
+        assert_ne!(labels[0], labels[1]);
+        assert_ne!(labels[1], labels[2]);
+    }
+
+    #[test]
+    fn renamed_skipped_and_already_present_are_three_separate_numbers() {
+        // A document from an apply pass that had to rename two files, skip one because its
+        // name was taken, and leave one alone because the identical plaintext was already on
+        // disk. "복구 5건" would hide all of that.
+        let mut document = document();
+        document["dry_run"] = serde_json::json!(false);
+        document["written"] = serde_json::json!(2);
+        document["renamed"] = serde_json::json!(2);
+        document["conflict_skipped"] = serde_json::json!(1);
+        document["already_present"] = serde_json::json!(1);
+        document["on_conflict"] = serde_json::json!("skip");
+
+        let mut view = RecoverView::new().with_incident(r"C:\q\inc_1");
+        view.apply_document(&document, "0.2s".to_string(), true);
+
+        assert_eq!(view.renamed, 2);
+        assert_eq!(view.conflict_skipped, 1);
+        assert_eq!(view.already_present, 1);
+        assert_eq!(view.applied_policy.as_deref(), Some("skip"));
+
+        let tail = view.conflict_tail();
+        assert!(tail.contains("이름 바꿔 저장 2건"), "{tail}");
+        assert!(tail.contains("이름 충돌로 건너뜀 1건"), "{tail}");
+        assert!(tail.contains("이미 있음 1건"), "{tail}");
+        assert!(view.summary_line().contains("이름 바꿔 저장 2건"));
+
+        let printed = view.render_text();
+        assert!(
+            printed.contains("recover on_conflict=rename label=")
+                && printed.contains("applied=skip"),
+            "the dump says both the choice and what ran: {printed}"
+        );
+        assert!(
+            printed.contains("renamed=2 conflict_skipped=1 already_present=1"),
+            "{printed}"
+        );
+    }
+
+    #[test]
+    fn changing_the_policy_keeps_the_preview_the_user_is_looking_at() {
+        let mut view = RecoverView::new().with_incident(r"C:\q\inc_1");
+        view.apply_document(&document(), String::new(), false);
+        let files = view.files.len();
+        assert!(view.loaded);
+
+        view.set_on_conflict(ConflictPolicy::Overwrite);
+        assert!(
+            view.loaded,
+            "a dry run wrote nothing, so the preview is still valid"
+        );
+        assert_eq!(view.files.len(), files);
+        assert_eq!(view.selected_verified(), 2, "the ticks survive");
+        assert!(view
+            .buttons
+            .iter()
+            .any(|button| button.id == "dashboard:recover_apply" && button.enabled));
+    }
+
+    #[test]
+    fn the_hint_warns_only_about_the_policy_that_can_destroy_data() {
+        let mut view = RecoverView::new();
+        view.set_on_conflict(ConflictPolicy::Rename);
+        assert!(view.conflict_hint().contains("그대로 두고"));
+        view.set_on_conflict(ConflictPolicy::Skip);
+        assert!(view.conflict_hint().contains("건너뜁니다"));
+        view.set_on_conflict(ConflictPolicy::Overwrite);
+        assert!(view.conflict_hint().contains("되돌릴 수 없습니다"));
+    }
+
     #[test]
     fn nothing_can_be_applied_before_a_preview() {
         let mut view = RecoverView::new().with_incident("C:\\q\\inc_1");
@@ -1797,6 +2092,7 @@ mod tests {
             resume: false,
             // A dry run never watches a stop file; an apply pass does (see the wizard).
             stop_file: None,
+            on_conflict: ConflictPolicy::Rename,
         };
         let args = request.args();
         assert_eq!(
@@ -1810,6 +2106,8 @@ mod tests {
                 r"C:\Users\me\Documents",
                 "--recover-output",
                 r"C:\Users\me\AppData\Local\BlackWall\Recovered\inc_1",
+                "--on-conflict",
+                "rename",
             ]
         );
         assert!(!args.iter().any(|arg| arg == "--recover-only"));

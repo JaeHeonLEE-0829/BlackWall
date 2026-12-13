@@ -24,12 +24,10 @@ pub const TRAY_LOCK: &str = "blackwall-tray.lock";
 /// Where the tray keeps its lock: `%LOCALAPPDATA%\BlackWall\state`, or a temp folder.
 ///
 /// Per-user on purpose — two Windows sessions (the console user and an RDP user) each get
-/// their own notification area and must each get an icon.
+/// their own notification area and must each get an icon. The folder itself is decided in
+/// [`crate::paths`], the one place that knows which root a standard user may write to.
 pub fn state_dir() -> PathBuf {
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        return PathBuf::from(local).join("BlackWall").join("state");
-    }
-    std::env::temp_dir().join("BlackWall").join("state")
+    crate::paths::state_dir()
 }
 
 /// Lock path for the tray.

@@ -225,16 +225,23 @@ impl PrunePlan {
 /// `entries` are the incident folders (oldest or newest first — this sorts), and `in_use`
 /// is the folder the service is writing right now (never removed even if it is ancient,
 /// which can happen after the clock is corrected).
+///
+/// The comparison against `in_use` is by [`crate::links::path_key`], not by `PathBuf`
+/// equality: the folder arrives here as `…\Quarantine\inc_1-42` from `read_dir` and as
+/// `\\?\C:\…\inc_1-42` from anything that went through `robust::long_path`, and deleting
+/// the incident a response is still writing into is the one mistake this pass must never
+/// make. Comparing one spelling against another is how that mistake would happen.
 pub fn plan_incidents(
     entries: &[Entry],
     now_ms: u64,
     policy: &RetentionPolicy,
     in_use: Option<&Path>,
 ) -> PrunePlan {
+    let in_use_key = in_use.map(crate::links::path_key);
     let mut candidates: Vec<&Entry> = entries
         .iter()
-        .filter(|entry| match in_use {
-            Some(path) => entry.path != path,
+        .filter(|entry| match &in_use_key {
+            Some(key) => crate::links::path_key(&entry.path) != *key,
             None => true,
         })
         .collect();
@@ -652,6 +659,45 @@ mod tests {
     }
 
     #[test]
+    fn the_live_incident_is_recognised_under_every_spelling_of_its_path() {
+        // Hardening wave 12. The active folder reaches the planner from `read_dir`
+        // (`C:\ProgramData\…\inc_1-42`) while the caller that knows it is in use holds the
+        // long-path form (`\\?\C:\ProgramData\…\Inc_1-42`) — same folder, three different
+        // strings. Comparing `PathBuf`s would plan the live incident for deletion, and the
+        // dump of the response still being written would disappear.
+        let now = 1_000 * DAY_MS;
+        let entries: Vec<Entry> = (1..=6)
+            .map(|i| Entry {
+                path: PathBuf::from(format!(
+                    r"C:\ProgramData\BlackWall\Quarantine\inc_17000000000{i}-{i}"
+                )),
+                name: format!("inc_17000000000{i}-{i}"),
+                bytes: MIB,
+                modified_ms: Some(now - 400 * DAY_MS),
+                is_dir: true,
+            })
+            .collect();
+        let in_use = Path::new(r"\\?\c:\programdata\blackwall\quarantine\INC_170000000006-6");
+        let policy = RetentionPolicy {
+            incident_min_keep: 0,
+            incident_max_dirs: 0,
+            ..policy()
+        };
+        let plan = plan_incidents(&entries, now, &policy, Some(in_use));
+        assert_eq!(
+            plan.removals.len(),
+            5,
+            "every folder but the live one: {plan:?}"
+        );
+        assert!(
+            plan.removals
+                .iter()
+                .all(|item| !item.path.to_string_lossy().ends_with("inc_170000000006-6")),
+            "the folder the service is writing into was planned for removal: {plan:?}"
+        );
+    }
+
+    #[test]
     fn age_and_byte_budgets_both_apply() {
         let now = 1_000 * DAY_MS;
         let entries = vec![
@@ -967,6 +1013,143 @@ mod tests {
 
         // 5 bytes, not 5 + 4 KiB, and no infinite walk out of the loop.
         assert_eq!(directory_size(&incident), 5);
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Hardening wave 12: an artifact that refuses to be deleted is reported, not fatal
+    // -----------------------------------------------------------------------------------
+
+    /// One incident folder that cannot be removed must cost a log line, not the pass.
+    ///
+    /// The realistic version of this on a user's PC is not exotic: an antivirus holds a handle
+    /// on the dump, a copy tool has the folder open, a read-only bit survived a restore. The
+    /// retention pass runs unattended every six hours, so a single stubborn folder that threw
+    /// `?` out of this loop would leave the rest of the quarantine to grow without bound —
+    /// which is the failure `--prune-only` exists to prevent.
+    ///
+    /// The protection is per platform, because the way to make a folder undeletable differs:
+    /// on Windows a read-only *file inside* blocks `remove_dir_all`; on POSIX a directory
+    /// without write permission blocks the same thing.
+    #[test]
+    fn an_artifact_that_refuses_deletion_is_reported_and_the_rest_is_still_pruned() {
+        let root = std::env::temp_dir().join(format!(
+            "bw_prune_locked_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&root).expect("root");
+        let mut dirs = Vec::new();
+        for i in 1..=3 {
+            let dir = root.join(format!("160000000000{i}-{i}"));
+            std::fs::create_dir_all(&dir).expect("incident");
+            std::fs::write(dir.join("incident.json"), b"{}").expect("incident.json");
+            std::fs::write(dir.join("fast_rw_dump.bin"), b"dump").expect("dump");
+            dirs.push(dir);
+        }
+
+        // Make the first one undeletable, in the way this platform allows.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dirs[0], std::fs::Permissions::from_mode(0o555))
+                .expect("chmod");
+        }
+        #[cfg(windows)]
+        {
+            let mut permissions = std::fs::metadata(dirs[0].join("fast_rw_dump.bin"))
+                .expect("metadata")
+                .permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(dirs[0].join("fast_rw_dump.bin"), permissions)
+                .expect("readonly");
+        }
+
+        // `root` as administrator/system (CI containers sometimes are) ignores POSIX
+        // permissions, and then there is nothing to refuse — the test would be lying. The
+        // probe is the obstacle itself: on POSIX it asks whether this process can still create
+        // a file inside the locked directory; on Windows it asks whether a read-only file in a
+        // scratch folder can be deleted (a privileged account can, and so can a Rust build
+        // that clears the attribute itself).
+        #[cfg(unix)]
+        let can_still_delete = {
+            let probe = dirs[0].join("probe.tmp");
+            std::fs::write(&probe, b"x")
+                .and_then(|()| std::fs::remove_file(&probe))
+                .is_ok()
+        };
+        #[cfg(windows)]
+        let can_still_delete = {
+            let scratch = root.join("scratch");
+            std::fs::create_dir_all(&scratch).expect("scratch");
+            let probe = scratch.join("probe.tmp");
+            std::fs::write(&probe, b"x").expect("probe");
+            let mut permissions = std::fs::metadata(&probe).expect("probe").permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(&probe, permissions).expect("probe readonly");
+            let outcome = std::fs::remove_file(&probe).is_ok();
+            std::fs::remove_dir_all(&scratch).ok();
+            outcome
+        };
+
+        let entries: Vec<Entry> = dirs
+            .iter()
+            .map(|dir| Entry::read(dir.clone()).expect("entry"))
+            .collect();
+        let policy = RetentionPolicy {
+            incident_min_keep: 0,
+            incident_max_dirs: 0,
+            grace_ms: 0,
+            ..policy()
+        };
+        let plan = plan_incidents(&entries, now_ms(), &policy, None);
+        assert_eq!(
+            plan.removals.len(),
+            3,
+            "every folder is over budget: {plan:?}"
+        );
+        let report = apply(&plan);
+
+        // Restore the permissions before asserting on the folder, so a failed assertion still
+        // leaves a tree the next test run can clean up.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dirs[0], std::fs::Permissions::from_mode(0o755)).ok();
+        }
+        #[cfg(windows)]
+        {
+            let mut permissions = std::fs::metadata(dirs[0].join("fast_rw_dump.bin"))
+                .expect("metadata")
+                .permissions();
+            // Restoring the attribute this test set, not making a file world-writable: the
+            // `permissions_set_readonly_false` lint is about POSIX modes, and this branch only
+            // compiles on Windows where `readonly(false)` means FILE_ATTRIBUTE_READONLY = 0.
+            #[allow(clippy::permissions_set_readonly_false)]
+            permissions.set_readonly(false);
+            std::fs::set_permissions(dirs[0].join("fast_rw_dump.bin"), permissions).ok();
+        }
+
+        if can_still_delete {
+            // Running with enough privilege to ignore the obstacle (root, SYSTEM): the pass is
+            // allowed to succeed, and claiming otherwise would be a test that passes because
+            // it did not exercise anything.
+            assert_eq!(report.removed, 3, "{report:?}");
+            assert!(report.errors.is_empty(), "{report:?}");
+        } else {
+            assert_eq!(report.removed, 2, "the other two still went: {report:?}");
+            assert_eq!(report.errors.len(), 1, "{report:?}");
+            assert!(
+                report.errors[0].contains("1600000000001-1"),
+                "the error names the folder: {report:?}"
+            );
+            assert!(
+                dirs[0].join("fast_rw_dump.bin").is_file(),
+                "the dump is still there"
+            );
+            assert!(!dirs[1].exists() && !dirs[2].exists());
+        }
 
         std::fs::remove_dir_all(&root).ok();
     }

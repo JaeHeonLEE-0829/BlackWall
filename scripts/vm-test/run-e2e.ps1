@@ -640,6 +640,44 @@ function Invoke-InstallSection {
     }
     Add-Check -Section $section -Name "HKLM\SOFTWARE\BlackWall records the data folders" -Condition $dataRegistryOk -Detail "DataDir/QuarantineDir/IntelDir/ProtectedDir" | Out-Null
 
+    # Data folder ACL (hardening wave 12). The allowlist and the rule bundles live in
+    # %ProgramData%\BlackWall, so a standard user who could write there could decide what
+    # BlackWall protects. The MSI authors an explicit ACL (SYSTEM/Administrators full,
+    # Users read-only); this reads the installed DACL back instead of trusting the source.
+    #
+    # `icacls` output is localized (KH-063-adjacent trap), so the rules are read with .NET
+    # and the built-in groups are compared by SID: BUILTIN\Users = S-1-5-32-545.
+    $usersSid = "S-1-5-32-545"
+    $systemSid = "S-1-5-18"
+    $writeMask = 0x10000000 -bor 0x40000000 -bor 0x00080000 -bor 0x00040000 -bor 0x00010000 -bor 0x00000010 -bor 0x00000004 -bor 0x00000002
+    $aclRoots = @($programDataBlackWall) + @($folders | ForEach-Object { Join-Path $programDataBlackWall $_ })
+    foreach ($aclRoot in $aclRoots) {
+        if (-not (Test-Path -LiteralPath $aclRoot)) { continue }
+        $label = Split-Path -Leaf $aclRoot
+        $usersExplicitRead = $false
+        $usersCanWrite = $false
+        $systemFull = $false
+        $aclError = ""
+        try {
+            $acl = Get-Acl -LiteralPath $aclRoot
+            $rules = @($acl.Access) | Where-Object { $_.AccessControlType -eq "Allow" }
+            foreach ($rule in $rules) {
+                $sid = ""
+                try { $sid = $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch { $sid = [string]$rule.IdentityReference }
+                if ($sid -eq $systemSid -and ($rule.FileSystemRights -band 0x1F01FF) -eq 0x1F01FF) { $systemFull = $true }
+                if ($sid -ne $usersSid) { continue }
+                if (($rule.FileSystemRights -band $writeMask) -ne 0) { $usersCanWrite = $true }
+                if (($rule.FileSystemRights -band 0x00020089) -ne 0 -and -not $rule.IsInherited) { $usersExplicitRead = $true }
+            }
+        } catch {
+            $aclError = $_.Exception.Message
+        }
+        Add-Check -Section $section -Name ("data ACL: Users can read " + $label) -Condition ($usersExplicitRead -and [string]::IsNullOrEmpty($aclError)) -Detail ($usersSid + " " + $aclError) | Out-Null
+        Add-Check -Section $section -Name ("data ACL: Users cannot write " + $label) -Condition (-not $usersCanWrite -and [string]::IsNullOrEmpty($aclError)) -Detail "no Write/Modify/FullControl/Delete/CreateFile right for BUILTIN\Users" | Out-Null
+        Add-Check -Section $section -Name ("data ACL: SYSTEM owns " + $label) -Condition ($systemFull -and [string]::IsNullOrEmpty($aclError)) -Detail $systemSid | Out-Null
+    }
+    Add-Info "a standard user writing to %ProgramData%\BlackWall must fail with ACCESS_DENIED; one-line manual check (not elevated): cmd /c echo x > \"%ProgramData%\BlackWall\probe.txt\""
+
     # Phase 3: the MSI stages the minifilter when it was built with -d DriverDir. Its
     # presence is not a requirement for every MSI (a driver-less build is valid), so the
     # absence is INFO; when the folder and HKLM value exist, the files must be there.

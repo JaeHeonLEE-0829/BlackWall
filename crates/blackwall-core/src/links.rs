@@ -126,6 +126,25 @@ pub fn not_followed_warning(path: &Path, kind: LinkKind) -> String {
     format!("{}: {} is not followed", path.display(), kind.describe())
 }
 
+/// Comparison key for a path: lower case, `/` separators, no verbatim (`\\?\`) prefix.
+///
+/// The same file reaches BlackWall under several spellings — `C:\Users\…` from
+/// `incident.json`, `\\?\C:\Users\…` after `canonicalize()` or `robust::long_path`, `/`
+/// after a JSON round trip (KH-030). Any decision of the form "is this the same folder?"
+/// has to recognise all of them, and the two decisions that matter are both destructive if
+/// it does not: a checkpoint would redo (or skip) the wrong file, and a retention pass would
+/// delete the incident folder the service is writing into.
+///
+/// Lower-casing on every platform is deliberate. On Linux two names that differ only in case
+/// are two folders, so this key can only ever make two *different* paths look equal — and
+/// both callers use it to **keep** something (skip a file, keep a folder). Erring towards
+/// keeping is the safe direction.
+pub fn path_key(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    text.replace('\\', "/").to_lowercase()
+}
+
 /// Why a decoy path could not be used, when the path is a link.
 ///
 /// Kept separate from [`not_followed_warning`] because a decoy is *written*, not walked: the

@@ -10,7 +10,7 @@
 //! blackwall-tray.exe --status                          # print the status snapshot as JSON
 //! blackwall-tray.exe --print-menu                      # dump the context menu model
 //! blackwall-tray.exe --print-dashboard                 # dump the dashboard view model (3 tabs)
-//! blackwall-tray.exe --print-recover <DIR> [--scan-dir <DIR>]
+//! blackwall-tray.exe --print-recover <DIR> [--scan-dir <DIR>] [--on-conflict rename|skip|overwrite]
 //! blackwall-tray.exe --print-doctor
 //! blackwall-tray.exe --action false-positive-resume --pid 4242
 //! blackwall-tray.exe --action terminate --pid 4242
@@ -22,6 +22,7 @@
 use std::path::PathBuf;
 
 use blackwall_core::ipc::UserAction;
+use blackwall_core::recover::ConflictPolicy;
 
 /// What the process should do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +43,8 @@ pub enum Command {
         incident: PathBuf,
         /// Folder holding the encrypted files (`--scan-dir`, optional).
         scan: Option<PathBuf>,
+        /// Collision policy the dry run would use (`--on-conflict`, default `rename`).
+        on_conflict: ConflictPolicy,
     },
     /// Run `--doctor --no-repair` and print its view model (`--print-doctor`).
     PrintDoctor,
@@ -97,7 +100,7 @@ USAGE:
     blackwall-tray --status              Print the service status as JSON
     blackwall-tray --print-menu          Print the context menu the user would see
     blackwall-tray --print-dashboard     Print the dashboard view model (no window)
-    blackwall-tray --print-recover <DIR> [--scan-dir <DIR>]
+    blackwall-tray --print-recover <DIR> [--scan-dir <DIR>] [--on-conflict rename|skip|overwrite]
                                          Run the recovery dry run and print its view model
     blackwall-tray --print-doctor        Run --doctor and print its view model
     blackwall-tray --print-notify        Print the balloon notifications this moment would raise
@@ -112,6 +115,8 @@ USAGE:
     blackwall-tray --help
 
     --out <PATH>             Write the report to PATH instead of stdout (any command).
+    --on-conflict <POLICY>   With --print-recover: what a taken plaintext name means
+                             (rename, skip, overwrite; default rename).
 
 ACTIONS:
     false-positive-resume   Resume a frozen process, lift its WFP block and allowlist it
@@ -136,6 +141,7 @@ where
     let mut help = false;
     let mut recover_dir: Option<PathBuf> = None;
     let mut scan_dir: Option<PathBuf> = None;
+    let mut on_conflict: Option<ConflictPolicy> = None;
     let mut print_doctor = false;
     let mut out: Option<PathBuf> = None;
     let mut iter = args.into_iter();
@@ -179,6 +185,15 @@ where
             "--scan-dir" => {
                 scan_dir = Some(PathBuf::from(take_value(&flag, inline, &mut iter)?));
             }
+            "--on-conflict" => {
+                let value = take_value(&flag, inline, &mut iter)?;
+                on_conflict = Some(ConflictPolicy::parse(&value).ok_or_else(|| {
+                    format!(
+                        "--on-conflict expects one of {} (got '{value}')",
+                        ConflictPolicy::CHOICES
+                    )
+                })?);
+            }
             "--action" => {
                 let value = take_value(&flag, inline, &mut iter)?;
                 action_name = Some(value);
@@ -217,7 +232,7 @@ where
 
     // The two tab payloads are their own commands: they start a child process, so they are
     // not folded into `--print-dashboard` (a read-only dump must stay read-only).
-    if recover_dir.is_some() || scan_dir.is_some() || print_doctor {
+    if recover_dir.is_some() || scan_dir.is_some() || print_doctor || on_conflict.is_some() {
         if command.is_some() || action_name.is_some() {
             return Err(
                 "--print-recover/--print-doctor cannot be combined with another command"
@@ -229,14 +244,21 @@ where
                 command: Command::PrintRecover {
                     incident,
                     scan: scan_dir,
+                    on_conflict: on_conflict.unwrap_or_default(),
                 },
                 out,
             }),
-            (None, true) if scan_dir.is_none() => Ok(Options {
+            (None, true) if scan_dir.is_none() && on_conflict.is_none() => Ok(Options {
                 command: Command::PrintDoctor,
                 out,
             }),
+            (None, true) if on_conflict.is_some() => {
+                Err("--on-conflict only applies to --print-recover".to_string())
+            }
             (None, true) => Err("--scan-dir only applies to --print-recover".to_string()),
+            (None, false) if on_conflict.is_some() => {
+                Err("--on-conflict needs --print-recover".to_string())
+            }
             (None, false) => Err("--scan-dir needs --print-recover".to_string()),
             (Some(_), true) => Err("--print-recover and --print-doctor are exclusive".to_string()),
         };
@@ -453,6 +475,7 @@ mod tests {
             Command::PrintRecover {
                 incident: PathBuf::from("C:\\ProgramData\\BlackWall\\Quarantine\\inc_1"),
                 scan: Some(PathBuf::from("C:\\Users\\me\\Documents")),
+                on_conflict: ConflictPolicy::Rename,
             }
         );
         assert_eq!(
@@ -462,8 +485,50 @@ mod tests {
             Command::PrintRecover {
                 incident: PathBuf::from("C:\\q\\inc_1"),
                 scan: None,
+                on_conflict: ConflictPolicy::Rename,
             }
         );
+    }
+
+    #[test]
+    fn the_print_recover_policy_is_parsed_and_kept_where_it_belongs() {
+        // `--on-conflict` exists on the tray only for `--print-recover`: it is the flag the
+        // Windows smoke test uses to prove that the wizard's radio group reaches the service.
+        match parse_args(&["--print-recover", r"C:\q\inc_1", "--on-conflict", "skip"])
+            .expect("parse")
+            .command
+        {
+            Command::PrintRecover { on_conflict, .. } => {
+                assert_eq!(on_conflict, ConflictPolicy::Skip)
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        match parse_args(&["--print-recover", r"C:\q\inc_1", "--on-conflict=OverWrite"])
+            .expect("parse")
+            .command
+        {
+            Command::PrintRecover { on_conflict, .. } => {
+                assert_eq!(on_conflict, ConflictPolicy::Overwrite)
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        // The default stays the safe policy.
+        match parse_args(&["--print-recover", r"C:\q\inc_1"])
+            .expect("parse")
+            .command
+        {
+            Command::PrintRecover { on_conflict, .. } => {
+                assert_eq!(on_conflict, ConflictPolicy::Rename)
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // A typo is refused with the list of answers instead of silently becoming `rename`.
+        let err = parse_args(&["--print-recover", r"C:\q\inc_1", "--on-conflict", "keep"])
+            .expect_err("an unknown policy is a usage error");
+        assert!(err.contains("skip, rename, overwrite"), "{err}");
+        assert!(parse_args(&["--on-conflict", "skip"]).is_err());
+        assert!(parse_args(&["--print-doctor", "--on-conflict", "skip"]).is_err());
     }
 
     #[test]
