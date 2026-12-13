@@ -92,6 +92,13 @@ pub const WRITE_RIGHTS: [&str; 11] = [
 /// Right names the reader (`Users`) must have to open the quarantine's JSON artifacts.
 pub const READ_RIGHTS: [&str; 2] = ["Read", "Traverse"];
 
+/// WiX component that owns the Start-menu entry (hardening wave 14).
+pub const START_MENU_COMPONENT: &str = "StartMenuShortcut";
+/// Directory the entry lives in (`ProgramMenuFolder` → `BlackWall`).
+pub const START_MENU_DIRECTORY: &str = "ProgramMenuBlackWall";
+/// What the entry must point at: the tray, never the service.
+pub const START_MENU_TARGET: &str = "[INSTALLFOLDER]blackwall-tray.exe";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,6 +263,87 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_start_menu_entry_launches_the_tray_and_is_removed_on_uninstall() {
+        // Hardening wave 14. After an upgrade the tray is closed by the package and does not
+        // come back until the next logon (an elevated MSI cannot start an unelevated Session 1
+        // process), so the user needs a visible way to bring the icon back *now*. The entry
+        // must start the tray with the user's own token — pointing it at the service would
+        // start a second console process, and an advertised shortcut would launch the
+        // installer's repair logic instead of the tray.
+        let code = wxs_code();
+        let block = component(&code, START_MENU_COMPONENT);
+
+        let shortcut_start = block
+            .find("<Shortcut")
+            .unwrap_or_else(|| panic!("{START_MENU_COMPONENT} no longer declares a Shortcut"));
+        let shortcut_end = block[shortcut_start..]
+            .find("/>")
+            .unwrap_or_else(|| panic!("unterminated Shortcut: {block}"));
+        let shortcut = &block[shortcut_start..shortcut_start + shortcut_end];
+
+        assert!(
+            shortcut.contains(&format!("Target=\"{START_MENU_TARGET}\"")),
+            "the Start-menu entry must target the tray: {shortcut}"
+        );
+        assert!(
+            shortcut.contains("Name=\"BlackWall\""),
+            "the entry is called BlackWall: {shortcut}"
+        );
+        assert!(
+            !shortcut.contains("blackwall-svc"),
+            "the Start menu must never launch the service binary: {shortcut}"
+        );
+        assert!(
+            !shortcut.to_lowercase().contains("advertise=\"yes\""),
+            "an advertised shortcut would run the MSI's repair instead of the tray: {shortcut}"
+        );
+        assert!(
+            shortcut.contains("WorkingDirectory=\"INSTALLFOLDER\""),
+            "the tray must start in its install folder: {shortcut}"
+        );
+
+        // The folder is authored under ProgramMenuFolder and cleaned up on uninstall.
+        assert!(
+            code.contains(&format!(
+                "<Directory Id=\"{START_MENU_DIRECTORY}\" Name=\"BlackWall\""
+            )),
+            "the Start-menu folder is no longer declared under ProgramMenuFolder"
+        );
+        assert!(
+            code.contains("<StandardDirectory Id=\"ProgramMenuFolder\">"),
+            "the Start-menu folder must hang off the standard ProgramMenuFolder"
+        );
+        assert!(
+            block.contains(&format!(
+                "RemoveFolder Id=\"RemoveProgramMenuBlackWall\" Directory=\"{START_MENU_DIRECTORY}\" On=\"uninstall\""
+            )) || (block.contains("<RemoveFolder") && block.contains("On=\"uninstall\"")),
+            "the Start-menu folder must be removed on uninstall: {block}"
+        );
+        // A shortcut cannot be a component's key path unless it is advertised, so the
+        // component carries a marker value instead (the documented WiX pattern).
+        assert!(
+            block.contains("KeyPath=\"yes\"") && block.contains("<RegistryValue"),
+            "{START_MENU_COMPONENT} needs a key path of its own: {block}"
+        );
+    }
+
+    #[test]
+    fn the_start_menu_component_is_part_of_the_installed_feature() {
+        // A component in a fragment that no feature references is compiled and never installed:
+        // the MSI would build, the smoke test's table query would find the shortcut, and the
+        // user would still have no Start-menu entry.
+        let code = wxs_code();
+        assert!(
+            code.contains("<ComponentGroup Id=\"StartMenuComponents\""),
+            "the Start-menu component group is gone"
+        );
+        assert!(
+            code.contains("<ComponentGroupRef Id=\"StartMenuComponents\" />"),
+            "no feature installs the Start-menu component group"
+        );
     }
 
     #[test]

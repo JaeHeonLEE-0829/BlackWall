@@ -119,10 +119,10 @@
     2. keeps the logon auto-start (`HKLM\...\CurrentVersion\Run`, value `BlackWallTray`),
        which Windows starts **as the logging-on user**, unelevated, and
     3. leaves the installed `blackwall-tray.exe` runnable by hand: a user who wants the icon
-       back before the next logon double-clicks it in `%ProgramFiles%\BlackWall` (or starts
-       it from a shortcut they made), and Explorer starts it with their own token. The
-       package does not create a Start-menu shortcut yet — a cosmetic gap, recorded in
-       `docs/PROGRESS.md` for the next wave rather than smuggled into an upgrade fix.
+       back before the next logon double-clicks it in `%ProgramFiles%\BlackWall`, or presses
+       the Start-menu entry this package creates (hardening wave 14: an all-users Start-menu
+       shortcut, `BlackWall` → `blackwall-tray.exe`). Explorer and the Start menu start it
+       with the user's own token, which is the only token it may ever hold.
 
     The protection itself never stops across an upgrade: `blackwall-svc.exe` is stopped and
     restarted by the SCM (`ServiceControl Start="install" Wait="yes"`), not by the tray.
@@ -220,9 +220,24 @@
       </Directory>
     </StandardDirectory>
 
+    <!-- Start menu (hardening wave 14). `ProgramMenuFolder` is the *all users* Start menu on a
+         per-machine install, so the entry is created once for every account and removed by the
+         folder's own `RemoveFolder` on uninstall.
+
+         Why an authored shortcut and not a hand-made one: after an upgrade the tray does not
+         come back until the next logon (see the long note above — an elevated MSI cannot start
+         an unelevated Session 1 process), so the user needs a *visible* way to bring the icon
+         back now. A Start-menu entry pointing at the installed executable starts it with the
+         user's own token, exactly like double-clicking it in Explorer, and it is the one
+         launch path that survives a repair, an upgrade and a moved install folder. -->
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ProgramMenuBlackWall" Name="BlackWall" />
+    </StandardDirectory>
+
     <Feature Id="MainFeature" Title="BlackWall" Level="1" AllowAbsent="no">
       <ComponentGroupRef Id="ServiceComponents" />
       <ComponentGroupRef Id="TrayComponents" />
+      <ComponentGroupRef Id="StartMenuComponents" />
       <ComponentGroupRef Id="DataFolderComponents" />
       <?ifdef DriverDir?>
       <ComponentGroupRef Id="DriverComponents" />
@@ -324,6 +339,36 @@
                        Name="BlackWallTray"
                        Type="string"
                        Value="&quot;[INSTALLFOLDER]blackwall-tray.exe&quot;" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+
+  <Fragment>
+    <!-- The Start-menu entry. A shortcut that is not advertised cannot be a component's key
+         path, so the component carries an HKCU marker instead: that is the documented WiX
+         pattern for a per-machine package that writes a per-user shell entry, and it makes the
+         shortcut a *companion* of the value, so an uninstall removes both (`RemoveFolder`
+         deletes the folder only when it is empty, which it is once the shortcut is gone).
+
+         `Advertise` is deliberately left off (WiX's default is "no"): an advertised shortcut
+         runs the MSI's own install/repair logic when pressed, which needs the package next to
+         the machine and shows a Windows Installer dialog when the package has moved. Users
+         press this during an incident; it must launch the tray, not the installer. -->
+    <ComponentGroup Id="StartMenuComponents" Directory="ProgramMenuBlackWall">
+      <Component Id="StartMenuShortcut" Guid="*" Directory="ProgramMenuBlackWall" Bitness="always64">
+        <Shortcut Id="StartMenuTrayShortcut"
+                  Name="BlackWall"
+                  Description="BlackWall 트레이 — 보호 상태와 [오탐: 재개] / [프로세스 종료]"
+                  Target="[INSTALLFOLDER]blackwall-tray.exe"
+                  WorkingDirectory="INSTALLFOLDER" />
+        <RemoveFolder Id="RemoveProgramMenuBlackWall" Directory="ProgramMenuBlackWall" On="uninstall" />
+        <RegistryValue Id="StartMenuShortcutMarker"
+                       Root="HKCU"
+                       Key="Software\BlackWall"
+                       Name="StartMenuShortcut"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
       </Component>
     </ComponentGroup>
   </Fragment>
