@@ -691,11 +691,31 @@ function Invoke-MsiUnpackCheck {
         ("TARGETDIR=" + $unpackRoot)
     )
     $unpackExit = 1
+    $unpackTimedOut = $false
     try {
-        $unpack = Start-Process -FilePath "msiexec.exe" -ArgumentList (ConvertTo-ArgumentLine $unpackArguments) -Wait -PassThru -NoNewWindow
-        $unpackExit = $unpack.ExitCode
+        # A **deadline**, never `-Wait` (KH-021): a wedged Windows Installer service, an MSI
+        # that opens a message box despite `/qn`, or a second msiexec holding the install lock
+        # would otherwise hang this step until the job's own timeout — which is exactly what
+        # the first wave-11 run did (27+ minutes, no output). The child is killed at the
+        # deadline and the timeout is reported as a failure, not as a skip.
+        $unpack = Start-Process -FilePath "msiexec.exe" -ArgumentList (ConvertTo-ArgumentLine $unpackArguments) -PassThru -NoNewWindow
+        if ($null -eq $unpack) {
+            Write-Summary "[smoke] msiexec /a could not be started"
+        } elseif (-not $unpack.WaitForExit(180000)) {
+            $unpackTimedOut = $true
+            Stop-Process -Id $unpack.Id -Force -ErrorAction SilentlyContinue
+            Write-Summary "[smoke] msiexec /a did not finish within 180s (installed lock, wedged engine or a dialog); killed"
+        } else {
+            $unpackExit = $unpack.ExitCode
+        }
     } catch {
         Write-Summary ("[smoke] msiexec /a could not be started: " + $_.Exception.Message)
+    }
+    if ($unpackTimedOut) {
+        Show-LogTail -Path $msiLog -Lines 25
+        Assert-True -Condition $false -Message "msiexec /a unpacked BlackWall-Setup-x64.msi within 180s" | Out-Null
+        Remove-DirectoryWithRetry -Path $unpackRoot
+        return
     }
     if ($unpackExit -ne 0) {
         # 1619 = the package could not be opened, 1620 = not a valid package, 1639 = invalid

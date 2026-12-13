@@ -1567,6 +1567,7 @@
   - 단정: ① `blackwall-svc.exe`·`blackwall-tray.exe`가 각각 정확히 1개 ② 비어 있지 않음 ③ **릴리스 빌드와 SHA-256 동일**(패키지가 이번 실행의 바이너리를 담았다) ④ 둘이 같은 `BlackWall` 폴더 ⑤ 드라이버를 스테이징한 빌드면 `blackwall_flt.sys`·`.inf`가 `driver\` 하위에 있고 `.sys`는 서명된 산출물과 해시 동일 ⑥ 사용자 데이터(`allowlist.json`·`config.json`·덤프·키 후보)가 **없다** ⑦ 파일 수가 예상(2 또는 4~5) 이하 ⑧ exit 0(1619/1620/1639는 러너 한계가 아니라 산출물 결함).
   - 레이아웃은 **이름으로 찾고** 상대 위치로 단정한다: 행정 설치의 최상위 폴더 이름(`ProgramFiles64Folder` 등)은 WiX 버전에 따라 다를 수 있으므로 절대 경로를 고정하지 않고, `BlackWall` 폴더와 그 안의 `driver` 폴더라는 **제품이 의존하는 모양**만 검사한다.
   - PowerShell 5.1: `/l*v <path>`는 **한 인자**로 넘겨야 하고(공백 포함 → `ConvertTo-ArgumentLine`이 인용), `Out-File -Encoding utf8`은 BOM을 붙이므로 JSON 픽스처는 `[System.IO.File]::WriteAllText(..., New-Object System.Text.UTF8Encoding($false))`로 쓴다.
+  - **`Start-Process -Wait`로 msiexec을 기다리지 마라**: `-Wait`는 그 프로세스만이 아니라 **자식 트리 전체**가 끝나기를 기다린다. `msiexec`은 Windows Installer 서비스(`msiexec.exe /V`)를 남기는 경우가 있어 첫 wave-11 CI 실행이 **21분 동안 아무 출력 없이** 멈췄다(스모크 로그가 `MSI unpack:` 줄에서 끊겼다). `-PassThru` + `$proc.WaitForExit(180000)`은 **그 프로세스만** 기다리므로 정상 종료 직후 돌아오고, 예산을 넘으면 죽이고 FAIL로 보고한다(KH-021의 규칙을 외부 설치 프로그램에도 적용).
 - **재발 방지 주의사항**: 설치 산출물을 검증할 때 ① "빌드 성공"과 "내용이 맞다"를 다른 주장으로 분리했는가 ② 패키지를 **실제로 풀어** 바이트를 비교했는가 ③ 사용자 데이터가 패키지에 섞이지 않았는가 ④ 설치/제거의 **순서**를 소스 수준에서 단정했는가(KH-105)를 확인하십시오.
 
 ### [KH-105] `tray-icon`은 `WM_CLOSE`를 처리하지 않는다 — 업그레이드의 "정중한 종료"는 우리 창이 필요하다
