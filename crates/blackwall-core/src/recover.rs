@@ -2370,6 +2370,21 @@ pub fn apply_scan_guarded(
         total: scan.files.len(),
         ..Counters::default()
     };
+
+    // The free-space plan comes first: a batch that cannot fit must leave the output folder
+    // exactly as it found it — not even a checkpoint file, which would look like an attempt
+    // that started (hardening wave 10).
+    let plan = plan_space(scan, options, checkpoint.as_ref(), policy, probe);
+    report.space = Some(plan.clone());
+    if plan.verdict.blocks() {
+        report.space_blocked = true;
+        report
+            .failed
+            .push((plan.target.clone(), plan.blocking_message()));
+        report_progress(notify, &counters, ProgressPhase::Stopped, None);
+        return report;
+    }
+
     // Record the batch's size before the first file: the wizard polls this file for
     // "진행 0/40", and a stop at the very first boundary still leaves a checkpoint that
     // knows how much work is left. It claims no finished file, so it can only save work.
@@ -2382,18 +2397,6 @@ pub fn apply_scan_guarded(
     // written after the user asked it to stop, which is exactly the kind of "it ignored me"
     // behaviour that makes people kill the process instead.
     let stop_at_start = report_progress(notify, &counters, ProgressPhase::Started, None);
-
-    // The free-space plan, before a single byte is written.
-    let plan = plan_space(scan, options, checkpoint.as_ref(), policy, probe);
-    report.space = Some(plan.clone());
-    if plan.verdict.blocks() {
-        report.space_blocked = true;
-        report
-            .failed
-            .push((plan.target.clone(), plan.blocking_message()));
-        report_progress(notify, &counters, ProgressPhase::Stopped, None);
-        return report;
-    }
 
     for file in &scan.files {
         if stop_at_start {
@@ -4150,12 +4153,17 @@ mod tests {
         let dir = temp_dir("space-short");
         let (keys, scan) = one_verified_file(&dir, "a.docx.locked", 11);
         let entries_before = fs::read_dir(&dir).expect("read_dir").count();
+        let out = dir.join("out");
 
         // 1 KiB free against a 32 MiB floor: the batch must not start.
         let report = apply_scan_with_space(
             &scan,
             &keys,
-            &ApplyOptions::default(),
+            &ApplyOptions {
+                output_dir: Some(out.clone()),
+                checkpoint_dir: Some(out.clone()),
+                ..ApplyOptions::default()
+            },
             &space::SpacePolicy::default(),
             &space::FixedSpace(Some(1024)),
         );
@@ -4171,6 +4179,10 @@ mod tests {
             fs::read_dir(&dir).expect("read_dir").count(),
             entries_before,
             "a blocked batch writes nothing at all — not even a temporary file"
+        );
+        assert!(
+            !out.exists() || fs::read_dir(&out).expect("read_dir").next().is_none(),
+            "and nothing in the output folder — not even a checkpoint"
         );
 
         fs::remove_dir_all(&dir).ok();
