@@ -149,6 +149,9 @@
 | [KH-127](#kh-127-재접속-폭주는-예산으로-못-이긴다--경쟁하지-않는-두-번째-파이프를-둔다) | 재접속 폭주는 예산으로 못 이긴다 — 경쟁하지 않는 두 번째 파이프를 둔다 | `crates/blackwall-core/src/ipc.rs`, `crates/blackwall-svc/src/pipe_server.rs`, `crates/blackwall-tray/src/{pipe_client,options,main}.rs` | `#ipc` `#performance` `#hardening` | 2026-12-14 |
 | [KH-128](#kh-128-지원-번들은-로그-꼬리가-아니라-마커-색인을-담아야-한다) | 지원 번들은 로그 꼬리가 아니라 마커 색인을 담아야 한다 | `crates/blackwall-svc/src/support_bundle.rs`, `logging.rs`, `service.rs` | `#tooling` `#hardening` | 2026-12-14 |
 | [KH-129](#kh-129-같은-초에-두-번-내보낸-번들은-한-폴더에서-섞인다--스탬프-충돌과-잘린-첫-줄) | 같은 초에 두 번 내보낸 번들은 한 폴더에서 섞인다 — 스탬프 충돌과 잘린 첫 줄 | `crates/blackwall-svc/src/support_bundle.rs`(`unique_bundle_directory`, `tail_lines`, `read_regular_limited`) | `#tooling` `#rust` `#hardening` | 2026-12-14 |
+| [KH-130](#kh-130-예약-레인을-직접-노린-폭주에-남는-것은-pid별-패널티다--그래서-4슬롯이면-충분하다) | 예약 레인을 직접 노린 폭주에 남는 것은 PID별 패널티다 — 그래서 4슬롯이면 충분하다 | `crates/blackwall-svc/src/pipe_server.rs`, `scripts/ci-smoke-windows.ps1`(10c-E) | `#ipc` `#performance` `#hardening` | 2026-12-14 |
+| [KH-131](#kh-131-허용-목록은-두-프로세스가-쓴다--3방향-병합과-실행-중-반영과-고유-임시-이름) | 허용 목록은 두 프로세스가 쓴다 — 3방향 병합·실행 중 반영·고유 임시 이름 | `crates/blackwall-svc/src/allowlist.rs`, `crates/blackwall-core/src/atomic.rs` | `#security` `#hardening` `#rust` | 2026-12-14 |
+| [KH-132](#kh-132-파이프-이름은-누구나-먼저-차지할-수-있다--연결한-상대의-신원을-물어라) | 파이프 이름은 누구나 먼저 차지할 수 있다 — 연결한 상대의 신원을 물어라 | `crates/blackwall-tray/src/pipe_client.rs`, `scripts/ci-smoke-windows.ps1`(0e) | `#windows-api` `#security` `#hardening` | 2026-12-14 |
 
 ---
 
@@ -1916,3 +1919,47 @@
   - `tail_lines`: 예산이 줄 중간에서 시작하면 **첫 조각을 버린다**(첫 `\n` 이후부터). 한 줄이 예산보다 길면 아무것도 담지 않는다. 덤으로 줄 상한을 셀 때 파일 끝의 빈 요소를 세지 않아 \"마지막 400줄\"이 실제로 400줄이 된다.
   - `read_regular_limited(path, MAX_DOCUMENT_BYTES = 4 MiB)`: 링크는 여전히 `read_regular`가 거부하고, 상한을 넘으면 **읽지 않고** 경고에 파일명과 크기를 적는다(잘린 JSON을 복사하면 두 번째 가짜 오류가 생긴다).
 - **재발 방지 주의사항**: \"한 번 실행하면 폴더 하나\"를 만드는 코드에서 ① 이름이 **충돌할 수 있는 해상도**인가 ② 충돌 시 덮어쓰기/섞기/거부 중 무엇인가 ③ 잘라낸 텍스트의 **경계**가 줄 경계인가 ④ 복사하는 파일에 **크기 상한**이 있는가를 확인하십시오. 증거를 담는 폴더는 특히 ②가 \"섞기\"면 안 된다.
+
+### [KH-130] 예약 레인을 직접 노린 폭주에 남는 것은 PID별 패널티다 — 그래서 4슬롯이면 충분하다
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/pipe_server.rs`(`CONTROL_INSTANCES`, `idle_budget_for`, `SilenceLedger`, `probation_ms`), `scripts/ci-smoke-windows.ps1`(10c-E)
+- **태그**: `#ipc` `#performance` `#hardening`
+- **상황 / 증상**: 웨이브 16은 사용자의 경로를 공유 파이프 밖으로 옮겼다(예약 레인). 그러나 그 레인의 **이름을 아는** 폭주는 예약 레인을 직접 채울 수 있고, 그러면 남는 방어선은 PID별 재접속 패널티(150→75 ms)뿐이다. 그때 "사용자가 체감할 만큼 느려지는가"는 계산으로 답할 수 없고, **측정**해야 한다. 웨이브 16은 그 측정을 실기 항목으로 남겨 두었다.
+- **검증된 해결책**:
+  - **폭주를 직접 걸어 본다**: 10개 `powershell` 프로세스가 12초 동안 `\\.\pipe\BlackWallIPCControl`에 재접속하며 **600 ms 보유**(= 모든 침묵 예산보다 길다 → **서비스가** 끊고 패널티가 쌓인다), 그 사이 `--status-latency --repeat 3 --pipe control`로 **폴백 없이** 그 레인만 2회 측정.
+  - **왜 600 ms 보유인가**: 보유 시간이 예산보다 짧으면 클라이언트가 **스스로** 떠나므로 축출도, 패널티도 없다. 그건 폭주가 아니라 그냥 짧은 연결이다(단위 테스트로는 절대 드러나지 않는 함정).
+  - **풀 크기 4의 근거**: 4 인스턴스 · 헤드룸 2 → 2개가 차면 압박 예산 300 ms. 첫 위반은 300 ms, 같은 PID의 다음은 150 ms, 그다음은 75 ms이므로, 10개가 계속 붙어도 점유율은 오히려 **내려간다**(측정된 최악 지연은 1.5초 한참 아래). 레인을 6으로 늘리면 커널 버퍼 64 KiB × 2 + 스레드 2개를 더 쓰면서 이득은 거의 없다 — **정당한 클라이언트는 트레이·대시보드 액션·스크립트 `--status` 세 개**뿐이다.
+  - **측정은 레인 이름과 서버 신원을 함께 말한다**: `lane=control server=installed`. 어느 파이프가 답했는지, 그 답이 **우리 서비스**인지(KH-132) 말하지 않는 측정은 폭주가 닿았는지 아닌지를 구분하지 못한다.
+- **재발 방지 주의사항**: "외부인이 채울 수 있는 풀"의 크기를 정할 때 ① 풀을 채우는 클라이언트가 **스스로 떠나는가, 끊겨야 하는가**(전자면 패널티가 안 쌓인다) ② 정당한 클라이언트가 **몇 개**인지 셀 수 있는가 ③ 크기를 늘릴 때 드는 비용(인스턴스당 커널 버퍼·스레드)을 숫자로 말할 수 있는가 ④ 측정값이 **어느 레인·어느 서버**의 것인지 함께 남는가를 확인하십시오.
+
+### [KH-131] 허용 목록은 두 프로세스가 쓴다 — 3방향 병합과 실행 중 반영과 고유 임시 이름
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/allowlist.rs`(`merge_entries`, `persist`, `refresh_if_changed`, `ReloadReport`), `crates/blackwall-core/src/atomic.rs`(`replace`, `DirLock`), 호출부 `isolation.rs`·`crash.rs`·`decoy.rs`·`intel.rs`·`recover.rs`
+- **태그**: `#security` `#hardening` `#rust`
+- **상황 / 증상**: `allowlist.json`에는 **두 프로세스**가 쓴다. 실행 중인 서비스(사용자가 `[오탐: 재개]`를 누를 때)와, 승격이 필요한 `blackwall-svc --allowlist-remove`(대시보드의 `[허용 목록에서 제거]`, runas 자식은 부모의 파이프를 물려받지 못한다). 세 결함이 겹쳐 있었다.
+  1. **고유하지 않은 임시 이름**: `<file>.json.tmp` 하나를 공유했다. 두 writer가 겹치면 B가 A의 반쯤 쓴 임시 파일을 truncate하고, A의 rename이 **그 짧아진 본문**을 제자리에 놓는다 → 손상된(또는 빈) 허용 목록 = 사용자가 지운 프로그램이 전부 다시 신뢰된다. `host-isolation.json`(서비스 + `--unisolate`)도 같은 구조였다.
+  2. **되돌림(lost update)**: 서비스는 메모리에 든 목록으로 파일을 통째로 덮어썼다. 사용자가 방금 지운 승인은 다음 `[오탐: 재개]`에서 **되살아났다**.
+  3. **실행 중 무효**: 서비스는 파일을 기동 때 한 번만 읽으므로, 삭제는 **재시작 전까지** 효력이 없었다(그 사이 그 프로그램은 계속 탐지에서 빠진다).
+- **검증된 해결책**:
+  - **고유 임시 이름**: `blackwall-core::atomic::replace[_durable]` — `<name>.<pid>-<counter>.tmp` + rename(짧은 재시도, 실패 시 임시 삭제). 같은 프리미티브를 상태 파일 6곳이 함께 쓴다.
+  - **3방향 병합**: `base`(이 store가 마지막으로 읽거나 쓴 파일) · `memory`(지금 메모리) · `disk`(지금 파일). 결과는 **disk에 우리 변경만 재생**한 것 — 우리가 지운 것은 disk에 있어도 넣지 않고, 우리가 더한 것만 덧붙인다. 즉 남의 추가는 살고 사용자의 삭제는 이긴다.
+  - **교차 프로세스 잠금**: `DirLock`(디렉터리 존재가 곧 잠금, `create_dir`는 모든 플랫폼에서 원자적). 5초 지난 잠금은 인수, 1.5초 예산이 지나면 **best-effort로 진행**(사용자가 방금 내린 결정을 다른 프로세스가 느리다는 이유로 버리지 않는다).
+  - **실행 중 반영**: `refresh_if_changed`가 파일의 `(size, mtime)` 스탬프를 보고 바뀌었으면 병합해 메모리에 반영한다. 호출 지점은 **탐지 fast path**(`evaluate`, 0.5초 스로틀 = `metadata()` 한 번)와 **상태 조회**(`ServiceState::status` — 트레이가 2초마다 부른다). 변경은 `allowlist_reloaded added= removed= entries=`로 남는다.
+- **재발 방지 주의사항**: "사용자의 결정을 담는 파일"을 설계할 때 ① 그 파일에 **몇 개의 프로세스**가 쓰는가(승격 자식·escape hatch·doctor) ② 임시 이름이 **writer마다 다른가** ③ 덮어쓰기가 **읽고-고치고-쓰기**인가(그렇다면 남의 변경을 무엇으로 합칠지 정해야 한다) ④ 변경이 **실행 중인 프로세스에 언제** 도달하는가 ⑤ 그 도달이 **로그로 증명**되는가를 확인하십시오.
+
+### [KH-132] 파이프 이름은 누구나 먼저 차지할 수 있다 — 연결한 상대의 신원을 물어라
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `crates/blackwall-tray/src/pipe_client.rs`(`ServerIdentity`, `ServerVerdict`, `judge_server`, `query_server_identity`, `TransportError::Impostor`), `crates/blackwall-tray/src/main.rs`(`server=`·`status_error=`), `scripts/ci-smoke-windows.ps1`(0e)
+- **태그**: `#windows-api` `#security` `#hardening`
+- **상황 / 증상**: 이름 있는 파이프는 **먼저 부른 쪽**이 만들고, 한 이름에 **여러 서버 인스턴스**가 붙을 수 있다. 그래서 비승격 프로세스가 `\\.\pipe\BlackWallIPCControl`에 인스턴스를 열고 상태 요청에 `{"protected":true, ...}`를 돌려주면, 트레이는 **아무도 지키지 않는 PC에 초록 방패**를 그렸다. `[오탐: 재개]`도 그 impostor가 "accepted"라고 답한다(실제로는 아무것도 재개하지 않는다). 서비스가 꺼져 있을 때는 이름이 비어 있으므로 더 쉽다.
+- **검증된 해결책**:
+  - **연결 직후 OS에 묻는다**: `GetNamedPipeServerProcessId` → `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` → `QueryFullProcessImageNameW` + 토큰의 `TokenElevation`. 응답 본문은 한 바이트도 믿기 전에 판정한다.
+  - **판정 규칙은 "관리자 권한 없이 가능한가"**: ① 트레이 옆의 `blackwall-svc.exe`와 **같은 이미지 경로**면 신뢰(Program Files는 관리자만 쓸 수 있다) ② 이름이 `blackwall-svc.exe`이고 **승격**되어 있으면 신뢰(포터블 배치) ③ 그 밖은 **Impostor**. 사용자가 자기 폴더에서 `blackwall-svc.exe`를 복사해 띄운 것은 서비스가 아니다(서비스는 절대 비승격으로 돌지 않는다).
+  - **못 물어봤으면 `unverified`**: 조회가 실패하는 경우(보호된 프로세스 등)에 **거부**하면 사용자 서비스까지 막힌다. 그래서 답은 쓰되 보고에 `server=unverified`로 남긴다 — 확인하지 않은 신원을 확인한 것처럼 말하지 않는다.
+  - **Impostor는 재시도하지 않는다**(같은 낯선 프로세스에 같은 질문을 다시 하는 것뿐) 그리고 **다른 레인으로 폴백**한다(제어 레인이 점유됐어도 공유 레인이 진짜 서비스일 수 있다).
+  - **실패도 보고서에 쓴다**: `--status`는 `status_error=...`, `--status-latency`는 `status_latency_error=...`를 `--out` 파일에 남긴다(stderr는 세션 0·스크립트에서 아무도 읽지 않는다 — KH-128과 같은 교훈).
+  - **CI 증명**: 서비스가 **뜨기 전**에 PowerShell로 `BlackWallIPCControl` impostor를 띄워 `9.9.9-impostor`라는 가짜 스냅샷을 답하게 하고, `--status --pipe control`이 (a) 0이 아닌 종료 (b) `status_error=` (c) "served by somebody else" (d) 가짜 버전 문자열이 **보고서에 없음** (e) 실제로 impostor가 연결을 받았음(카운트 ≥ 1)을 단정한다.
+- **재발 방지 주의사항**: 로컬 IPC 클라이언트를 만들 때 ① 이름을 **먼저** 차지할 수 있는가 ② 한 이름에 여러 서버가 붙을 수 있는가 ③ 응답을 **누가 보냈는지** 확인하는가(이미지·토큰·세션) ④ 확인할 수 없을 때 **열어 둘지 닫을지**를 근거와 함께 정했는가 ⑤ 그 판정이 **로그/보고서에 이름으로** 남는가를 확인하십시오.
