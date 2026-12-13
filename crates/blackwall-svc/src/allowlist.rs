@@ -181,6 +181,150 @@ fn abbreviate(digest: &str) -> String {
     digest.chars().take(16).collect()
 }
 
+/// What the service can truthfully say about a digest mismatch, and what the user can do.
+///
+/// A hash mismatch has two equally plausible explanations — the program updated itself, or
+/// something replaced it — and the service cannot tell them apart from a digest alone. What
+/// it *can* do is put the evidence it does have on the screen (was the file signed, does its
+/// folder look like a versioned install, how old is the approval) and give the two branches
+/// different instructions. Nothing here weakens the protection: the freeze already happened,
+/// the bypass stays off, and re-approving is a user action bound to the new digest (wave 9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MismatchTriage {
+    /// Path the user cleared.
+    pub image_path: String,
+    /// Digest recorded with the decision.
+    pub expected: String,
+    /// Digest of the file that is there now.
+    pub actual: String,
+    /// When the decision was recorded, when the allowlist still has it.
+    pub approved_at_ms: Option<u64>,
+    /// Age of the decision in whole days.
+    pub approval_age_days: Option<u64>,
+    /// Authenticode verdict: `signed`, `unsigned`, `unknown` or `unavailable`.
+    pub signature: String,
+    /// Folder component that looks like an application version (`120.0.6099.109`).
+    pub version_folder: Option<String>,
+    /// `true` when the evidence fits an application updating itself.
+    pub likely_update: bool,
+    /// The measurements behind [`MismatchTriage::likely_update`], in the user's words.
+    pub evidence: Vec<String>,
+    /// What to do when the change was an update.
+    pub if_update: Vec<String>,
+    /// What to do when it was not.
+    pub if_not_update: Vec<String>,
+}
+
+impl MismatchTriage {
+    /// Builds the explanation from what is on disk right now.
+    pub fn build(
+        image_path: impl Into<String>,
+        expected: impl Into<String>,
+        actual: impl Into<String>,
+        entry: Option<&AllowlistEntry>,
+        signature: &str,
+        now_ms: u64,
+    ) -> Self {
+        let image_path = image_path.into();
+        let approved_at_ms = entry.map(|entry| entry.added_at_ms);
+        let approval_age_days =
+            approved_at_ms.map(|at| now_ms.saturating_sub(at) / (24 * 60 * 60 * 1000));
+        let version_folder = version_folder(&image_path);
+
+        let signature_label = match signature {
+            "signed" => "서명 있음 (Authenticode 유효)",
+            "unsigned" => "서명 없음",
+            "unknown" => "서명 확인 불가 (파일을 읽지 못했거나 서명이 손상됨)",
+            _ => "이 플랫폼에서는 서명을 확인할 수 없음",
+        };
+        let mut evidence = vec![format!("현재 파일: {signature_label}")];
+        if let Some(folder) = &version_folder {
+            evidence.push(format!("버전 형식의 설치 폴더: {folder}"));
+        }
+        match approval_age_days {
+            Some(days) => evidence.push(format!("이 승인은 약 {days}일 전에 기록되었습니다")),
+            None => evidence.push("승인 시각을 읽을 수 없습니다".to_string()),
+        }
+
+        let likely_update = signature == "signed" && version_folder.is_some();
+        let if_update = vec![
+            "방금 그 프로그램이 스스로 업데이트했는지 확인하십시오 (업데이트 창, 최근 설치 시각)."
+                .to_string(),
+            "정품이라면 트레이의 [오탐: 재개]로 새 파일을 승인하십시오 — 승인은 경로가 아니라 \
+             그 파일의 해시에 묶이므로, 다음에 또 바뀌면 다시 판단합니다."
+                .to_string(),
+        ];
+        let if_not_update = vec![
+            "재개하지 마십시오. 동결된 프로세스와 메모리 덤프는 그대로 보존됩니다.".to_string(),
+            "`blackwall-svc --support-bundle C:\\Temp`로 기록을 보관하고, 사건 폴더의 \
+             incident.json에서 이 안내를 다시 확인하십시오."
+                .to_string(),
+            format!(
+                "그 경로의 낡은 승인을 지우려면 `blackwall-svc --allowlist-remove \"{image_path}\"`."
+            ),
+        ];
+
+        Self {
+            image_path,
+            expected: expected.into(),
+            actual: actual.into(),
+            approved_at_ms,
+            approval_age_days,
+            signature: signature.to_string(),
+            version_folder,
+            likely_update,
+            evidence,
+            if_update,
+            if_not_update,
+        }
+    }
+
+    /// The one-line summary `incident.json` carries as `allowlist.note`.
+    pub fn summary(&self) -> String {
+        if self.likely_update {
+            "허용 목록 경로의 바이너리가 바뀌어 차단했습니다 — 서명된 프로그램이 버전 폴더에서 \
+             교체되었으므로 정상 업데이트일 수 있습니다. 정품이면 트레이에서 다시 승인하십시오."
+                .to_string()
+        } else {
+            "허용 목록 경로의 바이너리가 바뀌어 차단했습니다 — 정상 업데이트일 수도, 교체일 수도 \
+             있습니다. 방금 업데이트한 것이 아니라면 재개하지 말고 지원 번들을 보관하십시오."
+                .to_string()
+        }
+    }
+}
+
+/// The path component that looks like an application version, when there is one.
+///
+/// Autoupdating Windows applications install into a versioned folder — Chrome into
+/// `…\Chrome\Application\120.0.6099.109\`, Discord into `…\Discord\app-1.0.9034\` — so the
+/// folder changing together with the file is evidence *for* an update and against nothing.
+/// It is deliberately only evidence: a dropper can create `app-1.0.0` too, which is why the
+/// branch still asks the user and never resumes on its own.
+pub fn version_folder(path: &str) -> Option<String> {
+    let normalized = path.replace('\\', "/");
+    for component in normalized.split('/') {
+        let candidate = component.trim();
+        if candidate.is_empty() || candidate.len() > 40 {
+            continue;
+        }
+        let core = candidate
+            .strip_prefix("app-")
+            .or_else(|| candidate.strip_prefix("App-"))
+            .or_else(|| candidate.strip_prefix('v'))
+            .unwrap_or(candidate);
+        let dots = core.matches('.').count();
+        let numeric = !core.is_empty()
+            && core.len() >= 3
+            && core.starts_with(|c: char| c.is_ascii_digit())
+            && core.chars().all(|c| c.is_ascii_digit() || c == '.')
+            && (1..=4).contains(&dots);
+        if numeric {
+            return Some(candidate.to_string());
+        }
+    }
+    None
+}
+
 /// File format: a JSON object with a version and the entries, so a later schema change
 /// can migrate instead of guessing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -345,6 +489,23 @@ impl AllowlistStore {
                     .any(|entry| normalise_str(&entry.image_path) == needle)
             })
             .unwrap_or(false)
+    }
+
+    /// The entry for `image_path` (normalised), when the user cleared it.
+    ///
+    /// Used by the mismatch explanation: the approval *date* is what separates "the app
+    /// updated itself this morning" from "a file was replaced months after I approved it".
+    pub fn entry_for(&self, image_path: &Path) -> Option<AllowlistEntry> {
+        let needle = normalise(image_path);
+        if needle.is_empty() {
+            return None;
+        }
+        self.entries
+            .read()
+            .ok()?
+            .iter()
+            .find(|entry| normalise_str(&entry.image_path) == needle)
+            .cloned()
     }
 
     /// Decides whether `image` may skip the detector, hashing it when the entry carries a
@@ -922,6 +1083,124 @@ mod tests {
             .entries()
             .into_iter()
             .find(|entry| normalise_str(&entry.image_path) == needle)
+    }
+
+    // ---------------------------------------------------------------- wave 9: triage
+
+    #[test]
+    fn a_versioned_install_folder_is_recognised_in_a_windows_path() {
+        assert_eq!(
+            version_folder(
+                r"C:\Users\me\AppData\Local\Google\Chrome\Application\120.0.6099.109\chrome.exe"
+            )
+            .as_deref(),
+            Some("120.0.6099.109")
+        );
+        assert_eq!(
+            version_folder(r"C:\Users\me\AppData\Local\Discord\app-1.0.9034\Discord.exe")
+                .as_deref(),
+            Some("app-1.0.9034")
+        );
+        assert_eq!(
+            version_folder(r"C:\Program Files\Backup\agent.exe"),
+            None,
+            "an ordinary install folder is not evidence either way"
+        );
+        assert_eq!(version_folder(""), None);
+        assert_eq!(
+            version_folder(r"C:\Apps\v2.1\tool.exe").as_deref(),
+            Some("v2.1")
+        );
+    }
+
+    #[test]
+    fn a_signed_binary_in_a_version_folder_reads_as_an_update_but_stays_a_freeze() {
+        let dir = temp_dir("triage_update");
+        let path = dir.join("Chrome").join("120.0.6099.109").join("chrome.exe");
+        let entry = AllowlistEntry::new(
+            path.display().to_string(),
+            Some("aa".repeat(32)),
+            None,
+            1_000,
+        );
+        let triage = MismatchTriage::build(
+            path.display().to_string(),
+            "aa".repeat(32),
+            "bb".repeat(32),
+            Some(&entry),
+            "signed",
+            1_000 + 3 * 24 * 60 * 60 * 1000,
+        );
+        assert!(triage.likely_update);
+        assert_eq!(triage.version_folder.as_deref(), Some("120.0.6099.109"));
+        assert_eq!(triage.approval_age_days, Some(3));
+        assert!(
+            triage.summary().contains("정상 업데이트일 수 있습니다"),
+            "{}",
+            triage.summary()
+        );
+        assert!(triage
+            .if_update
+            .iter()
+            .any(|line| line.contains("[오탐: 재개]")));
+        assert!(triage
+            .if_not_update
+            .iter()
+            .any(|line| line.contains("--allowlist-remove")));
+        assert!(
+            triage
+                .if_update
+                .iter()
+                .any(|line| line.contains("해시에 묶이")),
+            "the re-approval explains why it is safe: {:?}",
+            triage.if_update
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_unsigned_replacement_is_never_called_a_probable_update() {
+        let triage = MismatchTriage::build(
+            r"C:\Apps\1.2.3\thing.exe",
+            "aa".repeat(32),
+            "bb".repeat(32),
+            None,
+            "unsigned",
+            1_000,
+        );
+        assert!(
+            !triage.likely_update,
+            "a version folder alone is not a signature"
+        );
+        assert!(triage.summary().contains("재개하지 말고"));
+        assert!(
+            triage
+                .evidence
+                .iter()
+                .any(|line| line.contains("서명 없음")),
+            "{:?}",
+            triage.evidence
+        );
+        assert_eq!(triage.approved_at_ms, None, "no entry, no approval date");
+    }
+
+    #[test]
+    fn the_store_answers_the_approval_date_for_one_path() {
+        let dir = temp_dir("entry_for");
+        let path = image(&dir, "agent.exe", b"bytes");
+        let store = AllowlistStore::in_memory();
+        store
+            .add(AllowlistEntry::new(
+                path.display().to_string(),
+                Some(digest_of(b"bytes")),
+                None,
+                12_345,
+            ))
+            .expect("add");
+        let entry = store.entry_for(&path).expect("entry");
+        assert_eq!(entry.added_at_ms, 12_345);
+        assert_eq!(store.entry_for(&dir.join("other.exe")), None);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

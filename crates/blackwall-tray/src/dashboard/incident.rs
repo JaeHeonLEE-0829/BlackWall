@@ -86,6 +86,16 @@ pub struct AllowlistRow {
     pub actual: String,
     /// The service's one-sentence explanation.
     pub note: String,
+    /// When the decision was recorded, when the incident carries it (wave 9).
+    pub approved_at_ms: Option<u64>,
+    /// Whole days since the decision.
+    pub approval_age_days: Option<u64>,
+    /// Authenticode verdict of the new file (`signed`/`unsigned`/`unknown`/`unavailable`).
+    pub signature: Option<String>,
+    /// Folder component that looks like an application version.
+    pub version_folder: Option<String>,
+    /// The evidence fits a program updating itself (never an automatic decision).
+    pub likely_update: bool,
 }
 
 impl AllowlistRow {
@@ -114,6 +124,59 @@ impl AllowlistRow {
             self.expected.chars().take(12).collect::<String>(),
             self.actual.chars().take(12).collect::<String>()
         )
+    }
+
+    /// The measurement line: what the new file looks like, and how old the approval is.
+    ///
+    /// This is the half of the explanation the digests cannot give. A user who sees
+    /// `서명 유효 · 버전 폴더 120.0.6099.109 · 승인 3일 전` knows what to check next; a user who
+    /// sees only two hex strings does not (wave 9).
+    pub fn evidence(&self) -> Option<String> {
+        let signature = match self.signature.as_deref() {
+            Some("signed") => Some("서명 유효"),
+            Some("unsigned") => Some("서명 없음"),
+            Some("unknown") => Some("서명 확인 불가"),
+            Some("unavailable") => None,
+            _ => None,
+        };
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(label) = signature {
+            parts.push(label.to_string());
+        }
+        if let Some(folder) = &self.version_folder {
+            parts.push(format!("버전 폴더 {folder}"));
+        }
+        if let Some(days) = self.approval_age_days {
+            parts.push(format!("승인 {days}일 전"));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(" · "))
+        }
+    }
+
+    /// The banner note: the reason, the evidence, the branch that applies, and the commands.
+    ///
+    /// Two branches, because the freeze has two honest explanations and they need different
+    /// actions. Re-approving is a button; the other branch is "do not touch it, keep a
+    /// record". Neither is decided here — the user is.
+    pub fn banner_note(&self) -> String {
+        let branch = if self.likely_update {
+            "서명된 프로그램이 버전 폴더에서 교체되었습니다 — 방금 그 앱이 업데이트했다면 \
+             [오탐: 재개]로 새 파일을 승인하십시오."
+        } else {
+            "정상 업데이트일 수도, 교체일 수도 있습니다 — 방금 그 앱을 업데이트했다면 \
+             [오탐: 재개], 아니라면 재개하지 말고 지원 번들을 보관하십시오."
+        };
+        let mut note = format!("{} — {}. {branch}", self.headline(), self.digests());
+        if let Some(evidence) = self.evidence() {
+            note.push_str(&format!(" ({evidence})"));
+        }
+        note.push_str(
+            " 허용 목록에서 이 경로를 빼려면 `blackwall-svc --allowlist-remove`를 사용하십시오.",
+        );
+        note
     }
 }
 
@@ -355,6 +418,11 @@ pub fn parse(text: &str) -> Result<IncidentSummary, String> {
                     expected: row.expected_sha256.clone(),
                     actual: row.actual_sha256.clone(),
                     note: row.note.clone(),
+                    approved_at_ms: row.approved_at_ms,
+                    approval_age_days: row.approval_age_days,
+                    signature: row.signature.clone(),
+                    version_folder: row.version_folder.clone(),
+                    likely_update: row.likely_update,
                 };
                 steps.insert(
                     0,
@@ -387,6 +455,11 @@ pub fn parse(text: &str) -> Result<IncidentSummary, String> {
             expected: section.expected_sha256,
             actual: section.actual_sha256,
             note: section.note,
+            approved_at_ms: section.approved_at_ms,
+            approval_age_days: section.approval_age_days,
+            signature: section.signature,
+            version_folder: section.version_folder,
+            likely_update: section.likely_update,
         }),
         key_scan_error: document
             .errors
@@ -579,6 +652,16 @@ struct AllowlistDoc {
     actual_sha256: String,
     #[serde(default)]
     note: String,
+    #[serde(default)]
+    approved_at_ms: Option<u64>,
+    #[serde(default)]
+    approval_age_days: Option<u64>,
+    #[serde(default)]
+    signature: Option<String>,
+    #[serde(default)]
+    version_folder: Option<String>,
+    #[serde(default)]
+    likely_update: bool,
 }
 
 #[cfg(test)]

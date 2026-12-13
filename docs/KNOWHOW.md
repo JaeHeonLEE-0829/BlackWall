@@ -113,6 +113,10 @@
 | [KH-091](#kh-091-약한-신호는-한-번만-점수화한다--고엔트로피-쓰기와-리네임-버스트가-동결을-만들지-않게) | 약한 신호는 한 번만 점수화한다 — 고엔트로피 쓰기와 리네임 버스트가 동결을 만들지 않게 | `crates/blackwall-core/src/high_entropy.rs`, `crates/blackwall-svc/src/runtime.rs` | `#security` `#rust` `#performance` | 2026-12-13 |
 | [KH-092](#kh-092-지원-번들은-키를-담지-않는다--key_hex-마스킹-덤프-미포함-링크-미추적) | 지원 번들은 키를 담지 않는다 — `key_hex` 마스킹, 덤프 미포함, 링크 미추적 | `crates/blackwall-svc/src/support_bundle.rs` | `#security` `#tooling` `#rust` | 2026-12-13 |
 | [KH-093](#kh-093-start-process는-인자를-인용하지-않는다--한글경로는-따옴표와-인코딩-둘-다-필요하다) | `Start-Process`는 인자를 인용하지 않는다 — 한글·공백 경로는 따옴표와 인코딩 둘 다 필요하다 | `scripts/ci-smoke-windows.ps1`, `scripts/vm-test/*.ps1`, `driver/build-driver.ps1` | `#tooling` `#vm-test` | 2026-12-13 |
+| [KH-094](#kh-094-로그-경로를-한-곳에서-결정하라--기본값이-없으면-지원-번들은-영원히-missing이다) | 로그 경로를 한 곳에서 결정하라 — 기본값이 없으면 지원 번들은 영원히 `missing`이다 | `crates/blackwall-svc/src/{config,logging,support_bundle,main}.rs` | `#tooling` `#rust` `#security` | 2026-12-13 |
+| [KH-095](#kh-095-검증-전에-etag를-쓰지-마라--한-번의-깨진-응답이-영원한-최신이다) | 검증 전에 ETag를 쓰지 마라 — 한 번의 깨진 응답이 영원한 "최신"이다 | `crates/blackwall-intel/src/updater.rs` | `#updater` `#security` `#rust` | 2026-12-13 |
+| [KH-096](#kh-096-서명된-옛-릴리스는-업데이트가-아니다--버전은-경로-조각이고-바닥은-설치본이다) | 서명된 옛 릴리스는 업데이트가 아니다 — 버전은 경로 조각이고, 바닥은 설치본이다 | `crates/blackwall-intel/src/updater.rs` | `#updater` `#security` | 2026-12-13 |
+| [KH-097](#kh-097-증거와-결정을-분리하라--해시가-바뀌었다는-사실은-업데이트인지-교체인지-말하지-않는다) | 증거와 결정을 분리하라 — 해시가 바뀌었다는 사실은 업데이트인지 교체인지 말하지 않는다 | `crates/blackwall-svc/src/allowlist.rs`, `crates/blackwall-tray/src/dashboard/overview.rs` | `#security` `#ui` | 2026-12-13 |
 
 ---
 
@@ -1400,3 +1404,55 @@
   - Rust 쪽은 원래 안전하다(`PathBuf` + `Command::args(&[String])`, 쉘 없음). 확인해야 하는 것은 **스크립트와 MSI/드라이버 도구**뿐이다.
   - CI 스모크는 `%TEMP%\한글 경로 테스트`(코드 포인트로 조립 — 이 파일은 BOM 없는 UTF-8이고 PS 5.1은 한글 리터럴을 ANSI로 읽는다, KH-004) 아래에서 `--recover`·`--allowlist-check`·`--support-bundle`을 실제로 돌리고, 문서가 한글 경로를 **그대로 되돌려 주는지** 단언한다.
 - **재발 방지 주의사항**: 새 스크립트에서 외부 exe를 띄울 때 `-ArgumentList`에 배열을 그대로 넘기지 마십시오. 경로가 들어가는 인자는 반드시 위 함수를 통과시키고, 경로가 들어간 **파일**(.cmd/.bat/.rsp)을 쓸 때는 인코딩을 명시하십시오.
+
+### [KH-094] 로그 경로를 한 곳에서 결정하라 — 기본값이 없으면 지원 번들은 영원히 `missing`이다
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/config.rs`(`effective_log_file`), `logging.rs`, `support_bundle.rs`, `doctor.rs`, `hygiene.rs`, `main.rs`
+- **태그**: `#tooling` `#rust` `#security`
+- **상황 / 증상**: SCM은 서비스를 **인자 없이** 띄운다. 그런데 로그 파일은 `--log-file`이 있을 때만 열렸고, 없으면 stdout으로만 썼다 — Session 0에서 stdout은 아무도 읽지 않는 구멍이다. 결과적으로 **설치된 서비스는 로그를 남기지 않았고**, `--support-bundle`은 사용자가 가장 먼저 요구하는 자료를 `missing`으로만 적을 수 있었다. `--doctor`·`--prune-only`도 "로그가 없다"는 답을 하거나 회전할 파일을 몰랐다.
+- **검증된 해결책**:
+  - **결정은 한 함수**: `config::effective_log_file(options) -> Option<PathBuf>` — ① `--log-file`(항상 이긴다) ② `--no-log-file`(명시적 침묵) ③ `<data dir>\logs\blackwall-svc.log`. 서비스 루프·doctor·지원 번들·`--prune-only`가 **모두 이 함수**를 쓴다. 두 곳에서 경로를 유도하면 "로그가 없다"와 "로그가 자라고 있다"가 동시에 참이 된다.
+  - **데이터 폴더를 따른다**: `<data dir>`는 `--intel-dir`의 부모(= `%ProgramData%\BlackWall`). 그래서 `--intel-dir D:\bw\intel`로 띄운 실행(테스트·두 번째 데이터 폴더)은 `D:\bw\logs\...`에 쓴다 — 테스트가 `%ProgramData%`를 오염시키지 않고, 번들이 같은 폴더를 본다.
+  - **회전은 시작과 주기 양쪽**: `Logger::new`가 열기 전에 `rotate_log(8 MiB, keep 3)`을 시도하고, 서비스는 6시간마다 `hygiene::run`으로 다시 회전한다. 회전 실패는 치명적이지 않다(로그가 계속 커질 뿐, 보호는 돈다).
+  - **링크는 쓰지 않는다**: 로그의 부모 폴더나 파일 자체가 링크면 `ErrorKind::InvalidInput`으로 열기를 거부하고 콘솔로 폴백한다. SYSTEM 토큰으로 `logs\blackwall-svc.log -> C:\Windows\System32\drivers\etc\hosts`에 append하면 로그 한 줄이 그 파일의 편집이 된다(KH-087의 쓰기 판).
+  - **번들은 후보를 나열한다**: `--log-file`(있으면)·그 `.1`·기본 경로·기본 `.1`·옛 이름(`svc.log`, `logs/svc.log`)을 **모두** 시도하고, 없으면 경고에 **시도한 경로 전부와 기대 경로**를 적는다. "없다"는 답도 사용자가 다음에 무엇을 볼지 알려 줘야 한다.
+- **재발 방지 주의사항**: 새 산출물(로그·감사·캐시)을 추가할 때 ① **인자 없는 설치**에서 그 파일이 만들어지는가 ② 그 경로를 소비하는 쪽(번들·doctor·정리)이 **같은 함수**로 유도하는가 ③ 그 경로가 링크일 수 있는가를 확인하십시오.
+
+### [KH-095] 검증 전에 ETag를 쓰지 마라 — 한 번의 깨진 응답이 영원한 "최신"이다
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `crates/blackwall-intel/src/updater.rs`(`Updater::check`)
+- **태그**: `#updater` `#security` `#rust`
+- **상황 / 증상**: 조건부 GET은 `If-None-Match`로 트래픽을 아낀다. 문제는 **ETag를 먼저 저장하고 매니페스트를 나중에 검증**하던 순서였다. 응답이 잘렸거나(프록시·캡티브 포털) 검증에 실패한 매니페스트라도 ETag는 디스크에 남고, 다음 확인은 그 ETag를 보내 `304 Not Modified`를 받는다 — **그 릴리스는 영원히 적용되지 않는데 로그는 "최신"이라고 말한다**. 자동 업데이트에서 이건 조용한 정지다(규칙은 영원히 낡는다).
+- **검증된 해결책**:
+  - 순서를 뒤집는다: 파싱 → `validate()` → **그 다음에** ETag 저장. 실패하면 아무것도 캐시되지 않으므로 다음 실행이 무조건 다시 받는다. 테스트: `a_manifest_that_does_not_validate_does_not_cache_its_etag` — 실패 후 두 번째 check의 `if_none_match`가 `None`이고 좋은 릴리스가 보인다.
+  - 응답 본문에도 상한을 둔다: 매니페스트 64 KiB, 서명 문서 4 KiB. 서명을 확인하기 **전에** 읽는 바이트는 전부 공격자가 고른 크기다(`response.json()`이 기가바이트를 파싱할 수 있었다).
+- **재발 방지 주의사항**: 캐시·검증자(ETag, Last-Modified, 해시)를 저장하는 코드는 **"검증을 통과한 뒤"** 에만 쓰십시오. 순서가 뒤집히면 실패가 캐시된다.
+
+### [KH-096] 서명된 옛 릴리스는 업데이트가 아니다 — 버전은 경로 조각이고, 바닥은 설치본이다
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `crates/blackwall-intel/src/updater.rs`(`safe_version`, `RuleVersion`, `installed_version`, `is_link`)
+- **태그**: `#updater` `#security`
+- **상황 / 증상**: 두 가지가 동시에 비어 있었다. ① **버전이 경로 조각**이라는 사실: 스테이징은 `staging\<version>`이고, 문자 검사(`alnum . - _`)만 하던 시절 `version: ".."`는 통과했다. 그러면 `remove_dir_all(staging\..)`이 **intel 폴더 자체**를 지운다. 서명이 유효해도 마찬가지다 — 경로 탈출은 서명과 무관한 결함이다. ② **롤백 공격**: 서명이 유효한 *옛* 매니페스트(미러의 낡은 자산, 재생된 릴리스)를 받으면 이미 고친 구멍이 있는 규칙으로 되돌아간다. 당시 `apply`는 설치된 버전을 아예 읽지 않았다.
+- **검증된 해결책**:
+  - `RuleVersion`(숫자 1~4조각 + 선택적 `-rc`)으로 **파싱되는 것만** 버전으로 인정한다: `2026.12.1` O, `..`/`v1.2`/`2026..1`/`2026.12.1/..` X. 스테이징 경로는 이 파싱 결과에서만 만든다.
+  - **버전 단조성**: `applied.json`의 버전이 바닥이다. `candidate < installed` → 거부("downgrade is not an update"). `== installed`는 바이트가 같을 때만 재설치(멱등 repair/retry), **다르면 거부**(같은 버전을 다른 바이트로 갈아치우는 것은 교체다). `applied.json`이 없는 옛 설치는 비교할 바닥이 없으므로 서명·크기·해시 검사를 그대로 통과해야 한다.
+  - **`min_app_version`을 실제로 집행**: 앱 버전(`CARGO_PKG_VERSION`)보다 높은 최소 버전을 요구하는 릴리스는 거부한다(스캐너 기능이 없는 빌드에 그 규칙을 넣지 않는다).
+  - **링크 거부**: `staging\<version>`·스테이징 루트·활성 폴더가 링크면 아무것도 쓰지 않는다(`is_symlink` + `FILE_ATTRIBUTE_REPARSE_POINT`; `blackwall-intel`은 `blackwall-core`에 의존하지 않으므로 같은 규칙을 최소 형태로 다시 둔다).
+  - 주의: 두 형태 모두 **다음 실행에서 파일을 지우기 전에** 검사한다. "지우고 나서 확인"은 이미 늦다.
+- **재발 방지 주의사항**: 사용자·원격 입력으로 경로 조각을 만들 때 ① `..`·`.`·구분자·콜론이 **파싱 단계에서** 불가능한가 ② 삭제/rename 전에 링크 검사를 하는가 ③ "더 새 것"을 확인하지 않고 덮어쓰는가를 보십시오.
+
+### [KH-097] 증거와 결정을 분리하라 — 해시가 바뀌었다는 사실은 업데이트인지 교체인지 말하지 않는다
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/allowlist.rs`(`MismatchTriage`, `version_folder`), `artifacts.rs`, `runtime.rs`, `main.rs`, `crates/blackwall-tray/src/dashboard/{incident,overview}.rs`
+- **태그**: `#security` `#ui`
+- **상황 / 증상**: 사용자가 허용한 프로그램이 스스로 업데이트하면(`chrome.exe`가 `…\Application\120.0.6099.109\`에서 바뀜) 해시가 달라져 동결된다. 이때 화면에 "해시가 바뀌어 차단됨"만 있으면 사용자는 **자기가 허용한 프로그램이 왜 멈췄는지** 모른 채 보안을 끄거나, 반대로 진짜 교체를 업데이트로 오해해 재개한다. 둘 다 나쁘다.
+- **검증된 해결책**:
+  - **측정만 한다**: `MismatchTriage`가 ① 현재 파일의 Authenticode 판정 ② 경로에 버전 형식 폴더가 있는가(`120.0.6099.109`, `app-1.0.9034`, `v2.1` — 순수 문자열 판정, Linux에서 테스트) ③ 승인이 얼마나 오래됐는가(`allowlist` 항목의 `added_at_ms`)를 모아 `evidence`로 남긴다. `likely_update = 서명 있음 && 버전 폴더` 이며, **이것은 결정이 아니다**.
+  - **두 갈래로 안내한다**: `incident.json.allowlist.if_update`("정품이면 [오탐: 재개]로 새 파일을 승인 — 승인은 경로가 아니라 해시에 묶인다")와 `if_not_update`("재개하지 말고 `--support-bundle`로 기록 보관, 낡은 승인은 `--allowlist-remove`"). 배너는 `likely_update`에 따라 **첫 문장만** 바꾼다.
+  - **보안은 그대로**: 동결은 이미 끝났고 `bypass`는 꺼진 채다. 재개는 사용자가 누르는 버튼이고, 그 승인은 새 해시에 묶여 다음 교체에 다시 판단된다. 자동 재개·자동 화이트리스트는 없다.
+  - `--allowlist-check`도 같은 triage와 두 갈래 문장을 출력해, 사건이 생기기 **전에** 같은 답을 얻을 수 있게 한다(JSON 필드 포함).
+- **재발 방지 주의사항**: "왜 막았나"를 설명하는 기능을 만들 때 ① **증거**(측정값)와 **결정**(막을지 말지)을 다른 필드에 두십시오 ② 증거가 결론처럼 읽히는 문장을 쓰지 마십시오("업데이트입니다" X, "업데이트일 수 있습니다 — 확인할 것: …" O) ③ 설명이 자동 조치를 켜지 않게 하십시오.

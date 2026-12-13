@@ -195,6 +195,32 @@ fn allowlist_check(image: &Path, list_file: &Path, json_output: bool) -> u8 {
         crate::allowlist::AllowlistMatch::Verified { sha256 } => (sha256.clone(), sha256.clone()),
         _ => ("-".to_string(), "-".to_string()),
     };
+    // The same explanation `incident.json` carries, available before an incident exists —
+    // this is where a user (or a support engineer) asks "is this Chrome, or is this
+    // something else?" while the answer is still cheap to act on (wave 9).
+    let signature = if whitelist::available() {
+        match whitelist::verify_authenticode(image) {
+            whitelist::Verdict::Signed => "signed",
+            whitelist::Verdict::Unsigned => "unsigned",
+            whitelist::Verdict::Unknown => "unknown",
+        }
+    } else {
+        "unavailable"
+    };
+    let triage = match &verdict {
+        crate::allowlist::AllowlistMatch::HashMismatch { expected, actual } => {
+            let entry = store.entry_for(image);
+            Some(crate::allowlist::MismatchTriage::build(
+                image.display().to_string(),
+                expected,
+                actual,
+                entry.as_ref(),
+                signature,
+                blackwall_core::retention::now_ms(),
+            ))
+        }
+        _ => None,
+    };
     if json_output {
         let document = serde_json::json!({
             "image": image.display().to_string(),
@@ -204,6 +230,13 @@ fn allowlist_check(image: &Path, list_file: &Path, json_output: bool) -> u8 {
             "bypass": verdict.bypasses(),
             "expected_sha256": expected,
             "actual_sha256": actual,
+            "signature": signature,
+            "approved_at_ms": triage.as_ref().and_then(|triage| triage.approved_at_ms),
+            "approval_age_days": triage.as_ref().and_then(|triage| triage.approval_age_days),
+            "likely_update": triage.as_ref().map(|triage| triage.likely_update),
+            "evidence": triage.as_ref().map(|triage| triage.evidence.clone()),
+            "if_update": triage.as_ref().map(|triage| triage.if_update.clone()),
+            "if_not_update": triage.as_ref().map(|triage| triage.if_not_update.clone()),
         });
         println!(
             "{}",
@@ -217,6 +250,25 @@ fn allowlist_check(image: &Path, list_file: &Path, json_output: bool) -> u8 {
         println!("bypass={}", verdict.bypasses());
         println!("expected_sha256={expected}");
         println!("actual_sha256={actual}");
+        println!("signature={signature}");
+        if let Some(triage) = &triage {
+            println!("likely_update={}", triage.likely_update);
+            if let Some(at) = triage.approved_at_ms {
+                println!("approved_at_ms={at}");
+            }
+            if let Some(days) = triage.approval_age_days {
+                println!("approval_age_days={days}");
+            }
+            for line in &triage.evidence {
+                println!("evidence={line}");
+            }
+            for line in &triage.if_update {
+                println!("if_update={line}");
+            }
+            for line in &triage.if_not_update {
+                println!("if_not_update={line}");
+            }
+        }
     }
     0
 }
@@ -558,7 +610,13 @@ pub(crate) fn run_service_loop(
     //    used to end the process with EXIT_CONFIG, which the SCM then restarted into the same
     //    failure — a crash loop that left the PC unprotected. Falling back to the console
     //    keeps the protection loop alive and says what happened (KH-060).
-    let logger = match Logger::new(options.log_file.clone(), options.verbose) {
+    //
+    //    The file is resolved once, here, from the same `config::effective_log_file` the
+    //    doctor, the bundle and `--prune-only` use: `--log-file`, else `<data dir>\logs\
+    //    blackwall-svc.log`, unless `--no-log-file`. An SCM-started service used to write no
+    //    log at all (wave 9).
+    let log_file = config::effective_log_file(options);
+    let logger = match Logger::new(log_file.clone(), options.verbose) {
         Ok(logger) => Arc::new(logger),
         Err(err) => {
             eprintln!("[svc] cannot open log file: {err} — continuing with console logging only");
@@ -578,6 +636,16 @@ pub(crate) fn run_service_loop(
             fallback
         }
     };
+    logger.info(
+        "log_target",
+        &[(
+            "file",
+            log_file
+                .as_deref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "console only".to_string()),
+        )],
+    );
 
     let mut config = match ServiceConfig::from_cli(options) {
         Ok(config) => config,
@@ -678,7 +746,7 @@ pub(crate) fn run_service_loop(
 
     // 0d. Preflight: every path the service writes to, with a remedy per finding. Nothing
     //     here stops the start (KH-062).
-    let findings = preflight::check(&config, options.log_file.as_deref());
+    let findings = preflight::check(&config, log_file.as_deref());
     preflight::report(&logger, &findings);
 
     // 0e. Two incidents and a hundred megabytes later: cap the dump by the free space now,
@@ -689,14 +757,8 @@ pub(crate) fn run_service_loop(
     // 0f. Long-term hygiene before the first event, so a year of logs cannot bury the disk
     //     the next incident needs.
     let now_start = now_ms();
-    hygiene::run(
-        &config,
-        options.log_file.as_deref(),
-        None,
-        now_start,
-        &logger,
-    );
-    let quota = hygiene::quota_summary(&config, options.log_file.as_deref());
+    hygiene::run(&config, log_file.as_deref(), None, now_start, &logger);
+    let quota = hygiene::quota_summary(&config, log_file.as_deref());
     let quota_fields = [
         ("quota", quota.describe(&hygiene::policy())),
         (
@@ -1175,13 +1237,7 @@ pub(crate) fn run_service_loop(
         // quarantine that fills over months.
         if last_retention.elapsed() >= Duration::from_secs(6 * 60 * 60) {
             last_retention = Instant::now();
-            let report = hygiene::run(
-                &config,
-                options.log_file.as_deref(),
-                None,
-                now_ms(),
-                &logger,
-            );
+            let report = hygiene::run(&config, log_file.as_deref(), None, now_ms(), &logger);
             if report.removed > 0 {
                 logger.info(
                     "retention",
@@ -1189,7 +1245,7 @@ pub(crate) fn run_service_loop(
                         ("summary", report.summary()),
                         (
                             "quota",
-                            hygiene::quota_summary(&config, options.log_file.as_deref())
+                            hygiene::quota_summary(&config, log_file.as_deref())
                                 .describe(&hygiene::policy()),
                         ),
                     ],

@@ -846,7 +846,7 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
             // Why an allowlisted path was frozen anyway (hardening wave 7): the user's decision
             // was recorded for another binary, so it does not apply — and that has to be in the
             // incident, not only in a log line, or the dashboard shows a freeze with no reason.
-            let allowlist_evidence = self.allowlist_evidence(root);
+            let allowlist_evidence = self.allowlist_evidence(root, now_ms);
             // Why the score justified the freeze (hardening wave 8): the arithmetic plus the
             // measurements behind it, so the banner and the support bundle can answer "why".
             let breakdown = self.score_breakdown_for(root, &alert, trigger, now_ms);
@@ -930,7 +930,11 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
     /// this reads the same decision a second time (the digest is cached, so it costs nothing) to
     /// put the *expected* and *actual* digests into the incident. Anything else — verified,
     /// unlisted, unreadable — has no place in the report.
-    fn allowlist_evidence(&self, root: &ProcessInfo) -> Option<artifacts::AllowlistSection> {
+    fn allowlist_evidence(
+        &self,
+        root: &ProcessInfo,
+        now_ms: u64,
+    ) -> Option<artifacts::AllowlistSection> {
         if root.image_path.as_os_str().is_empty() {
             return None;
         }
@@ -938,11 +942,30 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
         // needs the digests, not a second entry in the audit counter.
         match self.allowlist.verdict_quietly(&root.image_path) {
             AllowlistMatch::HashMismatch { expected, actual } => {
-                Some(artifacts::AllowlistSection::hash_mismatch(
+                // Wave 9: the digests alone cannot tell "Chrome updated itself" from "a
+                // dropper replaced my backup agent". The evidence the service already has —
+                // the signature of the file that is there now, the shape of its folder, and
+                // the age of the approval — travels with the incident so the banner can give
+                // the two branches different instructions.
+                let entry = self.allowlist.entry_for(&root.image_path);
+                let signature = if whitelist::available() {
+                    match whitelist::verify_authenticode(&root.image_path) {
+                        whitelist::Verdict::Signed => "signed",
+                        whitelist::Verdict::Unsigned => "unsigned",
+                        whitelist::Verdict::Unknown => "unknown",
+                    }
+                } else {
+                    "unavailable"
+                };
+                let triage = crate::allowlist::MismatchTriage::build(
                     root.image_path.display().to_string(),
                     expected,
                     actual,
-                ))
+                    entry.as_ref(),
+                    signature,
+                    now_ms,
+                );
+                Some(artifacts::AllowlistSection::from_triage(&triage))
             }
             _ => None,
         }
@@ -2467,7 +2490,52 @@ mod tests {
         );
         let note = section["note"].as_str().unwrap_or_default();
         assert!(note.contains("허용 목록"), "{note}");
-        assert!(note.contains("해시가 변경"), "{note}");
+        assert!(note.contains("바뀌어 차단"), "{note}");
+        assert!(
+            note.contains("재개하지 말고"),
+            "an unsigned change does not lead with \"it was probably an update\": {note}"
+        );
+
+        // Wave 9: the evidence and both branches travel with the incident, so the banner and
+        // the support bundle can explain the freeze without a second lookup.
+        assert_eq!(section["approved_at_ms"].as_u64(), Some(1));
+        assert!(section["approval_age_days"].is_u64(), "{section}");
+        assert_eq!(section["likely_update"], serde_json::json!(false));
+        assert_eq!(
+            section["signature"].as_str(),
+            Some(if crate::whitelist::available() {
+                "unsigned"
+            } else {
+                "unavailable"
+            })
+        );
+        let evidence = section["evidence"].as_array().expect("evidence");
+        assert!(
+            evidence
+                .iter()
+                .any(|line| line.as_str().unwrap_or("").contains("승인")),
+            "{evidence:?}"
+        );
+        let if_update = section["if_update"].as_array().expect("if_update");
+        assert!(
+            if_update
+                .iter()
+                .any(|line| line.as_str().unwrap_or("").contains("[오탐: 재개]")),
+            "the update branch names the action: {if_update:?}"
+        );
+        let if_not_update = section["if_not_update"].as_array().expect("if_not_update");
+        assert!(
+            if_not_update
+                .iter()
+                .any(|line| line.as_str().unwrap_or("").contains("--allowlist-remove")),
+            "the other branch names the safe removal: {if_not_update:?}"
+        );
+        assert!(
+            if_not_update
+                .iter()
+                .any(|line| line.as_str().unwrap_or("").contains("--support-bundle")),
+            "and how to keep the record: {if_not_update:?}"
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }

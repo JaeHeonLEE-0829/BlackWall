@@ -8,12 +8,12 @@
 
 | 항목 | 현재 값 |
 | :--- | :--- |
-| **현재 Phase** | Phase 1 완료(Milestone 1~3) → Phase 2 완료(Milestone 1~3) → **Phase 3 진행 중**: **Milestone 1**(커널 미니필터 + `ObRegisterCallbacks` 프로세스 보호 + 통신 포트) 완료, **Milestone 2**(스레드 핸들 보호 + 테스트 서명 + MSI 드라이버 스테이징) 완료, **Milestone 3**(추출 키 복구 어시스턴트 + `--doctor` 7항목 자가진단·자기치유 + WinHTTP 실제 TLS·재시도·오프라인 폴백) 완료, **Phase 3 후속 — 3탭 대시보드 UI 개편** 완료, **하드닝 Wave 1**(설치·기동·복구·장애 복원력) 완료, **하드닝 Wave 2**(네트워크 격리 영구 고립 방지 + 서비스 기동·중복 실행 복구 + 장기 운용 상한 + MSI 업그레이드/제거 안전성) 완료, **하드닝 Wave 3**(대용량 복구 중단·재개 체크포인트 + `intel.db` 동시성·스키마 다운그레이드 보호 + `--doctor` 격리 잔여 자동 정리) 완료, **하드닝 Wave 4**(복구 위저드 `[복구 중단]`/`[이어서 복구]` + 룰 번들 활성화 검증·마지막 정상 본·자기 치유 롤백 + `--doctor --json` `fixed` + 트레이 풍선 알림) 완료, **하드닝 Wave 5**(`--doctor` 11번째 `intel-rules` 검사 + 풍선 클릭 탭 이동(`NIN_BALLOONUSERCLICK`) + SCM `STOP`/`SHUTDOWN`/`PRESHUTDOWN` 체크포인트 플러시 + 디코이 자가 치유·시스템/백신/자기 제외) 완료, **하드닝 Wave 6**(`allowlist` 경로+해시 결속으로 바이너리 교체 방어 + SCM 재시작 5단계 사다리 자기 재적용(`--service-hardening`) + 10,000 이벤트 버스트 상한/백프레셔 + 트레이 재연결 전이 추적) 완료, **하드닝 Wave 7**(`--doctor` 12번째 `service-recovery` + SCM `QueryServiceConfig2W` 읽기·드리프트 재적용 + `allowlist_hash_mismatch` 사건 기록/배너/타임라인 + `--allowlist-remove` 원자적 관리 + 심볼릭 링크/정션 탈출·무한 루프 방어) 완료, **하드닝 Wave 8**(복구 위저드 `skipped_links` 표시 + `--support-bundle` 자가진단 번들(`key_hex` 마스킹·덤프 미포함·링크 미추적) + `incident.json` `score_breakdown`·고엔트로피 정상 확장자/버스트 방어 + 한글·공백 경로 인용 감사) 완료 — 커널 실기 로드/차단·풍선 실제 표시·실기 재시작 복구는 `[PENDING_WINDOWS_HOST_VERIFY]` |
+| **현재 Phase** | Phase 1 완료(Milestone 1~3) → Phase 2 완료(Milestone 1~3) → **Phase 3 진행 중**: **Milestone 1**(커널 미니필터 + `ObRegisterCallbacks` 프로세스 보호 + 통신 포트) 완료, **Milestone 2**(스레드 핸들 보호 + 테스트 서명 + MSI 드라이버 스테이징) 완료, **Milestone 3**(추출 키 복구 어시스턴트 + `--doctor` 7항목 자가진단·자기치유 + WinHTTP 실제 TLS·재시도·오프라인 폴백) 완료, **Phase 3 후속 — 3탭 대시보드 UI 개편** 완료, **하드닝 Wave 1**(설치·기동·복구·장애 복원력) 완료, **하드닝 Wave 2**(네트워크 격리 영구 고립 방지 + 서비스 기동·중복 실행 복구 + 장기 운용 상한 + MSI 업그레이드/제거 안전성) 완료, **하드닝 Wave 3**(대용량 복구 중단·재개 체크포인트 + `intel.db` 동시성·스키마 다운그레이드 보호 + `--doctor` 격리 잔여 자동 정리) 완료, **하드닝 Wave 4**(복구 위저드 `[복구 중단]`/`[이어서 복구]` + 룰 번들 활성화 검증·마지막 정상 본·자기 치유 롤백 + `--doctor --json` `fixed` + 트레이 풍선 알림) 완료, **하드닝 Wave 5**(`--doctor` 11번째 `intel-rules` 검사 + 풍선 클릭 탭 이동(`NIN_BALLOONUSERCLICK`) + SCM `STOP`/`SHUTDOWN`/`PRESHUTDOWN` 체크포인트 플러시 + 디코이 자가 치유·시스템/백신/자기 제외) 완료, **하드닝 Wave 6**(`allowlist` 경로+해시 결속으로 바이너리 교체 방어 + SCM 재시작 5단계 사다리 자기 재적용(`--service-hardening`) + 10,000 이벤트 버스트 상한/백프레셔 + 트레이 재연결 전이 추적) 완료, **하드닝 Wave 7**(`--doctor` 12번째 `service-recovery` + SCM `QueryServiceConfig2W` 읽기·드리프트 재적용 + `allowlist_hash_mismatch` 사건 기록/배너/타임라인 + `--allowlist-remove` 원자적 관리 + 심볼릭 링크/정션 탈출·무한 루프 방어) 완료, **하드닝 Wave 8**(복구 위저드 `skipped_links` 표시 + `--support-bundle` 자가진단 번들(`key_hex` 마스킹·덤프 미포함·링크 미추적) + `incident.json` `score_breakdown`·고엔트로피 정상 확장자/버스트 방어 + 한글·공백 경로 인용 감사) 완료, **하드닝 Wave 9**(서비스 **기본 로그 경로** `<data>\logs\blackwall-svc.log`+8 MiB 회전과 번들 연결 + 업데이트 피드 **다운그레이드/버전 형식/비대 매니페스트/링크 스테이징** 방어 + `allowlist_hash_mismatch` **두 갈래 안내**(업데이트 vs 교체) ) 완료 — 커널 실기 로드/차단·풍선 실제 표시·실기 재시작 복구는 `[PENDING_WINDOWS_HOST_VERIFY]` |
 | **에이전트 상태** | `ACTIVE` (가능한 상태: `ACTIVE` / `WAITING_QUOTA_RESET` / `BLOCKED`) |
-| **마지막 완료 커밋** | `76c3f0e` (Wave 8: 복구 위저드 `skipped_links`·`--support-bundle`·`incident.json` `score_breakdown`·약한 신호 방어·한글/공백 경로 인용 — **Tier 1 PASS(857 tests)**, `[CI_BLOCKED_BILLING]`로 Windows 잡이 시작되지 않아 **Tier 2 초록 없음**). 직전 green: `53f046f` (Wave 7, Run [49043916939](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/49043916939) 두 잡 PASS, 809 tests). 이전: `3375be8`(문서, Run 49044962164 두 잡 PASS), `92425b1`/`16d887f`/`57cc5f0`/`edbbb4c`(Wave 6) |
-| **현재 진행 중 작업** | 없음 (작업 트리 `CLEAN`) — 하드닝 Wave 8 완료, Wave 9 대기 |
-| **다음 예정 작업** | **하드닝 Wave 9 — 업데이트 피드 실활성화·VM 실기**: ① 서명된 릴리스 서버 URL·Ed25519 공개키 **실값 고정**과 정기 확인 스케줄(현재는 수동 `--feed-sync`) ② VM 실기 묶음: `testsigning` 드라이버 로드·`taskkill` 차단·Driver Verifier 24시간·유휴 RAM·1클릭 설치·SCM 읽기/드리프트 재적용·실제 사용자 폴더 정션 탈출·**지원 번들 실기**(관리자 권한·ProgramData 실경로) ③ 실사용 24시간 관찰(오탐률·유휴 CPU/RAM·`state_caps`/`watch_dropped`/`skipped_links`/`weak` 평탄성) ④ MSI 업그레이드/제거 실기 ⑤ `allowlist_hash_mismatch` **정책** 결정(교체 이미지를 격리로 옮길지, 사용자에게 물을지 — 현재는 동결+설명) ⑥ 지원 번들에 **서비스 로그 기본 경로**를 만들지 결정(설치 서비스가 `--log-file` 없이 뜨면 tail할 로그가 없다 — 현재는 `missing`으로 정직하게 기록) ⑦ 트레이 `[지원 번들]` 버튼의 실기 캡처 |
-| **마지막 업데이트 (KST)** | `2026-12-13 10:20 KST` |
+| **마지막 완료 커밋** | `701ac2f` (Wave 8 문서; 직전 `76c3f0e` Wave 8 코드 — Tier 1 PASS 857 tests). 저장소가 **Public**으로 전환되어 Windows CI가 다시 돈다: Wave 9 커밋의 Run 결과를 이 자리에 적는다(진행 중). 직전 green: `53f046f` (Wave 7, Run [49043916939](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/49043916939) 두 잡 PASS, 809 tests) |
+| **현재 진행 중 작업** | 없음 (작업 트리 `CLEAN`) — 하드닝 Wave 9 완료, Tier 2(Windows CI) 확인 단계 |
+| **다음 예정 작업** | **하드닝 Wave 10 — 업데이트 피드 실활성화·VM 실기**: ① 서명된 릴리스 서버 URL·Ed25519 공개키 **실값 고정**과 정기 확인 스케줄(현재는 수동 `--feed-sync`; 다운그레이드·버전 형식·비대 매니페스트·링크 스테이징 방어는 Wave 9에서 완료) ② VM 실기 묶음: `testsigning` 드라이버 로드·`taskkill` 차단·Driver Verifier 24시간·유휴 RAM·1클릭 설치·SCM 읽기/드리프트 재적용·실제 사용자 폴더 정션 탈출·**기본 로그 실기**(ProgramData 실경로·고권한 ACL)·**지원 번들 실기** ③ 실사용 24시간 관찰(오탐률·유휴 CPU/RAM·`state_caps`/`watch_dropped`/`skipped_links`/`weak` 평탄성) ④ MSI 업그레이드/제거 실기(기본 로그 폴더 생성 권한 포함) ⑤ `allowlist_hash_mismatch` **정책** 결정(교체 이미지를 격리로 옮길지 — 현재는 동결+두 갈래 안내) ⑥ 트레이 `[지원 번들]` 버튼·배너 실기 캐처 |
+| **마지막 업데이트 (KST)** | `2026-12-13 16:28 KST` |
 
 ### 환경 및 검증 경계 (2026-12-11, 사용자와 합의된 전제)
 
@@ -211,15 +211,43 @@
 | **도달 한도 유형** | `-` (`Daily` / `Weekly` / `Both`) |
 | **추정 사용률 (%)** | `-` |
 | **다음 초기화 예정 시각 (KST)** | `-` |
-| **안정 커밋 해시 (`main`)** | `81188cc` (하드닝 Wave 8 — 두 잡 PASS, 복구 위저드 `skipped_links`, `--support-bundle`(`key_hex` 마스킹·덤프 미포함·링크 미추적), `incident.json` `score_breakdown`, 약한 신호 창당 1회·정상 압축 확장자 면제, `Start-Process` 인용 헬퍼·`build.cmd` OEM 인코딩, 857 tests) |
+| **안정 커밋 해시 (`main`)** | `701ac2f` (하드닝 Wave 8 문서 tip; 코드는 `76c3f0e` — Tier 1 PASS 857 tests). Wave 9 커밋은 CI 초록 확인 뒤 이 칸에 해시와 Run URL을 적는다 |
 | **작업 트리 청결 여부** | `CLEAN` |
-| **재개 시 첫 번째 실행 지시** | `1) AGENTS.md, docs/PROGRESS.md, docs/KNOWHOW.md(KH-037~093) 읽기 -> 2) Tier 1(fmt/clippy/test host+msvc, CC/AR/링커=.toolchain/bin, CC_x86_64_pc_windows_msvc=/bin/false) 재실행 -> 3) 하드닝 Wave 9 착수(업데이트 피드 실값 고정·정기 스케줄) 또는 VM 실기 검증(testsigning 드라이버 로드·taskkill 차단·`sc stop`/강제 종료 4회 후 자동 복귀·풍선 실제 표시·지원 번들 실기)` |
+| **재개 시 첫 번째 실행 지시** | `1) AGENTS.md, docs/PROGRESS.md, docs/KNOWHOW.md(KH-037~097) 읽기 -> 2) Tier 1(fmt/clippy/test host+msvc, CC/AR/링커=.toolchain/bin, CC_x86_64_pc_windows_msvc=/bin/false) 재실행 -> 3) 하드닝 Wave 10 착수(업데이트 피드 실값 고정·정기 스케줄) 또는 VM 실기 검증(testsigning 드라이버 로드·taskkill 차단·기본 로그/지원 번들 실기)` |
 
 ---
 
 ## 3. 누적 커밋 및 UI·실검증 보고 아카이브
 
 > 기능 구현 → 코드검증 → 실검증 완료 시마다 아래 형식으로 최상단에 최신 커밋 보고를 누적 기록하십시오. UI 스크린샷은 반드시 `docs/reports/screenshots/YYYYMMDD_<slug>.png`에 저장·커밋한 뒤 상대 경로로 첨부합니다.
+
+### [2026-12-13 16:28 KST] 하드닝 Wave 9: 서비스 **기본 로그**(`<data>\logs\blackwall-svc.log` + 8 MiB 회전) → 번들 연결 · 업데이트 피드 **다운그레이드/버전 형식/비대 매니페스트/링크 스테이징** 방어 · `allowlist_hash_mismatch` **두 갈래 안내**
+
+- **Phase / 마일스톤**: Phase 3 후속 — 사용자 지시("아직 제 컴퓨터에서 시험할 때가 아니니 … 온갖 상황과 오류에 대비해서 대책을 만들고 시험하고 업데이트해주세요")에 따른 **하드닝 Wave 9**. 이번 Wave의 질문은 **"설치된 서비스는 자기 로그를 남기나(지원 번들이 그 로그를 찾나), 서명이 유효한 옛·위험한 업데이트를 거부하나, 허용한 프로그램이 스스로 업데이트됐을 때 사용자가 그것을 교체와 구분해 판단할 수 있나"** 였다.
+- **주요 변경점**:
+  - `crates/blackwall-svc/src/config.rs` (+3 tests): **`effective_log_file(options)`** 한 함수가 로그 경로를 정한다 — ① `--log-file` ② `--no-log-file`(신설) ③ 기본값 `<data dir>\logs\blackwall-svc.log`(`data dir` = `--intel-dir`의 부모, 즉 `%ProgramData%\BlackWall`). `data_dir_from()`을 번들·doctor와 공유한다. 서비스 루프·`--doctor`·`--support-bundle`·`--prune-only`가 모두 이 함수를 쓴다(경로를 두 곳에서 유도하지 않는다).
+  - `crates/blackwall-svc/src/logging.rs` (+1 test) + `main.rs`: 시작 시 8 MiB 초과 로그를 `.1`로 회전하고(기존 `retention::rotate_log`, keep 3), 첫 줄로 `log_target file=…`을 남긴다. **로그의 부모 폴더나 파일이 링크면 열기를 거부**하고 콘솔로 폴백한다(SYSTEM 토큰으로 링크를 통해 append하는 것을 막는다). 6시간 주기 `hygiene`도 같은 경로를 회전한다.
+  - `crates/blackwall-svc/src/support_bundle.rs` (+2 tests, 경고 문구 갱신): 후보를 `--log-file`(있으면)·`.1`·**기본 경로**·기본 `.1`·옛 이름(`svc.log`, `logs/svc.log`)으로 나열하고, 로그가 없으면 경고에 **시도한 경로 전부와 기대 경로**를 적는다. 실제로 SCM처럼 `--log-file` 없이 띄운 서비스의 로그를 tail하는 것을 단위·스모크에서 확인.
+  - `crates/blackwall-intel/src/updater.rs` (+11 tests, `MAX_MANIFEST_BYTES`=64 KiB·`MAX_SIGNATURE_BYTES`=4 KiB·`RuleVersion`·`safe_version`·`installed_version`·`is_link`): ① **ETag는 검증을 통과한 뒤에만 캐시**한다(전에는 깨진 매니페스트의 ETag가 저장되어 이후 `304`만 받는 "영원한 최신"이 될 수 있었다) ② **버전 단조성**: `applied.json`의 버전보다 낡은 릴리스는 거부(서명이 유효해도), 같은 버전은 **바이트가 같을 때만** 멱등 재설치, 다르면 교체로 보고 거부 ③ **버전은 경로 조각**: 숫자 1～4조각(+`-rc`)만 받는다. `version: ".."`가 스테이징 경로를 통해 `remove_dir_all(staging\..)`를 하던 구멍을 막는다 ④ `min_app_version`을 실제로 집행 ⑤ 스테이징 루트·`staging\<version>`·활성 폴더가 **링크면 거부**(심볼릭/정션/리파스) ⑥ 매니페스트·서명 본문 상한.
+  - `crates/blackwall-svc/src/allowlist.rs` (+4 tests, `MismatchTriage`·`version_folder`·`entry_for`) + `artifacts.rs`·`runtime.rs`·`main.rs`: `incident.json.allowlist`에 **`approved_at_ms`·`approval_age_days`·`signature`·`version_folder`·`likely_update`·`evidence`·`if_update`·`if_not_update`** 를 더한다. `likely_update = 서명 있음 && 버전 형식 폴더` — 결정이 아니라 증거이며, 동결·비과기는 그대로다. `--allowlist-check`도 같은 triage와 두 갈래 문장을 출력/JSON으로 낸다.
+  - `crates/blackwall-tray/src/dashboard/{incident,overview}.rs` (+2 tests): 배너 노트가 **두 갈래**로 갈린다 — `likely_update`면 "서명된 프로그램이 버전 폴더에서 교체되었습니다 — 방금 업데이트했다면 [오탐: 재개]로 새 파일을 승인하십시오", 아니면 "정상 업데이트일 수도, 교체일 수도 있습니다 — 아니라면 재개하지 말고 지원 번들을 보관하십시오" + 증거(`서명 유효 · 버전 폴더 120.0.6099.109 · 승인 3일 전`) + `--allowlist-remove` 안내.
+  - `scripts/ci-smoke-windows.ps1` (신규 어서션 20여 개): `--log-file` **없이** 서비스 3초 실행 → `<data>\logs\blackwall-svc.log` 존재·`log_target`/`ready`/`shutdown` → **`--log-file` 없는** `--support-bundle`이 그 로그를 tail하고 "no service log was found" 경고가 없음 → 8 MiB 로그를 놓고 재기동 → `.1` 회전 확인. 허용 목록 교체 블록에 triage(`likely_update=false`·`signature=unsigned`·두 갈래 문장·`--support-bundle` 안내) 어서션 추가.
+- **코드 검증 결과 (Tier 1, Linux 로컬)**:
+  - `cargo fmt --all -- --check`: PASS
+  - `cargo clippy --workspace --all-targets -- -D warnings`: PASS
+  - `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings`: PASS (`CC_x86_64_pc_windows_msvc=/bin/false`)
+  - `cargo check --workspace --target x86_64-pc-windows-msvc`: PASS
+  - `cargo test --workspace`: PASS — **881 passed, 0 failed, 1 ignored** (core 179 + intel 130 + sim 28 + svc 377 + tray 167+1 ignored), 신규 **24개**.
+  - 로컬 실측(같은 셸에서 연속 실행): `blackwall-svc --console --watch-dir … --intel-dir …/data/intel`( `--log-file` 없음) → `msg="log_target" file=…/data/logs/blackwall-svc.log`, `ready`, `shutdown steps=7/7`; 이어서 `--support-bundle`( `--log-file` 없음) → **4파일** `doctor.json`·`service-recovery.json`·`logs/blackwall-svc.log`·`incidents.json`, `warnings=[]`; 8 MiB+10바이트 로그를 놓고 재기동 → `blackwall-svc.log`(1981 B) + `blackwall-svc.log.1`(8,388,618 B); `--allowlist-check`(교체된 바이너리) → `likely_update=false`, `evidence=현재 파일: 이 플랫폼에서는 서명을 확인할 수 없음 / 버전 형식의 설치 폴더: 120.0.6099.109 / 이 승인은 약 372일 전에 기록되었습니다`, `if_update=…[오탐: 재개]…`, `if_not_update=…--support-bundle…--allowlist-remove`; `--allowlist-remove` 후 `status=not_listed bypass=false`.
+- **실검증 결과 (Tier 2, `windows-latest`)**: 진행 중 — 이 커밋의 Run 결과를 아래에 추가한다(저장소 Public 전환으로 결제 차단 해제).
+- **UI / 실행 화면 캐프처**: 창·풍선 실물은 여전히 `[PENDING_WINDOWS_UI_CAPTURE]`. 이번 Wave의 UI 표면은 텍스트로 고정: 배너 노트 두 갈래와 `--allowlist-check`의 `evidence=`/`if_update=`/`if_not_update=`.
+- **`[PENDING_WINDOWS_HOST_VERIFY]` 항목(이번 Wave에서 추가/갱신)**:
+  1. **기본 로그 실기**: 관리자 설치 서비스가 재부팅 뒤 무인 기동하면 `%ProgramData%\BlackWall\logs\blackwall-svc.log`가 생기고, `--support-bundle`(관리자)이 그 로그를 담는다
+  2. **회전 실기**: 실사용에서 8 MiB 도달 시 `.1` 생성·`.2`/`.3` 상한 유지, 회전 실패가 보호를 멈추지 않음
+  3. **`allowlist_hash_mismatch` 실기**: Chrome/Discord 자동 업데이트 후의 배너가 `서명 유효 · 버전 폴더 …`를 보여 주는지(실제 서명 확인), `--allowlist-remove` → 재허용
+  4. 나머지는 기존 항목(드라이버 로드·taskkill 차단·Driver Verifier·유휴 RAM·1클릭 설치·MSI 업그레이드/제거·풍선 실기·지원 번들 실기)
+- **신규 등록 노하우**: `KH-094`(로그 경로를 한 곳에서), `KH-095`(검증 전에 ETag를 쓰지 마라), `KH-096`(서명된 옛 릴리스는 업데이트가 아니다), `KH-097`(증거와 결정을 분리하라)
+- **Wave 10 제안**: ① 업데이트 피드 **실활성화**(서명된 릴리스 URL·Ed25519 공개키 실값 고정, 정기 확인 스케줄) ② VM 실기 묶음(위 1～3 + 기존) ③ 실사용 24시간 관찰 ④ MSI 업그레이드/제거 실기 ⑤ `allowlist_hash_mismatch` 정책 결정 ⑥ 트레이 실기 캐프처
 
 ### [2026-12-13 10:05 KST] `81188cc`(+`444fbfc`) — 하드닝 Wave 8: 복구 위저드 `skipped_links` · `--support-bundle` · `incident.json` `score_breakdown` · 고엔트로피 정상 확장자/버스트 방어 · 한글·공백 경로 감사
 

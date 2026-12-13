@@ -230,7 +230,7 @@ impl DoctorEnv {
             driver_dir: program_files_blackwall(),
             watch_dirs,
             quarantine_root: quilt,
-            log_file: options.log_file.clone(),
+            log_file: crate::config::effective_log_file(options),
             repair: !options.no_repair,
         }
     }

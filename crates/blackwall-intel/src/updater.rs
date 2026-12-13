@@ -37,6 +37,17 @@ pub const MANIFEST_NAME: &str = "blackwall-intel-manifest.json";
 pub const SIGNATURE_NAME: &str = "blackwall-intel-manifest.json.sig";
 /// Upper bound on a rule bundle: a hostile release must not be able to fill the disk.
 pub const MAX_RULES_BYTES: u64 = 32 * 1024 * 1024;
+/// Upper bound on the manifest document itself.
+///
+/// The manifest is a dozen fields. Without a cap, `response.json()` would happily parse a
+/// multi-gigabyte body from whatever answered on the release URL (a captive portal, a proxy
+/// error page, a hostile mirror) before any signature was checked (wave 9).
+pub const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
+/// Upper bound on the detached signature document (a hex-encoded 64-byte signature).
+///
+/// 128 hex characters plus whitespace; 4 KiB leaves room for a trailing newline and a
+/// BOM from an editor without accepting a body worth reading.
+pub const MAX_SIGNATURE_BYTES: usize = 4 * 1024;
 /// File the active directory holds the compiled rule sources in.
 pub const ACTIVE_RULES_FILE: &str = "rules.yar";
 /// File recording what was applied and when.
@@ -82,19 +93,9 @@ pub struct UpdateManifest {
 impl UpdateManifest {
     /// Rejects anything that must never reach the staging directory.
     pub fn validate(&self) -> Result<(), IntelError> {
-        if self.version.trim().is_empty() {
+        let version = safe_version(&self.version)?;
+        if version.segments.is_empty() {
             return Err(IntelError::InvalidManifest("empty version".to_string()));
-        }
-        if self.version.len() > 64
-            || !self
-                .version
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-        {
-            return Err(IntelError::InvalidManifest(format!(
-                "version `{}` contains unsafe characters",
-                self.version
-            )));
         }
         safe_asset_name(&self.rules_asset)?;
         if crate::parse_sha256_hex(&self.rules_sha256).is_none() {
@@ -109,8 +110,148 @@ impl UpdateManifest {
                 self.rules_size
             )));
         }
+        // A release that names a newer application as a prerequisite must not be applied by
+        // this one: its rules may depend on a scanner feature this build does not have.
+        if let Some(minimum) = &self.min_app_version {
+            let required = safe_version(minimum).map_err(|_| {
+                IntelError::InvalidManifest(format!("min_app_version `{minimum}` is not a version"))
+            })?;
+            let running = running_app_version();
+            if required > running {
+                return Err(IntelError::InvalidManifest(format!(
+                    "this release requires app {} (running {})",
+                    minimum,
+                    running_app_version_text()
+                )));
+            }
+        }
         Ok(())
     }
+
+    /// The parsed version, when it is a well-formed rule-set version.
+    pub fn rule_version(&self) -> Result<RuleVersion, IntelError> {
+        safe_version(&self.version)
+    }
+}
+
+/// One parsed rule-set version: up to four numeric segments and an optional pre-release tag.
+///
+/// `2026.12.1`, `2026.12.1-rc2`, `7`. Ordering is numeric segment by segment (missing
+/// segments count as 0), and a pre-release sorts below the release with the same numbers.
+#[derive(Debug, Clone)]
+pub struct RuleVersion {
+    /// Numeric segments, most significant first (at least one, at most four).
+    pub segments: Vec<u64>,
+    /// `-rc2` in `2026.12.1-rc2`, without the hyphen.
+    pub prerelease: Option<String>,
+}
+
+impl RuleVersion {
+    /// Parses `text`, or `None` when it is not a version this build understands.
+    pub fn parse(text: &str) -> Option<Self> {
+        if text.is_empty() || text.len() > 64 || text.trim() != text {
+            return None;
+        }
+        let (core, prerelease) = match text.split_once('-') {
+            Some((core, tag)) => (core, Some(tag)),
+            None => (text, None),
+        };
+        if let Some(tag) = prerelease {
+            if tag.is_empty()
+                || tag.len() > 32
+                || tag.starts_with('.')
+                || tag.ends_with('.')
+                || tag.contains("..")
+                || !tag
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_')
+            {
+                return None;
+            }
+        }
+        let segments: Option<Vec<u64>> = core
+            .split('.')
+            .map(|segment| {
+                if segment.is_empty()
+                    || segment.len() > 9
+                    || !segment.bytes().all(|b| b.is_ascii_digit())
+                {
+                    None
+                } else {
+                    segment.parse::<u64>().ok()
+                }
+            })
+            .collect();
+        let segments = segments?;
+        if segments.is_empty() || segments.len() > 4 {
+            return None;
+        }
+        Some(Self {
+            segments,
+            prerelease: prerelease.map(|tag| tag.to_string()),
+        })
+    }
+}
+
+impl Ord for RuleVersion {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let width = self.segments.len().max(other.segments.len());
+        for index in 0..width {
+            let left = self.segments.get(index).copied().unwrap_or(0);
+            let right = other.segments.get(index).copied().unwrap_or(0);
+            match left.cmp(&right) {
+                std::cmp::Ordering::Equal => continue,
+                ordering => return ordering,
+            }
+        }
+        // Same numbers: a pre-release is older than the release it precedes.
+        match (&self.prerelease, &other.prerelease) {
+            (None, None) => std::cmp::Ordering::Equal,
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (Some(left), Some(right)) => left.cmp(right),
+        }
+    }
+}
+
+impl PartialOrd for RuleVersion {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for RuleVersion {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for RuleVersion {}
+
+/// Validates a version string as a staging directory name **and** as a version.
+///
+/// The staging directory is `staging\<version>`, so the version is a path component and the
+/// old character check was not enough: `".."` and `"..."` are made of allowed characters and
+/// would have pointed `remove_dir_all(staged)` at the intel directory's parent. A version
+/// must therefore start with a digit and parse as [`RuleVersion`] (wave 9).
+pub fn safe_version(version: &str) -> Result<RuleVersion, IntelError> {
+    let parsed = RuleVersion::parse(version).ok_or_else(|| {
+        IntelError::InvalidManifest(format!(
+            "version `{version}` is not a dotted numeric version (e.g. 2026.12.1)"
+        ))
+    })?;
+    Ok(parsed)
+}
+
+fn running_app_version_text() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+fn running_app_version() -> RuleVersion {
+    RuleVersion::parse(running_app_version_text()).unwrap_or(RuleVersion {
+        segments: vec![0],
+        prerelease: None,
+    })
 }
 
 /// Accepts only a plain file name with a rule-bundle extension.
@@ -295,6 +436,14 @@ impl<T: HttpTransport> Updater<T> {
         self.staging_root.join(ETAG_FILE)
     }
 
+    /// `staging\<version>` — where a release is written before the swap.
+    ///
+    /// One derivation for both the link check and the write, so the directory that is
+    /// checked is provably the directory that is used.
+    fn staged_path(&self, version: &str) -> PathBuf {
+        self.staging_root.join(version)
+    }
+
     /// Step 1: conditional manifest check.
     pub fn check(&self) -> Result<CheckOutcome, IntelError> {
         let cached = std::fs::read_to_string(self.etag_path()).ok();
@@ -316,16 +465,26 @@ impl<T: HttpTransport> Updater<T> {
                 response.status
             )));
         }
+        if response.body.len() as u64 > MAX_MANIFEST_BYTES {
+            return Err(IntelError::InvalidManifest(format!(
+                "manifest is {} bytes (limit {MAX_MANIFEST_BYTES})",
+                response.body.len()
+            )));
+        }
 
+        let manifest: UpdateManifest = response.json()?;
+        manifest.validate()?;
+
+        // The ETag is cached **after** the document validates. Writing it first (the old
+        // order) made one truncated or hostile answer permanent: the next check would send
+        // that ETag, receive `304 Not Modified`, and never look at the manifest again — an
+        // update that can never happen, reported as "up to date" (wave 9).
         if let Some(etag) = &response.etag {
             if let Some(parent) = self.etag_path().parent() {
                 std::fs::create_dir_all(parent)?;
             }
             std::fs::write(self.etag_path(), etag)?;
         }
-
-        let manifest: UpdateManifest = response.json()?;
-        manifest.validate()?;
 
         let base = self.release_base.trim_end_matches('/');
         Ok(CheckOutcome::Available(Box::new(UpdateCheck {
@@ -351,8 +510,68 @@ impl<T: HttpTransport> Updater<T> {
                 signature.status
             )));
         }
+        if signature.body.len() > MAX_SIGNATURE_BYTES {
+            return Err(IntelError::InvalidSignature);
+        }
         let signature_hex = signature.text();
         self.trust.verify(&check.manifest_bytes, &signature_hex)?;
+
+        // 2b. Version monotonicity: a signed *older* manifest is a rollback attack, not an
+        //     update. Whoever can replay yesterday's release (a stale CDN, an old asset on a
+        //     mirror) can hand back a rule set with a hole that was fixed later — and the
+        //     signature is perfectly valid. The installed version is the floor.
+        //
+        //     Same version + same bytes is an idempotent re-install (a retried apply, a
+        //     repair); same version + different bytes is a substitution and is refused.
+        let candidate = check.manifest.rule_version()?;
+        if let Some(installed) = installed_version(&self.active_root) {
+            if let Ok(installed_version) = safe_version(&installed) {
+                use std::cmp::Ordering;
+                match candidate.cmp(&installed_version) {
+                    Ordering::Less => {
+                        return Err(IntelError::InvalidManifest(format!(
+                            "version {} is older than the installed {} — a downgrade is not an \
+                             update",
+                            check.manifest.version, installed
+                        )))
+                    }
+                    Ordering::Equal => {
+                        let active_rules = self.active_root.join(ACTIVE_RULES_FILE);
+                        let same = std::fs::read(&active_rules)
+                            .map(|bytes| {
+                                hex_encode(Sha256::digest(&bytes).as_slice())
+                                    .eq_ignore_ascii_case(&check.manifest.rules_sha256)
+                            })
+                            .unwrap_or(false);
+                        if !same {
+                            return Err(IntelError::InvalidManifest(format!(
+                                "version {} is already installed with different bytes — a signed \
+                                 manifest may not replace a version in place",
+                                check.manifest.version
+                            )));
+                        }
+                    }
+                    Ordering::Greater => {}
+                }
+            }
+        }
+
+        // 2c. The staging directory is a path under a folder an attacker with the same
+        //     privileges could have decorated with a junction. `remove_dir_all` of a link and
+        //     writes through one are how an update becomes a write primitive outside the data
+        //     folder, so every directory the swap touches is checked first (wave 9).
+        for guarded in [
+            &self.staging_root,
+            &self.staged_path(&check.manifest.version),
+            &self.active_root,
+        ] {
+            if is_link(guarded) {
+                return Err(IntelError::InvalidManifest(format!(
+                    "{}: a link is where the updater writes, so nothing was staged through it",
+                    guarded.display()
+                )));
+            }
+        }
 
         // 3. Rule bundle: size first (cheap, avoids hashing a hostile multi-GB body), then
         //    the digest the signed manifest pinned.
@@ -386,7 +605,7 @@ impl<T: HttpTransport> Updater<T> {
         })?;
         let dry_run_rules = YaraEngine::validate_source(&rules_text)?;
 
-        let staged = self.staging_root.join(&check.manifest.version);
+        let staged = self.staged_path(&check.manifest.version);
         self.remove_dir(&staged)?;
         std::fs::create_dir_all(&staged)?;
 
@@ -603,6 +822,12 @@ impl<T: HttpTransport> Updater<T> {
     }
 
     fn remove_dir(&self, path: &Path) -> Result<(), IntelError> {
+        if is_link(path) {
+            return Err(IntelError::InvalidManifest(format!(
+                "{}: a link is not removed by the updater",
+                path.display()
+            )));
+        }
         match std::fs::remove_dir_all(path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -715,6 +940,43 @@ pub fn verify_rule_dir(
         }
     }
     YaraEngine::validate_source(&text)
+}
+
+/// The version recorded in `applied.json`, when the active directory has a readable audit.
+///
+/// This is the floor a downgrade is measured against. A directory installed by a build from
+/// before the audit existed has no version to compare with; the updater then accepts the
+/// candidate, exactly as it did before this check existed (the bundle still has to pass the
+/// signature, size and digest checks).
+pub fn installed_version(active_root: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(active_root.join(APPLIED_FILE)).ok()?;
+    let report: ApplyReport = serde_json::from_str(strip_bom(&text)).ok()?;
+    let version = report.version.trim().to_string();
+    if version.is_empty() {
+        None
+    } else {
+        Some(version)
+    }
+}
+
+/// `true` when `path` is a symbolic link, junction, volume mount point or other reparse point.
+///
+/// `blackwall-intel` has no dependency on `blackwall_core`, so the rule the core module
+/// documents (KH-087) is repeated here in the smallest form that covers it: `is_symlink()`
+/// catches POSIX links and (on this std) junctions, and the reparse attribute catches the
+/// Windows spellings `is_symlink()` does not report.
+fn is_link(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    #[cfg(windows)]
+    let reparse = {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x0000_0400 != 0
+    };
+    #[cfg(not(windows))]
+    let reparse = false;
+    metadata.file_type().is_symlink() || reparse
 }
 
 /// Copies a directory tree (the rule bundles are flat, but nothing here assumes it).
@@ -1429,6 +1691,263 @@ rule Bundle_V2_Note { strings: $a = "all your documents are locked" ascii nocase
         let err = updater.check().expect_err("must reject at check time");
         assert!(matches!(err, IntelError::InvalidManifest(_)), "{err}");
         assert!(!fixture.dir.join("evil.yar").exists());
+        std::fs::remove_dir_all(&fixture.dir).ok();
+    }
+
+    /// Canned responses for a manifest this test built, signed by the fixture key.
+    fn signed_responses(
+        fixture: &Fixture,
+        manifest: &UpdateManifest,
+        rules: &str,
+    ) -> Vec<HttpResponse> {
+        let bytes = serde_json::to_vec(manifest).expect("json");
+        let signature_hex = hex_encode(&fixture.signing.sign(&bytes).to_bytes());
+        vec![
+            HttpResponse {
+                status: 200,
+                etag: Some(format!("\"v-{}\"", manifest.version)),
+                body: bytes,
+            },
+            HttpResponse::ok(signature_hex.into_bytes()),
+            HttpResponse::ok(rules.as_bytes().to_vec()),
+        ]
+    }
+
+    // ------------------------------------------------------- wave 9: version handling
+
+    #[test]
+    fn version_ordering_is_numeric_and_a_prerelease_sorts_below_its_release() {
+        let order = |text: &str| RuleVersion::parse(text).unwrap_or_else(|| panic!("{text}"));
+        assert!(order("2026.12.2") > order("2026.12.1"));
+        assert!(
+            order("2026.12.10") > order("2026.12.9"),
+            "text ordering would say 10 < 9"
+        );
+        assert!(order("2027.1") > order("2026.12.99"));
+        assert_eq!(order("2026.12"), order("2026.12.0"));
+        assert!(order("2026.12.1-rc2") < order("2026.12.1"));
+        assert!(order("2026.12.1-rc2") > order("2026.12.1-rc1"));
+        assert_eq!(order("7"), order("7.0.0"));
+    }
+
+    #[test]
+    fn dangerous_version_strings_are_not_staging_path_components() {
+        // The staging directory is `staging\<version>`. `".."` is made only of allowed
+        // characters and would have pointed `remove_dir_all(staged)` at the intel directory.
+        for version in [
+            "",
+            ".",
+            "..",
+            "...",
+            "2026.12.1/../..",
+            "2026.12.1\\..",
+            "v2026.12.1",
+            "2026..1",
+            "2026.12.1 ",
+            " 2026.12.1",
+            "2026.12.1-rc..1",
+            "2026.12.1.2.3.4",
+            "2026.12.-1",
+        ] {
+            assert!(
+                safe_version(version).is_err(),
+                "`{version}` must not be a version"
+            );
+            let mut manifest = manifest_for(RULES_V1, "2026.12.1");
+            manifest.version = version.to_string();
+            assert!(
+                manifest.validate().is_err(),
+                "a manifest claiming `{version}` must be refused"
+            );
+        }
+        assert!(safe_version("2026.12.1").is_ok());
+        assert!(safe_version("2026.12.1-rc2").is_ok());
+    }
+
+    #[test]
+    fn a_version_that_would_escape_the_staging_directory_never_reaches_the_disk() {
+        let fixture = fixture("dotdot_version");
+        // A signed manifest. The signature is irrelevant to this check: the version is
+        // rejected before anything is fetched, which is the point (a valid signature on a
+        // dangerous path is still a dangerous path).
+        let mut manifest = manifest_for(RULES_V1, "2026.12.1");
+        manifest.version = "..".to_string();
+        let updater = make_updater(&fixture, signed_responses(&fixture, &manifest, RULES_V1));
+        let err = updater.check().expect_err("must reject at check time");
+        assert!(matches!(err, IntelError::InvalidManifest(_)), "{err}");
+        assert!(fixture.dir.is_dir(), "the data directory still exists");
+        assert!(!fixture.active.exists(), "nothing was staged or swapped");
+        std::fs::remove_dir_all(&fixture.dir).ok();
+    }
+
+    #[test]
+    fn an_oversized_manifest_is_rejected_before_it_is_parsed() {
+        let fixture = fixture("big_manifest");
+        let mut body = br#"{"schema":1,"padding":""#.to_vec();
+        body.resize(MAX_MANIFEST_BYTES as usize + 1, b'x');
+        body.extend_from_slice(br#""}"#);
+        let updater = make_updater(
+            &fixture,
+            vec![HttpResponse {
+                status: 200,
+                etag: Some("\"v\"".to_string()),
+                body,
+            }],
+        );
+        let err = updater.check().expect_err("must reject");
+        assert!(matches!(err, IntelError::InvalidManifest(_)), "{err}");
+        std::fs::remove_dir_all(&fixture.dir).ok();
+    }
+
+    #[test]
+    fn a_manifest_that_does_not_validate_does_not_cache_its_etag() {
+        // The old order cached the ETag first. One truncated answer then made every later
+        // check send that ETag, receive 304, and report "up to date" forever.
+        let fixture = fixture("etag_after_validation");
+        let mut manifest = manifest_for(RULES_V1, "2026.12.1");
+        manifest.rules_size = 0;
+        let updater = make_updater(&fixture, signed_responses(&fixture, &manifest, RULES_V1));
+        assert!(updater.check().is_err());
+        assert!(
+            !fixture.staging.join(ETAG_FILE).exists(),
+            "a rejected manifest must not poison the next check"
+        );
+
+        // The next check therefore asks unconditionally and can still see a good release.
+        let good = release(&fixture.signing, RULES_V1, "2026.12.1");
+        let updater = make_updater(&fixture, good.responses());
+        let outcome = updater.check().expect("the second check works");
+        assert!(matches!(outcome, CheckOutcome::Available(_)), "{outcome:?}");
+        assert_eq!(
+            updater.transport().requests()[0].if_none_match,
+            None,
+            "no stale validator is sent"
+        );
+        std::fs::remove_dir_all(&fixture.dir).ok();
+    }
+
+    #[test]
+    fn a_signed_older_release_is_rejected_as_a_downgrade() {
+        let fixture = fixture("downgrade");
+        apply_release(&fixture, RULES_V2, "2026.12.2", 1_000);
+        let before = snapshot(&fixture.active);
+
+        // Perfectly valid signature, perfectly valid digest — and older rules.
+        let old = release(&fixture.signing, RULES_V1, "2026.12.1");
+        let updater = make_updater(&fixture, old.responses());
+        let CheckOutcome::Available(check) = updater.check().expect("check") else {
+            panic!("expected the old release to be offered");
+        };
+        let err = updater.apply(&check, 2_000).expect_err("must reject");
+        assert!(matches!(err, IntelError::InvalidManifest(_)), "{err}");
+        assert!(err.to_string().contains("older"), "{err}");
+        assert_eq!(snapshot(&fixture.active), before, "the rules survive");
+        assert!(!fixture.staging.join("2026.12.1").exists());
+        assert!(!fixture.dir.join("rules.bak-2000").exists());
+        std::fs::remove_dir_all(&fixture.dir).ok();
+    }
+
+    #[test]
+    fn the_same_version_with_different_bytes_is_not_swapped_in_place() {
+        let fixture = fixture("same_version_other_bytes");
+        apply_release(&fixture, RULES_V1, "2026.12.1", 1_000);
+        let before = snapshot(&fixture.active);
+
+        let replacement = release(&fixture.signing, RULES_V2, "2026.12.1");
+        let updater = make_updater(&fixture, replacement.responses());
+        let CheckOutcome::Available(check) = updater.check().expect("check") else {
+            panic!("expected an update");
+        };
+        let err = updater.apply(&check, 2_000).expect_err("must reject");
+        assert!(matches!(err, IntelError::InvalidManifest(_)), "{err}");
+        assert!(err.to_string().contains("different bytes"), "{err}");
+        assert_eq!(snapshot(&fixture.active), before);
+        std::fs::remove_dir_all(&fixture.dir).ok();
+    }
+
+    #[test]
+    fn the_same_version_with_the_same_bytes_is_an_idempotent_reinstall() {
+        // A retried apply and a repair must keep working: this is not a downgrade and not a
+        // substitution, it is the same signed release.
+        let fixture = fixture("same_version_same_bytes");
+        apply_release(&fixture, RULES_V1, "2026.12.1", 1_000);
+        let again = apply_release(&fixture, RULES_V1, "2026.12.1", 2_000);
+        assert_eq!(again.version, "2026.12.1");
+        assert!(again.verified);
+        std::fs::remove_dir_all(&fixture.dir).ok();
+    }
+
+    #[test]
+    fn a_release_that_requires_a_newer_application_is_rejected() {
+        let fixture = fixture("min_app");
+        let mut manifest = manifest_for(RULES_V1, "2026.12.1");
+        manifest.min_app_version = Some("99.0.0".to_string());
+        let updater = make_updater(&fixture, signed_responses(&fixture, &manifest, RULES_V1));
+        let err = updater.check().expect_err("must reject");
+        assert!(matches!(err, IntelError::InvalidManifest(_)), "{err}");
+        assert!(err.to_string().contains("requires app 99.0.0"), "{err}");
+
+        // A malformed prerequisite is refused rather than ignored.
+        let mut manifest = manifest_for(RULES_V1, "2026.12.2");
+        manifest.min_app_version = Some("soon".to_string());
+        let updater = make_updater(&fixture, signed_responses(&fixture, &manifest, RULES_V1));
+        assert!(matches!(
+            updater.check().expect_err("must reject"),
+            IntelError::InvalidManifest(_)
+        ));
+        std::fs::remove_dir_all(&fixture.dir).ok();
+    }
+
+    #[test]
+    fn a_symlinked_staging_directory_is_refused() {
+        #[cfg(unix)]
+        {
+            let fixture = fixture("staging_link");
+            let outside = fixture.dir.join("outside");
+            std::fs::create_dir_all(&outside).expect("outside");
+            std::fs::create_dir_all(&fixture.staging).expect("staging");
+            std::os::unix::fs::symlink(&outside, fixture.staging.join("2026.12.1")).expect("link");
+
+            let release = release(&fixture.signing, RULES_V1, "2026.12.1");
+            let updater = make_updater(&fixture, release.responses());
+            let CheckOutcome::Available(check) = updater.check().expect("check") else {
+                panic!("expected an update");
+            };
+            let err = updater
+                .apply(&check, 1_000)
+                .expect_err("must refuse the link");
+            assert!(matches!(err, IntelError::InvalidManifest(_)), "{err}");
+            assert!(err.to_string().contains("link"), "{err}");
+            assert_eq!(
+                std::fs::read_dir(&outside).expect("outside").count(),
+                0,
+                "nothing may be written through the link"
+            );
+            assert!(!fixture.active.exists());
+            std::fs::remove_dir_all(&fixture.dir).ok();
+        }
+    }
+
+    #[test]
+    fn an_oversized_signature_body_is_refused_before_it_is_decoded() {
+        let fixture = fixture("big_signature");
+        let release = release(&fixture.signing, RULES_V1, "2026.12.1");
+        let responses = vec![
+            HttpResponse {
+                status: 200,
+                etag: Some(release.etag.clone()),
+                body: release.manifest_bytes.clone(),
+            },
+            HttpResponse::ok(vec![b'0'; MAX_SIGNATURE_BYTES + 1]),
+            HttpResponse::ok(release.rules.clone().into_bytes()),
+        ];
+        let updater = make_updater(&fixture, responses);
+        let CheckOutcome::Available(check) = updater.check().expect("check") else {
+            panic!("expected an update");
+        };
+        let err = updater.apply(&check, 1_000).expect_err("must reject");
+        assert_eq!(err, IntelError::InvalidSignature);
+        assert!(!fixture.active.exists());
         std::fs::remove_dir_all(&fixture.dir).ok();
     }
 

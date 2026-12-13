@@ -2020,7 +2020,21 @@ try {
         $allowStatus = [string](Get-JsonField -Document $allowDocument -Name "status")
         Assert-True -Condition ($allowBypass -eq $false) -Message ("the JSON verdict keeps the bypass off (got " + $allowBypass + ")") | Out-Null
         Assert-True -Condition ($allowStatus -eq "allowlist_hash_mismatch") -Message ("the JSON status names the mismatch (got " + $allowStatus + ")") | Out-Null
+        # Wave 9: the same verdict explains itself in two branches (an app that updated itself
+        # vs a file that was replaced) and names the action for each.
+        $allowLikely = Get-JsonField -Document $allowDocument -Name "likely_update"
+        $allowSignature = [string](Get-JsonField -Document $allowDocument -Name "signature")
+        $allowBranches = @(Get-JsonField -Document $allowDocument -Name "if_not_update")
+        $allowUpdateBranch = @(Get-JsonField -Document $allowDocument -Name "if_update")
+        Assert-True -Condition ($allowLikely -eq $false) -Message ("an unsigned replacement in a plain folder is not called a probable update (got " + $allowLikely + ")") | Out-Null
+        Assert-True -Condition ($allowSignature -eq "unsigned") -Message ("the JSON names the new file's signature (got " + $allowSignature + ")") | Out-Null
+        Assert-True -Condition ($allowBranches.Count -ge 1) -Message "the JSON carries the do-not-resume branch" | Out-Null
+        Assert-True -Condition ($allowUpdateBranch.Count -ge 1) -Message "the JSON carries the re-approve branch" | Out-Null
+        Assert-True -Condition (($allowBranches -join " ").Contains("--allowlist-remove")) -Message "the branch names the safe removal command" | Out-Null
     }
+    Assert-True -Condition ($allowAfter.Output.Contains("likely_update=false")) -Message "the text report states the verdict" | Out-Null
+    Assert-True -Condition ($allowAfter.Output.Contains("evidence=")) -Message "the text report shows the evidence it decided on" | Out-Null
+    Assert-True -Condition ($allowAfter.Output.Contains("--support-bundle")) -Message "the text report says how to keep the record" | Out-Null
 
     # 10d-undecies. Hardening wave 7: `--allowlist-remove` drops one decision, atomically.
     #
@@ -2238,6 +2252,96 @@ try {
             Assert-True -Condition (@($bundleReport.files).Count -ge 4) -Message ("the report lists what it wrote (" + @($bundleReport.files).Count + " files)") | Out-Null
         }
         Assert-True -Condition (-not (Test-Path -LiteralPath (Join-Path $bundleIncidentDir "key_candidates.json.bak"))) -Message "the incident folder was not modified by the export" | Out-Null
+    }
+
+    # 10d-duodecies-c. Hardening wave 9: the installed service writes a log by default.
+    #
+    #      The SCM starts the service with no arguments, so an installed service used to have
+    #      no log at all: nothing was passed to --log-file, stdout is a black hole in Session 0,
+    #      and `--support-bundle` could only report the log as `missing`. The service now writes
+    #      `<data>\logs\blackwall-svc.log` and rotates it at 8 MiB, and the bundle looks there
+    #      without being told. This block starts the service the way the SCM does — **no
+    #      --log-file** — and reads the log back out of a bundle built without one too.
+    $defaultLogRoot = Join-Path $env:TEMP ("BlackWallDefaultLog_" + $stamp)
+    $defaultLogData = Join-Path $defaultLogRoot "data"
+    $defaultLogWatch = Join-Path $defaultLogRoot "watch"
+    $defaultLogQuarantine = Join-Path $defaultLogData "Quarantine"
+    $defaultLogIntel = Join-Path $defaultLogData "intel"
+    $defaultLogBundleRoot = Join-Path $defaultLogRoot "bundle"
+    New-Item -ItemType Directory -Path $defaultLogWatch -Force | Out-Null
+    $defaultLogPath = Join-Path (Join-Path $defaultLogData "logs") "blackwall-svc.log"
+    $defaultLogRun = Invoke-Svc -SvcArgs (@(
+        "--console",
+        "--watch-dir", $defaultLogWatch,
+        "--quarantine-dir", $defaultLogQuarantine,
+        "--intel-dir", $defaultLogIntel,
+        "--max-seconds", "3",
+        "--no-canary",
+        "--no-watchdog",
+        "--no-etw",
+        "--no-flt"
+    ) + $protectArgs) -Label "default-log-service" -TimeoutMs 60000
+    Write-Summary ("[smoke] default log run: exit=" + $defaultLogRun.ExitCode + " path=" + $defaultLogPath)
+    Assert-True -Condition ($defaultLogRun.ExitCode -eq 0) -Message ("a service started without --log-file exits 0 (got " + $defaultLogRun.ExitCode + ")") | Out-Null
+    Assert-True -Condition (Test-Path -LiteralPath $defaultLogPath) -Message ("the service wrote its default log at <data>\logs\blackwall-svc.log (" + $defaultLogPath + ")") | Out-Null
+    if (Test-Path -LiteralPath $defaultLogPath) {
+        $defaultLogText = Get-Content -LiteralPath $defaultLogPath -Raw -Encoding UTF8
+        Assert-True -Condition ($defaultLogText.Contains('msg="log_target"')) -Message "the first line names the log file, so an operator can find it" | Out-Null
+        Assert-True -Condition ($defaultLogText.Contains('msg="ready"')) -Message "the default log carries the lifecycle lines the smoke greps elsewhere" | Out-Null
+        Assert-True -Condition ($defaultLogText.Contains('msg="shutdown"')) -Message "the default log is flushed on a clean stop" | Out-Null
+    }
+
+    # The bundle finds that log with no --log-file of its own (the installed case).
+    $defaultBundleRun = Invoke-Svc -SvcArgs @(
+        "--support-bundle", $defaultLogBundleRoot,
+        "--quarantine-dir", $defaultLogQuarantine,
+        "--intel-dir", $defaultLogIntel,
+        "--watch-dir", $defaultLogWatch,
+        "--json"
+    ) -Label "default-log-bundle"
+    $defaultBundleReport = ConvertFrom-JsonDocument -Text $defaultBundleRun.Output
+    Assert-True -Condition ($defaultBundleRun.ExitCode -eq 0) -Message ("--support-bundle with no --log-file exits 0 (got " + $defaultBundleRun.ExitCode + ")") | Out-Null
+    Assert-True -Condition ($null -ne $defaultBundleReport) -Message "the default-log bundle report is valid JSON" | Out-Null
+    if ($null -ne $defaultBundleReport) {
+        $defaultBundleFiles = @($defaultBundleReport.files)
+        $tailedLog = @($defaultBundleFiles | Where-Object { [string]$_.name -like "*blackwall-svc.log" })
+        Assert-True -Condition ($tailedLog.Count -ge 1) -Message ("the bundle tailed the default log (files: " + (($defaultBundleFiles | ForEach-Object { $_.name }) -join ",") + ")") | Out-Null
+        $defaultBundleWarnings = @($defaultBundleReport.warnings)
+        $missingLogWarning = @($defaultBundleWarnings | Where-Object { [string]$_ -like "*no service log was found*" })
+        Assert-True -Condition ($missingLogWarning.Count -eq 0) -Message "the bundle does not report the log as missing when it exists" | Out-Null
+        $defaultBundleDir = [string]$defaultBundleReport.directory
+        $defaultBundleLogPath = Join-Path (Join-Path $defaultBundleDir "logs") "blackwall-svc.log"
+        Assert-True -Condition (Test-Path -LiteralPath $defaultBundleLogPath) -Message "the tailed log is inside the bundle at logs\blackwall-svc.log" | Out-Null
+        if (Test-Path -LiteralPath $defaultBundleLogPath) {
+            $bundleLogText = Get-Content -LiteralPath $defaultBundleLogPath -Raw -Encoding UTF8
+            Assert-True -Condition ($bundleLogText.Contains('msg="ready"')) -Message "the tailed log is the real service log, not an empty placeholder" | Out-Null
+        }
+    }
+
+    # Rotation: a log past 8 MiB is moved to `.1` at the next start, so a service that runs for
+    # years cannot fill the volume with its own log. (A zero-filled array is the cheapest way
+    # to make an 8 MiB file in PowerShell 5.1; the content is irrelevant to the rotation.)
+    $bigLog = New-Object byte[] (8 * 1024 * 1024 + 1024)
+    [System.IO.File]::WriteAllBytes($defaultLogPath, $bigLog)
+    $rotateRun = Invoke-Svc -SvcArgs (@(
+        "--console",
+        "--watch-dir", $defaultLogWatch,
+        "--quarantine-dir", $defaultLogQuarantine,
+        "--intel-dir", $defaultLogIntel,
+        "--max-seconds", "3",
+        "--no-canary",
+        "--no-watchdog",
+        "--no-etw",
+        "--no-flt"
+    ) + $protectArgs) -Label "default-log-rotate" -TimeoutMs 60000
+    $rotatedPath = $defaultLogPath + ".1"
+    Write-Summary ("[smoke] default log rotation: exit=" + $rotateRun.ExitCode + " rotated=" + (Test-Path -LiteralPath $rotatedPath))
+    Assert-True -Condition (Test-Path -LiteralPath $rotatedPath) -Message "a default log past 8 MiB is rotated to blackwall-svc.log.1" | Out-Null
+    if (Test-Path -LiteralPath $rotatedPath) {
+        $rotatedBytes = (Get-Item -LiteralPath $rotatedPath).Length
+        Assert-True -Condition ($rotatedBytes -ge (8 * 1024 * 1024)) -Message ("the rotated file holds the old content (" + $rotatedBytes + " bytes)") | Out-Null
+        $freshBytes = (Get-Item -LiteralPath $defaultLogPath).Length
+        Assert-True -Condition ($freshBytes -lt (8 * 1024 * 1024)) -Message ("the new active log starts fresh (" + $freshBytes + " bytes)") | Out-Null
     }
 
     # 10d-terdecies. Hardening wave 7: the same door in the quarantine root.

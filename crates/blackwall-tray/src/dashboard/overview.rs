@@ -444,12 +444,7 @@ fn banner_for(row: &IncidentRow, incident: Option<&IncidentSummary>) -> ThreatBa
             // and it carries the action the user has to take. Otherwise the banner says why
             // the score justified the freeze (score_breakdown, hardening wave 8).
             note: match (&incident.allowlist, incident.why_line()) {
-                (Some(row), _) => Some(format!(
-                    "{} — {}. 허용 목록에서 이 경로를 빼려면 `blackwall-svc --allowlist-remove`를 \
-                     사용하십시오.",
-                    row.headline(),
-                    row.digests()
-                )),
+                (Some(row), _) => Some(row.banner_note()),
                 (None, why) => why,
             },
         },
@@ -1148,6 +1143,108 @@ mod tests {
         assert!(
             text.contains("허용 목록 경로에서 바이너리 해시가 변경되어"),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn a_signed_versioned_change_leads_with_the_update_branch() {
+        // Chrome changed its `chrome.exe` inside `…\Application\120.0.6099.109\`. The banner
+        // must say "this may be an update" *first*, name the evidence, and still send the
+        // user to the button — never resume anything on its own (wave 9).
+        let incident = incident::parse(
+            r#"{
+                "schema_version": 1, "pid": 4242, "image_path": "C:\\x\\sim_4242.exe",
+                "score": 100, "severity": "critical", "frozen": true, "latency_ms": 12,
+                "detected_at_ms": 1000, "generated_at_ms": 1500,
+                "signals": [{"code": "canary_modify", "weight": 100, "occurrences": 1}],
+                "allowlist": {
+                    "status": "hash_mismatch",
+                    "image_path": "C:\\Users\\me\\AppData\\Local\\Google\\Chrome\\Application\\120.0.6099.109\\chrome.exe",
+                    "expected_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "actual_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "note": "허용 목록 경로의 바이너리가 바뀌어 차단했습니다 — 정상 업데이트일 수 있습니다.",
+                    "approved_at_ms": 1730000000000,
+                    "approval_age_days": 3,
+                    "signature": "signed",
+                    "version_folder": "120.0.6099.109",
+                    "likely_update": true,
+                    "evidence": ["현재 파일: 서명 있음 (Authenticode 유효)"],
+                    "if_update": ["정품이라면 트레이의 [오탐: 재개]로 새 파일을 승인하십시오."],
+                    "if_not_update": ["재개하지 마십시오."]
+                },
+                "response_steps": ["suspend:4242:ok"]
+            }"#,
+        )
+        .expect("parse");
+        let view = build_view_with(
+            &connected(status(vec![frozen(4242, 100, 1_500)], false)),
+            &DashboardInputs {
+                incident: Some(&incident),
+                ..DashboardInputs::default()
+            },
+        );
+        let note = view
+            .banner
+            .as_ref()
+            .expect("banner")
+            .note
+            .as_deref()
+            .expect("note");
+        assert!(
+            note.contains("서명된 프로그램이 버전 폴더에서 교체되었습니다"),
+            "{note}"
+        );
+        assert!(note.contains("[오탐: 재개]"), "{note}");
+        assert!(
+            note.contains("서명 유효")
+                && note.contains("120.0.6099.109")
+                && note.contains("승인 3일 전"),
+            "the evidence is on screen: {note}"
+        );
+        assert!(note.contains("--allowlist-remove"), "{note}");
+    }
+
+    #[test]
+    fn an_unsigned_change_never_leads_with_the_update_branch() {
+        let incident = incident::parse(
+            r#"{
+                "schema_version": 1, "pid": 4242, "image_path": "C:\\x\\sim_4242.exe",
+                "score": 100, "severity": "critical", "frozen": true, "latency_ms": 12,
+                "detected_at_ms": 1000, "generated_at_ms": 1500,
+                "signals": [{"code": "canary_modify", "weight": 100, "occurrences": 1}],
+                "allowlist": {
+                    "status": "hash_mismatch",
+                    "image_path": "C:\\Apps\\Backup\\agent.exe",
+                    "expected_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "actual_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "note": "허용 목록 경로의 바이너리가 바뀌어 차단했습니다.",
+                    "signature": "unsigned",
+                    "likely_update": false
+                },
+                "response_steps": ["suspend:4242:ok"]
+            }"#,
+        )
+        .expect("parse");
+        let view = build_view_with(
+            &connected(status(vec![frozen(4242, 100, 1_500)], false)),
+            &DashboardInputs {
+                incident: Some(&incident),
+                ..DashboardInputs::default()
+            },
+        );
+        let note = view
+            .banner
+            .as_ref()
+            .expect("banner")
+            .note
+            .clone()
+            .expect("note");
+        assert!(note.contains("교체일 수도 있습니다"), "{note}");
+        assert!(note.contains("재개하지 말고 지원 번들을 보관"), "{note}");
+        assert!(note.contains("서명 없음"), "{note}");
+        assert!(
+            !note.contains("서명된 프로그램"),
+            "an unsigned file is not described as a signed update: {note}"
         );
     }
 

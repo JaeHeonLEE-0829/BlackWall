@@ -54,6 +54,13 @@ pub struct CliOptions {
     pub tick_ms: u64,
     /// Mirror the log into this file.
     pub log_file: Option<PathBuf>,
+    /// Write no log file at all (console only).
+    ///
+    /// The service writes `<data dir>\logs\blackwall-svc.log` by default since hardening
+    /// wave 9; this is how a run that must leave the data folder untouched (a one-shot
+    /// experiment, a test that asserts "nothing was written") says so. `--log-file` still
+    /// wins when both are given.
+    pub no_log_file: bool,
     /// Log every event, not only detections.
     pub verbose: bool,
     /// Upper bound for `fast_rw_dump.bin` per process.
@@ -183,6 +190,7 @@ impl Default for CliOptions {
             max_seconds: None,
             tick_ms: 50,
             log_file: None,
+            no_log_file: false,
             verbose: false,
             max_dump_mb: 128,
             recover_dir: None,
@@ -260,7 +268,9 @@ OPTIONS:
     --scan-process-starts    Hash and scan every process start (off by default).
     --max-seconds <N>        Stop cleanly after N seconds.
     --tick-ms <N>            Event poll interval in milliseconds (default 50).
-    --log-file <PATH>        Append the service log to this file.
+    --log-file <PATH>        Append the service log to this file (overrides the default).
+    --no-log-file            Write no log file (console only). The default log is
+                             <data dir>\\logs\\blackwall-svc.log, rotated at 8 MiB.
     --max-dump-mb <N>        Cap fast_rw_dump.bin at N MiB (default 128).
     --verbose                Log every observed file event.
     --recover <DIR>          Recover encrypted files using key_candidates.json in DIR.
@@ -478,6 +488,7 @@ where
             "--log-file" => {
                 options.log_file = Some(PathBuf::from(take_value(&flag, inline, &mut iter)?));
             }
+            "--no-log-file" => options.no_log_file = true,
             "--max-seconds" => {
                 options.max_seconds = Some(parse_number(&flag, inline, &mut iter)?);
             }
@@ -606,6 +617,33 @@ mod tests {
             Some(PathBuf::from("C:\\Temp\\bwq\\allowlist.json"))
         );
         assert_eq!(CliOptions::default().allowlist_file, None);
+    }
+
+    #[test]
+    fn no_log_file_is_a_switch_and_not_a_value() {
+        let options = parse_args(&[
+            "--console",
+            "--watch-dir",
+            "C:\\BlackWallSandbox",
+            "--no-log-file",
+        ])
+        .expect("parse");
+        assert!(options.no_log_file);
+        assert_eq!(options.log_file, None);
+        assert!(
+            !CliOptions::default().no_log_file,
+            "the default writes a log"
+        );
+        // It takes no value, so a following argument is still a flag.
+        let with_watch = parse_args(&[
+            "--no-log-file",
+            "--console",
+            "--watch-dir",
+            "C:\\BlackWallSandbox",
+        ])
+        .expect("parse");
+        assert!(with_watch.console);
+        assert_eq!(with_watch.watch_dirs.len(), 1);
     }
 
     #[test]

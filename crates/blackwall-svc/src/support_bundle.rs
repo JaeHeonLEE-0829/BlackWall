@@ -125,23 +125,28 @@ impl SupportSources {
             .intel_dir
             .clone()
             .unwrap_or_else(config::default_intel_dir);
-        let data_dir = intel_dir
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| intel_dir.clone());
+        let data_dir = config::data_dir_from(options);
         let quarantine_root = options
             .quarantine_dir
             .clone()
             .unwrap_or_else(config::default_quarantine_root);
 
         let mut log_files: Vec<PathBuf> = Vec::new();
-        if let Some(log) = &options.log_file {
-            log_files.push(log.clone());
-            log_files.push(blackwall_core::retention::slot_path(log, 1));
-        } else {
-            // The installed service has no `--log-file` yet; these are the names an operator
-            // or a future installer would use, and a missing candidate is reported as
-            // `not found` rather than pretending the service keeps no log (KH-092).
+        // The file the service writes now (`--log-file`, or the default under `<data>\logs`),
+        // its rotated slot, and then the names older installs used — an upgrade must not make
+        // yesterday's log invisible. `--no-log-file` silences the *service*, not the export:
+        // a bundle still reports what is on disk (wave 9).
+        let effective = config::effective_log_file(options);
+        let default_log = config::default_service_log_path(&data_dir);
+        for log in effective.into_iter().chain(std::iter::once(default_log)) {
+            if !log_files.iter().any(|known| known == &log) {
+                log_files.push(log.clone());
+                log_files.push(blackwall_core::retention::slot_path(&log, 1));
+            }
+        }
+        if options.log_file.is_none() {
+            // Names a pre-wave-9 installation (or a hand-written SCM command line) may have
+            // used. Reported as `missing` rather than silently ignored.
             log_files.push(data_dir.join("svc.log"));
             log_files.push(data_dir.join("logs").join("svc.log"));
             log_files.push(data_dir.join("svc.log.1"));
@@ -312,9 +317,17 @@ pub fn collect(sources: &SupportSources, now_ms: u64) -> Result<BundleReport, St
         .iter()
         .all(|file| !file.name.starts_with(LOGS_SUBDIR))
     {
-        report
-            .warnings
-            .push("no service log was found — the installed service is not started with --log-file, so there is nothing to tail".to_string());
+        report.warnings.push(format!(
+            "no service log was found — looked for {}; the service writes {} by default \
+             (rotated to `.1` at 8 MiB). A log appears after the service has run at least once.",
+            sources
+                .log_files
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", "),
+            config::default_service_log_path(&sources.data_dir).display()
+        ));
     }
 
     // 4. The rule bundle's last rollback record.
@@ -1335,6 +1348,85 @@ mod tests {
             .iter()
             .any(|path| path.ends_with("nothing-here.log")));
 
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn the_bundle_looks_where_the_service_writes_its_default_log() {
+        // Wave 9: an installed service writes `<data>\logs\blackwall-svc.log` without any
+        // flags. The bundle must look there *first*, so the export a user is asked for
+        // contains the log that exists instead of a `missing` entry for a name nobody uses.
+        let root = temp_dir("default_log_sources");
+        let intel = root.join("data").join("intel");
+        let protected = root.join("data").join("Protected");
+        let quarantine = root.join("data").join("Quarantine");
+        for dir in [&intel, &protected, &quarantine] {
+            std::fs::create_dir_all(dir).expect("dir");
+        }
+        let options = CliOptions {
+            intel_dir: Some(intel.clone()),
+            quarantine_dir: Some(quarantine),
+            watch_dirs: vec![protected],
+            ..CliOptions::default()
+        };
+        let sources = SupportSources::from_cli(&options, root.join("out"));
+        let expected = crate::config::default_service_log_path(&root.join("data"));
+        assert_eq!(
+            sources.log_files.first(),
+            Some(&expected),
+            "the default log is the first candidate: {:?}",
+            sources.log_files
+        );
+        assert!(sources
+            .log_files
+            .iter()
+            .any(|path| *path == blackwall_core::retention::slot_path(&expected, 1)));
+
+        std::fs::create_dir_all(expected.parent().expect("logs dir")).expect("logs");
+        std::fs::write(
+            &expected,
+            "[svc] t=0.120s level=info msg=\"ready\" watch_dirs=1\n",
+        )
+        .expect("log");
+
+        let report = collect(&sources, 1_765_000_000_000).expect("bundle");
+        let directory = PathBuf::from(&report.directory);
+        let text = read_bundle_text(&directory, "logs/blackwall-svc.log");
+        assert!(text.contains("msg=\"ready\""), "{text}");
+        assert!(
+            report
+                .missing
+                .iter()
+                .all(|path| !path.ends_with("blackwall-svc.log")),
+            "a log that exists is not reported missing: {:?}",
+            report.missing
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn an_explicit_log_file_is_still_the_first_candidate() {
+        let root = temp_dir("explicit_log_sources");
+        let intel = root.join("data").join("intel");
+        std::fs::create_dir_all(&intel).expect("intel");
+        let custom = root.join("elsewhere").join("custom.log");
+        let options = CliOptions {
+            intel_dir: Some(intel),
+            log_file: Some(custom.clone()),
+            watch_dirs: vec![root.join("Protected")],
+            quarantine_dir: Some(root.join("Quarantine")),
+            ..CliOptions::default()
+        };
+        let sources = SupportSources::from_cli(&options, root.join("out"));
+        assert_eq!(sources.log_files.first(), Some(&custom));
+        assert!(
+            sources
+                .log_files
+                .iter()
+                .any(|path| *path == crate::config::default_service_log_path(&root.join("data"))),
+            "the default log is still tried after the explicit one: {:?}",
+            sources.log_files
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 

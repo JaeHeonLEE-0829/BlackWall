@@ -116,6 +116,36 @@ pub struct AllowlistSection {
     pub actual_sha256: String,
     /// One sentence for the person reading the banner.
     pub note: String,
+    /// When the cleared decision was recorded (Unix epoch milliseconds).
+    ///
+    /// The age is what separates "Chrome updated itself this morning" from "a file was
+    /// replaced a month after I approved it" (wave 9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_at_ms: Option<u64>,
+    /// Whole days since the decision was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_age_days: Option<u64>,
+    /// Authenticode verdict of the file that is there now (`signed`/`unsigned`/`unknown`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+    /// Folder component that looks like an application version (`120.0.6099.109`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_folder: Option<String>,
+    /// `true` when the evidence fits an application updating itself.
+    ///
+    /// Never an automatic decision: the freeze stands and the bypass stays off. It only
+    /// chooses which two instructions the banner prints first.
+    #[serde(default)]
+    pub likely_update: bool,
+    /// The measurements behind `likely_update`, for the banner and the support bundle.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<String>,
+    /// What to do when the change was an update.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub if_update: Vec<String>,
+    /// What to do when it was not.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub if_not_update: Vec<String>,
 }
 
 impl AllowlistSection {
@@ -133,6 +163,33 @@ impl AllowlistSection {
             note: "허용 목록 경로에서 바이너리 해시가 변경되어 차단됨 — 이전 승인은 다른 \
                    파일에 대한 것이므로 적용되지 않았습니다."
                 .to_string(),
+            approved_at_ms: None,
+            approval_age_days: None,
+            signature: None,
+            version_folder: None,
+            likely_update: false,
+            evidence: Vec::new(),
+            if_update: Vec::new(),
+            if_not_update: Vec::new(),
+        }
+    }
+
+    /// The same section, with the explanation a digest mismatch deserves (wave 9).
+    pub fn from_triage(triage: &crate::allowlist::MismatchTriage) -> Self {
+        Self {
+            status: "hash_mismatch".to_string(),
+            image_path: triage.image_path.clone(),
+            expected_sha256: triage.expected.clone(),
+            actual_sha256: triage.actual.clone(),
+            note: triage.summary(),
+            approved_at_ms: triage.approved_at_ms,
+            approval_age_days: triage.approval_age_days,
+            signature: Some(triage.signature.clone()),
+            version_folder: triage.version_folder.clone(),
+            likely_update: triage.likely_update,
+            evidence: triage.evidence.clone(),
+            if_update: triage.if_update.clone(),
+            if_not_update: triage.if_not_update.clone(),
         }
     }
 }

@@ -295,8 +295,11 @@ pub fn run_prune_only(options: &crate::cli::CliOptions) -> u8 {
     let config = ServiceConfig::for_maintenance(options);
     let logger = Logger::stdout(options.verbose);
     let now = retention::now_ms();
-    let report = run(&config, options.log_file.as_deref(), None, now, &logger);
-    let summary = quota_summary(&config, options.log_file.as_deref());
+    // The same resolution the service uses, so `--prune-only` rotates the log the service is
+    // actually writing (the default under `<data>\logs` when no --log-file was given).
+    let log_file = crate::config::effective_log_file(options);
+    let report = run(&config, log_file.as_deref(), None, now, &logger);
+    let summary = quota_summary(&config, log_file.as_deref());
 
     if options.json {
         let document = serde_json::json!({

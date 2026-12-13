@@ -35,10 +35,21 @@ impl Logger {
     pub fn new(log_file: Option<PathBuf>, verbose: bool) -> std::io::Result<Self> {
         let file = match log_file {
             Some(path) => {
+                // A log that appends to whatever a link points at is a write primitive with a
+                // SYSTEM token behind it: `%ProgramData%\BlackWall\logs\blackwall-svc.log ->
+                // C:\Windows\System32\drivers\etc\hosts` would make every log line an edit to
+                // that file. The default path lives in a folder the installer creates, so a
+                // link there is never something BlackWall made (wave 9).
                 if let Some(parent) = path.parent() {
                     if !parent.as_os_str().is_empty() {
+                        if let Ok(Some(kind)) = blackwall_core::links::link_at(parent) {
+                            return Err(link_refused(parent, kind));
+                        }
                         std::fs::create_dir_all(parent)?;
                     }
+                }
+                if let Ok(Some(kind)) = blackwall_core::links::link_at(&path) {
+                    return Err(link_refused(&path, kind));
                 }
                 let policy = blackwall_core::retention::RetentionPolicy::default();
                 let _ = blackwall_core::retention::rotate_log(
@@ -120,6 +131,18 @@ fn sanitize(value: &str) -> String {
     value.replace(['\r', '\n', '"'], "'")
 }
 
+/// Why the log file was not opened: a link is a door out of the data folder.
+fn link_refused(path: &std::path::Path, kind: blackwall_core::links::LinkKind) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!(
+            "{}: {} is where BlackWall's log belongs, so nothing was appended through it",
+            path.display(),
+            kind.describe()
+        ),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,5 +220,38 @@ mod tests {
         let first = logger.elapsed_ms();
         std::thread::sleep(std::time::Duration::from_millis(2));
         assert!(logger.elapsed_ms() >= first);
+    }
+
+    #[test]
+    fn a_link_where_the_log_should_be_is_refused_and_its_target_untouched() {
+        // The service runs as SYSTEM; a link planted at the default log path would turn every
+        // log line into an append to another file. The refusal must name the link and leave
+        // the target byte-for-byte.
+        let dir = std::env::temp_dir().join(format!(
+            "bw_svc_log_link_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let target = dir.join("target.txt");
+        std::fs::write(&target, b"untouched").expect("target");
+        let link = dir.join("blackwall-svc.log");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&target, &link).expect("symlink");
+
+        let err = Logger::new(Some(link.clone()), false).expect_err("a link must be refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("blackwall-svc.log"), "{err}");
+        assert_eq!(
+            std::fs::read(&target).expect("target still readable"),
+            b"untouched",
+            "the link target must not be appended to"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

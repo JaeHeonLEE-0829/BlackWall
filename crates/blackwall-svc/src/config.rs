@@ -18,6 +18,14 @@ pub const ALLOWLIST_FILE: &str = "allowlist.json";
 pub const INTEL_SUBDIR: &str = "intel";
 /// Sub-directory that holds decoy watchdog executables and their registry.
 pub const WATCHDOG_SUBDIR: &str = "watchdogs";
+/// Sub-directory that holds the service log(s).
+pub const LOG_SUBDIR: &str = "logs";
+/// File name of the service log inside [`LOG_SUBDIR`].
+///
+/// Named after the binary rather than `svc.log` because a data folder can outlive a rename
+/// of the product layout, and a support engineer who is handed the folder should be able to
+/// tell which program wrote a file from its name alone.
+pub const SERVICE_LOG_FILE: &str = "blackwall-svc.log";
 /// Sub-directory (beside the quarantine root) the test harness writes kill reports into.
 pub const WATCHDOG_REPORT_SUBDIR: &str = "watchdog-attempts";
 
@@ -165,6 +173,52 @@ pub fn quarantine_root_from(options: &CliOptions) -> PathBuf {
         .quarantine_dir
         .clone()
         .unwrap_or_else(default_quarantine_root)
+}
+
+/// `%ProgramData%\BlackWall` — the folder the service owns.
+///
+/// Derived from the intel directory the same way the support bundle and the doctor derive it
+/// (`<intel>\..`), so a run with `--intel-dir D:\bw\intel` keeps its log, its allowlist and
+/// its quarantine under `D:\bw` instead of scattering them into `%ProgramData%`.
+pub fn data_dir_from(options: &CliOptions) -> PathBuf {
+    let intel_dir = options.intel_dir.clone().unwrap_or_else(default_intel_dir);
+    intel_dir
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| intel_dir.clone())
+}
+
+/// `<data dir>\logs\blackwall-svc.log` — the log an installed service writes without flags.
+///
+/// Before hardening wave 9 an SCM-started service had no log file at all: the installer did
+/// not pass `--log-file`, the logger then wrote to stdout (a black hole in Session 0), and
+/// `--support-bundle` could only report the log as `missing`. The one artifact a support
+/// engineer asks for first was the one artifact the product never produced.
+pub fn default_service_log_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(LOG_SUBDIR).join(SERVICE_LOG_FILE)
+}
+
+/// The log file this run writes, when it writes one.
+///
+/// Resolution order is deliberate and shared by every caller (the service loop, `--doctor`,
+/// `--support-bundle`, `--prune-only`):
+///
+/// 1. `--log-file <PATH>` — an explicit instruction, always obeyed.
+/// 2. `--no-log-file` — an explicit "do not write one"; the console is the only sink.
+/// 3. otherwise [`default_service_log_path`] under the run's own data directory, so the
+///    default is testable and a test that points `--intel-dir` at a temp folder does not
+///    write into `%ProgramData%`.
+///
+/// Nobody derives this a second way: two answers to "where is the log" is how the bundle
+/// and the service disagree and the user is told their log is missing while it is growing.
+pub fn effective_log_file(options: &CliOptions) -> Option<PathBuf> {
+    if let Some(path) = &options.log_file {
+        return Some(path.clone());
+    }
+    if options.no_log_file {
+        return None;
+    }
+    Some(default_service_log_path(&data_dir_from(options)))
 }
 
 /// `%ProgramData%\BlackWall\watchdogs` on Windows, a temp directory elsewhere.
@@ -342,6 +396,59 @@ mod tests {
         );
         assert!(!config.watchdog, "a maintenance run keeps no decoys");
         assert_eq!(quarantine_root_from(&options), PathBuf::from("/tmp/bwq"));
+    }
+
+    // ---------------------------------------------------------------- default log file
+
+    #[test]
+    fn a_service_started_without_flags_logs_under_its_data_directory() {
+        // The SCM starts the service with no arguments. Before wave 9 that meant no log at
+        // all; the default has to follow `--intel-dir` so a test (or a second data folder)
+        // keeps its log where its data is.
+        let dir = temp_dir("default_log");
+        let mut options = base_options(&dir);
+        options.intel_dir = Some(dir.join("data").join("intel"));
+
+        let log = effective_log_file(&options).expect("a default log path");
+        assert_eq!(log, dir.join("data").join("logs").join("blackwall-svc.log"));
+        assert_eq!(data_dir_from(&options), dir.join("data"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_explicit_log_file_wins_and_no_log_file_silences_the_default() {
+        let dir = temp_dir("log_override");
+        let mut options = base_options(&dir);
+        options.intel_dir = Some(dir.join("intel"));
+        options.log_file = Some(dir.join("custom.log"));
+        assert_eq!(effective_log_file(&options), Some(dir.join("custom.log")));
+
+        // Both given: the file the user named is the one that is written.
+        options.no_log_file = true;
+        assert_eq!(
+            effective_log_file(&options),
+            Some(dir.join("custom.log")),
+            "an explicit --log-file still wins over --no-log-file"
+        );
+
+        let quiet = CliOptions {
+            no_log_file: true,
+            ..base_options(&dir)
+        };
+        assert_eq!(effective_log_file(&quiet), None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_default_log_name_is_the_binary_name() {
+        let log = default_service_log_path(Path::new("C:\\ProgramData\\BlackWall"));
+        assert_eq!(
+            log,
+            PathBuf::from("C:\\ProgramData\\BlackWall")
+                .join(LOG_SUBDIR)
+                .join(SERVICE_LOG_FILE)
+        );
+        assert_eq!(SERVICE_LOG_FILE, "blackwall-svc.log");
     }
 
     #[test]
