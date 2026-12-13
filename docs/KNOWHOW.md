@@ -146,6 +146,9 @@
 | [KH-124](#kh-124-손상된-캐시는-고치고-고칠-수-없으면-저하-모드라고-말한다--inteldb) | 손상된 캐시는 고치고, 고칠 수 없으면 "저하 모드"라고 말한다 — `intel.db` | `crates/blackwall-svc/src/{intel,doctor,main}.rs` | `#security` `#hardening` `#rust` | 2026-12-14 |
 | [KH-125](#kh-125-폴백의-폴백에-expect를-남기지-마라--보호는-저장소가-없어도-돌아야-한다) | 폴백의 폴백에 `expect()`를 남기지 마라 — 보호는 저장소가 없어도 돌아야 한다 | `crates/blackwall-svc/src/intel.rs` | `#rust` `#hardening` | 2026-12-14 |
 | [KH-126](#kh-126-join에는-데드라인이-없다--남은-예산을-scm-상태로-바꿔라) | `join`에는 데드라인이 없다 — 남은 예산을 SCM 상태로 바꿔라 | `crates/blackwall-svc/src/{shutdown,service,hygiene}.rs`, `crates/blackwall-core/src/retention.rs` | `#windows-api` `#hardening` `#rust` | 2026-12-14 |
+| [KH-127](#kh-127-재접속-폭주는-예산으로-못-이긴다--경쟁하지-않는-두-번째-파이프를-둔다) | 재접속 폭주는 예산으로 못 이긴다 — 경쟁하지 않는 두 번째 파이프를 둔다 | `crates/blackwall-core/src/ipc.rs`, `crates/blackwall-svc/src/pipe_server.rs`, `crates/blackwall-tray/src/{pipe_client,options,main}.rs` | `#ipc` `#performance` `#hardening` | 2026-12-14 |
+| [KH-128](#kh-128-지원-번들은-로그-꼬리가-아니라-마커-색인을-담아야-한다) | 지원 번들은 로그 꼬리가 아니라 마커 색인을 담아야 한다 | `crates/blackwall-svc/src/support_bundle.rs`, `logging.rs`, `service.rs` | `#tooling` `#hardening` | 2026-12-14 |
+| [KH-129](#kh-129-같은-초에-두-번-내보낸-번들은-한-폴더에서-섞인다--스탬프-충돌과-잘린-첫-줄) | 같은 초에 두 번 내보낸 번들은 한 폴더에서 섞인다 — 스탬프 충돌과 잘린 첫 줄 | `crates/blackwall-svc/src/support_bundle.rs`(`unique_bundle_directory`, `tail_lines`, `read_regular_limited`) | `#tooling` `#rust` `#hardening` | 2026-12-14 |
 
 ---
 
@@ -1873,3 +1876,43 @@
   - 순서 불변식은 그대로: 동결 해제 → 격리 해제 → 락 해제 → 파이프 정지(웨이브 5의 `FLUSH_STEPS`). 이번 웨이브는 **그 순서가 끝까지 갔는지**를 시간으로 보장한다.
   - 스모크는 `--max-seconds`로 스스로 끝나는 실행에서 `flush="reason=… steps=7/7 complete=true"`와 `shutdown_join_timeout` **부재**를 단정한다. 실제 `sc stop` 중간 중단은 `[PENDING_WINDOWS_HOST_VERIFY]`(VM에서 `sc stop` + 이벤트 뷰어).
 - **재발 방지 주의사항**: 종료 예산을 설계할 때 ① 예산이 찬 뒤에도 **블록될 수 있는 호출**이 남아 있는가(`join`, `recv`, `WaitForSingleObject(INFINITE)`, `FlushFileBuffers`) ② 중단 플래그를 **어디서 확인하는가**(긴 루프의 항목 사이인가, 루프 밖인가) ③ 예산 초과가 **눈에 보이는 값**(exit code·로그 필드)으로 나가는가를 확인하십시오.
+
+### [KH-127] 재접속 폭주는 예산으로 못 이긴다 — 경쟁하지 않는 두 번째 파이프를 둔다
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `crates/blackwall-core/src/ipc.rs`(`CONTROL_PIPE_NAME`, `CONNECT_ORDER`), `crates/blackwall-svc/src/pipe_server.rs`(`LANES`, `CONTROL_INSTANCES`, `SilenceLedger`, `probation_ms`), `crates/blackwall-tray/src/{pipe_client,options,main}.rs`(`connect_via`, `lane()`, `--pipe`)
+- **태그**: `#ipc` `#performance` `#hardening`
+- **상황 / 증상**: 웨이브 15는 8개 풀이 꽉 차면 무언 피어의 침묵 예산을 300 ms로 접어 **0.3초에 풀을 비웠다**. 그런데 그 피어가 **비워지는 즉시 다시 붙는** 경우에는 이 방식이 성립하지 않는다. 이름 있는 파이프의 빈 인스턴스는 **`CreateFileW`를 먼저 부른 쪽**이 가져가고, 재접속 루프는 이미 돌고 있는 반면 트레이는 스케줄되어야 하기 때문이다. 즉 이기는 것은 \"얼마나 오래 붙잡고 있느냐\"가 아니라 **누가 먼저 부르느냐**이고, 그 경쟁은 서버가 정하는 예산으로는 이길 수 없다. 실측으로 확인했다: 10개 프로세스가 재접속하는 동안 예산은 정상 동작했지만(`penalised=37`), 공유 파이프로 붙는 정당한 요청은 계속 그 경쟁에 참여해야 한다.
+- **검증된 해결책**:
+  - **같은 요청을 두 번째 이름에서도 받는다**: `\\.\pipe\BlackWallIPCControl`(예약 제어 레인, 인스턴스 `CONTROL_INSTANCES = 4`). 프레이밍·요청·디스패처·권한 규칙은 **전부 동일**하고 다른 것은 풀뿐이다. 폭주는 공유 이름에만 닿으므로 두 풀은 **경쟁하지 않는다** — 레이스를 이기는 규칙이 아니라, 레이스가 없는 구조다.
+  - **클라이언트는 예약 레인을 먼저 시도**한다: `CONNECT_ORDER = [CONTROL, MAIN]`. 제어 레인이 `ERROR_FILE_NOT_FOUND`(구버전 서비스)나 `ERROR_PIPE_BUSY`면 다음 이름으로 넘어가고, `ERROR_ACCESS_DENIED`는 **판정**이므로 즉시 반환한다(두 이름은 같은 SDDL이라 결과가 같다). `auto`는 레인당 4회, 단일 레인 지정은 12회 — 폴백 예산을 앞 레인이 다 먹지 않게 나눈다.
+  - **증거를 남기는 계측**: `--status-latency`의 한 줄에 `lane=control`을 붙였다(`--pipe auto|control|main`). \"폭주 중에도 답했다\"와 \"폭주가 그 파이프에 닿지 않았다\"는 다른 주장이고, 어느 레인이 답했는지 말하지 않는 측정은 둘을 구분하지 못한다.
+  - **두 번째 방어선(같은 레인을 노린 폭주)**: `SilenceLedger`가 **PID별** 침묵 축출 횟수를 기억하고, 그 클라이언트의 다음 접속 예산을 **150 ms → 75 ms**로 접는다(`probation_ms = min(pool, penalty)`). 패널티는 **줄이기만** 한다(풀 규칙보다 길게 만들 수 없다). 60초 TTL·최대 256개 PID·뮤텍스 중독 시 읽기 통과(패닉 금지, KH-125)로 상한을 둔다.
+  - 실측(Tier 2 `windows-latest`): 10개 프로세스가 14초 동안 **206회** 재접속하는 동안 `--status-latency --pipe auto` = `min_ms=0 max_ms=34 avg_ms=6~8 lane=control`(2회 표본 모두), 폭주 종료 뒤 공유 레인 `--pipe main` = `max_ms=0 lane=main`. 같은 PID 최다 축출 **21회**, `ipc_concurrency_peak`는 공유 8/8 · 제어 3/4.
+- **재발 방지 주의사항**: \"외부인이 채울 수 있는 자원\"의 응답성을 설계할 때 ① 그 자원이 **경쟁(누가 먼저 부르나)** 으로 배분되는가 ② 배분이 경쟁이라면 **예산·타임아웃은 답이 아니다** ③ 정당한 클라이언트에게 **다른 이름·다른 풀**을 줄 수 있는가 ④ 그 우회로가 실제로 쓰였는지 **로그/측정값에 이름으로** 남는가를 확인하십시오. 그리고 예약 레인은 **작아야** 한다(인스턴스마다 64 KiB 커널 버퍼 + 스레드).
+
+### [KH-128] 지원 번들은 로그 꼬리가 아니라 '마커 색인'을 담아야 한다
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/support_bundle.rs`(`DIAGNOSTIC_MARKERS`, `scan_highlights`, `collect_log_highlights`, `intel_state_document`), `logging.rs`(`append_event`, `format_line`), `service.rs`
+- **태그**: `#tooling` `#hardening`
+- **상황 / 증상**: 번들은 로그의 **마지막 400줄**만 담는다. 그런데 웨이브 14~15가 만든 상태들은 **한 번만** 쓰이는 줄이다: `intel_degraded`(기동 시 1회), `ipc_idle_budget`·`ipc_silent_evicted`(폭주 중), `shutdown_join_timeout`(종료 시 1회), `intel_db_recovered`, `crash_loop`, `decoy_healed`. 사건 하나가 초당 수십 줄을 쓰므로, 사용자가 \"번들을 보내주세요\"를 받고 내보낼 때쯤 그 줄은 이미 밀려나 있다. 즉 **번들이 그 상태를 설명할 수 없었다**. 게다가 `shutdown_join_timeout`은 SCM 스레드가 `eprintln!`으로만 썼다 — 세션 0에서 stderr는 아무도 읽지 않으므로 **로그 파일에도 남지 않았다**.
+- **검증된 해결책**:
+  - **`logs/highlights.json`**: 로그 파일 **전체**(회전 8 MiB 이내, `MAX_LOG_SCAN_BYTES`)를 스캔해 `DIAGNOSTIC_MARKERS` 17종 각각의 `count`·`last_line_number`·`last_line`(300자 상한)을 남긴다. 0건인 마커도 **행을 지우지 않고 `count=0`으로** 남긴다 — \"이 로그에 `shutdown_join_timeout`이 없다\"는 답이고, 빠진 행은 답이 아니다. `pressure=true` 같은 **플래그 조각**도 표에 넣어 한 줄이 두 사실(축출 + 압박)을 나눠 갖게 했다. 순수 함수(`scan_highlights(bytes)`)라 Linux 테스트로 표 전체를 고정한다.
+  - **상태 파일을 문서로**: `intel-state.json`(degraded 여부 + 마커 원문 + DB 크기), `crash-state.json`, `host-isolation.json`, `rules-applied.json`, `recover-checkpoint.json`(`--recover-checkpoint DIR`을 준 경우). `intel-state.json`은 **좋은 경우에도** 쓴다: `degraded:false`가 \"IOC 저장소 없이 보호 중이 아니다\"라는 답이고, 나쁜 경우에만 생기는 파일은 그 답을 줄 수 없다.
+  - **말하지 않은 누락은 누락이다**: `not_applicable` 필드로 \"`recover_checkpoint.json`은 폴더를 지정하지 않아 담지 않았다\"를 manifest에 적는다. `missing`(없다)과 `not_applicable`(안 담았다)은 다른 사실이다.
+  - **로그에 남길 수 없는 곳에서 남기기**: `logging::append_event(path, level, event, fields)` — 로거 없이 **같은 형식**으로 한 줄 append(`t=-`는 이 스레드에 단조 시계 원점이 없다는 표시), 링크 경로 거부·회전 없음. `service.rs`의 `shutdown_join_timeout`이 이 경로로 기록된다.
+  - 실측(Tier 2): 번들 인덱스 `markers=17 present=11 evicted=225` — 꼬리에는 없던 `ipc_control_lane_started`·`ipc_silent_evicted`가 인덱스에 남았다.
+- **재발 방지 주의사항**: \"진단 번들\"을 만들 때 ① 번들이 담는 로그가 **꼬리**인가 ② 문제의 증거가 **한 번만 쓰이는 줄**인가 ③ 그 줄이 **로그 파일에 실제로 도달**하는가(stderr로 끝나지 않는가) ④ 어떤 파일을 **왜** 담지 않았는지 말하는 필드가 있는가를 확인하십시오. 상한(바이트·줄·개수)은 그대로 두되, **상한에 걸린 사실 자체**를 manifest에 적어야 한다.
+
+### [KH-129] 같은 초에 두 번 내보낸 번들은 한 폴더에서 섞인다 — 스탬프 충돌과 잘린 첫 줄
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/support_bundle.rs`(`unique_bundle_directory`, `tail_lines`, `read_regular_limited`, `MAX_DOCUMENT_BYTES`)
+- **태그**: `#tooling` `#rust` `#hardening`
+- **상황 / 증상**: 번들 폴더 이름은 UTC **초** 스탬프(`blackwall-support-YYYYMMDD-HHMMSS`)였다. 같은 초에 두 번 내보내면(사용자가 두 번 클릭, 트레이와 스크립트가 동시에) `create_dir_all`이 기존 폴더를 그대로 쓰고 **두 실행의 파일이 한 manifest 아래 섞인다** — 증거로 쓰라고 만든 폴더가 증거를 흐린다. 또 둘: 400줄/512 KiB로 자른 로그의 **첫 줄이 줄 중간에서 시작**해 깨진 줄처럼 보였고, 상태 파일 복사는 **크기 상한 없이** `read`했다(2 GiB짜리 `crash_state.json`이면 그대로 메모리에 올라간다).
+- **검증된 해결책**:
+  - `unique_bundle_directory(output_dir, now_ms)`: 이름이 이미 있으면 `-2`, `-3` … (`MAX_BUNDLES_PER_STAMP = 100`). 있는 폴더는 **절대 재사용하지 않는다**. 100개가 차면 덮어쓰는 대신 **에러로 멈추고** 무엇을 옮겨야 하는지 말한다.
+  - `tail_lines`: 예산이 줄 중간에서 시작하면 **첫 조각을 버린다**(첫 `\n` 이후부터). 한 줄이 예산보다 길면 아무것도 담지 않는다. 덤으로 줄 상한을 셀 때 파일 끝의 빈 요소를 세지 않아 \"마지막 400줄\"이 실제로 400줄이 된다.
+  - `read_regular_limited(path, MAX_DOCUMENT_BYTES = 4 MiB)`: 링크는 여전히 `read_regular`가 거부하고, 상한을 넘으면 **읽지 않고** 경고에 파일명과 크기를 적는다(잘린 JSON을 복사하면 두 번째 가짜 오류가 생긴다).
+- **재발 방지 주의사항**: \"한 번 실행하면 폴더 하나\"를 만드는 코드에서 ① 이름이 **충돌할 수 있는 해상도**인가 ② 충돌 시 덮어쓰기/섞기/거부 중 무엇인가 ③ 잘라낸 텍스트의 **경계**가 줄 경계인가 ④ 복사하는 파일에 **크기 상한**이 있는가를 확인하십시오. 증거를 담는 폴더는 특히 ②가 \"섞기\"면 안 된다.
