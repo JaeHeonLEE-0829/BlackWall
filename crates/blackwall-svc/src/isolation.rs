@@ -187,16 +187,14 @@ impl IsolationMarker {
 
     /// Writes the marker atomically (`tmp` → rename), so a crash never leaves half a file
     /// that a later start reads as "damaged".
+    ///
+    /// Hardening wave 17: the temporary belongs to this writer. The marker has two writers —
+    /// the service when it isolates, and the `--unisolate` escape hatch the user runs when
+    /// they are cut off — and a shared `<file>.json.tmp` let one truncate the other's body.
     pub fn write(&self, state: &IsolationState) -> std::io::Result<()> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let text = serde_json::to_string_pretty(state)
             .map_err(|err| std::io::Error::other(err.to_string()))?;
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, text.as_bytes())?;
-        std::fs::rename(&tmp, &self.path)?;
-        Ok(())
+        blackwall_core::atomic::replace(&self.path, text.as_bytes())
     }
 
     /// Removes the marker. Returns `true` when a file was actually deleted.

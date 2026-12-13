@@ -14,7 +14,7 @@
 //! The schema is deliberately tiny and versioned, written atomically (`tmp` → rename) so a
 //! crash never leaves a half-written file behind.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -143,23 +143,22 @@ pub fn is_decoy_image(image: &Path) -> bool {
     name.starts_with("blackwall-wd") && name.ends_with(".exe")
 }
 
-/// Writes JSON through a temporary file in the same directory, then renames it into place.
+/// Writes JSON through a temporary that belongs to this writer, then renames it into place.
+///
+/// Hardening wave 17: the temporary used to be `<file>.json.tmp`, a name every writer of the
+/// same file shared. The watchdog report and the registry are written by the service, while
+/// the tray and the smoke harness read and (on a test channel) write the same folder; a shared
+/// temporary lets one writer truncate another's half-written body and the second rename then
+/// install it. [`blackwall_core::atomic::replace`] gives each writer its own name.
 fn write_json_atomically<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|err| format!("{}: {err}", parent.display()))?;
-    }
-    let tmp: PathBuf = path.with_extension("json.tmp");
     let bytes = serde_json::to_vec_pretty(value).map_err(|err| format!("serialise: {err}"))?;
-    std::fs::write(&tmp, &bytes).map_err(|err| format!("{}: {err}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|err| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("{}: {err}", path.display())
-    })
+    crate::atomic::replace(path, &bytes).map_err(|err| format!("{}: {err}", path.display()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -173,6 +172,16 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("temp dir");
         dir
+    }
+
+    /// Names of temporaries and lock directories left in `dir` (an empty list is the goal).
+    fn leftovers(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .expect("read dir")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp") || name.ends_with(".lock"))
+            .collect()
     }
 
     #[test]
@@ -193,10 +202,7 @@ mod tests {
         ];
         write_registry(&path, &decoys, 1_000).expect("write");
         assert!(path.is_file());
-        assert!(
-            !path.with_extension("json.tmp").exists(),
-            "tmp file removed"
-        );
+        assert!(leftovers(&dir).is_empty(), "no temporary is left behind");
         assert_eq!(read_registry(&path).expect("read"), decoys);
         std::fs::remove_dir_all(&dir).ok();
     }

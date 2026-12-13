@@ -796,12 +796,10 @@ fn write_marker(data_dir: &Path, degraded: &Degraded, logger: Option<&crate::log
         );
     }
     let path = degraded_marker_path(data_dir);
-    let temporary = path.with_extension("json.tmp");
-    let write = std::fs::create_dir_all(data_dir)
-        .and_then(|()| std::fs::write(&temporary, degraded.to_json()))
-        .and_then(|()| std::fs::rename(&temporary, &path));
+    // Hardening wave 17: the temporary is this writer's own, so a `--doctor --fix` that
+    // rewrites the marker while the service rewrites it cannot truncate the other's body.
+    let write = blackwall_core::atomic::replace(&path, degraded.to_json().as_bytes());
     if let Err(err) = write {
-        let _ = std::fs::remove_file(&temporary);
         if let Some(logger) = logger {
             logger.warn(
                 "intel_degraded_marker_failed",

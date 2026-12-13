@@ -32,7 +32,7 @@
 //!   before touching the ledger (see `main.rs`), so two services never interleave writes.
 
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -357,29 +357,15 @@ impl CrashLedger {
     /// Writes the ledger atomically (`tmp` → rename) and returns the I/O error, if any.
     ///
     /// A failure is the caller's to log: the service keeps running either way.
+    ///
+    /// Hardening wave 17: the temporary is this writer's own
+    /// ([`blackwall_core::atomic::replace_durable`]) and the body is flushed before the
+    /// rename, because this file's whole purpose is to survive the crash that produces it —
+    /// and because `--doctor` writes the same ledger when it clears a resolved loop.
     pub fn save(&self) -> io::Result<()> {
-        let parent = self
-            .path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."));
-        fs::create_dir_all(&parent)?;
         let text = serde_json::to_vec_pretty(&self.state)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
-        let temporary = self.path.with_extension("json.tmp");
-        {
-            let mut file = fs::File::create(&temporary)?;
-            file.write_all(&text)?;
-            file.sync_all()?;
-        }
-        match fs::rename(&temporary, &self.path) {
-            Ok(()) => Ok(()),
-            Err(err) => {
-                let _ = fs::remove_file(&temporary);
-                Err(err)
-            }
-        }
+        crate::atomic::replace_durable(&self.path, &text)
     }
 
     /// Drops events outside the history window and beyond [`MAX_EVENTS`].

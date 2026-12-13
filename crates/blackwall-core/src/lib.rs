@@ -14,6 +14,7 @@
 //!
 //! | Module | Responsibility |
 //! | :--- | :--- |
+//! | [`atomic`] | Whole-file replacement with a per-writer temporary, and a directory lock two processes can share |
 //! | [`entropy`] | 3-chunk (head/mid/tail, max 12 KiB) sampled Shannon entropy |
 //! | [`scorer`] | 10-second sliding-window weighted behavioural scorer per PID / process group |
 //! | [`ipc`] | Named-pipe JSON schemas ([`ipc::AlertEvent`], [`ipc::StatusSnapshot`], [`ipc::UserAction`]) |
@@ -31,6 +32,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod atomic;
 pub mod canary;
 pub mod crash;
 pub mod decoy;

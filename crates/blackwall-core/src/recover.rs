@@ -1702,28 +1702,17 @@ impl RecoveryCheckpoint {
 
     /// Writes the checkpoint atomically (`tmp` → rename), so a power cut leaves the previous
     /// version in place rather than a truncated one.
+    ///
+    /// Hardening wave 17: the temporary carries this writer's process id
+    /// ([`blackwall_core::atomic::replace_durable`]). The service writes the checkpoint after
+    /// every recovered file while `--recover` / `--resume` in another process may write the
+    /// same file, and the shared `<file>.json.tmp` let one writer's rename install the other's
+    /// half-written body — a resume checkpoint that no longer parses means the batch starts
+    /// over, which is the cost this file exists to avoid.
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        if let Some(parent) = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            fs::create_dir_all(robust::long_path(parent))?;
-        }
         let text = serde_json::to_string_pretty(self)
             .map_err(|err| io::Error::other(format!("checkpoint: {err}")))?;
-        let temporary = path.with_extension("json.tmp");
-        {
-            let mut file = fs::File::create(robust::long_path(&temporary))?;
-            file.write_all(text.as_bytes())?;
-            file.sync_all()?;
-        }
-        match fs::rename(robust::long_path(&temporary), robust::long_path(path)) {
-            Ok(()) => Ok(()),
-            Err(err) => {
-                let _ = fs::remove_file(robust::long_path(&temporary));
-                Err(err)
-            }
-        }
+        crate::atomic::replace_durable(&robust::long_path(path), text.as_bytes())
     }
 
     /// Adds or replaces the entry for one encrypted file.
