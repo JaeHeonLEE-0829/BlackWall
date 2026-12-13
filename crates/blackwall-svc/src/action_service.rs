@@ -245,10 +245,44 @@ impl<C: ProcessControl + Send, N: NetworkIsolator + Send> ServiceState<C, N> {
             .map(|runtime| runtime.ignored_events())
             .unwrap_or(0)
     }
+
+    /// Adopts an external edit of `allowlist.json` and says so in the log.
+    ///
+    /// The runtime's lock is taken only to clone the store's `Arc`: the file is read outside
+    /// it, so a slow disk can never stall the detection loop behind a status request.
+    fn refresh_allowlist(&self, now_ms: u64) {
+        let allowlist = match self.runtime.lock() {
+            Ok(runtime) => runtime.allowlist().clone(),
+            Err(_) => return,
+        };
+        let Some(report) = allowlist.refresh_if_changed(now_ms) else {
+            return;
+        };
+        let fields = vec![
+            ("entries", report.entries.to_string()),
+            ("added", report.added.to_string()),
+            ("removed", report.removed.to_string()),
+            ("reloads", allowlist.reload_count().to_string()),
+        ];
+        match &report.error {
+            Some(error) => {
+                let mut fields = fields;
+                fields.push(("error", error.clone()));
+                self.logger.warn("allowlist_reload_failed", &fields);
+            }
+            None if report.changed() => self.logger.info("allowlist_reloaded", &fields),
+            None => {}
+        }
+    }
 }
 
 impl<C: ProcessControl + Send, N: NetworkIsolator + Send> ActionDispatcher for ServiceState<C, N> {
     fn status(&self, now_ms: u64) -> StatusSnapshot {
+        // A status read is also the moment to notice that somebody edited `allowlist.json`
+        // (hardening wave 17): the tray polls this every two seconds, so a removal made in the
+        // dashboard reaches the running service without a restart — and without waiting for a
+        // file event in a folder that happens to be idle. The work is one `metadata()`.
+        self.refresh_allowlist(now_ms);
         let uptime = self.started.elapsed().as_secs();
         match self.runtime.lock() {
             Ok(runtime) => {

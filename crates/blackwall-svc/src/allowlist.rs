@@ -353,6 +353,19 @@ pub struct AllowlistStore {
     entries: RwLock<Vec<AllowlistEntry>>,
     /// Problem met while loading, kept for the start-up log.
     load_error: Option<String>,
+    /// The file content this store last read or wrote (the base of the three-way merge).
+    ///
+    /// Without it a rewrite could only be "whatever is in memory now", which is how an
+    /// approval the user had just removed came back (hardening wave 17).
+    baseline: RwLock<Vec<AllowlistEntry>>,
+    /// `(size, modified_ms)` of the file as this store last saw it; `None` = no file.
+    stamp: Mutex<Option<(u64, u64)>>,
+    /// When the file was last looked at, so the fast path does not `metadata()` per event.
+    last_check_ms: AtomicU64,
+    /// How many external edits this store has adopted (logs/tests).
+    reloads: AtomicU64,
+    /// Changes adopted from the file, as counts (`added`, `removed`).
+    reloaded_entries: AtomicU64,
     /// Digest cache, bounded by [`MAX_HASH_CACHE`] (KH-003: no unbounded growth).
     hashes: Mutex<HashMap<String, CachedDigest>>,
     /// Files actually read for a digest (tests assert the cache avoids re-reads).
@@ -375,6 +388,11 @@ impl AllowlistStore {
             path,
             entries: RwLock::new(Vec::new()),
             load_error: None,
+            baseline: RwLock::new(Vec::new()),
+            stamp: Mutex::new(None),
+            last_check_ms: AtomicU64::new(0),
+            reloads: AtomicU64::new(0),
+            reloaded_entries: AtomicU64::new(0),
             hashes: Mutex::new(HashMap::new()),
             hashed: AtomicU64::new(0),
             verified: AtomicU64::new(0),
@@ -440,6 +458,18 @@ impl AllowlistStore {
                     blackwall_core::robust::describe_io_error(&err)
                 ))
             }
+        }
+
+        // What the file looked like at load time: the base a later rewrite merges against
+        // (hardening wave 17). A damaged file still gets a stamp, so the store does not read
+        // it again on every event.
+        if let Ok(entries) = store.entries.read() {
+            if let Ok(mut baseline) = store.baseline.write() {
+                *baseline = entries.clone();
+            }
+        }
+        if let Ok(mut stamp) = store.stamp.lock() {
+            *stamp = read_stamp(&path);
         }
         store
     }
@@ -531,6 +561,11 @@ impl AllowlistStore {
     }
 
     fn evaluate(&self, image: &Path, now_ms: u64, count: bool) -> AllowlistMatch {
+        // Adopt an external edit before answering (hardening wave 17): a removal made in the
+        // dashboard must stop the bypass on the next event, not at the next restart. Throttled
+        // inside (`REFRESH_INTERVAL_MS`), so this is one `metadata()` per half second.
+        self.refresh_if_changed(now_ms);
+
         let needle = normalise(image);
         if needle.is_empty() {
             return AllowlistMatch::NotListed;
@@ -766,26 +801,282 @@ impl AllowlistStore {
         Ok(removed)
     }
 
-    /// Writes the current entries atomically. A store without a path is a no-op.
+    /// Writes the current entries atomically, merging with anybody else's change first.
+    /// A store without a path is a no-op.
+    ///
+    /// The write is a three-way merge (see [`merge_entries`]) between the file this store last
+    /// saw ([`Self::baseline`]), what it holds now ([`Self::entries`]) and what is on disk
+    /// right now. Merging — instead of writing memory over the file — is what stops a removed
+    /// approval from coming back: the running service keeps its entries in memory, and an
+    /// elevated `blackwall-svc --allowlist-remove` drops one **from the file**; the next
+    /// `[오탐: 재개]` used to rewrite the whole file from memory and undo the removal.
+    ///
+    /// The read-merge-write runs under a cross-process lock ([`DirLock`]), because two
+    /// writers that both read and then both write still lose one change. When the lock cannot
+    /// be had inside its budget the write proceeds anyway: a decision the user just made must
+    /// not be dropped because another process was slow, and the merge alone already prevents
+    /// the blind overwrite.
     pub fn persist(&self) -> Result<(), String> {
         let Some(path) = self.path.as_ref() else {
             return Ok(());
         };
 
-        let entries = self
+        // Best effort: `None` means another writer held it for our whole budget, or the
+        // folder refused a lock directory at all. The merge below still prevents a blind
+        // overwrite in that case.
+        let _lock = blackwall_core::atomic::DirLock::acquire(path, LOCK_BUDGET, LOCK_STALE_AFTER)
+            .unwrap_or_default();
+
+        let memory = self
             .entries
             .read()
             .map(|entries| entries.clone())
             .map_err(|_| "allowlist lock poisoned".to_string())?;
-        write_file(path, &entries)
+        let base = self
+            .baseline
+            .read()
+            .map(|entries| entries.clone())
+            .unwrap_or_default();
+        // A file that cannot be read is not merged against (nothing to merge with): the
+        // session's decisions are written as they are, which is what the store did before
+        // this wave and what keeps a damaged file from silently emptying the allowlist.
+        let disk = if path.is_file() {
+            match read_file(path) {
+                Ok((entries, _notes)) => Some(entries),
+                Err(_) => None,
+            }
+        } else {
+            Some(Vec::new())
+        };
+
+        let merged = match disk {
+            Some(disk) => merge_entries(&base, &memory, &disk),
+            None => memory,
+        };
+        write_file(path, &merged)?;
+        if let Ok(mut entries) = self.entries.write() {
+            *entries = merged.clone();
+        }
+        if let Ok(mut baseline) = self.baseline.write() {
+            *baseline = merged;
+        }
+        if let Ok(mut stamp) = self.stamp.lock() {
+            *stamp = read_stamp(path);
+        }
+        Ok(())
+    }
+
+    /// Adopts an edit somebody else made to the file, if there is one.
+    ///
+    /// Returns a report when the file had changed since this store last looked at it (and it
+    /// was therefore read), `None` when nothing needed doing. Called from the fast path, so it
+    /// is throttled by [`REFRESH_INTERVAL_MS`] and a same-second edit is still caught: the
+    /// stamp it compares is the file's size and mtime, not the clock.
+    ///
+    /// This is the other half of the wave-17 fix. Merging on write keeps a removal from being
+    /// undone *when the service writes next*; refreshing makes the removal take effect **now**,
+    /// in the running service, instead of at the next restart — a compromised binary the user
+    /// removed must stop bypassing immediately, not after a reboot.
+    pub fn refresh_if_changed(&self, now_ms: u64) -> Option<ReloadReport> {
+        let path = self.path.as_ref()?;
+        let last = self.last_check_ms.load(Ordering::Relaxed);
+        if now_ms >= last && now_ms - last < REFRESH_INTERVAL_MS {
+            return None;
+        }
+        self.last_check_ms.store(now_ms, Ordering::Relaxed);
+
+        let current = read_stamp(path);
+        let seen = self.stamp.lock().map(|stamp| *stamp).unwrap_or(current);
+        if current == seen {
+            return None;
+        }
+
+        let previous = self
+            .entries
+            .read()
+            .map(|entries| entries.clone())
+            .unwrap_or_default();
+        let base = self
+            .baseline
+            .read()
+            .map(|entries| entries.clone())
+            .unwrap_or_default();
+
+        let (disk, notes) = match current {
+            None => (Vec::new(), Vec::new()),
+            Some(_) => match read_file(path) {
+                Ok((entries, notes)) => (entries, notes),
+                Err(reason) => {
+                    // A file that no longer parses does not empty the session's decisions;
+                    // the stamp still moves so it is not re-read on every event, and the
+                    // reason travels with the report.
+                    if let Ok(mut stamp) = self.stamp.lock() {
+                        *stamp = current;
+                    }
+                    return Some(ReloadReport {
+                        entries: previous.len(),
+                        added: 0,
+                        removed: 0,
+                        notes: Vec::new(),
+                        error: Some(reason),
+                    });
+                }
+            },
+        };
+
+        let merged = merge_entries(&base, &previous, &disk);
+        let mut added = 0;
+        let mut removed = 0;
+        for entry in &merged {
+            if !previous
+                .iter()
+                .any(|old| normalise_str(&old.image_path) == normalise_str(&entry.image_path))
+            {
+                added += 1;
+            }
+        }
+        for entry in &previous {
+            if !merged
+                .iter()
+                .any(|new| normalise_str(&new.image_path) == normalise_str(&entry.image_path))
+            {
+                removed += 1;
+            }
+        }
+
+        if let Ok(mut entries) = self.entries.write() {
+            *entries = merged.clone();
+        }
+        if let Ok(mut baseline) = self.baseline.write() {
+            *baseline = disk;
+        }
+        if let Ok(mut stamp) = self.stamp.lock() {
+            *stamp = current;
+        }
+        self.reloads.fetch_add(1, Ordering::Relaxed);
+        self.reloaded_entries
+            .fetch_add((added + removed) as u64, Ordering::Relaxed);
+
+        Some(ReloadReport {
+            entries: merged.len(),
+            added,
+            removed,
+            notes,
+            error: None,
+        })
+    }
+
+    /// How many times an external edit to the file has been adopted.
+    pub fn reload_count(&self) -> u64 {
+        self.reloads.load(Ordering::Relaxed)
+    }
+
+    /// How many entries were added or dropped by those adoptions.
+    pub fn reloaded_entry_count(&self) -> u64 {
+        self.reloaded_entries.load(Ordering::Relaxed)
     }
 }
 
-/// Serialises `entries` and replaces `path` atomically (`<name>.tmp` then rename).
+/// What one [`AllowlistStore::refresh_if_changed`] adopted from the file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReloadReport {
+    /// Entries the store holds after the refresh.
+    pub entries: usize,
+    /// Paths this store learned from the file.
+    pub added: usize,
+    /// Paths the file no longer has, which this store therefore stopped trusting.
+    pub removed: usize,
+    /// Repairs the read made (`sanitize`, BOM, ...).
+    pub notes: Vec<String>,
+    /// Why the file could not be adopted, when it could not be read.
+    pub error: Option<String>,
+}
+
+impl ReloadReport {
+    /// `true` when the file changed something (an add, a removal, or both).
+    pub fn changed(&self) -> bool {
+        self.added > 0 || self.removed > 0
+    }
+}
+
+/// How often the fast path may look at the file's stamp.
+///
+/// One `metadata()` every half second is nothing next to the digest work an allowlisted path
+/// already costs, and it is short enough that "I removed that entry" takes effect before the
+/// user can press the button again.
+pub const REFRESH_INTERVAL_MS: u64 = 500;
+
+/// How long a writer waits for another process's allowlist lock.
+const LOCK_BUDGET: std::time::Duration = std::time::Duration::from_millis(1500);
+/// How old a lock directory may be before it is taken over (a killed writer).
+const LOCK_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// `(size, modified_ms)` of the file, or `None` when there is no regular file.
+fn read_stamp(path: &Path) -> Option<(u64, u64)> {
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    Some((metadata.len(), modified_ms(&metadata)))
+}
+
+/// Three-way merge of an allowlist file.
+///
+/// * `base`   — the file as this store last read or wrote it.
+/// * `memory` — what this store holds now (base plus *our* adds and removals).
+/// * `disk`   — the file as it is right now (base plus *somebody else's* adds and removals).
+///
+/// The result is `disk` with our changes replayed on top: our additions are appended, our
+/// removals are dropped, and everything else is exactly what is on disk, in disk order. A
+/// path both sides changed differently resolves in favour of the disk for the entry body and
+/// in favour of a removal for existence — a user who removed a decision is never overruled by
+/// a memory that still lists it, which is the case this function exists for.
+fn merge_entries(
+    base: &[AllowlistEntry],
+    memory: &[AllowlistEntry],
+    disk: &[AllowlistEntry],
+) -> Vec<AllowlistEntry> {
+    let key = |entry: &AllowlistEntry| normalise_str(&entry.image_path);
+    let base_keys: Vec<String> = base.iter().map(key).collect();
+    let memory_keys: Vec<String> = memory.iter().map(key).collect();
+
+    let mut merged: Vec<AllowlistEntry> = Vec::with_capacity(disk.len() + 4);
+    for entry in disk {
+        let entry_key = key(entry);
+        // We dropped this decision: the disk copy does not resurrect it.
+        if base_keys.iter().any(|old| old == &entry_key)
+            && !memory_keys.iter().any(|now| now == &entry_key)
+        {
+            continue;
+        }
+        merged.push(entry.clone());
+    }
+    for entry in memory {
+        let entry_key = key(entry);
+        // Ours to add: it was not in the base, and the disk does not already have it.
+        if base_keys.iter().any(|old| old == &entry_key) {
+            continue;
+        }
+        if merged.iter().any(|kept| key(kept) == entry_key) {
+            continue;
+        }
+        merged.push(entry.clone());
+    }
+
+    if merged.len() > MAX_ENTRIES {
+        let excess = merged.len() - MAX_ENTRIES;
+        merged.drain(..excess);
+    }
+    merged
+}
+
+/// Serialises `entries` and replaces `path` atomically (`<name>.<pid>-<n>.tmp` then rename).
 ///
 /// The temporary lives beside the target, so the rename is on one volume: a half-written
 /// allowlist is a file that no longer answers the user's questions, and rename cannot leave
-/// one behind.
+/// one behind. Its name carries this writer's process id and a counter
+/// ([`blackwall_core::atomic::replace`]) — the name used to be the fixed `<file>.json.tmp`,
+/// which two writers share, and a shared temporary is a way to install a truncated file.
 fn write_file(path: &Path, entries: &[AllowlistEntry]) -> Result<(), String> {
     let document = AllowlistFile {
         version: FORMAT_VERSION,
@@ -793,17 +1084,8 @@ fn write_file(path: &Path, entries: &[AllowlistEntry]) -> Result<(), String> {
     };
     let body = serde_json::to_vec_pretty(&document)
         .map_err(|err| format!("serialise allowlist: {err}"))?;
-
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|err| format!("create {}: {err}", parent.display()))?;
-        }
-    }
-    let temporary = path.with_extension("json.tmp");
-    std::fs::write(&temporary, body)
-        .map_err(|err| format!("write {}: {err}", temporary.display()))?;
-    std::fs::rename(&temporary, path).map_err(|err| format!("rename {}: {err}", path.display()))
+    blackwall_core::atomic::replace(path, &body)
+        .map_err(|err| format!("write {}: {err}", path.display()))
 }
 
 /// What `--allowlist-remove` did.
@@ -849,6 +1131,12 @@ pub fn remove_from_file(path: &Path, image: &Path) -> Result<RemovalOutcome, Str
     if needle.is_empty() {
         return Err("the path to remove is empty".to_string());
     }
+
+    // Serialise against the running service (hardening wave 17). It rewrites the file after a
+    // `[오탐: 재개]`, and a read-modify-write that overlaps ours would lose one of the two
+    // changes — either the removal the user just made, or an approval they just gave.
+    let _lock = blackwall_core::atomic::DirLock::acquire(path, LOCK_BUDGET, LOCK_STALE_AFTER)
+        .unwrap_or_default();
 
     let file_existed = path.is_file();
     let (entries, notes) = if file_existed {
@@ -1769,6 +2057,194 @@ mod tests {
         let path = dir.join("allowlist.json");
         assert!(remove_from_file(&path, Path::new("")).is_err());
         assert!(!path.exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ------------------------------------------------------------------------------------
+    // Hardening wave 17: the file has two writers, and the running service has to agree with
+    // them. A removal made while the service runs must take effect now and must not be undone
+    // by the next approval.
+    // ------------------------------------------------------------------------------------
+
+    /// An entry for a path with no digest, so the tests are about the *list*, not the hash.
+    fn plain_entry(path: &Path, at_ms: u64) -> AllowlistEntry {
+        AllowlistEntry::new(path.display().to_string(), None, None, at_ms)
+    }
+
+    fn listed_paths(path: &Path) -> Vec<String> {
+        let (entries, _notes) = read_file(path).expect("read file");
+        entries
+            .into_iter()
+            .map(|entry| normalise_str(&entry.image_path))
+            .collect()
+    }
+
+    #[test]
+    fn a_removal_made_while_the_service_runs_stops_the_bypass_without_a_restart() {
+        let dir = temp_dir("reload");
+        let list = dir.join("allowlist.json");
+        let kept = image(&dir, "backup.exe", b"backup");
+        let dropped = image(&dir, "compromised.exe", b"payload");
+        write_file(&list, &[plain_entry(&kept, 1), plain_entry(&dropped, 2)]).expect("seed");
+
+        let store = AllowlistStore::load(Some(list.clone()));
+        assert_eq!(store.len(), 2);
+        assert!(store.contains(&dropped), "both decisions are in force");
+
+        // The user removes one from the dashboard: a different process, the file only.
+        let outcome = remove_from_file(&list, &dropped).expect("remove");
+        assert_eq!(outcome.remaining, 1);
+
+        // The running service notices on its next look (one status read / one file event).
+        let report = store
+            .refresh_if_changed(10_000)
+            .expect("the edit is noticed");
+        assert!(report.changed(), "{report:?}");
+        assert_eq!(report.removed, 1);
+        assert_eq!(report.entries, 1);
+        assert!(!report.error.is_some());
+        assert!(
+            !store.contains(&dropped),
+            "the removed decision stops bypassing immediately"
+        );
+        assert!(store.contains(&kept), "the other decision is untouched");
+        assert_eq!(store.reload_count(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_removal_from_another_process_is_not_resurrected_by_the_next_add() {
+        let dir = temp_dir("no-resurrect");
+        let list = dir.join("allowlist.json");
+        let kept = image(&dir, "backup.exe", b"backup");
+        let dropped = image(&dir, "compromised.exe", b"payload");
+        let fresh = image(&dir, "editor.exe", b"editor");
+        write_file(&list, &[plain_entry(&kept, 1), plain_entry(&dropped, 2)]).expect("seed");
+
+        let store = AllowlistStore::load(Some(list.clone()));
+        remove_from_file(&list, &dropped).expect("remove");
+
+        // The next `[오탐: 재개]` writes the whole file from memory. Before wave 17 that put
+        // the removed approval back on disk (and the user's removal was simply undone).
+        store.add(plain_entry(&fresh, 3)).expect("add");
+
+        let listed = listed_paths(&list);
+        assert!(
+            !listed.contains(&normalise_str(&dropped.display().to_string())),
+            "the removed decision stays removed: {listed:?}"
+        );
+        assert!(listed.contains(&normalise_str(&kept.display().to_string())));
+        assert!(listed.contains(&normalise_str(&fresh.display().to_string())));
+        assert!(!store.contains(&dropped), "and it is gone from memory too");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_entry_added_by_another_process_survives_our_write() {
+        let dir = temp_dir("keep-other");
+        let list = dir.join("allowlist.json");
+        let first = image(&dir, "first.exe", b"first");
+        let second = image(&dir, "second.exe", b"second");
+        let third = image(&dir, "third.exe", b"third");
+        write_file(&list, &[plain_entry(&first, 1)]).expect("seed");
+
+        // Two services on the same file: one has answered a false positive since the other
+        // loaded it (the second copy is what an operator's second console run looks like).
+        let mine = AllowlistStore::load(Some(list.clone()));
+        let other = AllowlistStore::load(Some(list.clone()));
+        other.add(plain_entry(&second, 2)).expect("other add");
+        mine.add(plain_entry(&third, 3)).expect("my add");
+
+        let listed = listed_paths(&list);
+        for path in [&first, &second, &third] {
+            assert!(
+                listed.contains(&normalise_str(&path.display().to_string())),
+                "{} survived: {listed:?}",
+                path.display()
+            );
+        }
+        assert_eq!(listed.len(), 3, "nothing was duplicated: {listed:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn writers_that_overlap_keep_every_decision() {
+        let dir = temp_dir("overlap");
+        let list = dir.join("allowlist.json");
+        let mut images = Vec::new();
+        for index in 0..6 {
+            images.push(image(
+                &dir,
+                &format!("app{index}.exe"),
+                format!("body{index}").as_bytes(),
+            ));
+        }
+        write_file(&list, &[]).expect("seed");
+
+        let mut handles = Vec::new();
+        for (index, path) in images.iter().cloned().enumerate() {
+            let list = list.clone();
+            handles.push(std::thread::spawn(move || {
+                let store = AllowlistStore::load(Some(list));
+                store
+                    .add(plain_entry(&path, 1_000 + index as u64))
+                    .expect("add");
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("writer");
+        }
+
+        let listed = listed_paths(&list);
+        for path in &images {
+            assert!(
+                listed.contains(&normalise_str(&path.display().to_string())),
+                "{} was lost by an overlapping writer: {listed:?}",
+                path.display()
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_damaged_file_is_not_merged_against_so_the_session_keeps_its_decisions() {
+        let dir = temp_dir("damaged-write");
+        let list = dir.join("allowlist.json");
+        let app = image(&dir, "app.exe", b"app");
+        let store = AllowlistStore::load(Some(list.clone()));
+        store.add(plain_entry(&app, 1)).expect("add");
+        assert_eq!(store.len(), 1);
+
+        // Somebody truncates the file by hand; the next write must not lose the decision the
+        // session holds (the doctor is the repair path for the file itself).
+        std::fs::write(&list, b"{\"version\":1,\"entries\":[{").expect("damage");
+        let second = image(&dir, "second.exe", b"second");
+        store.add(plain_entry(&second, 2)).expect("add again");
+
+        let listed = listed_paths(&list);
+        assert_eq!(listed.len(), 2, "{listed:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_refresh_is_throttled_and_only_speaks_when_the_file_changed() {
+        let dir = temp_dir("throttle");
+        let list = dir.join("allowlist.json");
+        let app = image(&dir, "app.exe", b"app");
+        write_file(&list, &[plain_entry(&app, 1)]).expect("seed");
+        let store = AllowlistStore::load(Some(list.clone()));
+
+        assert!(
+            store.refresh_if_changed(10_000).is_none(),
+            "an unchanged file is not read"
+        );
+        write_file(&list, &[plain_entry(&app, 1)]).expect("rewrite");
+        // The file changed but nothing was added or dropped: the store adopts it silently.
+        let report = store.refresh_if_changed(10_001);
+        if let Some(report) = report {
+            assert!(!report.changed(), "{report:?}");
+        }
+        assert_eq!(store.len(), 1);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -146,6 +146,11 @@ pub const DIAGNOSTIC_MARKERS: &[&str] = &[
     "crash_loop",
     "decoy_healed",
     "allowlist_hash_mismatch",
+    // Hardening wave 17: the running service adopting an edit somebody else made to
+    // `allowlist.json`. A bundle that cannot show this cannot explain why a program the user
+    // removed kept bypassing (or stopped bypassing) without a restart.
+    "allowlist_reloaded",
+    "allowlist_reload_failed",
 ];
 /// Field names whose string values are never exported.
 ///
