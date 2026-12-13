@@ -142,6 +142,10 @@
 | [KH-120](#kh-120-허용-목록-제거도---out-파일로-답한다--runas는-파이프를-주지-않기-때문) | 허용 목록 제거도 `--out` 파일로 답한다 — runas는 파이프를 주지 않기 때문 | `crates/blackwall-svc/src/main.rs`, `crates/blackwall-tray/src/{elevate,dashboard/run,overview}.rs` | `#security` `#ui` `#hardening` | 2026-12-13 |
 | [KH-121](#kh-121-msi의-바로가기는-wxs가-아니라-shortcut-테이블로-검증하라--관리자-설치의-lnk는-도구에-따라-없다) | MSI의 바로가기는 `.wxs`가 아니라 `Shortcut` 테이블로 검증하라 — 관리자 설치의 `.lnk`는 도구에 따라 없다 | `installer/BlackWall.wxs`, `scripts/ci-smoke-windows.ps1`(`Test-MsiShortcutTable`) | `#installer` `#tooling` `#hardening` | 2026-12-13 |
 | [KH-122](#kh-122-이-스모크-스크립트의-어서션에-한글을-쓰지-마라--bom-없는-utf-8을-ansi로-읽는다) | 이 스모크 스크립트의 어서션에 한글을 쓰지 마라 — BOM 없는 UTF-8을 ANSI로 읽는다 | `scripts/ci-smoke-windows.ps1` | `#tooling` `#vm-test` | 2026-12-13 |
+| [KH-123](#kh-123-침묵-예산은-접속할-때가-아니라-tick마다-정한다--헤드룸-2슬롯과-300ms) | 침묵 예산은 접속할 때가 아니라 tick마다 정한다 — 헤드룸 2슬롯과 300 ms | `crates/blackwall-svc/src/pipe_server.rs` | `#ipc` `#performance` `#hardening` | 2026-12-14 |
+| [KH-124](#kh-124-손상된-캐시는-고치고-고칠-수-없으면-저하-모드라고-말한다--inteldb) | 손상된 캐시는 고치고, 고칠 수 없으면 "저하 모드"라고 말한다 — `intel.db` | `crates/blackwall-svc/src/{intel,doctor,main}.rs` | `#security` `#hardening` `#rust` | 2026-12-14 |
+| [KH-125](#kh-125-폴백의-폴백에-expect를-남기지-마라--보호는-저장소가-없어도-돌아야-한다) | 폴백의 폴백에 `expect()`를 남기지 마라 — 보호는 저장소가 없어도 돌아야 한다 | `crates/blackwall-svc/src/intel.rs` | `#rust` `#hardening` | 2026-12-14 |
+| [KH-126](#kh-126-join에는-데드라인이-없다--남은-예산을-scm-상태로-바꿔라) | `join`에는 데드라인이 없다 — 남은 예산을 SCM 상태로 바꿔라 | `crates/blackwall-svc/src/{shutdown,service,hygiene}.rs`, `crates/blackwall-core/src/retention.rs` | `#windows-api` `#hardening` `#rust` | 2026-12-14 |
 
 ---
 
@@ -1817,3 +1821,55 @@
   - 어서션은 **ASCII 식별자와 상태**로만 쓴다(`button id=dashboard:allowlist-remove:<pid> enabled=false`). 라벨은 번역이고 id는 계약이다 — 화면 문구를 검증해야 한다면 트레이가 `--out`으로 쓰는 UTF-8 파일을 `Get-Content -Encoding UTF8`으로 읽어 비교한다.
   - 이 파일의 한글은 **주석에만** 둔다(깨져도 실행에는 영향이 없다).
 - **재발 방지 주의사항**: PowerShell 5.1이 읽는 스크립트에서 비ASCII를 **동작**에 쓰려면 ① 파일에 BOM을 넣었는가 ② 아니면 ASCII만 쓰는가 ③ 명령 출력과 비교할 때 그 출력의 인코딩을 명시했는가를 확인하십시오.
+
+### [KH-123] 침묵 예산은 접속할 때가 아니라 tick마다 정한다 — 헤드룸 2슬롯과 300 ms
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/pipe_server.rs`(`idle_budget_for`, `ReceiveWatch::tick_with`, `Connections`)
+- **태그**: `#ipc` `#performance` `#hardening`
+- **상황 / 증상**: 웨이브 14에서 워커를 8개로 늘리고 인스턴스 상한도 8로 맞췄더니, **무언 클라이언트 8개**가 풀 전체를 점유할 수 있게 되었다. 파이프 DACL은 대화형 사용자 누구에게나 연결을 허용하므로, 권한 없는 프로세스가 8개를 붙여 두면 정당한 `--status`·`[오탐: 재개]`가 **남의 2초 유휴 예산** 뒤에 서게 된다. 웨이브 14 스모크의 "6개 동시" 시험은 이 경우를 잡지 못했다(2슬롯이 남아 있었다).
+- **검증된 해결책**:
+  - 예산을 **접속 시점에 한 번** 정하면 부족하다: 먼저 붙은 피어는 8개가 모두 차기 전의 값을 그대로 들고 있기 때문이다. 그래서 `ReceiveWatch::tick_with(now, has_bytes, idle)`로 **매 tick의 예산**을 인자로 받고, 워커가 `Connections::idle_budget_ms()`(=`idle_budget_for(active, limit)`)를 매번 계산해 넘긴다.
+  - 규칙은 숫자 하나다: `IPC_HEADROOM_RESERVE = 2` → 8 중 **6**이 차면 무언 클라이언트의 예산이 2000 ms에서 **300 ms**로 접힌다. 실측: 8개를 전부 붙여도 `--status-latency`의 최악 왕복이 **3자리 ms**로 끝난다(스모크 `10c-C`).
+  - 예약은 `limit - 1`로 상한을 둔다(1슬롯 풀이 "항상 압박"이 되면 안 된다). 그리고 **시작된 프레임**은 압박 중에도 4초 예산을 유지한다 — 압박은 "말이 없는" 피어를 대상으로 하고, 절반 보낸 정당한 요청을 자르면 안 된다.
+  - 관측은 3개로 나눈다: `ipc_idle_budget`(규칙이 발동: budget_ms/base_ms/active/limit), `ipc_silent_evicted`(pressure=true/false + 누적 evicted/evicted_under_pressure), 그리고 `ipc_concurrency_peak`(웨이브 14). "느리다"와 "누가 붙잡고 있다"는 다른 사실이고, 이 셋이 그걸 구분한다.
+- **재발 방지 주의사항**: 자원 풀에 상한을 둘 때 ① 그 상한을 **외부인이 전부 채울 수 있는가** ② 채웠을 때 정당한 요청이 기다리는 시간은 **얼마인가** ③ 기다리는 시간이 상한과 **같은 파일·같은 테스트**에 적혀 있는가를 확인하십시오. "8개까지 동시에"는 용량이고, "8개가 다 차도 답한다"는 별개의 보장이다.
+
+### [KH-124] 손상된 캐시는 고치고, 고칠 수 없으면 "저하 모드"라고 말한다 — `intel.db`
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/intel.rs`(`DegradeReason`, `Degraded`, `open_store`), `doctor.rs`(`check_intel_db`/`with_degraded_note`), `main.rs`(`ready` 로그)
+- **태그**: `#security` `#hardening` `#rust`
+- **상황 / 증상**: `intel.db`가 잘리거나 쓰레기 바이트이거나 경로가 디렉터리이면 서비스는 **인메모리 폴백**으로 조용히 내려갔다. 세 가지가 문제였다. ① 사용자에게 **말이 없었다**(로그 한 줄 `intel_db_fallback`뿐이고 `--doctor`는 파일만 검사하므로 PASS를 냈다) ② 폴백의 폴백이 `.expect()`여서 메모리 압박 시 **패닉** 가능 ③ 다음 기동마다 같은 파일을 다시 열다 실패하는 **반복**은 고쳐지지 않았다.
+- **검증된 해결책**:
+  - 실패를 **다섯 가지 답**으로 나눈다(`classify_intel_failure`): `corrupt`(고쳐야 함) / `busy`(기다려야 함) / `permission`(권한) / `schema_too_new`(되돌리면 안 됨) / `unwritable`(경로). 문자열 분류는 순수 함수라 Linux에서 표 전체를 시험한다.
+  - **corrupt는 격리 후 재건**: `quarantine_and_rebuild`로 원본을 `*.corrupt-<stamp>`로 **옮겨 보관**하고 새 DB를 만든 뒤 한 번 더 연다. 사용자는 `intel_db_recovered`와 백업 경로를 받는다. 지우지 않는 이유는 그 파일이 증거이기 때문이다.
+  - **busy는 재시도**: `--doctor`·`--sync-feed-only`가 같은 파일을 쓴다. 200 ms 간격 3회(각 시도에 SQLite busy_timeout 5 s) 후에야 저하로 내려간다 — 기동 경합으로 정상 DB를 포기하지 않는다.
+  - **그 외는 저하 모드**: 인메모리 스토어로 계속 보호하고, `intel_degraded`(state/intel_off/still_on/marker)를 남기며, `<intel>/intel_degraded.json` 마커를 쓴다. `--doctor`는 그 마커를 읽어 **파일이 지금 건강해도** WARN + `degraded intel mode (reason=… source=…)`를 내고, Overview는 닥터 결과를 그대로 보여주므로 화면에도 뜬다. 정상 기동은 마커를 지운다(`intel_recovered`).
+  - 런타임 조회 실패는 **세어서 요약**한다: `streak`/`total`로 1회·3회·100회마다만 경고(`intel_db_error`). 이벤트 폭주 중 조회 실패는 로그를 지우개로 문지르는 일이 되기 쉽다.
+- **재발 방지 주의사항**: "캐시가 깨져도 동작한다"는 것을 기능으로 만들 때 ① **고칠 수 있는 것**(corrupt)과 **기다릴 것**(busy)과 **말만 할 것**(permission/schema)을 구분했는가 ② 원본을 **보관**하는가 ③ 저하 상태가 **다른 프로세스에서 보이는가**(마커 파일) ④ 정상 복귀 시 그 표시를 **지우는가**를 확인하십시오.
+
+### [KH-125] 폴백의 폴백에 `expect()`를 남기지 마라 — 보호는 저장소가 없어도 돌아야 한다
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/intel.rs`(`Mutex<Option<IntelScanner>>`, `unavailable_error`), `crates/blackwall-tray`의 사용처 없음(서비스 전용)
+- **태그**: `#rust` `#hardening`
+- **상황 / 증상**: 인메모리 스토어 생성마저 실패하는 경우를 `unwrap_or_else(|| … .expect("in-memory intel store"))`로 처리하고 있었다. 실제로 도달하기는 어렵지만, 도달하면 **보호 프로그램이 캐시를 못 만들어 죽는** 형태다 — 설치 목적과 정반대.
+- **검증된 해결책**:
+  - 스토어를 `Mutex<IntelScanner>`가 아니라 **`Mutex<Option<IntelScanner>>`**로 둔다. `None`은 "스토어 없음"이라는 정직한 상태이고, 모든 조회는 `Err(IntelError::Db("… degraded: …"))`를 돌려준다. 런타임은 이미 `Err`를 `Ignored("intel_error")`로 처리하고 **clean으로 읽지 않는다**.
+  - `ioc_count`/`rule_count`/`stats`는 0/기본값을 돌려준다(상태 표시용 숫자에게 "없음"은 0이다).
+  - 스토어 없음도 **실패 카운터에 포함**한다(`unavailable_error`가 `note_failure` 호출). 그러지 않으면 "계속 묻고 계속 없다"가 로그에 안 남는다.
+- **재발 방지 주의사항**: 폴백을 여러 단계로 만들 때 ① 마지막 단계도 **실패할 수 있는가** ② 그 실패가 `expect`/`panic`인가 ③ 반환형을 `Option`으로 바꾸는 비용이 패닉보다 싼가를 확인하십시오. 특히 서비스(Session 0)에서 패닉은 사용자에게 "보호가 조용히 사라짐"으로 보인다.
+
+### [KH-126] `join`에는 데드라인이 없다 — 남은 예산을 SCM 상태로 바꿔라
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/shutdown.rs`(`wait_for_finish`, `WORKER_JOIN_GRACE`, `EXIT_FLUSH_OVER_BUDGET`), `service.rs`, `hygiene.rs`(`run_interruptible`), `crates/blackwall-core/src/retention.rs`(`apply_cancellable`, `ApplyReport::interrupted`)
+- **태그**: `#windows-api` `#hardening` `#rust`
+- **상황 / 증상**: SCM 스레드가 `STOP_PENDING` 체크포인트를 올리다가 예산이 차면 루프를 `break`하고 **곧바로 `worker.join()`**을 불렀다. `join`은 데드라인이 없어서, 워커가 한 번 끼면 서비스는 `STOP_PENDING`에 **영원히** 머문다 — 결국 SCM이 프로세스를 죽이고, 그 순간이 하필 동결 해제·격리 해제 도중일 수 있다. 또 하나: 6시간 주기 정리(hygiene)가 **탐지 루프 안에서** 돌기 때문에 `sc stop`이 그 뒤에 줄을 섰다.
+- **검증된 해결책**:
+  - `wait_for_finish(|| worker.is_finished(), WORKER_JOIN_GRACE, WORKER_JOIN_POLL)` — 예산이 끝난 뒤 1.5초만 더 보고, 아니면 `SERVICE_STOPPED`를 **`EXIT_FLUSH_OVER_BUDGET(4)`**로 보고하고 `std::process::exit`으로 끝낸다. "예산 초과"는 숨길 사실이 아니라 **보고할 사실**이다(로그에 `shutdown_join_timeout` + `flush=` 누락 단계).
+  - 정리 패스는 **중단 가능**하게 바꾼다: `hygiene::run_interruptible(…, cancel)` → `retention::apply_cancellable(&plan, cancel)`이 폴더 **사이**에서 확인하고 `ApplyReport::interrupted`로 "덜 했다"를 남긴다. 이미 지운 것은 되돌리지 않고, 남은 일은 다음 기동의 패스가 한다.
+  - 순서 불변식은 그대로: 동결 해제 → 격리 해제 → 락 해제 → 파이프 정지(웨이브 5의 `FLUSH_STEPS`). 이번 웨이브는 **그 순서가 끝까지 갔는지**를 시간으로 보장한다.
+  - 스모크는 `--max-seconds`로 스스로 끝나는 실행에서 `flush="reason=… steps=7/7 complete=true"`와 `shutdown_join_timeout` **부재**를 단정한다. 실제 `sc stop` 중간 중단은 `[PENDING_WINDOWS_HOST_VERIFY]`(VM에서 `sc stop` + 이벤트 뷰어).
+- **재발 방지 주의사항**: 종료 예산을 설계할 때 ① 예산이 찬 뒤에도 **블록될 수 있는 호출**이 남아 있는가(`join`, `recv`, `WaitForSingleObject(INFINITE)`, `FlushFileBuffers`) ② 중단 플래그를 **어디서 확인하는가**(긴 루프의 항목 사이인가, 루프 밖인가) ③ 예산 초과가 **눈에 보이는 값**(exit code·로그 필드)으로 나가는가를 확인하십시오.

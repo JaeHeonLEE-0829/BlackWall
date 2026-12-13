@@ -2415,17 +2415,24 @@ try {
     if (Test-Path $svcLog) { $ipcLog = Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue }
     if ($null -eq $ipcLog) { $ipcLog = "" }
     $budgetLines = [regex]::Matches($ipcLog, 'ipc_idle_budget" budget_ms=(\d+) base_ms=(\d+) active=(\d+) limit=(\d+)')
+    # The line is written on every *change*, in both directions: a connection's budget collapses
+    # when the pool fills and comes back to the base one when it empties. Both are the rule
+    # working, so the assertions below are about the shrink side and about never exceeding base.
+    $shrunkLines = 0
     $pressureBudget = 0
     $pressureActive = 0
     foreach ($budgetLine in $budgetLines) {
         $budget = [int]$budgetLine.Groups[1].Value
         $base = [int]$budgetLine.Groups[2].Value
         $active = [int]$budgetLine.Groups[3].Value
-        Assert-True -Condition ($budget -lt $base) -Message ("a shrunk budget is smaller than the base one (" + $budget + " of " + $base + ")") | Out-Null
-        if ($active -gt $pressureActive) { $pressureActive = $active; $pressureBudget = $budget }
+        Assert-True -Condition ($budget -le $base) -Message ("a silence budget never exceeds the base one (" + $budget + " of " + $base + ")") | Out-Null
+        if ($budget -lt $base) {
+            $shrunkLines = $shrunkLines + 1
+            if ($active -gt $pressureActive) { $pressureActive = $active; $pressureBudget = $budget }
+        }
     }
-    Write-Summary ("[smoke] pressure budget: lines=" + $budgetLines.Count + " worst_active=" + $pressureActive + " budget_ms=" + $pressureBudget)
-    Assert-True -Condition ($budgetLines.Count -ge 1) -Message "the service logged the collapsed silence budget under pressure (ipc_idle_budget)" | Out-Null
+    Write-Summary ("[smoke] pressure budget: lines=" + $budgetLines.Count + " shrunk=" + $shrunkLines + " worst_active=" + $pressureActive + " budget_ms=" + $pressureBudget)
+    Assert-True -Condition ($shrunkLines -ge 1) -Message "the service logged the collapsed silence budget under pressure (ipc_idle_budget)" | Out-Null
     Assert-True -Condition ($pressureBudget -eq 300) -Message ("the pressure budget is the documented 300 ms (log says " + $pressureBudget + ")") | Out-Null
     Assert-True -Condition ($pressureActive -ge 6) -Message ("the rule fires at six of eight in use (log says " + $pressureActive + ")") | Out-Null
     Assert-True -Condition ($ipcLog.Contains("ipc_silent_evicted")) -Message "the silent peers were dropped and the drop was logged (ipc_silent_evicted)" | Out-Null
