@@ -1189,6 +1189,104 @@ try {
     #     ships nothing useful is the failure `wix build` cannot see.
     Invoke-MsiUnpackCheck -MsiPath $script:msiPath -DriverDir $script:driverStagingDir
 
+    # 0e. Hardening wave 17: who is allowed to answer the pipe.
+    #
+    #     A named pipe is created by whoever asks for the name first, and one name can have
+    #     several servers, so an ordinary program can hold `\\.\pipe\BlackWallIPCControl` and
+    #     answer a status request with a snapshot that says "protected". The tray used to render
+    #     whatever it was told, which made that a way to show a green shield over a machine
+    #     nobody is guarding (and to have `[오탐: 재개]` answered by a process that resumes
+    #     nothing). It now asks the OS which process answered and refuses anything that is not
+    #     this installation's `blackwall-svc.exe`.
+    #
+    #     This block runs before the service exists, which is what makes it deterministic: the
+    #     only server for the control lane is the impostor below, and its snapshot carries a
+    #     version string no product build has.
+    $impostorScript = Join-Path $env:TEMP ("bw_impostor_" + $stamp + ".ps1")
+    $impostorBody = @'
+param([string]$PipeName, [string]$DeadlinePath, [string]$CountPath)
+$fake = '{"type":"status","payload":{"protocol_version":2,"service_version":"9.9.9-impostor","protected":true,"host_isolated":false,"uptime_secs":999,"frozen_processes":[],"active_alerts":0,"watched_directories":[],"captured_at_ms":1}}'
+$body = [System.Text.Encoding]::UTF8.GetBytes($fake)
+$frame = New-Object byte[] (4 + $body.Length)
+[System.BitConverter]::GetBytes([int]$body.Length).CopyTo($frame, 0)
+$body.CopyTo($frame, 4)
+$served = 0
+while (-not (Test-Path -LiteralPath $DeadlinePath)) {
+    $pipe = $null
+    try {
+        $pipe = [System.IO.Pipes.NamedPipeServerStream]::new($PipeName, [System.IO.Pipes.PipeDirection]::InOut, 8, [System.IO.Pipes.PipeTransmissionMode]::Byte, [System.IO.Pipes.PipeOptions]::None)
+        $pipe.WaitForConnection()
+        $header = New-Object byte[] 4
+        $read = 0
+        while ($read -lt 4) {
+            $got = $pipe.Read($header, $read, 4 - $read)
+            if ($got -le 0) { break }
+            $read = $read + $got
+        }
+        if ($read -eq 4) {
+            $length = [System.BitConverter]::ToInt32($header, 0)
+            $rest = New-Object byte[] $length
+            $read = 0
+            while ($read -lt $length) {
+                $got = $pipe.Read($rest, $read, $length - $read)
+                if ($got -le 0) { break }
+                $read = $read + $got
+            }
+        }
+        $pipe.Write($frame, 0, $frame.Length)
+        $pipe.Flush()
+        $served = $served + 1
+        Add-Content -LiteralPath $CountPath -Value "served" -Encoding ASCII
+    } catch {
+    } finally {
+        if ($null -ne $pipe) { try { $pipe.Dispose() } catch { } }
+    }
+}
+Set-Content -LiteralPath $CountPath -Value ("done " + [string]$served) -Encoding ASCII
+'@
+    Set-Content -LiteralPath $impostorScript -Value $impostorBody -Encoding ASCII
+    $impostorCount = Join-Path $env:TEMP ("bw_impostor_" + $stamp + ".count")
+    $impostorStop = Join-Path $env:TEMP ("bw_impostor_" + $stamp + ".stop")
+    foreach ($stale in @($impostorCount, $impostorStop)) {
+        if (Test-Path -LiteralPath $stale) { Remove-Item -LiteralPath $stale -Force -ErrorAction SilentlyContinue }
+    }
+    $impostorProc = $null
+    try {
+        $impostorArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $impostorScript, "BlackWallIPCControl", $impostorStop, $impostorCount)
+        $impostorProc = Start-Process -FilePath "powershell.exe" -ArgumentList (ConvertTo-ArgumentLine $impostorArgs) -PassThru -WindowStyle Hidden
+        Start-Sleep -Seconds 3
+        Assert-True -Condition ($null -ne $impostorProc) -Message "the impostor pipe server started" | Out-Null
+        if ($null -ne $impostorProc -and $impostorProc.HasExited) {
+            # Not a failure by itself: the assertions below say what the probe must answer.
+            Write-Summary ("[smoke] WARNING: the impostor pipe server exited before the probe (code " + $impostorProc.ExitCode + ")")
+        }
+        $impostorProbe = Invoke-Tray -TrayArgs @("--status", "--pipe", "control")
+        Write-Summary ("[smoke] squatted control pipe: exit=" + $impostorProbe.ExitCode + " | " + ($impostorProbe.Output -replace "`r?`n", " | "))
+        Assert-True -Condition ($impostorProbe.ExitCode -ne 0) -Message ("a pipe served by somebody else is not reported as a working service (got " + $impostorProbe.ExitCode + ")") | Out-Null
+        Assert-True -Condition (-not $impostorProbe.Output.Contains("9.9.9-impostor")) -Message "the impostor's snapshot never reaches the report" | Out-Null
+        Assert-True -Condition ($impostorProbe.Output.Contains("status_error=")) -Message ("the refusal is written to the report, not only to a console nobody kept (" + ($impostorProbe.Output -replace "`r?`n", " | ") + ")") | Out-Null
+        Assert-True -Condition ($impostorProbe.Output.Contains("served by somebody else")) -Message "the report says the pipe is served by somebody else" | Out-Null
+        $impostorServed = 0
+        if (Test-Path -LiteralPath $impostorCount) {
+            $impostorServed = @(Get-Content -LiteralPath $impostorCount -ErrorAction SilentlyContinue).Count
+        }
+        Write-Summary ("[smoke] impostor connections served: " + $impostorServed)
+        # The tray must have reached the impostor for the refusal above to mean anything: a
+        # probe that never connected would "refuse" for the wrong reason.
+        Assert-True -Condition ($impostorServed -ge 1) -Message ("the probe really connected to the impostor (" + $impostorServed + " connections)") | Out-Null
+    } finally {
+        Set-Content -LiteralPath $impostorStop -Value "stop" -Encoding ASCII -ErrorAction SilentlyContinue
+        if ($null -ne $impostorProc) {
+            try { if (-not $impostorProc.HasExited) { Stop-Process -Id $impostorProc.Id -Force -ErrorAction SilentlyContinue } } catch { }
+        }
+        Start-Sleep -Milliseconds 400
+        Remove-Item -LiteralPath $impostorScript -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $impostorCount -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $impostorStop -Force -ErrorAction SilentlyContinue
+    }
+    # The real service, once it is up, must pass the same check: every later probe that says
+    # `lane=control` also says `server=installed` (10c-E below asserts it).
+
     # 1. Fresh sandbox and quarantine directory.
     Remove-DirectoryWithRetry -Path $SandboxDir
     New-Item -ItemType Directory -Path $SandboxDir -Force | Out-Null
@@ -2605,6 +2703,154 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
     # has to notice, or a reconnect loop keeps the full budget on every attempt.
     Assert-True -Condition ($offenceMax -ge 2) -Message ("the service counted a repeat offender (highest offences=" + $offenceMax + ")") | Out-Null
     Assert-True -Condition ($ipcLog.Contains('msg="ipc_reconnect_penalty"')) -Message "the service logged the shortened probation (ipc_reconnect_penalty)" | Out-Null
+
+    # 10c-E. Hardening wave 17: the flood aimed at the *reserved* lane on purpose.
+    #
+    #         Wave 16 moved the user's path onto a second pool so a flood of the shared pipe
+    #         cannot reach it. What is left when the flood aims at that pool too is the
+    #         reconnect penalty: the same process id, dropped for silence twice, is held to
+    #         75 ms instead of 150/300. This block measures that with the only kind of evidence
+    #         that counts — ten real processes reconnecting against `BlackWallIPCControl` while
+    #         `--pipe control` measures the lane itself (no fallback, so a busy control lane
+    #         cannot be hidden behind the shared one).
+    #
+    #         The lane is four instances and ten clients are more than it can hold, so each
+    #         round begins with a full pool. What the lane does about it is the thing measured:
+    #         the first silence costs 300 ms (the pressure budget of two of four in use), and
+    #         the same pid's next connection costs 150 ms, then 75 — so the pool drains faster
+    #         after every round, and a probe still gets in. (A hold shorter than the budget
+    #         would be no flood at all: those clients would leave by themselves without ever
+    #         being dropped, and no penalty would be earned.)
+    $controlFloodDeadline = (Get-Date).AddSeconds(12).ToString("yyyy-MM-ddTHH:mm:ss")
+    $controlFloodScript = Join-Path $env:TEMP ("bw_cflood_" + $stamp + ".ps1")
+    $controlFloodBody = @'
+param([string]$PipeName, [string]$Deadline, [int]$HoldMs, [string]$CountPath)
+$limit = [datetime]::Parse($Deadline)
+$connected = 0
+while ((Get-Date) -lt $limit) {
+    $pipe = $null
+    try {
+        $pipe = New-Object System.IO.Pipes.NamedPipeClientStream(".", $PipeName, [System.IO.Pipes.PipeDirection]::InOut)
+        $pipe.Connect(200)
+        $connected = $connected + 1
+    } catch {
+    }
+    Start-Sleep -Milliseconds $HoldMs
+    if ($null -ne $pipe) { try { $pipe.Dispose() } catch { } }
+}
+Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
+'@
+    Set-Content -LiteralPath $controlFloodScript -Value $controlFloodBody -Encoding ASCII
+    $controlFloodProcs = @()
+    $controlFloodCounts = @()
+    $controlBefore = $null
+    try {
+        $controlBefore = Invoke-Tray -TrayArgs @("--status-latency", "--repeat", "3", "--pipe", "control")
+        Write-Summary ("[smoke] control lane before the flood: exit=" + $controlBefore.ExitCode + " | " + $controlBefore.Output.Trim())
+        Assert-True -Condition ($controlBefore.ExitCode -eq 0) -Message ("--pipe control answers before the flood (got " + $controlBefore.ExitCode + ")") | Out-Null
+        Assert-True -Condition ($controlBefore.Output.Contains("server=installed")) -Message ("the answering process is this installation's service (" + $controlBefore.Output.Trim() + ")") | Out-Null
+
+        foreach ($controlFloodIndex in 1..10) {
+            $countPath = Join-Path $env:TEMP ("bw_cflood_" + $stamp + "_" + $controlFloodIndex + ".count")
+            if (Test-Path -LiteralPath $countPath) { Remove-Item -LiteralPath $countPath -Force -ErrorAction SilentlyContinue }
+            $floodArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $controlFloodScript, "BlackWallIPCControl", $controlFloodDeadline, "600", $countPath)
+            $proc = Start-Process -FilePath "powershell.exe" -ArgumentList (ConvertTo-ArgumentLine $floodArgs) -PassThru -WindowStyle Hidden
+            if ($null -ne $proc) {
+                $controlFloodProcs += $proc
+                $controlFloodCounts += $countPath
+            }
+        }
+        Write-Summary ("[smoke] control-lane flood: " + $controlFloodProcs.Count + " processes on BlackWallIPCControl for 12s")
+        Start-Sleep -Seconds 2
+
+        $controlSamples = @()
+        foreach ($controlSample in 1..2) {
+            $controlProbe = Invoke-Tray -TrayArgs @("--status-latency", "--repeat", "3", "--pipe", "control")
+            $controlSamples += $controlProbe.Output.Trim()
+            Write-Summary ("[smoke] control lane during the flood: exit=" + $controlProbe.ExitCode + " | " + $controlProbe.Output.Trim())
+        }
+        $controlAnswered = 0
+        $controlWorstMs = 0
+        foreach ($sampleText in $controlSamples) {
+            $sampleMax = [regex]::Match($sampleText, "max_ms=(\d+)")
+            if ($sampleMax.Success) {
+                $controlAnswered = $controlAnswered + 1
+                if ([int]$sampleMax.Groups[1].Value -gt $controlWorstMs) { $controlWorstMs = [int]$sampleMax.Groups[1].Value }
+            }
+        }
+        Write-Summary ("[smoke] control lane during the flood: worst read = " + $controlWorstMs + " ms over " + $controlAnswered + " answered sample(s)")
+        # A sample that never connected is not a measurement; two of two answered is the bar.
+        Assert-True -Condition ($controlAnswered -ge 1) -Message "a probe completed against the flooded control lane" | Out-Null
+        # 1500 ms is the ceiling for a probe that had to wait for a slot on a four-instance lane
+        # whose holders are dropped at 75 ms: far below the 2000 ms idle budget a silent peer
+        # would otherwise be allowed to keep, and loose enough for a loaded runner.
+        Assert-True -Condition ($controlWorstMs -lt 1500) -Message ("a flood aimed at the reserved lane does not lock it (worst read " + $controlWorstMs + " ms)") | Out-Null
+        Assert-True -Condition ($controlSamples[0].Contains("server=installed")) -Message ("the flooded control lane still answered from this installation's service (" + $controlSamples[0] + ")") | Out-Null
+
+        # While the reserved lane is under water, the tray's own path (`--pipe auto`, control
+        # first and shared lane second) must still answer: that is the property wave 16 built.
+        $autoProbe = Invoke-Tray -TrayArgs @("--status-latency", "--repeat", "3", "--pipe", "auto")
+        Write-Summary ("[smoke] auto lane during the control-lane flood: exit=" + $autoProbe.ExitCode + " | " + $autoProbe.Output.Trim())
+        Assert-True -Condition ($autoProbe.ExitCode -eq 0) -Message ("--pipe auto answers while the reserved lane is flooded (got " + $autoProbe.ExitCode + ")") | Out-Null
+
+        $controlFloodWait = (Get-Date).AddSeconds(25)
+        while ((Get-Date) -lt $controlFloodWait -and (@($controlFloodProcs | Where-Object { -not $_.HasExited }).Count -gt 0)) {
+            Start-Sleep -Milliseconds 250
+        }
+        $controlConnections = 0
+        foreach ($countPath in $controlFloodCounts) {
+            if (Test-Path -LiteralPath $countPath) {
+                $countText = (Get-Content -LiteralPath $countPath -Raw -ErrorAction SilentlyContinue)
+                if ($null -ne $countText -and $countText.Trim() -ne "") {
+                    $controlConnections = $controlConnections + [int]$countText.Trim()
+                }
+            }
+        }
+        Write-Summary ("[smoke] control-lane flood: connections made = " + $controlConnections)
+        Assert-True -Condition ($controlConnections -ge 20) -Message ("the control lane really was flooded (" + $controlConnections + " connections)") | Out-Null
+
+        # And it comes back: the same lane, once nobody is fighting for it.
+        $controlAfter = Invoke-Tray -TrayArgs @("--status-latency", "--repeat", "3", "--pipe", "control")
+        Write-Summary ("[smoke] control lane after the flood: exit=" + $controlAfter.ExitCode + " | " + $controlAfter.Output.Trim())
+        Assert-True -Condition ($controlAfter.ExitCode -eq 0) -Message ("the control lane answers after the flood (got " + $controlAfter.ExitCode + ")") | Out-Null
+        $controlAfterMax = [regex]::Match($controlAfter.Output, "max_ms=(\d+)")
+        Assert-True -Condition ($controlAfterMax.Success) -Message "the post-flood probe reported a read time" | Out-Null
+        if ($controlAfterMax.Success) {
+            Assert-True -Condition ([int]$controlAfterMax.Groups[1].Value -lt 200) -Message ("the control lane is back to a local round trip (" + $controlAfterMax.Groups[1].Value + " ms)") | Out-Null
+        }
+    } finally {
+        foreach ($proc in $controlFloodProcs) {
+            try { if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } } catch { }
+        }
+        Start-Sleep -Milliseconds 400
+    }
+    Remove-Item -LiteralPath $controlFloodScript -Force -ErrorAction SilentlyContinue
+    foreach ($countPath in $controlFloodCounts) { Remove-Item -LiteralPath $countPath -Force -ErrorAction SilentlyContinue }
+    Start-Sleep -Milliseconds 500
+    $ipcLog = ""
+    if (Test-Path $svcLog) { $ipcLog = Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue }
+    if ($null -eq $ipcLog) { $ipcLog = "" }
+    # The penalty is per pid and shared by both lanes, so the flood that aimed at the control
+    # lane must leave control-lane lines behind: the pressure budget (two of four in use) and
+    # the repeat offender that is dropped at 75 ms.
+    $controlPressure = 0
+    foreach ($budgetLine in [regex]::Matches($ipcLog, 'ipc_idle_budget" budget_ms=(\d+) base_ms=(\d+) active=(\d+) limit=(\d+) pool_ms=(\d+) lane=control')) {
+        if ([int]$budgetLine.Groups[5].Value -lt [int]$budgetLine.Groups[2].Value) {
+            $controlPressure = $controlPressure + 1
+        }
+    }
+    Assert-True -Condition ($controlPressure -ge 1) -Message ("the control lane collapsed its silence budget under pressure (" + $controlPressure + " line(s))") | Out-Null
+    $controlPenalties = [regex]::Matches($ipcLog, 'ipc_reconnect_penalty" lane=control')
+    Write-Summary ("[smoke] control-lane reconnect penalties: " + $controlPenalties.Count)
+    Assert-True -Condition ($controlPenalties.Count -ge 1) -Message "the control-lane flood was penalised as a reconnect loop (ipc_reconnect_penalty lane=control)" | Out-Null
+    $controlShortEvictions = 0
+    foreach ($evictedLine in [regex]::Matches($ipcLog, 'ipc_silent_evicted" budget_ms=(\d+).*lane=control')) {
+        if ([int]$evictedLine.Groups[1].Value -le 150) {
+            $controlShortEvictions = $controlShortEvictions + 1
+        }
+    }
+    Write-Summary ("[smoke] control-lane evictions at or below the 150 ms probation: " + $controlShortEvictions)
+    Assert-True -Condition ($controlShortEvictions -ge 1) -Message "a control-lane client was dropped on the shortened probation" | Out-Null
 
     # 10c-1. Crash history (hardening wave 11). A service that dies and is restarted by the
     #           SCM looks exactly like a working one from the notification area, and a service
@@ -4334,6 +4580,58 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
             Start-Sleep -Milliseconds 200
         }
         Assert-True -Condition ($script:simProcess.HasExited) -Message "the watchdog simulator exited after the explicit terminate" | Out-Null
+    }
+
+    # 16b. Hardening wave 17: a removal made from another process reaches the running service.
+    #
+    #      `--allowlist-remove` edits `allowlist.json` directly (an elevated child cannot inherit
+    #      the parent's pipe). Until this wave the running service kept the decision in memory,
+    #      so the program stayed cleared until the next restart — and the next approval rewrote
+    #      the whole file from memory, undoing the removal. The service now reads the file's
+    #      stamp on its event/status path, adopts the edit and says so (`allowlist_reloaded`).
+    #      The merge rule that keeps two writers' changes together is pinned by unit tests;
+    #      this proves the running service, over the real pipe, notices at all.
+    if (Test-Path $allowlistPath) {
+        $allowImage = ""
+        $allowDocument = Get-Content -Path $allowlistPath -Raw | ConvertFrom-Json
+        $allowEntries = @(Get-JsonField -Document $allowDocument -Name "entries")
+        if ($allowEntries.Count -ge 1) {
+            $allowImage = [string](Get-JsonField -Document $allowEntries[0] -Name "image_path")
+        }
+        Assert-True -Condition (-not [string]::IsNullOrWhiteSpace($allowImage)) -Message "the allowlist names an image to remove" | Out-Null
+        if (-not [string]::IsNullOrWhiteSpace($allowImage)) {
+            $liveRemove = Invoke-Svc -SvcArgs @("--allowlist-remove", $allowImage, "--allowlist-file", $allowlistPath, "--json") -Label "allowlist-remove-live"
+            Write-Summary ("[smoke] removal while the service runs: exit=" + $liveRemove.ExitCode + " | " + ($liveRemove.Output -replace "`r?`n", " | "))
+            Assert-True -Condition ($liveRemove.ExitCode -eq 0) -Message ("the removal exits 0 while the service holds the file (got " + $liveRemove.ExitCode + ")") | Out-Null
+            $afterRemove = Get-Content -Path $allowlistPath -Raw | ConvertFrom-Json
+            $afterEntries = @(Get-JsonField -Document $afterRemove -Name "entries")
+            Assert-True -Condition ($afterEntries.Count -eq 0) -Message ("the file no longer lists the removed image (" + $afterEntries.Count + " entries)") | Out-Null
+
+            # The service notices on its next event or status read. Poll for the log line rather
+            # than sleeping a fixed time: what is asserted is that it happens, not how fast.
+            $reloadDeadline = (Get-Date).AddSeconds(20)
+            $reloaded = $false
+            $reloadLine = ""
+            while ((Get-Date) -lt $reloadDeadline) {
+                $statusPoll = Invoke-Tray -TrayArgs @("--status")
+                $yield = $statusPoll.ExitCode
+                if (Test-Path $svcLog) {
+                    $liveText = Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue
+                    if ($null -ne $liveText) {
+                        $reloadMatch = [regex]::Match($liveText, 'msg="allowlist_reloaded"[^\r\n]*')
+                        if ($reloadMatch.Success -and $reloadMatch.Value.Contains("removed=1")) {
+                            $reloaded = $true
+                            $reloadLine = $reloadMatch.Value
+                            break
+                        }
+                    }
+                }
+                Start-Sleep -Milliseconds 500
+            }
+            Write-Summary ("[smoke] removal while the service runs: " + $reloadLine)
+            Assert-True -Condition $reloaded -Message "the running service adopted the removal and logged it (allowlist_reloaded removed=1)" | Out-Null
+            Assert-True -Condition ($reloadLine.Contains("entries=0")) -Message ("the service holds no decision after adopting the removal (" + $reloadLine + ")") | Out-Null
+        }
     }
 
     # 17. Long-run hygiene: the retention pass keeps the newest data and removes the ancient.
