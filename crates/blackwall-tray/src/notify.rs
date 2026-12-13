@@ -895,6 +895,22 @@ pub fn selftest_lines() -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    /// Serialises the tests that touch the process-wide balloon state.
+    ///
+    /// `LAST_SHOWN` / `PENDING_TABS` are one global pair, and almost every test here reads or
+    /// writes them through `NotificationCenter::poll`. Running them in parallel lets one test's
+    /// `clear_balloon_state()` land inside another's sequence — the Windows runner saw
+    /// `pending_tabs()` return 0 right after a press had been queued (run 49042983728, a
+    /// docs-only push, so the code was already green). The lock is taken by every test in this
+    /// module; a poisoned lock is still a lock, so the guard recovers it instead of failing the
+    /// next test too.
+    static BALLOON_STATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn balloon_state_lock() -> std::sync::MutexGuard<'static, ()> {
+        BALLOON_STATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
     use super::*;
     use blackwall_core::ipc::{FrozenProcess, StatusSnapshot};
 
@@ -931,6 +947,7 @@ mod tests {
 
     #[test]
     fn a_freeze_is_announced_once_however_often_the_tray_polls() {
+        let _guard = balloon_state_lock();
         let mut center = NotificationCenter::default();
         let sink = RecordingSink::default();
         let t0 = Instant::now();
@@ -966,6 +983,7 @@ mod tests {
 
     #[test]
     fn two_freezes_at_once_are_two_balloons() {
+        let _guard = balloon_state_lock();
         let mut center = NotificationCenter::default();
         let sink = RecordingSink::default();
         let state = connected(status(vec![frozen(1, 10), frozen(2, 20)], false, true));
@@ -975,6 +993,7 @@ mod tests {
 
     #[test]
     fn isolation_and_protection_are_only_announced_when_they_change() {
+        let _guard = balloon_state_lock();
         let mut center = NotificationCenter::default();
         let sink = RecordingSink::default();
         let t0 = Instant::now();
@@ -1008,6 +1027,7 @@ mod tests {
 
     #[test]
     fn a_failed_poll_is_not_a_state_change() {
+        let _guard = balloon_state_lock();
         let mut center = NotificationCenter::default();
         let sink = RecordingSink::default();
         let t0 = Instant::now();
@@ -1036,6 +1056,7 @@ mod tests {
 
     #[test]
     fn a_restarted_service_starts_with_a_clean_notification_memory() {
+        let _guard = balloon_state_lock();
         // The service was restarted under the tray. The new session froze nothing, so the
         // old session's frozen identities must not silence the first incident of the new one.
         let mut center = NotificationCenter::default();
@@ -1090,6 +1111,7 @@ mod tests {
 
     #[test]
     fn a_doctor_failure_is_rate_limited() {
+        let _guard = balloon_state_lock();
         let mut center = NotificationCenter::default();
         let t0 = Instant::now();
         let first = center.doctor("FAIL", 2, t0);
@@ -1115,6 +1137,7 @@ mod tests {
 
     #[test]
     fn a_sink_that_cannot_show_anything_does_not_cause_a_retry_storm() {
+        let _guard = balloon_state_lock();
         let mut center = NotificationCenter::default();
         let sink = RecordingSink::failing();
         let t0 = Instant::now();
@@ -1127,6 +1150,7 @@ mod tests {
 
     #[test]
     fn the_history_is_bounded_and_dumps_one_line_per_note() {
+        let _guard = balloon_state_lock();
         let mut center = NotificationCenter::default();
         let sink = RecordingSink::default();
         let t0 = Instant::now();
@@ -1154,6 +1178,7 @@ mod tests {
 
     #[test]
     fn long_texts_are_trimmed_to_what_the_shell_shows() {
+        let _guard = balloon_state_lock();
         let note = Notification::new(
             NotificationKind::DoctorFailed,
             Level::Error,
@@ -1167,6 +1192,7 @@ mod tests {
 
     #[test]
     fn the_kind_names_are_stable() {
+        let _guard = balloon_state_lock();
         assert_eq!(NotificationKind::ThreatFrozen.name(), "threat_frozen");
         assert_eq!(
             NotificationKind::IsolationCleared.name(),
@@ -1183,6 +1209,7 @@ mod tests {
 
     #[test]
     fn the_scripted_sequence_is_three_notes_and_no_repeats() {
+        let _guard = balloon_state_lock();
         let lines = selftest_lines();
         let notes: Vec<&String> = lines
             .iter()
@@ -1210,6 +1237,7 @@ mod tests {
 
     #[test]
     fn every_balloon_kind_opens_the_tab_that_can_act_on_it() {
+        let _guard = balloon_state_lock();
         // A freeze is announced with "[오탐: 재개] 또는 [프로세스 종료]" — those buttons are on
         // the overview tab, so that is where a click must land.
         assert_eq!(tab_for(NotificationKind::ThreatFrozen), TargetTab::Overview);
@@ -1227,6 +1255,7 @@ mod tests {
 
     #[test]
     fn the_shell_events_are_classified_without_a_notification_area() {
+        let _guard = balloon_state_lock();
         assert_eq!(classify_event(NIN_BALLOONSHOW), Some(BalloonEvent::Shown));
         assert_eq!(classify_event(NIN_BALLOONHIDE), Some(BalloonEvent::Hidden));
         assert_eq!(
@@ -1243,6 +1272,7 @@ mod tests {
 
     #[test]
     fn the_click_word_is_read_in_every_layout_the_shell_uses() {
+        let _guard = balloon_state_lock();
         // Version 4: icon id in the low word, event in the high word.
         let v4 = (NIN_BALLOONUSERCLICK as i64) << 16 | 0x0001;
         assert_eq!(event_in_word(v4), Some(BalloonEvent::Clicked));
@@ -1260,6 +1290,7 @@ mod tests {
 
     #[test]
     fn a_click_queues_the_tab_of_the_balloon_on_screen() {
+        let _guard = balloon_state_lock();
         clear_balloon_state();
         // No balloon has been shown: a click cannot mean anything yet.
         assert_eq!(on_balloon_event(BalloonEvent::Clicked), None);
@@ -1286,6 +1317,7 @@ mod tests {
 
     #[test]
     fn a_timeout_never_opens_a_window() {
+        let _guard = balloon_state_lock();
         clear_balloon_state();
         remember_shown(NotificationKind::ThreatFrozen);
         assert_eq!(on_balloon_event(BalloonEvent::TimedOut), None);
@@ -1297,6 +1329,7 @@ mod tests {
 
     #[test]
     fn only_a_delivered_balloon_becomes_the_click_target() {
+        let _guard = balloon_state_lock();
         clear_balloon_state();
         let mut center = NotificationCenter::default();
         let refusing = RecordingSink::failing();
@@ -1327,6 +1360,7 @@ mod tests {
 
     #[test]
     fn a_click_and_a_newer_balloon_open_the_newer_tab() {
+        let _guard = balloon_state_lock();
         clear_balloon_state();
         let mut center = NotificationCenter::default();
         let sink = RecordingSink::default();
