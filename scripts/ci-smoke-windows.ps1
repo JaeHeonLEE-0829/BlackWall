@@ -40,7 +40,7 @@
          a deleted output must be the only file redone, a truncated checkpoint must be a
          warning rather than a failed batch, and `--progress-jsonl` must stream one JSON
          line per finished file on stderr,
-     12. runs `--doctor --json` (fourteen checks, versioned document, no failure on a host
+     12. runs `--doctor --json` (fifteen checks, versioned document, no failure on a host
          without the driver) and `--sync-feed-only` against a closed port (the real TLS
          transport must report `status=offline` and exit 0); a stale isolation marker must be
          cleaned by the repairing run and left alone by `--no-repair`, and the intel database
@@ -1254,6 +1254,10 @@ Set-Content -LiteralPath $CountPath -Value ("done " + [string]$served) -Encoding
         if (Test-Path -LiteralPath $stale) { Remove-Item -LiteralPath $stale -Force -ErrorAction SilentlyContinue }
     }
     $impostorProc = $null
+    # Initialised before the try so the finally can always clean up, even when the impostor
+    # itself failed to start (a $null path throws inside a catch and hides the real failure).
+    $squatDir = ""
+    $squatService = $null
     try {
         $impostorArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $impostorScript, "BlackWallIPCControl", $impostorStop, $impostorCount)
         $impostorProc = Start-Process -FilePath "powershell.exe" -ArgumentList (ConvertTo-ArgumentLine $impostorArgs) -PassThru -WindowStyle Hidden
@@ -1277,6 +1281,127 @@ Set-Content -LiteralPath $CountPath -Value ("done " + [string]$served) -Encoding
         # The tray must have reached the impostor for the refusal above to mean anything: a
         # probe that never connected would "refuse" for the wrong reason.
         Assert-True -Condition ($impostorServed -ge 1) -Message ("the probe really connected to the impostor (" + $impostorServed + " connections)") | Out-Null
+
+        # 0f. Hardening wave 18: the *service* side of the same question.
+        #
+        #     Wave 17 taught the tray to refuse the impostor's answers, which protects the
+        #     client and leaves the machine with no record of what happened. The service now
+        #     asks the kernel whether its own name was free before it serves it
+        #     (`FILE_FLAG_FIRST_PIPE_INSTANCE`): a success proves the name was ours, and the
+        #     documented refusal (`ERROR_ACCESS_DENIED`) proves it was not, after which the
+        #     holder is identified the way the tray identifies a server. Three facts, all while
+        #     the impostor is still up:
+        #       (a) `--pipe-selfcheck` — the same claim as a one-shot — names the impostor, its
+        #           pid and the free lane, and exits 3,
+        #       (b) the doctor's fifteenth check reports the lane as a failure with the pid,
+        #       (c) a real console service started against a throwaway data folder logs
+        #           `ipc_pipe_squatted` for the held lane, claims the free one, and **still
+        #           answers on the free lane**: a stranger must not be able to take BlackWall's
+        #           IPC away by holding one name.
+        $squatDir = Join-Path $env:TEMP ("BlackWallSquat_CI_" + $stamp)
+        $squatWatch = Join-Path $squatDir "watch"
+        New-Item -ItemType Directory -Path $squatWatch -Force | Out-Null
+        $squatServiceLog = Join-Path $squatDir "squat-svc.log"
+        $squatService = $null
+        $selfcheckRun = Invoke-Svc -SvcArgs @("--pipe-selfcheck", "--json") -Label "pipe-selfcheck-squatted"
+        Write-Summary ("[smoke] --pipe-selfcheck while squatted: exit=" + $selfcheckRun.ExitCode + " | " + ($selfcheckRun.Output -replace "`r?`n", " "))
+        Assert-True -Condition ($selfcheckRun.ExitCode -eq 3) -Message ("--pipe-selfcheck exits 3 when somebody else holds a lane (got " + $selfcheckRun.ExitCode + ")") | Out-Null
+        $selfcheckDocument = ConvertFrom-JsonDocument -Text $selfcheckRun.Output
+        Assert-True -Condition ($null -ne $selfcheckDocument) -Message "--pipe-selfcheck --json prints a JSON document" | Out-Null
+        if ($null -ne $selfcheckDocument) {
+            $selfcheckLanes = @(Get-JsonField -Document $selfcheckDocument -Name "lanes")
+            $selfcheckSquatted = Get-JsonField -Document $selfcheckDocument -Name "squatted"
+            Write-Summary ("[smoke] pipe-selfcheck: lanes=" + $selfcheckLanes.Count + " squatted=" + $selfcheckSquatted)
+            Assert-True -Condition ($selfcheckLanes.Count -eq 2) -Message ("--pipe-selfcheck reports both lanes (got " + $selfcheckLanes.Count + ")") | Out-Null
+            Assert-True -Condition ($selfcheckSquatted -eq 1) -Message ("--pipe-selfcheck counts one squatted lane (got " + $selfcheckSquatted + ")") | Out-Null
+            $controlState = ""
+            $controlHolder = 0
+            $mainState = ""
+            foreach ($laneRow in $selfcheckLanes) {
+                $laneName = [string](Get-JsonField -Document $laneRow -Name "lane")
+                if ($laneName -eq "control") {
+                    $controlState = [string](Get-JsonField -Document $laneRow -Name "state")
+                    $controlHolder = [int](Get-JsonField -Document $laneRow -Name "holder_pid")
+                }
+                if ($laneName -eq "main") {
+                    $mainState = [string](Get-JsonField -Document $laneRow -Name "state")
+                }
+            }
+            Assert-True -Condition ($controlState -eq "impostor") -Message ("the held lane is reported as an impostor (got '" + $controlState + "')") | Out-Null
+            Assert-True -Condition ($mainState -eq "clear") -Message ("the free lane is reported as clear (got '" + $mainState + "')") | Out-Null
+            if ($null -ne $impostorProc) {
+                Assert-True -Condition ($controlHolder -eq $impostorProc.Id) -Message ("the impostor's pid is named (" + $controlHolder + " vs " + $impostorProc.Id + ")") | Out-Null
+            }
+        }
+
+        # (b) The doctor reports the same fact as its fifteenth check.
+        $squatDoctorRun = Invoke-Svc -SvcArgs @(
+            "--doctor", "--json", "--no-repair",
+            "--intel-dir", (Join-Path $squatDir "intel"),
+            "--quarantine-dir", (Join-Path $squatDir "Quarantine"),
+            "--allowlist-file", (Join-Path $squatDir "allowlist.json"),
+            "--watch-dir", $squatWatch
+        ) -Label "doctor-squatted"
+        $squatDoctorDocument = ConvertFrom-JsonDocument -Text $squatDoctorRun.Output
+        Assert-True -Condition ($null -ne $squatDoctorDocument) -Message "the doctor still prints its document while a lane is squatted" | Out-Null
+        if ($null -ne $squatDoctorDocument) {
+            $squatPipeStatus = ""
+            $squatPipeDetail = ""
+            foreach ($check in @(Get-JsonField -Document $squatDoctorDocument -Name "checks")) {
+                if ([string](Get-JsonField -Document $check -Name "id") -eq "ipc-pipe") {
+                    $squatPipeStatus = [string](Get-JsonField -Document $check -Name "status")
+                    $squatPipeDetail = [string](Get-JsonField -Document $check -Name "detail")
+                }
+            }
+            Write-Summary ("[smoke] doctor ipc-pipe (squatted): " + $squatPipeStatus + " " + $squatPipeDetail)
+            Assert-True -Condition ($squatPipeStatus -eq "FAIL") -Message ("the doctor fails ipc-pipe while somebody holds a lane (got '" + $squatPipeStatus + "')") | Out-Null
+            Assert-True -Condition ($squatPipeDetail.Contains("another program")) -Message ("the doctor says another program serves the lane: " + $squatPipeDetail) | Out-Null
+            Assert-True -Condition ($squatPipeDetail.Contains("main: nothing holds")) -Message ("the doctor still reports the free lane as free: " + $squatPipeDetail) | Out-Null
+        }
+
+        # (c) A service started now logs the squatter and serves the free lane.
+        $squatProtect = @("--protect-pid", [string]$PID)
+        foreach ($squatWorker in @(Get-Process -Name "Runner.Worker" -ErrorAction SilentlyContinue)) {
+            $squatProtect += @("--protect-pid", [string]$squatWorker.Id)
+        }
+        $squatArgs = @(
+            "--console",
+            "--watch-dir", $squatWatch,
+            "--quarantine-dir", (Join-Path $squatDir "Quarantine"),
+            "--allowlist-file", (Join-Path $squatDir "allowlist.json"),
+            "--log-file", $squatServiceLog,
+            "--no-canary",
+            "--no-watchdog",
+            "--no-etw",
+            "--no-flt",
+            "--max-seconds", "25"
+        ) + $squatProtect
+        Write-Summary ("[smoke] starting a console service while the control lane is squatted")
+        $squatService = Start-Process -FilePath $svcExe -ArgumentList (ConvertTo-ArgumentLine $squatArgs) -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $squatDir "squat-out.log") -RedirectStandardError (Join-Path $squatDir "squat-err.log")
+        $squatText = ""
+        $squatDeadline = (Get-Date).AddSeconds(25)
+        while ((Get-Date) -lt $squatDeadline) {
+            if (Test-Path $squatServiceLog) {
+                $squatText = Get-Content -Path $squatServiceLog -Raw -ErrorAction SilentlyContinue
+                if ($null -ne $squatText -and $squatText.Contains('msg="ipc_pipe_squatted"')) { break }
+            }
+            Start-Sleep -Milliseconds 250
+        }
+        if ($null -eq $squatText) { $squatText = "" }
+        foreach ($squatLine in ($squatText -split "`r?`n")) {
+            if ($squatLine.Contains("ipc_pipe")) {
+                Write-Summary ("[smoke] | " + $squatLine)
+            }
+        }
+        Assert-True -Condition ($squatText.Contains('msg="ipc_pipe_squatted"')) -Message "a service started while somebody holds a lane logs ipc_pipe_squatted" | Out-Null
+        Assert-True -Condition ($squatText.Contains("lane=control")) -Message "the squatted line names the lane (lane=control)" | Out-Null
+        if ($null -ne $impostorProc) {
+            Assert-True -Condition ($squatText.Contains("holder_pid=" + $impostorProc.Id)) -Message ("the squatted line names the holder's pid (" + $impostorProc.Id + ")") | Out-Null
+        }
+        Assert-True -Condition ($squatText.Contains('msg="ipc_pipe_claimed"')) -Message "the free lane is claimed with an info line (ipc_pipe_claimed)" | Out-Null
+        $squatLaneProbe = Invoke-Tray -TrayArgs @("--status", "--pipe", "main")
+        Write-Summary ("[smoke] --status --pipe main while control is squatted: exit=" + $squatLaneProbe.ExitCode)
+        Assert-True -Condition ($squatLaneProbe.ExitCode -eq 0) -Message ("the free lane answers while the other one is squatted (got " + $squatLaneProbe.ExitCode + ")") | Out-Null
     } finally {
         Set-Content -LiteralPath $impostorStop -Value "stop" -Encoding ASCII -ErrorAction SilentlyContinue
         if ($null -ne $impostorProc) {
@@ -1286,6 +1411,14 @@ Set-Content -LiteralPath $CountPath -Value ("done " + [string]$served) -Encoding
         Remove-Item -LiteralPath $impostorScript -Force -ErrorAction SilentlyContinue
         Remove-Item -LiteralPath $impostorCount -Force -ErrorAction SilentlyContinue
         Remove-Item -LiteralPath $impostorStop -Force -ErrorAction SilentlyContinue
+        if ($null -ne $squatService) {
+            try { if (-not $squatService.HasExited) { Stop-Process -Id $squatService.Id -Force -ErrorAction SilentlyContinue } } catch { }
+            Start-Sleep -Milliseconds 400
+            Write-Summary ("[smoke] stopped the squatted-lane service")
+        }
+        if (Test-Path $squatDir) {
+            Remove-DirectoryWithRetry -Path $squatDir
+        }
     }
     # The real service, once it is up, must pass the same check: every later probe that says
     # `lane=control` also says `server=installed` (10c-E below asserts it).
@@ -1356,6 +1489,36 @@ Set-Content -LiteralPath $CountPath -Value ("done " + [string]$served) -Encoding
     if (-not (Assert-True -Condition $watchStarted -Message "directory watcher armed")) {
         Show-LogTail -Path $svcLog
         throw "watcher never started"
+    }
+
+    # 3a. Hardening wave 18: the running service claims both names, and the one-shot answers
+    #     agree with it. The start-up claim logged `ipc_pipe_claimed` for every lane; the probe
+    #     now sees a service image on both, which is what makes the tray's `server=installed`
+    #     answer possible.
+    $readyText = ""
+    if (Test-Path $svcLog) {
+        $readyText = Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue
+    }
+    if ($null -eq $readyText) { $readyText = "" }
+    foreach ($claimLane in @("main", "control")) {
+        Assert-True -Condition ($readyText.Contains('msg="ipc_pipe_claimed"') -and $readyText.Contains("lane=" + $claimLane)) -Message ("the service claimed the " + $claimLane + " lane at start-up (ipc_pipe_claimed)") | Out-Null
+    }
+    Assert-True -Condition (-not $readyText.Contains('msg="ipc_pipe_squatted"')) -Message "no lane was squatted when this run started" | Out-Null
+    $liveSelfcheck = Invoke-Svc -SvcArgs @("--pipe-selfcheck", "--json") -Label "pipe-selfcheck-live"
+    Write-Summary ("[smoke] --pipe-selfcheck with the service up: exit=" + $liveSelfcheck.ExitCode + " | " + ($liveSelfcheck.Output -replace "`r?`n", " "))
+    Assert-True -Condition ($liveSelfcheck.ExitCode -eq 0) -Message ("--pipe-selfcheck exits 0 when this installation serves both lanes (got " + $liveSelfcheck.ExitCode + ")") | Out-Null
+    $liveSelfcheckDocument = ConvertFrom-JsonDocument -Text $liveSelfcheck.Output
+    if ($null -ne $liveSelfcheckDocument) {
+        foreach ($laneRow in @(Get-JsonField -Document $liveSelfcheckDocument -Name "lanes")) {
+            $laneName = [string](Get-JsonField -Document $laneRow -Name "lane")
+            $laneState = [string](Get-JsonField -Document $laneRow -Name "state")
+            $laneHolder = [int](Get-JsonField -Document $laneRow -Name "holder_pid")
+            Write-Summary ("[smoke] pipe-selfcheck " + $laneName + ": state=" + $laneState + " holder_pid=" + $laneHolder)
+            Assert-True -Condition ($laneState -eq "service") -Message ("the " + $laneName + " lane is served by a service image (got '" + $laneState + "')") | Out-Null
+            Assert-True -Condition ($laneHolder -eq $script:svcProcess.Id) -Message ("the " + $laneName + " lane names the running service's pid (" + $laneHolder + " vs " + $script:svcProcess.Id + ")") | Out-Null
+        }
+        $liveSquatted = Get-JsonField -Document $liveSelfcheckDocument -Name "squatted"
+        Assert-True -Condition ($liveSquatted -eq 0) -Message ("nothing is squatted while the service serves both lanes (got " + $liveSquatted + ")") | Out-Null
     }
 
     # 3b. Phase 2 telemetry: the kernel ETW session and the decoy watchdogs.
@@ -2150,7 +2313,7 @@ Set-Content -LiteralPath $CountPath -Value ("done " + [string]$served) -Encoding
         }
     }
 
-    # 10c. Self-diagnostics: fourteen checks, a versioned JSON document, and a non-failing run
+    # 10c. Self-diagnostics: fifteen checks, a versioned JSON document, and a non-failing run
     #      on a host that has no driver loaded (warnings are not failures).
     $doctorDir = Join-Path $env:TEMP ("BlackWallDoctor_CI_" + $stamp)
     $doctorRun = Invoke-Svc -SvcArgs @(
@@ -2169,7 +2332,7 @@ Set-Content -LiteralPath $CountPath -Value ("done " + [string]$served) -Encoding
         $doctorOverall = Get-JsonField -Document $doctorDocument -Name "overall"
         Write-Summary ("[smoke] doctor: schema=" + $doctorSchema + " overall=" + $doctorOverall + " checks=" + $doctorChecks.Count)
         Assert-True -Condition ($doctorSchema -eq 1) -Message ("doctor JSON schema_version is 1 (got " + $doctorSchema + ")") | Out-Null
-        Assert-True -Condition ($doctorChecks.Count -eq 14) -Message ("doctor reported 14 checks (got " + $doctorChecks.Count + ")") | Out-Null
+        Assert-True -Condition ($doctorChecks.Count -eq 15) -Message ("doctor reported 15 checks (got " + $doctorChecks.Count + ")") | Out-Null
         $doctorIds = @()
         foreach ($check in $doctorChecks) {
             $checkId = Get-JsonField -Document $check -Name "id"
@@ -2178,7 +2341,7 @@ Set-Content -LiteralPath $CountPath -Value ("done " + [string]$served) -Encoding
             Write-Summary ("[smoke] doctor check: " + $checkId + " = " + $checkStatus)
             Assert-True -Condition (@("PASS", "WARN", "FAIL") -contains [string]$checkStatus) -Message ("doctor check " + $checkId + " has a valid status") | Out-Null
         }
-        foreach ($requiredId in @("kernel-port", "etw", "intel-db", "config-json", "font", "data-dir", "driver-staging", "isolation-state", "retention", "startup-lock", "intel-rules", "service-recovery", "firewall-engine", "crash-loop")) {
+        foreach ($requiredId in @("kernel-port", "etw", "intel-db", "config-json", "font", "data-dir", "driver-staging", "isolation-state", "retention", "startup-lock", "intel-rules", "service-recovery", "firewall-engine", "crash-loop", "ipc-pipe")) {
             Assert-True -Condition ($doctorIds -contains $requiredId) -Message ("doctor reports the " + $requiredId + " check") | Out-Null
         }
         # No driver is loaded on a runner, so that check must never claim PASS.
@@ -2247,7 +2410,7 @@ Set-Content -LiteralPath $CountPath -Value ("done " + [string]$served) -Encoding
         $elevSchema = Get-JsonField -Document $elevDocument -Name "schema_version"
         Write-Summary ("[smoke] doctor --out document: schema=" + $elevSchema + " checks=" + $elevChecks.Count)
         Assert-True -Condition ($elevSchema -eq 1) -Message ("the --out document keeps schema 1 (got " + $elevSchema + ")") | Out-Null
-        Assert-True -Condition ($elevChecks.Count -eq 14) -Message ("the --out document carries 14 checks (got " + $elevChecks.Count + ")") | Out-Null
+        Assert-True -Condition ($elevChecks.Count -eq 15) -Message ("the --out document carries 15 checks (got " + $elevChecks.Count + ")") | Out-Null
     }
 
     # (b) The tray reads it back exactly as the elevated worker would, and deletes it.
@@ -2255,7 +2418,7 @@ Set-Content -LiteralPath $CountPath -Value ("done " + [string]$served) -Encoding
     Write-Summary ("[smoke] tray --doctor-from-out: exit=" + $fromOut.ExitCode)
     Assert-True -Condition ($fromOut.ExitCode -eq 0) -Message ("--doctor-from-out reads an elevated report (got " + $fromOut.ExitCode + ")") | Out-Null
     Assert-True -Condition ($fromOut.Output.Contains("doctor overall=")) -Message ("the read-back became the doctor view model") | Out-Null
-    Assert-True -Condition ($fromOut.Output.Contains("checks=14")) -Message ("the read-back carries all 14 checks") | Out-Null
+    Assert-True -Condition ($fromOut.Output.Contains("checks=15")) -Message ("the read-back carries all 15 checks") | Out-Null
     Assert-True -Condition ($fromOut.Output.Contains("elevated=")) -Message "the read-back carries the run's own elevation field" | Out-Null
     Assert-True -Condition (Test-Path -LiteralPath $elevOut) -Message "reading a named report does not delete it (only the live repair discards its own temp file)" | Out-Null
 
@@ -3861,7 +4024,7 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
             Assert-True -Condition ($null -ne $idleMarker -and [int]$idleMarker.count -ge 1) -Message ("the index counts the silent peers the flood above evicted (" + [int]$idleMarker.count + ")") | Out-Null
             Write-Summary ("[smoke] bundle log index: markers=" + @($bundleHighlights.markers).Count + " present=" + $bundleHighlights.markers_present + " evicted=" + [int]$idleMarker.count)
             $bundleDoctor = Get-Content -LiteralPath (Join-Path $bundleDir "doctor.json") -Raw -Encoding UTF8 | ConvertFrom-Json
-            Assert-True -Condition (@($bundleDoctor.checks).Count -eq 14) -Message ("the bundle's doctor report has all fourteen checks (got " + @($bundleDoctor.checks).Count + ")") | Out-Null
+            Assert-True -Condition (@($bundleDoctor.checks).Count -eq 15) -Message ("the bundle's doctor report has all fifteen checks (got " + @($bundleDoctor.checks).Count + ")") | Out-Null
             Assert-True -Condition ([int]$bundleDoctor.fixed -eq 0) -Message "exporting a bundle repaired nothing (fixed=0)" | Out-Null
             $bundleText = ""
             foreach ($bundleJson in @(Get-ChildItem -LiteralPath $bundleDir -Recurse -Filter *.json -File)) {
@@ -4289,7 +4452,7 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
         }
     }
     Assert-True -Condition ($doctorTabRun.Output.Contains("loaded=true")) -Message "the doctor tab loaded a report" | Out-Null
-    Assert-True -Condition ($doctorTabRun.Output.Contains("checks=14")) -Message "the doctor tab shows all fourteen checks" | Out-Null
+    Assert-True -Condition ($doctorTabRun.Output.Contains("checks=15")) -Message "the doctor tab shows all fifteen checks" | Out-Null
     Assert-True -Condition ($doctorTabRun.Output.Contains("fixed=0")) -Message "the doctor tab reports the auto-fixed count (nothing to fix here)" | Out-Null
     # Korean is built from code points: this file is UTF-8 without a BOM and PowerShell 5.1
     # would read a literal as ANSI mojibake (KH-004).
@@ -4302,6 +4465,67 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
     Assert-True -Condition ($doctorTabRun.Output.Contains("button id=dashboard:doctor_repair enabled=true")) -Message "the doctor tab offers the repair run" | Out-Null
     Assert-True -Condition ($doctorTabRun.Output.Contains("button id=dashboard:doctor_export enabled=true")) -Message "the doctor tab offers the JSON export" | Out-Null
     Assert-True -Condition (-not $doctorTabRun.Output.Contains("error=")) -Message "the doctor tab run reported no error" | Out-Null
+
+    # 12e. Hardening wave 18: `[지원 번들 내보내기]` without a window.
+    #
+    #      The doctor tab's button runs `blackwall-svc --support-bundle <DIR> --json` as a child
+    #      and folds the answer into the tab. `--print-support-bundle` is that press without a
+    #      desktop: the same child command, the same view model, the same line on screen. A
+    #      UAC-free runner cannot click a button, so this is the only place the whole path is
+    #      proven end to end -- and a bundle that exists only for users with a desktop session
+    #      is a bundle support never receives.
+    $realLocalAppData = $env:LOCALAPPDATA
+    $realProgramDataForBundle = $env:ProgramData
+    $bundleRoot = Join-Path $env:TEMP ("BlackWallBundle_CI_" + $stamp)
+    New-Item -ItemType Directory -Path $bundleRoot -Force | Out-Null
+    $env:LOCALAPPDATA = $bundleRoot
+    $env:ProgramData = $trayDoctorDir
+    $bundleTabRun = $null
+    try {
+        $bundleTabRun = Invoke-Tray -TrayArgs @("--print-support-bundle")
+    } finally {
+        $env:LOCALAPPDATA = $realLocalAppData
+        $env:ProgramData = $realProgramDataForBundle
+    }
+    Write-Summary ("[smoke] tray --print-support-bundle: exit=" + $bundleTabRun.ExitCode)
+    foreach ($bundleTabLine in ($bundleTabRun.Output -split "`r?`n")) {
+        if ($bundleTabLine.Contains("bundle") -or $bundleTabLine.Contains("button id=dashboard:doctor_support_bundle")) {
+            Write-Summary ("[smoke] | " + $bundleTabLine)
+        }
+    }
+    Assert-True -Condition ($bundleTabRun.ExitCode -eq 0) -Message ("--print-support-bundle exits 0 (got " + $bundleTabRun.ExitCode + ")") | Out-Null
+    Assert-True -Condition ($bundleTabRun.Output.Contains("button id=dashboard:doctor_support_bundle enabled=true")) -Message "the tab the dump prints offers the bundle button as enabled" | Out-Null
+    Assert-True -Condition (-not $bundleTabRun.Output.Contains("bundle_error=")) -Message "the bundle run reported no error" | Out-Null
+    $bundleLine = ""
+    foreach ($bundleTabLine in ($bundleTabRun.Output -split "`r?`n")) {
+        if ($bundleTabLine.StartsWith("bundle directory=")) { $bundleLine = $bundleTabLine }
+    }
+    Write-Summary ("[smoke] " + $bundleLine)
+    $bundleMatch = [regex]::Match($bundleLine, '^bundle directory=(.*) redacted=(\d+) exists=(true|false)$')
+    Assert-True -Condition $bundleMatch.Success -Message ("the dump names the folder, the masking count and whether it exists (" + $bundleLine + ")") | Out-Null
+    if ($bundleMatch.Success) {
+        $bundleDirectory = $bundleMatch.Groups[1].Value
+        $bundleRedacted = $bundleMatch.Groups[2].Value
+        Assert-True -Condition ($bundleMatch.Groups[3].Value -eq "true") -Message "the bundle folder the dump names exists" | Out-Null
+        Assert-True -Condition (Test-Path -LiteralPath $bundleDirectory) -Message ("the folder is on disk: " + $bundleDirectory) | Out-Null
+        Assert-True -Condition ($bundleDirectory.StartsWith($bundleRoot)) -Message ("the bundle landed under the per-user folder the tab uses (" + $bundleDirectory + ")") | Out-Null
+        $bundleManifest = Join-Path $bundleDirectory "manifest.json"
+        Assert-True -Condition (Test-Path -LiteralPath $bundleManifest) -Message "the folder carries a manifest.json" | Out-Null
+        if (Test-Path -LiteralPath $bundleManifest) {
+            $bundleDocument = ConvertFrom-JsonDocument -Text (Get-Content -Path $bundleManifest -Raw -Encoding UTF8)
+            Assert-True -Condition ($null -ne $bundleDocument) -Message "the manifest is valid JSON" | Out-Null
+            if ($null -ne $bundleDocument) {
+                $bundleFiles = @(Get-JsonField -Document $bundleDocument -Name "files")
+                Write-Summary ("[smoke] bundle manifest: files=" + $bundleFiles.Count + " redacted=" + $bundleRedacted)
+                Assert-True -Condition ($bundleFiles.Count -ge 1) -Message ("the manifest lists the files in the bundle (got " + $bundleFiles.Count + ")") | Out-Null
+                Assert-True -Condition (-not ((Get-Content -Path $bundleManifest -Raw -Encoding UTF8).Contains('"key_hex"'))) -Message "the manifest carries no key material" | Out-Null
+            }
+            Copy-Item -Path $bundleManifest -Destination (Join-Path $artifactsDir ("bundle-manifest-" + $stamp + ".json")) -Force -ErrorAction SilentlyContinue
+        }
+        Assert-True -Condition ($bundleTabRun.Output.Contains("bundle_line=")) -Message "the tab shows where the bundle went (bundle_line=)" | Out-Null
+        Assert-True -Condition ($bundleTabRun.Output.Contains($bundleDirectory)) -Message "the line on screen names the same folder" | Out-Null
+    }
+    Remove-DirectoryWithRetry -Path $bundleRoot
 
     # 13. False positive resume: NtResumeProcess + WFP unblock + allowlist, over the real pipe.
     $resumeRun = Invoke-Tray -TrayArgs @("--action", "false-positive-resume", "--pid", [string]$simPid, "--note", "ci_smoke_false_positive")
@@ -4832,7 +5056,7 @@ finally {
 
     if ($script:failures -eq 0) {
         Write-Summary ("[smoke] packaging: driver staged in the MSI=" + $script:msiDriverStaged + " msi_bytes=" + $script:msiBytes + " driver_dir=" + $script:driverStagingDir)
-        Write-Summary "[smoke] RESULT: PASS - canary detection, suspension, dump, key recovery, the AES recovery assistant (dry run + byte-identical files), the extreme-condition recovery resilience (BOM, 0-byte and truncated key files, a file held open by another program, Korean/spaced names), the fourteen doctor checks, the offline feed-sync fallback, the WFP emergency escape (--unisolate deleting another process's filters and the live service reconciling), the retention/disk guard (--prune-only) including 0-byte and read-only quarantine artifacts, the single-instance guards for service and tray, the installer upgrade/uninstall audit, the ProgramData ACL (18 PermissionEx rows in the source and in the built MSI), kernel ETW attribution, the decoy watchdog freeze, the three-tab dashboard view model (protection cards, threat banner, timeline, recovery wizard, doctor tab), the recovery selection (--recover-only), the resumable recovery batch (--resume twice, a deleted output redone, a truncated checkpoint survived, JSONL progress on stderr), the free-space gate (a real GetDiskFreeSpaceExW plan and a rehearsed full disk refusing with exit 5 before writing a byte), the shell-restart recovery of both tray icons (TaskbarCreated re-add, folded broadcast, storm, balloon repair), the firewall-engine check and the escape hatch reporting BFE state, the doctor cleaning a stale isolation and leaving a locked database alone, the MSI unpacked content (both binaries byte-identical to the release build, the driver staged, no user data), the installer close handshake (WM_CLOSE stops the tray loop), the three --on-conflict policies (numbered neighbour, skip, no third copy on a rerun), the wizard's on-conflict choice reaching the service, the crash-history ledger and its FAIL/WARN/PASS doctor check, and the tray IPC actions (resume/terminate/host isolation) verified"
+        Write-Summary "[smoke] RESULT: PASS - canary detection, suspension, dump, key recovery, the AES recovery assistant (dry run + byte-identical files), the extreme-condition recovery resilience (BOM, 0-byte and truncated key files, a file held open by another program, Korean/spaced names), the fifteen doctor checks (the IPC pipe-ownership check included), the offline feed-sync fallback, the WFP emergency escape (--unisolate deleting another process's filters and the live service reconciling), the retention/disk guard (--prune-only) including 0-byte and read-only quarantine artifacts, the single-instance guards for service and tray, the installer upgrade/uninstall audit, the ProgramData ACL (18 PermissionEx rows in the source and in the built MSI), kernel ETW attribution, the decoy watchdog freeze, the three-tab dashboard view model (protection cards, threat banner, timeline, recovery wizard, doctor tab), the recovery selection (--recover-only), the resumable recovery batch (--resume twice, a deleted output redone, a truncated checkpoint survived, JSONL progress on stderr), the free-space gate (a real GetDiskFreeSpaceExW plan and a rehearsed full disk refusing with exit 5 before writing a byte), the shell-restart recovery of both tray icons (TaskbarCreated re-add, folded broadcast, storm, balloon repair), the firewall-engine check and the escape hatch reporting BFE state, the doctor cleaning a stale isolation and leaving a locked database alone, the MSI unpacked content (both binaries byte-identical to the release build, the driver staged, no user data), the installer close handshake (WM_CLOSE stops the tray loop), the three --on-conflict policies (numbered neighbour, skip, no third copy on a rerun), the wizard's on-conflict choice reaching the service, the crash-history ledger and its FAIL/WARN/PASS doctor check, and the tray IPC actions (resume/terminate/host isolation) verified"
     } else {
         Write-Summary ("[smoke] RESULT: FAIL - " + $script:failures + " assertion(s) failed")
     }
