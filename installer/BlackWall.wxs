@@ -82,8 +82,18 @@
            Language="1033">
 
     <!-- A major upgrade replaces the previous version in one step; same-version
-         reinstalls are allowed so the E2E script can repair an install. -->
-    <MajorUpgrade AllowSameVersionUpgrades="yes"
+         reinstalls are allowed so the E2E script can repair an install.
+
+         `Schedule="afterInstallValidate"` is written out on purpose, not because it is
+         unusual: it is WiX's default and the only ordering that is safe here. The old
+         product is removed *before* the new one is installed, so the old package's
+         `ServiceControl Remove="uninstall"` deletes the service registration it created —
+         and only that one. Under `afterInstallExecute`/`afterInstallFinalize` the old
+         uninstall would run afterwards and delete the service (and the tray's Run value)
+         that the new package had just installed, leaving an app that looks installed and
+         protects nothing (hardening wave 11 audit). -->
+    <MajorUpgrade Schedule="afterInstallValidate"
+                  AllowSameVersionUpgrades="yes"
                   IgnoreRemoveFailure="yes"
                   DowngradeErrorMessage="A newer version of BlackWall is already installed." />
 
@@ -94,7 +104,16 @@
          message is sent to the tray first (it is an ordinary UI process in the user's
          session), and only after 10 s is the — stateless — UI terminated with exit code 1.
          `RebootPrompt` must be "no" when `TerminateProcess` is set. CloseApplication lives
-         under Package: the schema allows it there, not inside a Component. -->
+         under Package: the schema allows it there, not inside a Component.
+
+         The polite half is only polite because the tray answers it: `blackwall-tray` creates
+         one hidden top-level window whose procedure turns `WM_CLOSE` into an exit request
+         (`crates/blackwall-tray/src/close_window.rs`), so this step normally takes
+         milliseconds and exits 0. Before hardening wave 11 nothing answered `WM_CLOSE`,
+         `DefWindowProcW` destroyed `tray-icon`'s window instead, the process kept running
+         and every upgrade waited the full ten seconds and then killed the tray — leaving a
+         ghost icon in the notification area until the process died. The 10 s terminate stays
+         as the last resort for a tray that is wedged. -->
     <util:CloseApplication Id="CloseTrayOnUpgrade"
                            Target="blackwall-tray.exe"
                            CloseMessage="yes"

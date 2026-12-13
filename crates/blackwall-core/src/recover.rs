@@ -1798,6 +1798,84 @@ fn resumed_row(path: &Path, entry: &CheckpointEntry) -> FileRecovery {
 // Applying a scan
 // ---------------------------------------------------------------------------------------
 
+/// What to do when the plaintext's own name is already taken.
+///
+/// The three answers a user can actually want, and the reason each exists:
+///
+/// * [`ConflictPolicy::Skip`] — "my file is already there, do not touch this folder". The
+///   batch reports the file as skipped and writes nothing, which is what someone does when
+///   they have already restored from a cloud copy and only want the rest.
+/// * [`ConflictPolicy::Rename`] (the default) — write the plaintext under a new, obviously
+///   named neighbour (`report (recovered 1).docx`). Nothing is ever replaced: a wrong guess
+///   about who owns a name cannot cost the user a file.
+/// * [`ConflictPolicy::Overwrite`] — replace what is there. Explicit only (`--overwrite` or
+///   `--on-conflict overwrite`), because it is the one answer that can destroy data.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ConflictPolicy {
+    /// Leave the existing file alone and report the file as skipped.
+    Skip,
+    /// Write to `stem (recovered N).ext` (default).
+    #[default]
+    Rename,
+    /// Replace the existing file.
+    Overwrite,
+}
+
+impl ConflictPolicy {
+    /// The flag value (`skip`, `rename`, `overwrite`).
+    pub const fn name(self) -> &'static str {
+        match self {
+            ConflictPolicy::Skip => "skip",
+            ConflictPolicy::Rename => "rename",
+            ConflictPolicy::Overwrite => "overwrite",
+        }
+    }
+
+    /// Parses the `--on-conflict` value (case-insensitive, surrounding space ignored).
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "skip" => Some(ConflictPolicy::Skip),
+            "rename" => Some(ConflictPolicy::Rename),
+            "overwrite" => Some(ConflictPolicy::Overwrite),
+            _ => None,
+        }
+    }
+
+    /// The policy name that is always accepted, for a message that lists the choices.
+    pub const CHOICES: &'static str = "skip, rename, overwrite";
+}
+
+/// What happened to the name this run wrote to.
+///
+/// Reported per file and counted in the batch, because "recovered 12 files" means something
+/// different when two of them replaced the user's own copies.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ConflictOutcome {
+    /// The plaintext landed under its own name.
+    #[default]
+    None,
+    /// The own name was taken and the plaintext went to `stem (recovered N).ext`.
+    Renamed,
+    /// An existing file was replaced (explicit `overwrite` only).
+    Overwritten,
+}
+
+impl ConflictOutcome {
+    /// Stable lower-case name for the JSON document and the logs.
+    pub const fn name(self) -> &'static str {
+        match self {
+            ConflictOutcome::None => "none",
+            ConflictOutcome::Renamed => "renamed",
+            ConflictOutcome::Overwritten => "overwritten",
+        }
+    }
+
+    /// `true` when the outcome is worth telling the user about.
+    pub const fn is_notable(self) -> bool {
+        !matches!(self, ConflictOutcome::None)
+    }
+}
+
 /// Where recovered files go and how much confidence is accepted.
 ///
 /// The defaults are the safe ones: write beside the encrypted file, refuse guessed layouts,
@@ -1812,7 +1890,17 @@ pub struct ApplyOptions {
     /// Move the encrypted original here after a successful, verified write.
     pub backup_dir: Option<PathBuf>,
     /// Replace an existing target instead of picking a `.recovered` name.
+    ///
+    /// Kept as-is for every existing caller (and for the flags already in the tray and the
+    /// smoke script); it is the same instruction as `on_conflict = Some(Overwrite)`.
     pub overwrite: bool,
+    /// How to answer a target name that is already taken (`--on-conflict`).
+    ///
+    /// `None` derives the answer from [`Self::overwrite`]: `Overwrite` when it is set,
+    /// [`ConflictPolicy::Rename`] otherwise. An `Option` and not a plain enum because
+    /// "the caller said nothing" and "the caller chose rename" must stay distinguishable
+    /// for the older flag to keep its exact meaning (hardening wave 11).
+    pub on_conflict: Option<ConflictPolicy>,
     /// Write (and refresh) `recover_checkpoint.json` in this directory.
     ///
     /// The checkpoint is what makes an interrupted batch resumable: it is rewritten after
@@ -1821,6 +1909,17 @@ pub struct ApplyOptions {
     pub checkpoint_dir: Option<PathBuf>,
     /// Trust a checkpoint in `checkpoint_dir`: skip the files it proves finished.
     pub resume: bool,
+}
+
+impl ApplyOptions {
+    /// The conflict answer this batch really uses.
+    pub fn conflict_policy(&self) -> ConflictPolicy {
+        self.on_conflict.unwrap_or(if self.overwrite {
+            ConflictPolicy::Overwrite
+        } else {
+            ConflictPolicy::Rename
+        })
+    }
 }
 
 /// How a batch reports progress, and whether it should keep going.
@@ -1929,6 +2028,8 @@ pub struct AppliedFile {
     pub key_index: Option<usize>,
     /// Where the encrypted original was moved, when a backup directory was given.
     pub backup_path: Option<PathBuf>,
+    /// What happened to the target name (own name, renamed neighbour, or replaced file).
+    pub conflict: ConflictOutcome,
 }
 
 /// One file that was deliberately left alone.
@@ -1966,6 +2067,12 @@ pub struct ApplyReport {
     pub notes: Vec<String>,
     /// Encrypted files a previous run had already recovered (proof-checked, not re-read).
     pub already_done: Vec<PathBuf>,
+    /// Files left alone because their own name was taken and the conflict policy says not to
+    /// touch it (`--on-conflict skip`, or a link where `overwrite` was refused).
+    ///
+    /// A subset of [`Self::skipped`], counted separately because it answers a different
+    /// question: not "could this file be recovered" but "was there nowhere safe to put it".
+    pub conflict_skipped: usize,
     /// `true` when the batch stopped because the caller asked it to.
     pub stopped: bool,
     /// Checkpoint file this run wrote, when it wrote one.
@@ -2088,26 +2195,175 @@ fn move_to_backup(source: &Path, destination: &Path) -> io::Result<bool> {
     }
 }
 
-fn target_path(scan_root: &Path, file: &FileRecovery, options: &ApplyOptions) -> PathBuf {
-    let parent = target_parent(scan_root, file, options);
-    let candidate = parent.join(&file.suggested_name);
-    if options.overwrite || !candidate.exists() {
-        return candidate;
+/// What is sitting at a path, read **without following links**.
+///
+/// The distinction is the whole point of the type: `Path::exists()` follows a link and a
+/// write to that name would edit whatever the link points at, which is how a recovery pass
+/// becomes a write outside the folder the user chose (KH-087).
+enum Slot {
+    /// Nothing is there: the name is free to take.
+    Free,
+    /// An ordinary file or directory is there.
+    Plain,
+    /// A symbolic link, junction, mount point or other reparse point is there.
+    Link(links::LinkKind),
+    /// The name could not be inspected (permission denied, a parent that is a file, a path
+    /// that is too long, ...). Nothing is known to be in the way.
+    Unreadable,
+}
+
+/// Number of `stem (recovered N).ext` names tried before a file is reported as blocked.
+const MAX_CONFLICT_NAMES: usize = 999;
+/// How many existing neighbours are read looking for an earlier run's plaintext.
+///
+/// Only reached when the own name is taken *and* every candidate matched the earlier slot
+/// loop, and every read is size-filtered first, so the cost of the search in a normal folder
+/// is one `symlink_metadata` per file.
+const MAX_IDENTICAL_SCAN: usize = 64;
+
+fn slot_at(path: &Path) -> Slot {
+    match fs::symlink_metadata(robust::long_path(path)) {
+        Ok(metadata) => match links::link_kind_of(&metadata) {
+            Some(kind) => Slot::Link(kind),
+            None => Slot::Plain,
+        },
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Slot::Free,
+        Err(_) => Slot::Unreadable,
     }
-    let with_suffix = parent.join(format!("{}{RECOVERED_SUFFIX}", file.suggested_name));
-    if !with_suffix.exists() {
-        return with_suffix;
+}
+
+/// `report.docx` + 3 → `report (recovered 3).docx`.
+///
+/// The number goes before the extension on purpose: a recovered document keeps the extension
+/// the user's shell, its preview handler and its "open with" association are looking for,
+/// and a `report.docx (recovered 1)` would open in nothing at all.
+pub fn numbered_name(name: &str, n: usize) -> String {
+    match name.rfind('.') {
+        Some(dot) if dot > 0 && dot + 1 < name.len() => {
+            format!("{} (recovered {n}).{}", &name[..dot], &name[dot + 1..])
+        }
+        // No extension (or a trailing dot): the number goes at the end.
+        _ => format!("{name} (recovered {n})"),
     }
-    for attempt in 2..100 {
-        let numbered = parent.join(format!(
-            "{}{RECOVERED_SUFFIX}.{attempt}",
-            file.suggested_name
-        ));
-        if !numbered.exists() {
-            return numbered;
+}
+
+/// First free `stem (recovered N).ext` beside the encrypted file.
+///
+/// A name that is occupied by a link is skipped rather than used: replacing the link itself
+/// would be harmless, but the read-only retry below clears an attribute through the path, and
+/// a link would carry that to the target.
+fn numbered_free(parent: &Path, name: &str) -> Option<PathBuf> {
+    for n in 1..=MAX_CONFLICT_NAMES {
+        let candidate = parent.join(numbered_name(name, n));
+        if matches!(slot_at(&candidate), Slot::Free) {
+            return Some(candidate);
         }
     }
-    with_suffix
+    None
+}
+
+/// An existing neighbour that already holds exactly this plaintext, if there is one.
+///
+/// This is what makes a second `--recover` over the same folder idempotent without a
+/// checkpoint: the own name may be taken by the locker's garbage (or a cloud copy), while the
+/// plaintext this run would write is already sitting beside it as `report (recovered 1).docx`.
+/// Writing a third copy every time the user presses the button is the kind of quiet clutter
+/// that makes a recovery tool useless.
+fn find_identical(parent: &Path, name: &str, digest: &str, len: u64) -> Option<PathBuf> {
+    let mut candidates = vec![parent.join(name)];
+    for n in 1..=MAX_IDENTICAL_SCAN {
+        candidates.push(parent.join(numbered_name(name, n)));
+    }
+    for candidate in candidates {
+        match slot_at(&candidate) {
+            // The numbering is allocated in order, so the first free slot is where a new
+            // plaintext would go; anything past it is not from an earlier run of this batch.
+            Slot::Free => return None,
+            Slot::Plain => {}
+            // A link is never "the same file": reading it reads the target, and treating
+            // that as proof would silently skip a file the user still needs recovered.
+            Slot::Link(_) | Slot::Unreadable => continue,
+        }
+        let size_matches = fs::metadata(robust::long_path(&candidate))
+            .map(|metadata| metadata.len() == len)
+            .unwrap_or(false);
+        if size_matches && already_identical(&candidate, digest) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Picks the path this file's plaintext goes to, and says what that choice was.
+///
+/// `Err(reason)` means the file must be skipped under the current policy (a name is taken and
+/// the policy says not to touch it, or every numbered name is occupied).
+fn resolve_target(
+    parent: &Path,
+    file: &FileRecovery,
+    policy: ConflictPolicy,
+    notes: &mut Vec<String>,
+) -> Result<(PathBuf, ConflictOutcome), String> {
+    let primary = parent.join(&file.suggested_name);
+    match policy {
+        ConflictPolicy::Overwrite => {
+            // Replacing an ordinary file is the explicit instruction. Replacing a *link* is
+            // not: the write goes through a temporary file and a rename (so the link itself
+            // would go), but the read-only retry reads and clears attributes through the
+            // path, which reaches the target. A link at the recovery name is exactly the
+            // escape this codebase refuses everywhere else (KH-087).
+            match slot_at(&primary) {
+                Slot::Link(kind) => Err(format!(
+                    "{} is {}, so it was not replaced: --on-conflict overwrite never writes \
+                     through a link; remove the link or choose another folder",
+                    primary.display(),
+                    kind.describe()
+                )),
+                Slot::Free => Ok((primary, ConflictOutcome::None)),
+                // A directory in the way is reported by the write itself, with the OS text.
+                Slot::Plain | Slot::Unreadable => Ok((primary, ConflictOutcome::Overwritten)),
+            }
+        }
+        ConflictPolicy::Skip => match slot_at(&primary) {
+            Slot::Free => Ok((primary, ConflictOutcome::None)),
+            Slot::Plain => Err(format!(
+                "{} already exists; --on-conflict skip left it alone",
+                primary.display()
+            )),
+            Slot::Link(kind) => Err(format!(
+                "{} is {}; --on-conflict skip does not write through it",
+                primary.display(),
+                kind.describe()
+            )),
+            // A name that cannot be inspected is not a *known* conflict: attempt the write
+            // and let the OS answer (access denied, not a directory, path too long).
+            Slot::Unreadable => Ok((primary, ConflictOutcome::None)),
+        },
+        ConflictPolicy::Rename => match slot_at(&primary) {
+            Slot::Free => Ok((primary, ConflictOutcome::None)),
+            // Unreadable: nothing is known to be in the way, so the write attempt is what
+            // reports the problem (a parent that is a file, a permission, a long path).
+            Slot::Unreadable => Ok((primary, ConflictOutcome::None)),
+            taken => {
+                if let Slot::Link(kind) = taken {
+                    notes.push(format!(
+                        "{} is {}: the plaintext was written under a new name rather than \
+                         through it",
+                        primary.display(),
+                        kind.describe()
+                    ));
+                }
+                match numbered_free(parent, &file.suggested_name) {
+                    Some(path) => Ok((path, ConflictOutcome::Renamed)),
+                    None => Err(format!(
+                        "{} and {} numbered names beside it are all taken; nothing was written",
+                        primary.display(),
+                        MAX_CONFLICT_NAMES
+                    )),
+                }
+            }
+        },
+    }
 }
 
 /// Directory the plaintext belongs in, before any collision handling.
@@ -2533,50 +2789,72 @@ pub fn apply_scan_guarded(
                 break 'one;
             }
 
-            let output_path = target_path(&scan.directory, file, options);
-            if !options.overwrite && already_identical(&output_path, &digest) {
-                // The plaintext is already lying there from an earlier run. Writing a
-                // `.recovered` twin would only clutter the folder the user has to clean up.
-                report.skipped.push(SkippedFile {
-                    path: file.path.clone(),
-                    reason: format!(
-                        "already recovered: {} holds exactly this plaintext",
-                        output_path.display()
-                    ),
-                });
-                break 'one;
-            }
-            // The same plaintext may already sit under its own name, in which case the
-            // collision-safe name is not needed either.
-            if !options.overwrite {
-                let primary =
-                    target_parent(&scan.directory, file, options).join(&file.suggested_name);
-                if primary != output_path && already_identical(&primary, &digest) {
+            let parent = target_parent(&scan.directory, file, options);
+            let policy = options.conflict_policy();
+            // An earlier run's plaintext is not a conflict, it is the answer. Checked under
+            // every policy except overwrite (where the user asked to replace it), and before
+            // the name is chosen so the answer does not depend on which name would be picked.
+            if policy != ConflictPolicy::Overwrite {
+                if let Some(existing) = find_identical(
+                    &parent,
+                    &file.suggested_name,
+                    &digest,
+                    plaintext.len() as u64,
+                ) {
                     report.skipped.push(SkippedFile {
                         path: file.path.clone(),
                         reason: format!(
                             "already recovered: {} holds exactly this plaintext",
-                            primary.display()
+                            existing.display()
                         ),
                     });
                     break 'one;
                 }
             }
-            let cleared_readonly =
-                match write_with_readonly_retry(&output_path, &plaintext, options.overwrite) {
-                    Ok(cleared) => cleared,
-                    Err(err) => {
-                        report.failed.push((
-                            file.path.clone(),
-                            format!(
-                                "writing {} failed: {}",
-                                output_path.display(),
-                                robust::describe_io_error(&err)
-                            ),
-                        ));
+            let (output_path, conflict) =
+                match resolve_target(&parent, file, policy, &mut report.notes) {
+                    Ok(resolved) => resolved,
+                    Err(reason) => {
+                        report.conflict_skipped += 1;
+                        report.skipped.push(SkippedFile {
+                            path: file.path.clone(),
+                            reason,
+                        });
                         break 'one;
                     }
                 };
+            if conflict.is_notable() {
+                report.notes.push(format!(
+                    "{}: {}",
+                    output_path.display(),
+                    match conflict {
+                        ConflictOutcome::Renamed =>
+                            "the plain name was taken, so the plaintext was written under this \
+                             new name (--on-conflict rename)",
+                        ConflictOutcome::Overwritten =>
+                            "an existing file at this name was replaced (--on-conflict overwrite)",
+                        ConflictOutcome::None => "",
+                    }
+                ));
+            }
+            let cleared_readonly = match write_with_readonly_retry(
+                &output_path,
+                &plaintext,
+                policy == ConflictPolicy::Overwrite,
+            ) {
+                Ok(cleared) => cleared,
+                Err(err) => {
+                    report.failed.push((
+                        file.path.clone(),
+                        format!(
+                            "writing {} failed: {}",
+                            output_path.display(),
+                            robust::describe_io_error(&err)
+                        ),
+                    ));
+                    break 'one;
+                }
+            };
             if cleared_readonly {
                 // Reported, not hidden: the user's own file attribute was changed.
                 report.notes.push(format!(
@@ -2656,6 +2934,7 @@ pub fn apply_scan_guarded(
                 status: file.status,
                 key_index: Some(key_index),
                 backup_path,
+                conflict,
             });
         }
 
@@ -3199,8 +3478,9 @@ mod tests {
         let applied = &report.recovered[0];
         assert_eq!(
             applied.output_path,
-            dir.join("!00_bw_canary_01.docx.recovered")
+            dir.join("!00_bw_canary_01 (recovered 1).docx")
         );
+        assert_eq!(applied.conflict, ConflictOutcome::Renamed);
         assert_eq!(applied.sha256, sha256_hex(&plaintext));
         assert_eq!(fs::read(&applied.output_path).expect("read"), plaintext);
         assert!(encrypted.is_file(), "the encrypted original must survive");
@@ -3330,8 +3610,10 @@ mod tests {
             "{names:?}"
         );
         assert!(
-            names.iter().any(|name| name.contains("doc.pdf.recovered")),
-            "collision resolved with a suffix: {names:?}"
+            names
+                .iter()
+                .any(|name| name.contains("doc (recovered 1).pdf")),
+            "collision resolved with a numbered neighbour: {names:?}"
         );
         assert!(out.join("protected/doc.pdf").is_file());
         assert!(backup.join("protected/doc.pdf.locked").is_file());
@@ -3533,6 +3815,301 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
+    // -----------------------------------------------------------------------------------
+    // Hardening wave 11: what happens when the plaintext's own name is already taken
+    // -----------------------------------------------------------------------------------
+
+    #[test]
+    fn a_numbered_name_keeps_the_extension_where_a_shell_expects_it() {
+        assert_eq!(numbered_name("report.docx", 1), "report (recovered 1).docx");
+        assert_eq!(numbered_name("a.b.pdf", 12), "a.b (recovered 12).pdf");
+        assert_eq!(numbered_name("README", 2), "README (recovered 2)");
+        assert_eq!(numbered_name("notes.", 3), "notes. (recovered 3)");
+        // A file with no known encrypted suffix gets `.recovered` from `suggested_name`,
+        // which must survive the numbering (it is the extension of that name).
+        assert_eq!(
+            numbered_name(&suggested_name(Path::new("x.blob")), 1),
+            "x.blob (recovered 1).recovered"
+        );
+    }
+
+    #[test]
+    fn the_conflict_policy_is_parsed_case_insensitively_and_overwrite_keeps_its_meaning() {
+        assert_eq!(ConflictPolicy::parse("skip"), Some(ConflictPolicy::Skip));
+        assert_eq!(
+            ConflictPolicy::parse(" Rename "),
+            Some(ConflictPolicy::Rename)
+        );
+        assert_eq!(
+            ConflictPolicy::parse("OVERWRITE"),
+            Some(ConflictPolicy::Overwrite)
+        );
+        assert_eq!(ConflictPolicy::parse("clobber"), None);
+
+        // `--overwrite` still means what it always meant; nothing said means rename.
+        assert_eq!(
+            ApplyOptions::default().conflict_policy(),
+            ConflictPolicy::Rename
+        );
+        assert_eq!(
+            ApplyOptions {
+                overwrite: true,
+                ..ApplyOptions::default()
+            }
+            .conflict_policy(),
+            ConflictPolicy::Overwrite
+        );
+        // An explicit `--on-conflict` wins over the older flag (the CLI refuses the two
+        // contradictory combinations before they get here).
+        assert_eq!(
+            ApplyOptions {
+                overwrite: true,
+                on_conflict: Some(ConflictPolicy::Skip),
+                ..ApplyOptions::default()
+            }
+            .conflict_policy(),
+            ConflictPolicy::Skip
+        );
+    }
+
+    #[test]
+    fn skip_policy_leaves_a_taken_name_alone_and_says_why() {
+        let dir = temp_dir("conflict-skip");
+        write_container(&dir, "a.docx.locked", &decoy_docx());
+        let keys = [candidate(0, &FIPS_KEY_256)];
+        let scan = scan_directory(&dir, &keys, &ScanOptions::default()).expect("scan");
+        let out = dir.join("out");
+        fs::create_dir_all(&out).expect("out");
+        fs::write(out.join("a.docx"), b"the user's own newer draft").expect("write");
+
+        let report = apply_scan(
+            &scan,
+            &keys,
+            &ApplyOptions {
+                output_dir: Some(out.clone()),
+                on_conflict: Some(ConflictPolicy::Skip),
+                ..ApplyOptions::default()
+            },
+        );
+
+        assert!(report.recovered.is_empty(), "nothing was written");
+        assert_eq!(report.skipped.len(), 1);
+        assert!(
+            report.skipped[0].reason.contains("--on-conflict skip"),
+            "the reason names the policy: {}",
+            report.skipped[0].reason
+        );
+        assert_eq!(
+            fs::read(out.join("a.docx")).expect("read"),
+            b"the user's own newer draft",
+            "the existing file is untouched"
+        );
+        let mut names: Vec<String> = fs::read_dir(&out)
+            .expect("read_dir")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec!["a.docx".to_string()],
+            "no neighbour was created"
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn skip_policy_still_writes_a_free_name() {
+        let dir = temp_dir("conflict-skip-free");
+        write_container(&dir, "a.docx.locked", &decoy_docx());
+        let keys = [candidate(0, &FIPS_KEY_256)];
+        let scan = scan_directory(&dir, &keys, &ScanOptions::default()).expect("scan");
+
+        let report = apply_scan(
+            &scan,
+            &keys,
+            &ApplyOptions {
+                on_conflict: Some(ConflictPolicy::Skip),
+                ..ApplyOptions::default()
+            },
+        );
+        assert_eq!(report.recovered.len(), 1);
+        assert_eq!(report.recovered[0].conflict, ConflictOutcome::None);
+        assert!(dir.join("a.docx").is_file());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn overwrite_policy_replaces_the_file_and_says_that_it_did() {
+        let dir = temp_dir("conflict-overwrite");
+        let plaintext = decoy_docx();
+        write_container(&dir, "a.docx.locked", &plaintext);
+        let keys = [candidate(0, &FIPS_KEY_256)];
+        let scan = scan_directory(&dir, &keys, &ScanOptions::default()).expect("scan");
+        fs::write(dir.join("a.docx"), b"locker garbage").expect("write");
+
+        // `overwrite: true` and `on_conflict: Some(Overwrite)` are the same instruction.
+        for options in [
+            ApplyOptions {
+                overwrite: true,
+                ..ApplyOptions::default()
+            },
+            ApplyOptions {
+                on_conflict: Some(ConflictPolicy::Overwrite),
+                ..ApplyOptions::default()
+            },
+        ] {
+            fs::write(dir.join("a.docx"), b"locker garbage").expect("write");
+            let report = apply_scan(&scan, &keys, &options);
+            assert_eq!(report.recovered.len(), 1, "{:?}", report.failed);
+            assert_eq!(report.recovered[0].conflict, ConflictOutcome::Overwritten);
+            assert_eq!(fs::read(dir.join("a.docx")).expect("read"), plaintext);
+            assert!(
+                report
+                    .notes
+                    .iter()
+                    .any(|note| note.contains("was replaced")),
+                "the report says a file was replaced: {:?}",
+                report.notes
+            );
+        }
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_second_run_over_a_taken_name_writes_no_third_copy() {
+        // The own name is taken by something else, so run 1 writes `a (recovered 1).docx`.
+        // Run 2 must recognise that neighbour as the answer instead of adding `(recovered 2)`
+        // and the batch after that adding `(recovered 3)`: pressing the button twice is not a
+        // reason for the user's folder to fill with copies.
+        let dir = temp_dir("conflict-idempotent");
+        write_container(&dir, "a.docx.locked", &decoy_docx());
+        let keys = [candidate(0, &FIPS_KEY_256)];
+        let scan = scan_directory(&dir, &keys, &ScanOptions::default()).expect("scan");
+        fs::write(dir.join("a.docx"), b"locker garbage").expect("write");
+        let options = ApplyOptions::default();
+
+        let first = apply_scan(&scan, &keys, &options);
+        assert_eq!(first.recovered.len(), 1);
+        assert!(dir.join("a (recovered 1).docx").is_file());
+
+        let second = apply_scan(&scan, &keys, &options);
+        assert!(second.recovered.is_empty(), "nothing new was written");
+        assert!(second
+            .skipped
+            .iter()
+            .any(|skip| skip.reason.contains("already recovered")));
+        assert!(!dir.join("a (recovered 2).docx").exists(), "no third copy");
+        assert_eq!(
+            fs::read(dir.join("a.docx")).expect("read"),
+            b"locker garbage",
+            "the taken name is still untouched"
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_numbered_name_already_taken_by_garbage_moves_to_the_next_number() {
+        let dir = temp_dir("conflict-numbered");
+        write_container(&dir, "a.docx.locked", &decoy_docx());
+        let keys = [candidate(0, &FIPS_KEY_256)];
+        let scan = scan_directory(&dir, &keys, &ScanOptions::default()).expect("scan");
+        fs::write(dir.join("a.docx"), b"locker garbage").expect("write");
+        fs::write(dir.join("a (recovered 1).docx"), b"an older unrelated copy").expect("write");
+
+        let report = apply_scan(&scan, &keys, &ApplyOptions::default());
+        assert_eq!(report.recovered.len(), 1);
+        assert_eq!(
+            report.recovered[0].output_path,
+            dir.join("a (recovered 2).docx")
+        );
+        assert_eq!(
+            fs::read(dir.join("a (recovered 1).docx")).expect("read"),
+            b"an older unrelated copy"
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_at_the_target_name_is_never_a_place_to_write() {
+        // Writing "through" a link would edit a file outside the folder the user chose.
+        // `rename` takes the next name, `skip` leaves it, and `overwrite` — the one policy
+        // that replaces files — refuses outright (KH-087).
+        let dir = temp_dir("conflict-link");
+        write_container(&dir, "a.docx.locked", &decoy_docx());
+        let keys = [candidate(0, &FIPS_KEY_256)];
+        let scan = scan_directory(&dir, &keys, &ScanOptions::default()).expect("scan");
+
+        let outside = dir.join("outside.txt");
+        fs::write(&outside, b"a file outside the recovery folder").expect("write");
+        std::os::unix::fs::symlink(&outside, dir.join("a.docx")).expect("symlink");
+
+        let renamed = apply_scan(&scan, &keys, &ApplyOptions::default());
+        assert_eq!(renamed.recovered.len(), 1, "{:?}", renamed.failed);
+        assert_eq!(
+            renamed.recovered[0].output_path,
+            dir.join("a (recovered 1).docx")
+        );
+        assert!(
+            renamed
+                .notes
+                .iter()
+                .any(|note| note.contains("rather than through it")),
+            "the report says a link was stepped around: {:?}",
+            renamed.notes
+        );
+        assert_eq!(
+            fs::read(&outside).expect("read"),
+            b"a file outside the recovery folder",
+            "the link target is untouched"
+        );
+
+        let skipped = apply_scan(
+            &scan,
+            &keys,
+            &ApplyOptions {
+                on_conflict: Some(ConflictPolicy::Skip),
+                ..ApplyOptions::default()
+            },
+        );
+        assert!(skipped.recovered.is_empty());
+        // "already recovered" wins over "skip": the plaintext the first pass wrote is the
+        // answer, and a policy about names has nothing to say about it.
+        assert!(skipped.skipped[0].reason.contains("already recovered"));
+        fs::remove_file(dir.join("a (recovered 1).docx")).expect("remove");
+
+        let skipped = apply_scan(
+            &scan,
+            &keys,
+            &ApplyOptions {
+                on_conflict: Some(ConflictPolicy::Skip),
+                ..ApplyOptions::default()
+            },
+        );
+        assert!(skipped.recovered.is_empty());
+        assert!(skipped.skipped[0].reason.contains("does not write through"));
+
+        let overwritten = apply_scan(
+            &scan,
+            &keys,
+            &ApplyOptions {
+                on_conflict: Some(ConflictPolicy::Overwrite),
+                ..ApplyOptions::default()
+            },
+        );
+        assert!(overwritten.recovered.is_empty());
+        assert!(overwritten.skipped[0]
+            .reason
+            .contains("never writes through a link"));
+        assert_eq!(
+            fs::read(&outside).expect("read"),
+            b"a file outside the recovery folder",
+            "not even --overwrite edits the link target"
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
     /// One verified container in `dir`.
     fn write_container(dir: &Path, name: &str, plaintext: &[u8]) -> PathBuf {
         let path = dir.join(name);
@@ -3628,7 +4205,7 @@ mod tests {
             .skipped
             .iter()
             .any(|skip| skip.reason.contains("already recovered")));
-        assert!(!out.join("a.docx.recovered").exists(), "no clutter");
+        assert!(!out.join("a (recovered 1).docx").exists(), "no clutter");
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -3656,7 +4233,10 @@ mod tests {
             b"the user's own newer draft",
             "the existing file is untouched"
         );
-        assert!(out.join("a.docx.recovered").is_file(), "a new name is used");
+        assert!(
+            out.join("a (recovered 1).docx").is_file(),
+            "a new name is used"
+        );
         fs::remove_dir_all(&dir).ok();
     }
 

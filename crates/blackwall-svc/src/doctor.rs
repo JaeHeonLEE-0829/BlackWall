@@ -187,6 +187,8 @@ pub struct DoctorEnv {
     pub rules_root: PathBuf,
     /// Quarantine root (`%ProgramData%\BlackWall\Quarantine`).
     pub quarantine_root: PathBuf,
+    /// `crash_state.json` under the data directory (hardening wave 11).
+    pub crash_state: PathBuf,
     /// The service log, when one is configured.
     pub log_file: Option<PathBuf>,
     /// Repair corrupt files (rename them aside and re-initialise).
@@ -217,7 +219,7 @@ impl DoctorEnv {
         Self {
             platform: std::env::consts::OS.to_string(),
             elevated: authz::process_is_elevated(),
-            data_dir,
+            data_dir: data_dir.clone(),
             intel_db: intel_dir.join(blackwall_intel::DB_FILE_NAME),
             rules_root: intel_dir.join(blackwall_intel::RULES_SUBDIR),
             allowlist_file: options
@@ -230,6 +232,7 @@ impl DoctorEnv {
             driver_dir: program_files_blackwall(),
             watch_dirs,
             quarantine_root: quilt,
+            crash_state: blackwall_core::crash::path_in(&data_dir),
             log_file: crate::config::effective_log_file(options),
             repair: !options.no_repair,
         }
@@ -305,7 +308,7 @@ fn stamp() -> String {
     format!("{}", now_ms())
 }
 
-/// Runs all twelve checks.
+/// Runs all fourteen checks.
 pub fn check_all(env: &DoctorEnv) -> DoctorReport {
     check_all_with(env, &PlatformRecovery)
 }
@@ -330,6 +333,7 @@ pub fn check_all_with(env: &DoctorEnv, recovery: &dyn RecoveryBackend) -> Doctor
         check_intel_rules(env),
         check_service_recovery(env, recovery),
         check_firewall_engine(env),
+        check_crash_loop(env),
     ];
     let passed = checks
         .iter()
@@ -364,6 +368,101 @@ pub fn check_all_with(env: &DoctorEnv, recovery: &dyn RecoveryBackend) -> Doctor
         fixed,
         checks,
     }
+}
+
+/// 14. Crash history: is protection being restarted after dying, over and over?
+///
+/// The question the notification area cannot answer (hardening wave 11). A service that
+/// crashes on start, is restarted by the SCM, crashes again and never gets far enough to
+/// protect anything looks exactly like a healthy one from the tray if the tray cannot reach
+/// it — and the log that would say so is empty, because a service that dies before it opens
+/// the log writes nothing at all.
+///
+/// `FAIL` only for an unresolved loop (the rule of KH-090: FAIL means protection is not
+/// working *now*). A single death in the last day is a `WARN` — a power cut is not a defect —
+/// and a host where the service never ran under this data folder is a `PASS`.
+fn check_crash_loop(env: &DoctorEnv) -> CheckResult {
+    use blackwall_core::crash::{
+        CrashLedger, CRASH_LOOP_THRESHOLD, CRASH_LOOP_WINDOW_MS, HISTORY_WINDOW_MS,
+    };
+
+    const ID: &str = "crash-loop";
+    const TITLE: &str = "crash history";
+    let present = env.crash_state.is_file();
+    let (ledger, notes) = CrashLedger::load(&env.crash_state);
+    let state = ledger.state();
+
+    if !notes.is_empty() {
+        return CheckResult::warn(
+            ID,
+            TITLE,
+            format!(
+                "{}; {} — the history is incomplete from here on",
+                notes.join("; "),
+                state.describe()
+            ),
+        )
+        .with_remediation(
+            "the ledger is rewritten on the next service start; if this repeats, the data folder \
+             is being damaged or written by something else",
+        );
+    }
+
+    if !present {
+        return CheckResult::pass(
+            ID,
+            TITLE,
+            format!(
+                "no crash history at {}: the service has not run under this data folder yet",
+                env.crash_state.display()
+            ),
+        );
+    }
+
+    let now = now_ms();
+    if state.crash_loop_active() {
+        return CheckResult::fail(
+            ID,
+            TITLE,
+            format!(
+                "{} unclean exits inside {} minutes with no clean shutdown in between ({}): the \
+                 service is being restarted after dying, so protection is down between restarts \
+                 and may never come up",
+                state.unclean_within(now, CRASH_LOOP_WINDOW_MS),
+                CRASH_LOOP_WINDOW_MS / 60_000,
+                state.describe()
+            ),
+        )
+        .with_remediation(
+            "run `blackwall-svc --support-bundle <DIR>` and send that folder: it holds this \
+             report, the SCM recovery state and the log tail; also check Services → BlackWall → \
+             Event Viewer for the application error that killed it",
+        );
+    }
+
+    let recent = state.unclean_within(now, HISTORY_WINDOW_MS);
+    if recent > 0 {
+        return CheckResult::warn(
+            ID,
+            TITLE,
+            format!(
+                "the service died {recent} time(s) in the last 24 hours without a restart loop \
+                 ({}); a power loss or a forced kill looks like this",
+                state.describe()
+            ),
+        )
+        .with_remediation(format!(
+            "if this repeats — {CRASH_LOOP_THRESHOLD} deaths inside {} minutes becomes a FAIL — \
+             run `blackwall-svc --support-bundle <DIR>` and send it",
+            CRASH_LOOP_WINDOW_MS / 60_000
+        ));
+    }
+
+    CheckResult::pass(
+        ID,
+        TITLE,
+        format!("{} ({})", state.describe(), env.crash_state.display()),
+    )
 }
 
 /// 13. The firewall engine itself (Base Filtering Engine).
@@ -1899,6 +1998,7 @@ mod tests {
             driver_dir: dir.join("driver"),
             watch_dirs: vec![watch],
             quarantine_root: data.join("Quarantine"),
+            crash_state: blackwall_core::crash::path_in(&data),
             log_file: None,
             repair: true,
         }
@@ -1918,7 +2018,7 @@ mod tests {
         let report = check_all(&env);
 
         assert_eq!(report.schema_version, DOCTOR_SCHEMA_VERSION);
-        assert_eq!(report.checks.len(), 13);
+        assert_eq!(report.checks.len(), 14);
         assert!(!report.has_failures(), "{:?}", report.checks);
         assert_eq!(find(&report, "font").status, CheckStatus::Pass);
         assert_eq!(find(&report, "data-dir").status, CheckStatus::Pass);
@@ -2108,6 +2208,79 @@ mod tests {
     }
 
     #[test]
+    fn a_crash_loop_fails_a_single_death_only_warns_and_no_history_passes() {
+        use blackwall_core::crash::CrashLedger;
+
+        let env = healthy_env("crash-loop");
+        // Nothing written yet: the service has not run under this data folder.
+        let report = check_all(&env);
+        assert_eq!(find(&report, "crash-loop").status, CheckStatus::Pass);
+        assert!(find(&report, "crash-loop")
+            .detail
+            .contains("no crash history"));
+
+        let now = now_ms();
+        let path = env.crash_state.clone();
+
+        // One death, then a clean run: a power cut, not a defect.
+        let (mut ledger, _) = CrashLedger::load(&path);
+        ledger.begin_start(now.saturating_sub(120_000));
+        ledger.save().expect("save");
+        let (mut ledger, _) = CrashLedger::load(&path);
+        ledger.begin_start(now.saturating_sub(90_000));
+        ledger.mark_clean(now.saturating_sub(80_000));
+        ledger.save().expect("save");
+        let report = check_all(&env);
+        let check = find(&report, "crash-loop");
+        assert_eq!(check.status, CheckStatus::Warn, "{}", check.detail);
+        assert!(check.detail.contains("died 1 time"), "{}", check.detail);
+        assert!(
+            check.remediation.is_some(),
+            "a warning still says what to do"
+        );
+
+        // Three restarts of a service that never lives: two unclean exits inside ten minutes
+        // with nothing clean in between is a loop, and a loop is a FAIL (KH-090).
+        for offset in [3_000u64, 2_000, 1_000] {
+            let (mut ledger, _) = CrashLedger::load(&path);
+            ledger.begin_start(now.saturating_sub(offset));
+            ledger.save().expect("save");
+        }
+        let report = check_all(&env);
+        let check = find(&report, "crash-loop");
+        assert_eq!(check.status, CheckStatus::Fail, "{}", check.detail);
+        assert!(check.detail.contains("unclean exits inside 10 minutes"));
+        let hint = check.remediation.as_deref().unwrap_or_default();
+        assert!(hint.contains("--support-bundle"), "{hint}");
+        assert_eq!(report.overall, CheckStatus::Fail);
+
+        // A clean shutdown after the loop retires the alarm: the service proved it can run.
+        let (mut ledger, _) = CrashLedger::load(&path);
+        ledger.mark_clean(now);
+        ledger.save().expect("save");
+        let report = check_all(&env);
+        assert_ne!(find(&report, "crash-loop").status, CheckStatus::Fail);
+
+        std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
+    }
+
+    #[test]
+    fn a_damaged_crash_ledger_is_a_warning_that_names_the_problem() {
+        let env = healthy_env("crash-corrupt");
+        std::fs::create_dir_all(env.crash_state.parent().expect("data")).expect("data");
+        std::fs::write(&env.crash_state, b"{ not a document").expect("write");
+        let report = check_all(&env);
+        let check = find(&report, "crash-loop");
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert!(
+            check.detail.contains("could not be parsed"),
+            "{}",
+            check.detail
+        );
+        std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
+    }
+
+    #[test]
     fn an_unwritable_data_directory_fails() {
         let dir = temp_dir("unwritable");
         let blocker = dir.join("blocked");
@@ -2125,6 +2298,7 @@ mod tests {
             driver_dir: blocker.clone(),
             watch_dirs: vec![blocker.clone()],
             quarantine_root: blocker.clone(),
+            crash_state: blackwall_core::crash::path_in(&blocker),
             log_file: None,
             repair: true,
         };
@@ -2195,7 +2369,7 @@ mod tests {
         let json = serde_json::to_value(&report).expect("json");
         assert_eq!(json["schema_version"], DOCTOR_SCHEMA_VERSION);
         assert_eq!(json["overall"], "WARN");
-        assert_eq!(json["checks"].as_array().map(Vec::len), Some(13));
+        assert_eq!(json["checks"].as_array().map(Vec::len), Some(14));
         let ids: Vec<&str> = json["checks"]
             .as_array()
             .expect("array")
@@ -2217,7 +2391,8 @@ mod tests {
                 "startup-lock",
                 "intel-rules",
                 "service-recovery",
-                "firewall-engine"
+                "firewall-engine",
+                "crash-loop"
             ]
         );
         assert_eq!(json["checks"][0]["status"], "WARN");
@@ -3055,7 +3230,7 @@ mod tests {
 
         let report = check_all_with(&env, &backend);
 
-        assert_eq!(report.checks.len(), 13);
+        assert_eq!(report.checks.len(), 14);
         let check = find(&report, "service-recovery");
         assert!(check.fixed);
         assert_eq!(report.fixed, 1, "only the recovery check repaired anything");

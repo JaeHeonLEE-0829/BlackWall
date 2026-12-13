@@ -13,6 +13,8 @@
 
 use std::path::PathBuf;
 
+use blackwall_core::recover::ConflictPolicy;
+
 /// Parsed command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliOptions {
@@ -79,6 +81,12 @@ pub struct CliOptions {
     pub accept_probable: bool,
     /// Recovery: replace an existing target instead of picking a `.recovered` name.
     pub overwrite: bool,
+    /// Recovery: what to do when the plaintext's own name is already taken
+    /// (`--on-conflict skip|rename|overwrite`).
+    ///
+    /// `None` keeps the historical behaviour (`--overwrite` ⇒ replace, otherwise rename),
+    /// which is why the flag is optional rather than defaulted here (hardening wave 11).
+    pub on_conflict: Option<ConflictPolicy>,
     /// Recovery: extra candidate keys, as hex (repeatable).
     pub recover_keys: Vec<String>,
     /// Recovery: folder that holds the resume checkpoint (`recover_checkpoint.json`).
@@ -205,6 +213,7 @@ impl Default for CliOptions {
             recover_backup_dir: None,
             accept_probable: false,
             overwrite: false,
+            on_conflict: None,
             recover_keys: Vec::new(),
             recover_only: Vec::new(),
             space_available: None,
@@ -286,6 +295,11 @@ OPTIONS:
     --recover-backup <DIR>   With --recover: move the encrypted original here after success.
     --accept-probable        With --recover: also write guessed-layout matches.
     --overwrite              With --recover: replace an existing target file.
+    --on-conflict <POLICY>   With --recover: what to do when the plaintext's own name is
+                             already taken — skip | rename | overwrite. `rename` (the
+                             default) writes `name (recovered N).ext` and never replaces;
+                             `skip` leaves the existing file and reports the file as left
+                             alone. `--overwrite` is the same as `overwrite`.
     --recover-key <HEX>      Extra candidate key (repeatable).
     --recover-only <PATH>    With --recover: only act on this encrypted file (repeatable).
     --space-available <N>    With --recover: pretend the target volume has N bytes free
@@ -300,7 +314,7 @@ OPTIONS:
     --intel-rules-check <INTEL_DIR>
                              Load INTEL_DIR\rules like a start-up would, roll back to the
                              last known good bundle if it will not load, and report.
-    --doctor                 Self-diagnostics: 12 checks with PASS/WARN/FAIL and a hint.
+    --doctor                 Self-diagnostics: 14 checks with PASS/WARN/FAIL and a hint.
     --support-bundle DIR     Write a diagnostic bundle (doctor, SCM, logs, incidents, allowlist
                              metadata) into DIR\\blackwall-support-<stamp>. No dump, no AES key,
                              no links followed, and nothing repaired.
@@ -390,6 +404,15 @@ where
             "--dry-run" => options.dry_run = true,
             "--accept-probable" => options.accept_probable = true,
             "--overwrite" => options.overwrite = true,
+            "--on-conflict" => {
+                let value = take_value(&flag, inline, &mut iter)?;
+                options.on_conflict = Some(ConflictPolicy::parse(&value).ok_or_else(|| {
+                    format!(
+                        "--on-conflict expects one of {} (got '{value}')",
+                        ConflictPolicy::CHOICES
+                    )
+                })?);
+            }
             "--json" => options.json = true,
             "--doctor" => options.doctor = true,
             "--unisolate" | "--clear-isolation" => options.unisolate = true,
@@ -511,6 +534,16 @@ where
             }
             other => return Err(format!("unknown argument '{other}'")),
         }
+    }
+
+    // Two contradictory instructions cannot both be obeyed, and silently picking one would
+    // mean a user who typed both does not know which file was replaced.
+    if options.overwrite && options.on_conflict == Some(ConflictPolicy::Skip) {
+        return Err(
+            "--overwrite and --on-conflict skip contradict each other; use --on-conflict overwrite \
+             or drop --overwrite"
+                .to_string(),
+        );
     }
 
     Ok(options)
@@ -715,6 +748,12 @@ mod tests {
     }
 
     #[test]
+    fn the_help_lists_the_conflict_policy() {
+        assert!(USAGE.contains("--on-conflict"), "{USAGE}");
+        assert!(USAGE.contains("skip | rename | overwrite"), "{USAGE}");
+    }
+
+    #[test]
     fn intel_dir_is_parsed() {
         let options = parse_args(&[
             "--console",
@@ -729,6 +768,34 @@ mod tests {
             Some(PathBuf::from("C:\\Temp\\bwq\\intel"))
         );
         assert_eq!(CliOptions::default().intel_dir, None);
+    }
+
+    #[test]
+    fn the_on_conflict_policy_is_parsed_and_a_contradiction_is_refused() {
+        let options =
+            parse_args(&["--recover", "C:\\q\\inc_1", "--on-conflict", "skip"]).expect("parse");
+        assert_eq!(options.on_conflict, Some(ConflictPolicy::Skip));
+
+        // `=` form, mixed case, and the default (nothing said).
+        let inline = parse_args(&["--recover", "C:\\q", "--on-conflict=OverWrite"]).expect("parse");
+        assert_eq!(inline.on_conflict, Some(ConflictPolicy::Overwrite));
+        assert_eq!(CliOptions::default().on_conflict, None);
+
+        // A value nobody can act on is a usage error, and so is asking to both replace and
+        // leave alone.
+        assert!(parse_args(&["--recover", "C:\\q", "--on-conflict", "clobber"]).is_err());
+        assert!(parse_args(&["--recover", "C:\\q", "--on-conflict"]).is_err());
+        assert!(
+            parse_args(&["--recover", "C:\\q", "--overwrite", "--on-conflict", "skip"]).is_err()
+        );
+        assert!(parse_args(&[
+            "--recover",
+            "C:\\q",
+            "--overwrite",
+            "--on-conflict",
+            "overwrite"
+        ])
+        .is_ok());
     }
 
     #[test]

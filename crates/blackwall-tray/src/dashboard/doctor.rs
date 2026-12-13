@@ -37,7 +37,7 @@ pub const TITLE: &str = "자가진단 (--doctor)";
 /// Every id the service emits has to be listed here, or the window would silently drop it:
 /// `ordered_checks()` shows these slots and nothing else, so a check missing from this list
 /// is invisible in the screenshot while `--print-doctor` still counts it (KH-074).
-pub const CHECK_IDS: [&str; 13] = [
+pub const CHECK_IDS: [&str; 14] = [
     "kernel-port",
     "etw",
     "intel-db",
@@ -51,6 +51,9 @@ pub const CHECK_IDS: [&str; 13] = [
     "intel-rules",
     "service-recovery",
     "firewall-engine",
+    // Hardening wave 11: the crash-history check. Appended, never inserted: the screenshot
+    // and the doctor tab keep the order the user has already seen (KH-082).
+    "crash-loop",
 ];
 
 /// One check result.
@@ -459,6 +462,7 @@ pub fn id_title(id: &str) -> &'static str {
         "intel-rules" => "YARA 룰 번들 (활성 · 자기 치유)",
         "service-recovery" => "서비스 장애 복구 (SCM 재시작 사다리)",
         "firewall-engine" => "방화벽 엔진 (BFE · WFP 집행)",
+        "crash-loop" => "서비스 크래시 이력 (반복 재기동)",
         _ => "알 수 없는 점검",
     }
 }
@@ -840,8 +844,9 @@ mod tests {
         assert_eq!(slots.len(), CHECK_IDS.len());
         assert_eq!(
             slots.len(),
-            13,
-            "seven milestone checks, four hardening ones, intel-rules, service-recovery and firewall-engine"
+            14,
+            "seven milestone checks, four hardening ones, intel-rules, service-recovery, \
+             firewall-engine and crash-loop"
         );
         assert_eq!(slots[7].id, "isolation-state");
         assert_eq!(slots[8].id, "retention");
@@ -849,6 +854,7 @@ mod tests {
         assert_eq!(slots[10].id, "intel-rules");
         assert_eq!(slots[11].id, "service-recovery");
         assert_eq!(slots[12].id, "firewall-engine");
+        assert_eq!(slots[13].id, "crash-loop");
         for slot in &slots {
             assert_ne!(slot.title, "알 수 없는 점검", "{} has no title", slot.id);
         }

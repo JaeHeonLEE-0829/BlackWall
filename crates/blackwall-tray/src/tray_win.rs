@@ -75,6 +75,18 @@ pub fn run() -> ExitCode {
 
     let mut last_poll = Instant::now();
     let mut last_result: Option<String> = None;
+    // The window the installer closes. `util:CloseApplication` asks every top-level window this
+    // process owns to close; tray-icon's own hidden window does not answer `WM_CLOSE`, so
+    // without this one the installer waits its full timeout and then kills the tray (leaving a
+    // ghost icon behind). See `crate::close_window` (hardening wave 11).
+    let close_window = match crate::close_window::CloseWindow::create() {
+        Ok(window) => Some(window),
+        Err(err) => {
+            // Not fatal: the icon works, only an upgrade becomes the old slow way again.
+            eprintln!("[tray] close_window_unavailable detail={err}");
+            None
+        }
+    };
     // One center for the whole session: its memory is what keeps a 2-second poll from
     // turning one freeze into a balloon every two seconds.
     let mut center = NotificationCenter::default();
@@ -83,6 +95,18 @@ pub fn run() -> ExitCode {
     let sink = notify::BalloonSink;
 
     loop {
+        // 0. Did anything ask this process to exit? `util:CloseApplication` during an MSI
+        //    upgrade or uninstall sends `WM_CLOSE` to our top-level windows, and the end of a
+        //    session sends `WM_ENDSESSION`. Both land in `close_window` and arrive here within
+        //    one tick. Leaving the same way `[종료]` does matters: `drop(tray)` is what removes
+        //    the icon, so a clean exit leaves no ghost in the notification area.
+        if crate::close_window::close_requested() {
+            eprintln!("[tray] close_requested -> exiting (installer upgrade or end of session)");
+            drop(close_window);
+            drop(tray);
+            return ExitCode::SUCCESS;
+        }
+
         // 1. Menu clicks.
         while let Ok(event) = MenuEvent::receiver().try_recv() {
             match model::command_for(&event.id.0, &state) {
@@ -181,7 +205,9 @@ pub fn run() -> ExitCode {
         }
 
         // 3. Pump the Win32 message queue (tray-icon's window proc lives here, and so does the
-        //    balloon's: `NIN_BALLOONUSERCLICK` is turned into a queued tab by `notify`).
+        //    balloon's: `NIN_BALLOONUSERCLICK` is turned into a queued tab by `notify`). The
+        //    close window's procedure runs here too, which is why the flag is checked at the
+        //    top of the next iteration rather than inside it.
         pump_messages();
         // The shell restarted (`explorer.exe` crashed, updated, or was killed): every icon in
         // the session is gone. `tray-icon` re-adds its own, and `notify` repairs the balloon

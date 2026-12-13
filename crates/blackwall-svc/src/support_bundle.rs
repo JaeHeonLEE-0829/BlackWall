@@ -1158,6 +1158,7 @@ mod tests {
             driver_dir: driver,
             watch_dirs: vec![watch],
             quarantine_root: quarantine.clone(),
+            crash_state: blackwall_core::crash::path_in(&data),
             log_file: Some(log.clone()),
             repair: false,
         };
@@ -1275,7 +1276,7 @@ mod tests {
 
         let doctor: serde_json::Value =
             serde_json::from_str(&read_bundle_text(&directory, DOCTOR_FILE)).expect("json");
-        assert_eq!(doctor["checks"].as_array().expect("checks").len(), 13);
+        assert_eq!(doctor["checks"].as_array().expect("checks").len(), 14);
         assert_eq!(doctor["fixed"], 0, "a bundle repairs nothing");
         for check in doctor["checks"].as_array().expect("checks") {
             assert!(check.get("action").is_none(), "{check}");

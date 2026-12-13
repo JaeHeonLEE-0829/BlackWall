@@ -121,6 +121,10 @@
 | [KH-099](#kh-099-taskbarcreated는-top-level-창에만-온다--메시지-전용-창의-트레이-아이콘은-셸-재시작-뒤-영원히-사라진다) | `TaskbarCreated`는 top-level 창에만 온다 — 메시지 전용 창의 트레이 아이콘은 셸 재시작 뒤 사라진다 | `crates/blackwall-tray/src/{notify,taskbar,tray_win}.rs` | `#tray` `#win32` `#ui` | 2026-12-13 |
 | [KH-100](#kh-100-꽉-찬-디스크는-권한-없음으로-보인다--쓰기-전에-계산하고-임시-파일은-실패해도-지워라) | 꽉 찬 디스크는 "권한 없음"으로 보인다 — 쓰기 전에 계산하고 임시 파일은 실패해도 지워라 | `crates/blackwall-core/src/space.rs`, `recover.rs`, `blackwall-svc/src/space_probe.rs` | `#recovery` `#hardening` `#rust` | 2026-12-13 |
 | [KH-101](#kh-101-방화벽-엔진이-멈춰-있으면-관리자-권한이-아니라-bfe가-멈췄다고-말해야-한다) | 방화벽 엔진이 멈춰 있으면 "관리자 권한"이 아니라 "BFE가 멈췄다"고 말해야 한다 | `crates/blackwall-svc/src/{firewall,isolation,doctor}.rs` | `#wfp` `#doctor` `#hardening` | 2026-12-13 |
+| [KH-102](#kh-102-이름이-이미-있는-파일은-덮지-않는다--세-가지-답과-링크를-통과하지-않는-이름-찾기) | 이름이 이미 있는 파일은 덮지 않는다 — 세 가지 답과, 링크를 통과하지 않는 이름 찾기 | `crates/blackwall-core/src/recover.rs`, `blackwall-svc/src/recover_cli.rs` | `#recovery` `#hardening` `#rust` | 2026-12-13 |
+| [KH-103](#kh-103-크래시-루프는-로그가-아니라-원장ledger으로-판정한다--시작정상-종료-마커와-인스턴스-락-순서) | 크래시 루프는 로그가 아니라 원장(ledger)으로 판정한다 — 시작·정상 종료 마커와 인스턴스 락 순서 | `crates/blackwall-core/src/crash.rs`, `blackwall-svc/src/{main,doctor}.rs` | `#hardening` `#doctor` `#rust` | 2026-12-13 |
+| [KH-104](#kh-104-msi가-컴파일된다는-것은-내용이-있다는-뜻이-아니다--msiexec-a로-포장을-뜯어-검증하라) | MSI가 컴파일된다는 것은 내용이 있다는 뜻이 아니다 — `msiexec /a`로 포장을 뜯어 검증하라 | `scripts/ci-smoke-windows.ps1`, `installer/BlackWall.wxs` | `#tooling` `#installer` `#hardening` | 2026-12-13 |
+| [KH-105](#kh-105-tray-icon은-wm_close를-처리하지-않는다--업그레이드의-정중한-종료는-우리-창이-필요하다) | `tray-icon`은 `WM_CLOSE`를 처리하지 않는다 — 업그레이드의 "정중한 종료"는 우리 창이 필요하다 | `crates/blackwall-tray/src/{close_window,tray_win}.rs`, `installer/BlackWall.wxs` | `#installer` `#tray` `#win32` | 2026-12-13 |
 
 ---
 
@@ -1518,3 +1522,63 @@
   - 테스트: `firewall` 6개(상태 매핑·unknown 낙관 금지), `isolation` 3개(멈춘 엔진은 묻지 않음 / unknown은 그대로 정리 / 예산 초과는 마커 유지), doctor JSON 검사 수 12→13.
 - **호스트 전용 단정 주의**: `query()`를 `NotEvaluated`와 비교하는 테스트를 그대로 두면 Windows 네이티브 테스트에서 **실제 BFE 상태**가 나와 실패한다(Wave 10 첫 CI 실행). 플랫폼 의존 함수의 테스트는 `#[cfg(not(windows))]`/`#[cfg(windows)]`로 답을 나누고, Windows 쪽은 "분류된 상태 중 하나"를 단정한다.
 - **재발 방지 주의사항**: 플랫폼 서비스에 의존하는 기능에서 실패 코드를 해석할 때 ① 그 실패가 **권한**인지 **서비스 정지**인지 구분했는가 ② 서비스 정지는 "보호가 꺼졌다"는 사실이므로 PASS로 접지 않았는가 ③ 상태를 모를 때 낙관(정상)으로도 비관(격리 해제)으로도 단정하지 않았는가를 확인하십시오.
+
+### [KH-102] 이름이 이미 있는 파일은 덮지 않는다 — 세 가지 답과, 링크를 통과하지 않는 이름 찾기
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `crates/blackwall-core/src/recover.rs`(`ConflictPolicy`·`ConflictOutcome`·`resolve_target`·`numbered_name`·`find_identical`·`Slot`), `crates/blackwall-svc/src/recover_cli.rs`(`on_conflict`, `renamed`, `overwritten`, `conflict_skipped`, `skip_reason`), `crates/blackwall-svc/src/cli.rs`(`--on-conflict`)
+- **태그**: `#recovery` `#hardening` `#rust`
+- **상황 / 증상**: 복구된 평문은 원래 이름으로 쓰인다. 그 이름에 이미 파일이 있으면(사용자가 클라우드에서 되돌려 놓았거나, 랜섬웨어가 남긴 쓰레기이거나, 다른 백업 도구가 만든 사본) 예전 코드는 `report.docx.recovered`, `report.docx.recovered.2` … 로 이름을 밀었다. 세 가지 문제가 있었다: ① 사용자가 "내 파일이 어디 갔나"를 찾기 어려운 이름(확장자 뒤에 붙은 접미사는 탐색기 미리보기·연결 프로그램이 열지 못한다) ② **두 번째 실행마다 사본이 하나씩 늘었다**(`(recovered 1)`이 이미 있는데 새 이름을 또 골랐다) ③ 점유 판정이 `Path::exists()`라 **링크를 따라갔다** — 그 이름이 다른 곳을 가리키는 링크면 "쓰기"가 폴더 밖 파일의 편집이 된다(KH-087의 쓰기 판).
+- **검증된 해결책**:
+  - 정책을 값으로 만든다: `ConflictPolicy::{Skip, Rename, Overwrite}`, 기본 `Rename`. `ApplyOptions.overwrite: bool`은 그대로 두고 `on_conflict: Option<ConflictPolicy>`가 `None`이면 `overwrite`에서 답을 유도한다 — 기존 호출자(트레이 위저드·스모크·E2E)의 의미가 바뀌지 않는다. 서로 모순되는 조합(`--overwrite` + `--on-conflict skip`)은 **사용 오류(exit 2)**로 거절한다: 둘 중 하나를 조용히 고르면 사용자는 어느 파일이 교체됐는지 모른다.
+  - `rename`은 **확장자 앞**에 번호를 넣는다(`report (recovered 3).docx`). 확장자 없는 이름·`.recovered`로 끝나는 이름은 끝에 붙인다. 999개까지 시도하고, 전부 점유면 그 파일은 "쓸 곳이 없다"로 보고한다(덮지 않는다).
+  - 점유 판정은 `symlink_metadata` + `links::link_kind_of`로 4가지: `Free` / `Plain` / `Link(kind)` / `Unreadable`. **링크는 절대 쓰지 않는다** — `rename`은 다음 번호로, `skip`은 사유와 함께 남기고, `overwrite`(유일하게 파일을 교체하는 정책)는 링크 자리를 **거부**한다(읽기 전용 재시도가 경로를 통해 대상의 속성을 건드릴 수 있기 때문). `Unreadable`은 "점유됐다"가 아니라 "모른다"이므로 쓰기를 시도하고 **OS의 오류를 그대로** 보고한다(부모가 파일인 경우 등).
+  - **재실행 멱등성**: 정책이 `overwrite`가 아니면 이름을 고르기 *전에* 자기 이름 + `(recovered 1..64)` 후보 중 **크기가 같은 것만** 읽어 해시를 비교하고, 같으면 "이미 복구됨"으로 건너뛴다. 크기 필터가 비용을 사실상 0으로 만든다(대부분 1회 `stat`). 이로써 버튼을 두 번 눌러도 사본이 늘지 않는다.
+  - `--recover --json`에는 `on_conflict`, `renamed`, `overwritten`, `conflict_skipped`, 파일별 `conflict`(`renamed`/`overwritten`, 없으면 생략)와 `skip_reason`을 싣는다. 사람용 출력은 `conflict=renamed (…)` 한 줄과 요약 문장 3종.
+  - 테스트: core 8개(`the_conflict_policy_is_parsed_case_insensitively_and_overwrite_keeps_its_meaning`, `skip_policy_leaves_a_taken_name_alone_and_says_why`, `overwrite_policy_replaces_the_file_and_says_that_it_did`, `a_second_run_over_a_taken_name_writes_no_third_copy`, `a_link_at_the_target_name_is_never_a_place_to_write`, `a_numbered_name_keeps_the_extension_where_a_shell_expects_it` …) + svc 5개(문서 필드·직렬화·skip 2건) + Windows 스모크 4묶음(rename/skip/재실행/모순).
+- **재발 방지 주의사항**: 파일을 "원래 이름"으로 쓰는 기능을 만들 때 ① 덮을지 말지를 **정책 값**으로 두고 기본값이 안전한가 ② 점유 판정이 링크를 따라가지 않는가 ③ 같은 작업을 두 번 했을 때 **산출물이 늘지 않는가** ④ 이름을 고른 뒤 다시 확인했는가(후보 선택과 실제 쓰기 사이)를 확인하십시오. "이름이 다르면 안전하다"는 착각의 반대 사례가 `report.docx.recovered`입니다 — 안전하지만 쓸모없는 이름입니다.
+
+### [KH-103] 크래시 루프는 로그가 아니라 원장(ledger)으로 판정한다 — 시작·정상 종료 마커와 인스턴스 락 순서
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `crates/blackwall-core/src/crash.rs`(`CrashLedger`·`CrashState`·`CRASH_LOOP_WINDOW_MS`), `crates/blackwall-svc/src/main.rs`(`run_service_loop` 0b2 / 7.1), `crates/blackwall-svc/src/doctor.rs`(`check_crash_loop`, 14번째)
+- **태그**: `#hardening` `#doctor` `#rust`
+- **상황 / 증상**: "이 방어 프로그램이 계속 죽고 있나?"에 답할 수단이 없었다. 로그는 꼬리를 읽고 파싱해야 하고, **기동 중에 죽는 서비스는 로그를 열지도 못해 아무 흔적이 없다**. SCM 장애 카운터는 `sc failure` 한 번에 초기화되고, 트레이는 서비스에 붙지 못하면 그냥 호박색이 될 뿐이다. 즉 사용자가 보는 "빨간 방패"와 "서비스가 5분마다 재기동"이 같은 화면이었다.
+- **검증된 해결책**:
+  - `<data>\crash_state.json`에 **이벤트 원장**을 둔다: `start` / `clean_exit` / `unclean_exit` (+ `starts_total`·`clean_total`·`unclean_total`, `crash_loop_at_ms`, `last_clean_shutdown_ms`). 스키마 1, 모든 필드에 serde 기본값.
+  - **죽음은 다음 기동이 기록한다**: 원장의 마지막 이벤트가 `start`인데 새 `start`가 오면 그 사이의 종료는 **비정상**이다(프로세스가 죽어서 아무것도 쓸 수 없었다). 시각은 그 실행의 시작 시각을 쓴다 — 그 죽음의 정직한 근사값이다.
+  - **루프 판정**: 10분 창 안의 `unclean_exit` ≥ 2(그리고 그 사이에 `clean_exit` 없음). SCM 사다리(5/15/30/60/300초)를 생각하면 "매번 죽는 서비스"는 두 번째에서 걸리고, 정전·작업 관리자 강제 종료 한 번은 절대 루프가 되지 않는다. 창 밖의 죽음은 **집계에만** 남는다("24시간에 3회 비정상 종료"는 말할 가치가 있지만 루프는 아니다).
+  - **순서가 정확성이다**: `begin_start()`는 **인스턴스 락을 잡은 뒤**에 호출한다. 중복 기동이 원장을 쓰면 돌고 있는 서비스를 죽은 것처럼 만들 수 있다. 정상 종료 마커는 **플러시 7단계가 모두 끝난 뒤**(`record_step` 이후, ETW 정지 직전) 쓴다 — 끝나지 않은 종료를 "정상"이라고 주장하지 않기 위해서다(KH-080과 같은 규칙).
+  - **알람은 치유되면 사라진다**: `crash_loop_at_ms`가 `last_clean_shutdown_ms`보다 이르면 "이미 회복된 과거"다. 이 규칙이 없으면 한 번 나쁜 오후를 보낸 PC가 영원히 빨간 검사를 달고 산다.
+  - 실패는 **전부 경고**: 파일이 없거나, 비었거나, 깨졌거나(BOM 포함), 더 새 스키마여도 서비스는 그대로 기동한다. 원장은 보호를 막을 자격이 없다(KH-060). 다만 파싱 실패·BOM은 의사에게 WARN으로 알린다(사용자가 메모장으로 열어 저장하면 BOM이 붙는다 — `serde_json`은 BOM을 거부하므로 **원장이 스스로 벗긴다**).
+  - 상한: 이벤트 32개 / 24시간. 200회 재기동을 넣어도 파일은 8 KiB 미만(단위 테스트로 고정).
+  - `--doctor` **14번째 검사 `crash-loop`**: 루프가 **미해결**이면 FAIL(지금 보호가 안 된다 — KH-090), 24시간 내 비정상 종료 1회 이상은 WARN, 기록 없음은 PASS. 힌트는 `--support-bundle <DIR>`을 지목한다(번들 안의 `doctor.json`이 이 검사를 포함한다). 대시보드 슬롯에도 **끝에** 추가(KH-082).
+  - 테스트: core 11개(죽음 1회≠루프, 2회=루프, 정상 종료가 알람을 지움, 창 밖, 손상/BOM/빈 파일, 상한, 왕복) + doctor 2개 + Windows 스모크(실 콘솔 1회 실행 → `start`+`clean_exit`; 조작한 루프 파일 → FAIL + exit≠0 + 힌트; 정상 종료 추가 → FAIL 아님).
+- **재발 방지 주의사항**: "반복 실패"를 판정하는 기능을 만들 때 ① 실패를 **누가 언제** 기록하는가(죽는 프로세스는 아무것도 못 쓴다 → 다음 실행이 기록해야 한다) ② 판정 창이 **정상적인 재시작**을 루프로 만들지 않는가 ③ 한 번의 회복 뒤 알람이 사라지는가 ④ 원장 쓰기가 보호 기동보다 뒤에 있는가(락 뒤) ⑤ 원장이 깨져도 제품이 멈추지 않는가를 확인하십시오.
+
+### [KH-104] MSI가 컴파일된다는 것은 내용이 있다는 뜻이 아니다 — `msiexec /a`로 포장을 뜯어 검증하라
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `scripts/ci-smoke-windows.ps1`(`Invoke-MsiUnpackCheck`), `installer/BlackWall.wxs`
+- **태그**: `#tooling` `#installer` `#hardening`
+- **상황 / 증상**: `wix build`가 성공하고 MSI가 0바이트가 아니라는 것까지만 확인했다. 그런데 `<File Source="$(var.SourceDir)\blackwall-svc.exe">`의 경로가 틀리거나, `<ifdef DriverDir>` 블록이 조용히 빠지거나, `<Directory>`가 잘못 묶이면 **빌드는 성공하고 설치본에는 아무것도 없다**. 실제 설치(`msiexec /i`)는 CI 러너에서 서비스를 등록하고 Program Files를 건드리므로 무인 잡에서 하기 어렵다.
+- **검증된 해결책**:
+  - **행정 설치(administrative install)**: `msiexec /a <MSI> /qn TARGETDIR=<temp> /l*v <log>`. 패키지의 캐비닛을 **실제 설치와 같은 방식으로** 풀어 놓되 서비스·레지스트리·Program Files는 건드리지 않는다. 러너에서 안전하고, **소스가 아니라 진짜 MSI 바이트**를 읽는 유일한 단계다.
+  - 단정: ① `blackwall-svc.exe`·`blackwall-tray.exe`가 각각 정확히 1개 ② 비어 있지 않음 ③ **릴리스 빌드와 SHA-256 동일**(패키지가 이번 실행의 바이너리를 담았다) ④ 둘이 같은 `BlackWall` 폴더 ⑤ 드라이버를 스테이징한 빌드면 `blackwall_flt.sys`·`.inf`가 `driver\` 하위에 있고 `.sys`는 서명된 산출물과 해시 동일 ⑥ 사용자 데이터(`allowlist.json`·`config.json`·덤프·키 후보)가 **없다** ⑦ 파일 수가 예상(2 또는 4~5) 이하 ⑧ exit 0(1619/1620/1639는 러너 한계가 아니라 산출물 결함).
+  - 레이아웃은 **이름으로 찾고** 상대 위치로 단정한다: 행정 설치의 최상위 폴더 이름(`ProgramFiles64Folder` 등)은 WiX 버전에 따라 다를 수 있으므로 절대 경로를 고정하지 않고, `BlackWall` 폴더와 그 안의 `driver` 폴더라는 **제품이 의존하는 모양**만 검사한다.
+  - PowerShell 5.1: `/l*v <path>`는 **한 인자**로 넘겨야 하고(공백 포함 → `ConvertTo-ArgumentLine`이 인용), `Out-File -Encoding utf8`은 BOM을 붙이므로 JSON 픽스처는 `[System.IO.File]::WriteAllText(..., New-Object System.Text.UTF8Encoding($false))`로 쓴다.
+- **재발 방지 주의사항**: 설치 산출물을 검증할 때 ① "빌드 성공"과 "내용이 맞다"를 다른 주장으로 분리했는가 ② 패키지를 **실제로 풀어** 바이트를 비교했는가 ③ 사용자 데이터가 패키지에 섞이지 않았는가 ④ 설치/제거의 **순서**를 소스 수준에서 단정했는가(KH-105)를 확인하십시오.
+
+### [KH-105] `tray-icon`은 `WM_CLOSE`를 처리하지 않는다 — 업그레이드의 "정중한 종료"는 우리 창이 필요하다
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `crates/blackwall-tray/src/close_window.rs`, `crates/blackwall-tray/src/tray_win.rs`, `installer/BlackWall.wxs`(`util:CloseApplication`, `MajorUpgrade`)
+- **태그**: `#installer` `#tray` `#win32`
+- **상황 / 증상**: MSI 업그레이드/제거는 `blackwall-tray.exe`를 교체해야 하므로 `util:CloseApplication`(Target=`blackwall-tray.exe`, Timeout=10, `TerminateProcess=1`)으로 창을 닫으라고 요청한다. 그런데 `tray-icon` 0.19의 숨은 창 프로시저는 `WM_CLOSE`를 처리하지 않아 `DefWindowProcW`가 **창을 파괴**했다. 결과: ① 아이콘은 프로세스가 죽을 때까지 **유령**으로 남고 ② 프로세스는 계속 돌며(디스패치할 메시지가 없을 뿐) ③ 설치 프로그램이 **10초를 기다린 뒤** 강제 종료(exit 1)한다. 모든 업그레이드·제거마다 반복되는 지연이었고, 로그에는 아무것도 남지 않았다.
+- **검증된 해결책**:
+  - 트레이가 **자기 top-level 창**을 하나 만든다(보이지 않음, `WS_OVERLAPPED`만 — `WS_VISIBLE` 없음). `util:CloseApplication`은 `EnumWindows`로 프로세스의 top-level 창을 찾으므로 **보이지 않아도** 찾는다(메시지 전용 창 `HWND_MESSAGE`는 못 찾는다 — KH-099의 반대 경우).
+  - 창 프로시저는 `WM_CLOSE` → 원자적 플래그만 세우고 `0`을 반환한다(창을 파괴하지 않는다). 루프가 50ms 틱에서 플래그를 보고 `[종료]` 메뉴와 **같은 경로**(`drop(tray)`)로 빠져나간다 → 아이콘 제거, exit 0, 유령 없음. `WM_QUERYENDSESSION`은 1(저장할 작업 없음), `WM_ENDSESSION`(wParam≠0)도 같은 플래그를 세운다 — 로그오프·종료가 트레이 때문에 늦어지지 않게.
+  - 검증: `--close-selftest`가 **실제 창 + 실제 `PostMessageW(WM_CLOSE)` + 실제 펌프**로 `created=true / requested_before=false / posted=true handled=true / endsession_answer=1 / endsession_requested=true`를 출력하고 Windows 스모크가 그 줄들을 단정한다. 설치 프로그램은 CI 잡에서 돌릴 수 없으므로 "설치 프로그램이 기다리는 그 메시지"를 직접 재현하는 것이 이 검증의 핵심이다.
+  - **업그레이드 순서**: `<MajorUpgrade Schedule="afterInstallValidate">`(WiX 기본값이지만 **명시**한다). 이 순서에서만 옛 제품의 제거가 새 설치 **전에** 일어나므로, 옛 패키지의 `ServiceControl Remove="uninstall"`이 새 패키지가 방금 등록한 서비스와 트레이 Run 값을 지우는 일이 없다(`afterInstallExecute`/`afterInstallFinalize`로 바뀌면 정확히 그 사고가 난다). 스모크가 이 속성을 소스 수준에서 단정한다.
+  - 남은 한계: 업그레이드 뒤 트레이는 **다음 로그온**에 돌아온다(HKLM Run). 상승된 설치 프로그램이 사용자 세션의 트레이를 띄우면 권한이 다른 두 번째 인스턴스가 되므로, 이번 웨이브에서는 의도적으로 시작하지 않았다(Wave 12 후보).
+- **재발 방지 주의사항**: "설치 프로그램이 실행 중인 앱을 닫는다"를 다룰 때 ① 그 앱이 **그 메시지에 답하는가**(라이브러리가 대신 처리한다고 가정하지 말 것) ② 답하지 않을 때 벌어지는 일(유령 아이콘·타임아웃·강제 종료)을 확인했는가 ③ 파괴가 아니라 **정상 종료 경로**로 빠져나가는가 ④ 업그레이드에서 옛 제품 제거가 새 설치보다 **먼저**인가를 확인하십시오.

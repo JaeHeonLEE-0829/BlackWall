@@ -23,8 +23,9 @@ use std::path::{Path, PathBuf};
 
 use blackwall_core::recover::{
     apply_scan_guarded, load_candidates, now_ms, plan_space, scan_directory_resumable, AesMode,
-    ApplyOptions, ApplyReport, KeyCandidate, KeySource, ProgressControl, ProgressEvent,
-    ProgressPhase, RecoveryCheckpoint, RecoveryMethod, RecoveryScan, RecoveryStatus, ScanOptions,
+    ApplyOptions, ApplyReport, ConflictOutcome, ConflictPolicy, KeyCandidate, KeySource,
+    ProgressControl, ProgressEvent, ProgressPhase, RecoveryCheckpoint, RecoveryMethod,
+    RecoveryScan, RecoveryStatus, ScanOptions,
 };
 use blackwall_core::robust;
 use blackwall_core::space::{self, SpaceProbe};
@@ -62,6 +63,10 @@ pub struct RecoverRequest {
     pub extra_keys: Vec<String>,
     /// Replace an existing target file instead of choosing a `.recovered` name.
     pub overwrite: bool,
+    /// What to do when the plaintext's own name is already taken (`--on-conflict`).
+    ///
+    /// `None` keeps the historical answer: `--overwrite` replaces, everything else renames.
+    pub on_conflict: Option<ConflictPolicy>,
     /// Act only on these encrypted files (`--recover-only`, repeatable).
     ///
     /// Empty means "every file the scan finds". The dashboard's wizard sends the files the
@@ -88,6 +93,18 @@ pub struct RecoverRequest {
     /// Diagnostics: a nearly-full disk cannot be produced in CI, and the refusal it earns is
     /// the code path that must not be wrong. `None` asks the OS.
     pub space_available: Option<u64>,
+}
+
+impl RecoverRequest {
+    /// The conflict answer this request asks for (`--on-conflict`, else `--overwrite`, else
+    /// rename).
+    pub fn conflict_policy(&self) -> ConflictPolicy {
+        self.on_conflict.unwrap_or(if self.overwrite {
+            ConflictPolicy::Overwrite
+        } else {
+            ConflictPolicy::Rename
+        })
+    }
 }
 
 /// Exit codes, mirrored in `USAGE`.
@@ -135,6 +152,18 @@ pub struct RecoverDocument {
     pub unmatched: usize,
     /// Files written by this run (empty in a dry run).
     pub written: usize,
+    /// The conflict policy this run applied (`skip`, `rename`, `overwrite`).
+    ///
+    /// Echoed in the document so a machine reading the result can tell "12 files recovered"
+    /// from "12 files recovered, 2 of them replacing the user's own copies" without
+    /// re-deriving it from paths.
+    pub on_conflict: &'static str,
+    /// Files written under `name (recovered N).ext` because the own name was taken.
+    pub renamed: usize,
+    /// Files that replaced an existing file at the same name (`overwrite` only).
+    pub overwritten: usize,
+    /// Files left alone because the own name was taken and the policy says not to touch it.
+    pub conflict_skipped: usize,
     /// Files a previous run had already recovered (proved by digest, not re-decrypted).
     pub already_done: usize,
     /// Files that needed no work at all: the count above plus the plaintexts found already
@@ -218,9 +247,17 @@ pub struct FileEntry {
     /// Why this file could not be read or written; `status` is `ERROR` when it is set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Why this file was deliberately left alone, when it was left alone for a reason other
+    /// than its match status (a taken name under `--on-conflict skip`, a link in the way).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skip_reason: Option<String>,
     /// `true` when a previous run already wrote this plaintext and the checkpoint proved it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub already_recovered: bool,
+    /// What happened to the target name: omitted when the plaintext landed under its own
+    /// name, `renamed` / `overwritten` otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conflict: Option<&'static str>,
 }
 
 /// `true` when the user asked this batch to stop (`--stop-file`).
@@ -298,7 +335,7 @@ pub fn run(request: &RecoverRequest) -> u8 {
             None => println!("[recover] key_candidates=missing"),
         }
         println!(
-            "[recover] mode={} keys={} output={} backup={}",
+            "[recover] mode={} keys={} output={} backup={} conflict={}",
             if request.dry_run {
                 "dry-run"
             } else {
@@ -315,6 +352,7 @@ pub fn run(request: &RecoverRequest) -> u8 {
                 .as_ref()
                 .map(|path| path.display().to_string())
                 .unwrap_or_else(|| "keep".to_string()),
+            request.conflict_policy().name(),
         );
         if !request.dry_run {
             if let Some(dir) = &checkpoint_dir {
@@ -362,6 +400,7 @@ pub fn run(request: &RecoverRequest) -> u8 {
         accept_probable: request.accept_probable,
         backup_dir: request.backup_dir.clone(),
         overwrite: request.overwrite,
+        on_conflict: request.on_conflict,
         checkpoint_dir: if request.dry_run {
             None
         } else {
@@ -503,6 +542,13 @@ fn build_document(
                         .map(|(_, reason)| reason.clone())
                 })
             });
+            let skip_reason = applied.as_ref().and_then(|report| {
+                report
+                    .skipped
+                    .iter()
+                    .find(|skip| skip.path == file.path)
+                    .map(|skip| skip.reason.clone())
+            });
             FileEntry {
                 path: file.path.display().to_string(),
                 status: if error.is_some() {
@@ -530,7 +576,12 @@ fn build_document(
                 }),
                 note: file.note.clone(),
                 error,
+                skip_reason,
                 already_recovered: file.already_recovered,
+                conflict: written
+                    .map(|applied| applied.conflict)
+                    .filter(|outcome| outcome.is_notable())
+                    .map(ConflictOutcome::name),
             }
         })
         .collect::<Vec<_>>();
@@ -557,6 +608,15 @@ fn build_document(
         }
         for note in &report.notes {
             push_unique(&mut warnings, note.clone());
+        }
+        // A file left alone because its name was taken is a fact the caller must see: the
+        // summary alone ("12 verified, 12 skipped") does not say which policy did it. Only
+        // conflict skips are listed here — unmatched files are already explained by their
+        // status, and a 4 000-file batch must not print 4 000 lines about them.
+        for skip in &report.skipped {
+            if skip.reason.contains("--on-conflict") {
+                warnings.push(format!("{}: {}", skip.path.display(), skip.reason));
+            }
         }
         for note in &report.checkpoint_warnings {
             push_unique(&mut warnings, note.clone());
@@ -587,6 +647,22 @@ fn build_document(
         probable: scan.probable(),
         unmatched: scan.unmatched(),
         written: applied.as_ref().map_or(0, |report| report.recovered.len()),
+        on_conflict: request.conflict_policy().name(),
+        renamed: applied.as_ref().map_or(0, |report| {
+            report
+                .recovered
+                .iter()
+                .filter(|file| file.conflict == ConflictOutcome::Renamed)
+                .count()
+        }),
+        overwritten: applied.as_ref().map_or(0, |report| {
+            report
+                .recovered
+                .iter()
+                .filter(|file| file.conflict == ConflictOutcome::Overwritten)
+                .count()
+        }),
+        conflict_skipped: applied.as_ref().map_or(0, |report| report.conflict_skipped),
         already_done: applied
             .as_ref()
             .map_or(scan.already_recovered(), |report| report.already_done.len()),
@@ -660,6 +736,16 @@ fn print_human(document: &RecoverDocument) {
         if let Some(output) = &file.output_path {
             println!("[recover]   wrote={output}");
         }
+        if let Some(conflict) = &file.conflict {
+            println!(
+                "[recover]   conflict={conflict}{}",
+                if *conflict == "renamed" {
+                    " (the plain name was taken, so a numbered neighbour was used)"
+                } else {
+                    " (an existing file at this name was replaced)"
+                }
+            );
+        }
         if let Some(backup) = &file.backup_path {
             println!("[recover]   moved={backup}");
         }
@@ -695,6 +781,25 @@ fn print_human(document: &RecoverDocument) {
         println!(
             "[recover] {} file(s) were already recovered by a previous run and were left untouched (digest re-verified)",
             document.already_done
+        );
+    }
+    if document.renamed > 0 {
+        println!(
+            "[recover] {} file(s) were written under a numbered neighbour name (the plain name \
+             was taken); nothing that already existed was replaced",
+            document.renamed
+        );
+    }
+    if document.overwritten > 0 {
+        println!(
+            "[recover] {} file(s) replaced an existing file at the same name (--on-conflict {})",
+            document.overwritten, document.on_conflict
+        );
+    }
+    if document.conflict_skipped > 0 {
+        println!(
+            "[recover] {} file(s) were left alone because their name was taken (--on-conflict {})",
+            document.conflict_skipped, document.on_conflict
         );
     }
     if document.stopped {
@@ -1540,6 +1645,7 @@ mod tests {
                 accept_probable: request.accept_probable,
                 backup_dir: request.backup_dir.clone(),
                 overwrite: request.overwrite,
+                on_conflict: request.on_conflict,
                 checkpoint_dir,
                 resume: request.resume,
             },
@@ -1728,6 +1834,123 @@ mod tests {
         // A second run finds the plaintexts already in place: it writes nothing, and that is
         // a success ("your files are there"), not "nothing was recoverable".
         assert_eq!(run(&request), EXIT_OK);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Hardening wave 11: conflict handling in the document
+    // -----------------------------------------------------------------------------------
+
+    #[test]
+    fn the_document_names_the_conflict_policy_and_counts_what_it_did() {
+        let (dir, _files) = two_file_incident("conflict-doc");
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out).expect("out");
+        // One own name taken by the user's own newer copy, one free.
+        std::fs::write(out.join("report.docx"), b"a newer draft the user owns").expect("write");
+
+        let request = RecoverRequest {
+            incident_dir: dir.clone(),
+            output_dir: Some(out.clone()),
+            ..RecoverRequest::default()
+        };
+        let document = apply_document(&request);
+
+        assert_eq!(
+            document.on_conflict, "rename",
+            "the default is said out loud"
+        );
+        assert_eq!(document.written, 2);
+        assert_eq!(document.renamed, 1, "one file needed a new name");
+        assert_eq!(document.overwritten, 0);
+        assert_eq!(document.conflict_skipped, 0);
+        assert_eq!(
+            std::fs::read(out.join("report.docx")).expect("read"),
+            b"a newer draft the user owns",
+            "the user's own file is untouched"
+        );
+        let renamed = document
+            .files
+            .iter()
+            .find(|file| file.path.ends_with("report.docx.locked"))
+            .expect("the renamed file is listed");
+        assert_eq!(renamed.conflict, Some("renamed"));
+        assert!(renamed
+            .output_path
+            .as_deref()
+            .is_some_and(|path| path.ends_with("report (recovered 1).docx")));
+        let plain = document
+            .files
+            .iter()
+            .find(|file| file.path.ends_with("budget.xlsx.locked"))
+            .expect("the plain file is listed");
+        assert_eq!(plain.conflict, None, "a free name is not a conflict");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_document_reports_a_skip_and_exits_ok_when_nothing_was_written() {
+        let (dir, _files) = two_file_incident("conflict-skip-doc");
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out).expect("out");
+        std::fs::write(out.join("report.docx"), b"a newer draft").expect("write");
+        std::fs::write(out.join("budget.xlsx"), b"another newer draft").expect("write");
+
+        let request = RecoverRequest {
+            incident_dir: dir.clone(),
+            output_dir: Some(out.clone()),
+            on_conflict: Some(ConflictPolicy::Skip),
+            ..RecoverRequest::default()
+        };
+        let document = apply_document(&request);
+        assert_eq!(document.on_conflict, "skip");
+        assert_eq!(document.written, 0);
+        assert_eq!(document.conflict_skipped, 2);
+        assert!(
+            document
+                .warnings
+                .iter()
+                .filter(|warning| warning.contains("--on-conflict skip"))
+                .count()
+                == 2,
+            "each skip is in the warnings: {:?}",
+            document.warnings
+        );
+        assert_eq!(
+            std::fs::read(out.join("report.docx")).expect("read"),
+            b"a newer draft"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_document_serialises_the_conflict_fields() {
+        let (dir, _files) = two_file_incident("conflict-json");
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out).expect("out");
+        std::fs::write(out.join("report.docx"), b"a newer draft").expect("write");
+        let request = RecoverRequest {
+            incident_dir: dir.clone(),
+            output_dir: Some(out.clone()),
+            ..RecoverRequest::default()
+        };
+        let document = apply_document(&request);
+        let json: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&document).expect("serialise"))
+                .expect("json");
+        assert_eq!(json["on_conflict"], "rename");
+        assert_eq!(json["renamed"], 1);
+        assert_eq!(json["overwritten"], 0);
+        assert_eq!(json["conflict_skipped"], 0);
+        let files = json["files"].as_array().expect("files");
+        assert_eq!(
+            files
+                .iter()
+                .filter(|file| file.get("conflict").is_some())
+                .count(),
+            1,
+            "only the file that had to be renamed carries the field"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }

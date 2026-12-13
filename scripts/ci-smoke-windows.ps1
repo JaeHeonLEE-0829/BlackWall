@@ -49,12 +49,20 @@
      13. last, builds the MSI with `wix` (v5 toolset installed on demand through `dotnet
          tool install`; a runner that cannot obtain it offline is a SKIP, never a
          failure) and passes `-d DriverDir`, so the installer stages the exact signed
-         `blackwall_flt.sys` this run produced,
+         `blackwall_flt.sys` this run produced; the package is then unpacked with
+         `msiexec /a` and its contents are asserted against the build output (both
+         executables byte-identical, the driver staged in `driver\`, no user data),
      14. hardening wave 10: a real free-space plan from `GetDiskFreeSpaceExW` in the recovery
          document and a rehearsed full disk (`--space-available`) that must refuse with exit 5
          *before* writing a byte, `--taskbar-selftest` (the `TaskbarCreated` recovery
          decisions: re-add, folded broadcast, deferred re-add, storm, balloon repair) and the
-         firewall-engine state in `--unisolate --json` and the doctor's thirteenth check.
+         firewall-engine state in `--unisolate --json` and the doctor's thirteenth check,
+     15. hardening wave 11: `--close-selftest` (the installer's `WM_CLOSE` reaches the tray's
+         loop instead of destroying its window), the three `--on-conflict` policies on real
+         files (a numbered neighbour for a taken name, `skip` leaving the folder alone, and a
+         second run that writes no third copy), and `crash_state.json` — written by a real
+         console run, read by the doctor's fourteenth check, which must call an unresolved
+         restart loop a FAIL and retire it after a clean shutdown.
 
     PowerShell 5.1 compatible by design (KH-004): no `&&`, no `??`, no ternary, explicit
     `-Encoding utf8`, and every native call checked through `$LASTEXITCODE`.
@@ -129,6 +137,7 @@ $script:failures = 0
 $script:driverStagingDir = ""
 $script:msiBytes = 0
 $script:msiDriverStaged = $false
+$script:msiPath = ""
 
 function Write-Summary {
     param([string]$Message)
@@ -541,6 +550,21 @@ function Invoke-StaticChecks {
         Assert-True -Condition ($wxsCode -match 'ResetPeriodInDays="1"') -Message "the SCM failure counter resets after one quiet day" | Out-Null
         $rebootAction = $wxsCode -match 'FailureActionType="reboot"'
         Assert-True -Condition (-not $rebootAction) -Message "the installer never reboots the user's machine after a failure" | Out-Null
+
+        # Hardening wave 11: the upgrade *ordering* is the part that decides whether an
+        # upgrade leaves an app that protects anything. `RemoveExistingProducts` must run
+        # before the new files land, or the old product's uninstall deletes the service
+        # registration and Run value the new package just wrote.
+        Assert-True -Condition ($wxsCode -match 'MajorUpgrade[^>]*Schedule="afterInstallValidate"') -Message "the old version is removed before the new one is installed (the old uninstall cannot delete the new service)" | Out-Null
+        Assert-True -Condition ($wxsCode -match 'ServiceControl[^>]*Remove="uninstall"') -Message "uninstall deregisters the service instead of leaving an orphan registration" | Out-Null
+        Assert-True -Condition ($wxsCode -match 'ServiceControl[^>]*Wait="yes"') -Message "the installer waits for the service to stop (a killed service strands suspended processes)" | Out-Null
+        # The polite half of the tray close only works because the tray answers WM_CLOSE:
+        # `--close-selftest` proves it at run time, this pins the source that makes it possible.
+        $closeWindowSource = Join-Path $repoRoot "crates\blackwall-tray\src\close_window.rs"
+        $closeWindowText = ""
+        if (Test-Path $closeWindowSource) { $closeWindowText = Get-Content -Path $closeWindowSource -Raw -Encoding UTF8 }
+        Assert-True -Condition ($closeWindowText -match 'WM_CLOSE') -Message "the tray has a window procedure that answers WM_CLOSE (crates/blackwall-tray/src/close_window.rs)" | Out-Null
+        Assert-True -Condition ($closeWindowText -match 'WS_OVERLAPPED') -Message "the close window is an ordinary top-level window, so EnumWindows (and CloseApplication) reaches it" | Out-Null
     }
 
 }
@@ -629,6 +653,122 @@ function Invoke-MsiBuild {
     Assert-True -Condition ($msiBytes -gt 0) -Message ("BlackWall-Setup-x64.msi is not empty (" + $msiBytes + " bytes)") | Out-Null
     $script:msiBytes = $msiBytes
     $script:msiDriverStaged = $driverPackaged
+    $script:msiPath = $msiOutput
+}
+
+function Invoke-MsiUnpackCheck {
+    # A `wix build` proves the MSI compiles. It does **not** prove that the package the user
+    # downloads contains the binaries, in the layout the service expects — a `<File Source>`
+    # that points at the wrong folder or a `<ifdef>` that silently drops a component builds
+    # cleanly and installs nothing useful.
+    #
+    # An administrative install (`msiexec /a`) unpacks the package from its own cabinets into
+    # a folder, exactly the way a real install would copy them, **without** creating services,
+    # registry values or files under Program Files. That makes it safe on a CI runner and it is
+    # the only step in this job that reads the real MSI bytes rather than the source.
+    #
+    # Asserted: both executables are present, byte-identical to the release build, in one
+    # `BlackWall` folder; the staged minifilter (when this run staged one) sits in `driver\`
+    # and is byte-identical too; nothing else is in the package (no allowlist.json, no dump,
+    # no key material).
+    param([string]$MsiPath = "", [string]$DriverDir = "")
+
+    if ([string]::IsNullOrWhiteSpace($MsiPath) -or -not (Test-Path $MsiPath)) {
+        Write-Summary "[smoke] SKIP MSI unpack: no MSI was produced in this run"
+        return
+    }
+
+    $unpackRoot = Join-Path $env:TEMP ("BlackWallMsiUnpack_" + $stamp)
+    Remove-DirectoryWithRetry -Path $unpackRoot
+    New-Item -ItemType Directory -Path $unpackRoot -Force | Out-Null
+    $msiLog = Join-Path $artifactsDir ("msi-unpack-" + $stamp + ".log")
+    Write-Summary ("[smoke] MSI unpack: msiexec /a " + $MsiPath + " -> " + $unpackRoot)
+
+    $unpackArguments = @(
+        "/a", $MsiPath,
+        "/qn",
+        ("/l*v " + $msiLog),
+        ("TARGETDIR=" + $unpackRoot)
+    )
+    $unpackExit = 1
+    try {
+        $unpack = Start-Process -FilePath "msiexec.exe" -ArgumentList (ConvertTo-ArgumentLine $unpackArguments) -Wait -PassThru -NoNewWindow
+        $unpackExit = $unpack.ExitCode
+    } catch {
+        Write-Summary ("[smoke] msiexec /a could not be started: " + $_.Exception.Message)
+    }
+    if ($unpackExit -ne 0) {
+        # 1619 = the package could not be opened, 1620 = not a valid package, 1639 = invalid
+        # command line. Any of them is a defect in the artifact, not a runner limitation.
+        Write-Summary ("[smoke] msiexec /a exit=" + $unpackExit)
+        Show-LogTail -Path $msiLog -Lines 25
+    }
+    Assert-True -Condition ($unpackExit -eq 0) -Message ("msiexec /a unpacked BlackWall-Setup-x64.msi (exit " + $unpackExit + ")") | Out-Null
+    if ($unpackExit -ne 0) { return }
+
+    $unpacked = @(Get-ChildItem -Path $unpackRoot -Recurse -File -ErrorAction SilentlyContinue)
+    $unpackedNames = @($unpacked | ForEach-Object { $_.Name })
+    Write-Summary ("[smoke] MSI unpack: " + $unpacked.Count + " file(s): " + ($unpackedNames -join ", "))
+
+    $unpackedSvc = @($unpacked | Where-Object { $_.Name -eq "blackwall-svc.exe" })
+    $unpackedTray = @($unpacked | Where-Object { $_.Name -eq "blackwall-tray.exe" })
+    Assert-True -Condition ($unpackedSvc.Count -eq 1) -Message ("the MSI contains exactly one blackwall-svc.exe (found " + $unpackedSvc.Count + ")") | Out-Null
+    Assert-True -Condition ($unpackedTray.Count -eq 1) -Message ("the MSI contains exactly one blackwall-tray.exe (found " + $unpackedTray.Count + ")") | Out-Null
+
+    if ($unpackedSvc.Count -eq 1) {
+        $builtSvc = Join-Path $binDir "blackwall-svc.exe"
+        $sameBytes = ((Get-FileHash -Path $unpackedSvc[0].FullName -Algorithm SHA256).Hash -eq (Get-FileHash -Path $builtSvc -Algorithm SHA256).Hash)
+        Assert-True -Condition ($unpackedSvc[0].Length -gt 0) -Message ("blackwall-svc.exe in the MSI is not empty (" + $unpackedSvc[0].Length + " bytes)") | Out-Null
+        Assert-True -Condition $sameBytes -Message "blackwall-svc.exe in the MSI is the release binary this run built (same SHA-256)" | Out-Null
+    }
+    if ($unpackedTray.Count -eq 1) {
+        $builtTray = Join-Path $binDir "blackwall-tray.exe"
+        $sameBytes = ((Get-FileHash -Path $unpackedTray[0].FullName -Algorithm SHA256).Hash -eq (Get-FileHash -Path $builtTray -Algorithm SHA256).Hash)
+        Assert-True -Condition ($unpackedTray[0].Length -gt 0) -Message ("blackwall-tray.exe in the MSI is not empty (" + $unpackedTray[0].Length + " bytes)") | Out-Null
+        Assert-True -Condition $sameBytes -Message "blackwall-tray.exe in the MSI is the release binary this run built (same SHA-256)" | Out-Null
+    }
+
+    # The layout the service relies on: both binaries in one `BlackWall` folder, the driver in
+    # a `driver` subfolder of it. `blackwall-svc` reads nothing from its own folder today, but
+    # the tray's Run value and the E2E script both hard-code this shape, and a `<File>` moved
+    # to the wrong `<Directory>` would be invisible to `wix build`.
+    if ($unpackedSvc.Count -eq 1 -and $unpackedTray.Count -eq 1) {
+        $svcFolder = Split-Path -Parent $unpackedSvc[0].FullName
+        $trayFolder = Split-Path -Parent $unpackedTray[0].FullName
+        Assert-True -Condition ((Split-Path -Leaf $svcFolder) -eq "BlackWall") -Message ("the service lands in a BlackWall folder (found " + (Split-Path -Leaf $svcFolder) + ")") | Out-Null
+        Assert-True -Condition ($svcFolder -eq $trayFolder) -Message "the tray binary lands in the same folder as the service" | Out-Null
+
+        if ($script:msiDriverStaged) {
+            $unpackedSys = @($unpacked | Where-Object { $_.Name -eq "blackwall_flt.sys" })
+            $unpackedInf = @($unpacked | Where-Object { $_.Name -eq "blackwall_flt.inf" })
+            Assert-True -Condition ($unpackedSys.Count -eq 1) -Message "the staged minifilter blackwall_flt.sys is in the MSI" | Out-Null
+            Assert-True -Condition ($unpackedInf.Count -eq 1) -Message "the minifilter INF is in the MSI" | Out-Null
+            if ($unpackedSys.Count -eq 1) {
+                Assert-True -Condition ($unpackedSys[0].Length -gt 0) -Message ("blackwall_flt.sys in the MSI is not empty (" + $unpackedSys[0].Length + " bytes)") | Out-Null
+                $planned = Join-Path $DriverDir "blackwall_flt.sys"
+                if (Test-Path $planned) {
+                    $sameSys = ((Get-FileHash -Path $unpackedSys[0].FullName -Algorithm SHA256).Hash -eq (Get-FileHash -Path $planned -Algorithm SHA256).Hash)
+                    Assert-True -Condition $sameSys -Message "blackwall_flt.sys in the MSI is the signed driver this run built (same SHA-256)" | Out-Null
+                }
+                $driverFolder = Split-Path -Parent $unpackedSys[0].FullName
+                Assert-True -Condition ((Split-Path -Leaf $driverFolder) -eq "driver") -Message "the minifilter is staged in the driver subfolder" | Out-Null
+                Assert-True -Condition ((Split-Path -Parent $driverFolder) -eq $svcFolder) -Message "the driver folder sits inside the BlackWall folder" | Out-Null
+            }
+        } else {
+            Write-Summary "[smoke] MSI unpack: no driver was staged in this build (no -d DriverDir), so none is expected"
+        }
+    }
+
+    # Payload hygiene at the level of the artifact: the user's decisions and this run's memory
+    # dumps are not part of an installer, and a component that claims them would delete or ship
+    # them on the next upgrade.
+    $leaked = @($unpacked | Where-Object { $_.Name -eq "allowlist.json" -or $_.Name -eq "fast_rw_dump.bin" -or $_.Name -eq "key_candidates.json" -or $_.Name -eq "config.json" })
+    Assert-True -Condition ($leaked.Count -eq 0) -Message "the MSI carries no user data (allowlist.json, config.json, dump, key candidates)" | Out-Null
+    $expectedFiles = 2
+    if ($script:msiDriverStaged) { $expectedFiles = 4 }
+    Assert-True -Condition ($unpacked.Count -le ($expectedFiles + 1)) -Message ("the package holds only the expected files (" + $unpacked.Count + " found, at most " + ($expectedFiles + 1) + " expected with the catalog)") | Out-Null
+
+    Remove-DirectoryWithRetry -Path $unpackRoot
 }
 
 function Invoke-DriverBuild {
@@ -776,6 +916,10 @@ try {
     # 0c. The installer, now that a signed driver may be staged into it. It runs after 0b
     #     so the copy inside the MSI is the exact binary the pipeline compiled and signed.
     Invoke-MsiBuild -DriverDir $script:driverStagingDir
+
+    # 0d. The installer's *content*, read out of the real MSI: a package that compiles but
+    #     ships nothing useful is the failure `wix build` cannot see.
+    Invoke-MsiUnpackCheck -MsiPath $script:msiPath -DriverDir $script:driverStagingDir
 
     # 1. Fresh sandbox and quarantine directory.
     Remove-DirectoryWithRetry -Path $SandboxDir
@@ -1091,6 +1235,12 @@ try {
     Assert-True -Condition ($presentTargets.Count -ge 1) -Message ("at least one encrypted twin is on disk (" + $presentTargets.Count + "/" + $recoveryTargets.Count + ")") | Out-Null
 
     $recoveredDir = Join-Path $env:TEMP ("BlackWallRecovered_CI_" + $stamp)
+    # Hardening wave 11: the two folders the conflict-policy assertions work in. Declared here
+    # so the cleanup in `finally` can always see them (a failure before they are created must
+    # not turn into "variable not set" during cleanup).
+    $conflictDir = ""
+    $skipDir = ""
+    $crashDir = ""
     # The wizard's tick boxes: only the selected file may be written here.
     $onlyDir = Join-Path $env:TEMP ("BlackWallRecoveredOnly_CI_" + $stamp)
     if ($null -ne $latest) {
@@ -1213,6 +1363,84 @@ try {
                 Assert-True -Condition (-not (Test-Path (Join-Path $onlyDir $otherName))) -Message ("the unticked file was not written: " + $otherName) | Out-Null
             }
         }
+
+        # 10b-quater. Conflict handling (hardening wave 11). A user who already has a file with
+        # the plaintext's name — restored from a cloud copy, or re-created — must not lose it.
+        # Three answers, each proven on real files: the default writes a numbered neighbour,
+        # `--on-conflict skip` leaves the folder alone, and a second run over the same folder
+        # does not add a third copy.
+        $conflictDir = Join-Path $env:TEMP ("BlackWallConflict_CI_" + $stamp)
+        New-Item -ItemType Directory -Path $conflictDir -Force | Out-Null
+        $conflictUsersCopy = Join-Path $conflictDir $selectedName
+        $userCopyBytes = [System.Text.Encoding]::UTF8.GetBytes("the user's own newer draft")
+        [System.IO.File]::WriteAllBytes($conflictUsersCopy, $userCopyBytes)
+        $selectedHash = [string](Get-JsonField -Document $selectedTarget -Name "plaintext_sha256")
+
+        $conflictRun = Invoke-Svc -SvcArgs @("--recover", $latest.FullName, "--recover-scan", $SandboxDir, "--recover-only", $selectedPath, "--recover-output", $conflictDir, "--json") -Label "recover-conflict-rename"
+        Assert-True -Condition ($conflictRun.ExitCode -eq 0) -Message ("--recover with a taken name exits 0 (got " + $conflictRun.ExitCode + ")") | Out-Null
+        $conflictDocument = ConvertFrom-JsonDocument -Text $conflictRun.Output
+        Assert-True -Condition ($null -ne $conflictDocument) -Message "--recover with a taken name printed a JSON document" | Out-Null
+        if ($null -ne $conflictDocument) {
+            $conflictPolicy = [string](Get-JsonField -Document $conflictDocument -Name "on_conflict")
+            $renamedCount = Get-JsonField -Document $conflictDocument -Name "renamed"
+            $overwrittenCount = Get-JsonField -Document $conflictDocument -Name "overwritten"
+            Write-Summary ("[smoke] recover conflict: on_conflict=" + $conflictPolicy + " renamed=" + $renamedCount + " overwritten=" + $overwrittenCount)
+            Assert-True -Condition ($conflictPolicy -eq "rename") -Message "the default conflict policy is rename, and the document says so" | Out-Null
+            Assert-True -Condition ($renamedCount -eq 1) -Message ("the taken name counts as one rename (got " + $renamedCount + ")") | Out-Null
+            Assert-True -Condition ($overwrittenCount -eq 0) -Message "nothing was replaced under the default policy" | Out-Null
+        }
+        $stem = [System.IO.Path]::GetFileNameWithoutExtension($selectedName)
+        $extension = [System.IO.Path]::GetExtension($selectedName)
+        $renamedName = $stem + " (recovered 1)" + $extension
+        $renamedPath = Join-Path $conflictDir $renamedName
+        Assert-True -Condition (Test-Path $renamedPath) -Message ("the plaintext was written under a numbered neighbour: " + $renamedName) | Out-Null
+        if (Test-Path $renamedPath) {
+            $renamedHash = (Get-FileHash -Path $renamedPath -Algorithm SHA256).Hash.ToLower()
+            Assert-True -Condition ($renamedHash -eq $selectedHash.ToLower()) -Message "the numbered neighbour is the original plaintext (sha256 " + $renamedHash + ")" | Out-Null
+        }
+        $usersCopyAfter = Get-Content -Path $conflictUsersCopy -Raw -Encoding UTF8
+        Assert-True -Condition ($usersCopyAfter.Trim() -eq "the user's own newer draft") -Message "the user's own file at the plain name is untouched" | Out-Null
+
+        # Second run over the same folder: the plaintext is already there, so there is nothing
+        # to do. Without this, pressing the button twice filled the folder with `(recovered 2)`
+        # and `(recovered 3)`.
+        $conflictAgain = Invoke-Svc -SvcArgs @("--recover", $latest.FullName, "--recover-scan", $SandboxDir, "--recover-only", $selectedPath, "--recover-output", $conflictDir, "--json") -Label "recover-conflict-again"
+        $conflictAgainDocument = ConvertFrom-JsonDocument -Text $conflictAgain.Output
+        if ($null -ne $conflictAgainDocument) {
+            $againWritten = Get-JsonField -Document $conflictAgainDocument -Name "written"
+            $againAlready = Get-JsonField -Document $conflictAgainDocument -Name "already_present"
+            Write-Summary ("[smoke] recover conflict again: written=" + $againWritten + " already_present=" + $againAlready)
+            Assert-True -Condition ($againWritten -eq 0) -Message "a second run over the same folder writes nothing (got " + $againWritten + ")" | Out-Null
+            Assert-True -Condition ($againAlready -ge 1) -Message "the second run recognises the plaintext already on disk" | Out-Null
+        }
+        $secondCopy = Join-Path $conflictDir ($stem + " (recovered 2)" + $extension)
+        Assert-True -Condition (-not (Test-Path $secondCopy)) -Message "no third copy was created by the second run" | Out-Null
+
+        # `--on-conflict skip`: the folder is left exactly as it was.
+        $skipDir = Join-Path $env:TEMP ("BlackWallConflictSkip_CI_" + $stamp)
+        New-Item -ItemType Directory -Path $skipDir -Force | Out-Null
+        $skipUsersCopy = Join-Path $skipDir $selectedName
+        [System.IO.File]::WriteAllBytes($skipUsersCopy, $userCopyBytes)
+        $skipRun = Invoke-Svc -SvcArgs @("--recover", $latest.FullName, "--recover-scan", $SandboxDir, "--recover-only", $selectedPath, "--recover-output", $skipDir, "--on-conflict", "skip", "--json") -Label "recover-conflict-skip"
+        $skipDocument = ConvertFrom-JsonDocument -Text $skipRun.Output
+        Assert-True -Condition ($null -ne $skipDocument) -Message "--on-conflict skip printed a JSON document" | Out-Null
+        if ($null -ne $skipDocument) {
+            $skipWritten = Get-JsonField -Document $skipDocument -Name "written"
+            $skipConflicts = Get-JsonField -Document $skipDocument -Name "conflict_skipped"
+            $skipPolicy = [string](Get-JsonField -Document $skipDocument -Name "on_conflict")
+            Write-Summary ("[smoke] recover conflict skip: on_conflict=" + $skipPolicy + " written=" + $skipWritten + " conflict_skipped=" + $skipConflicts + " exit=" + $skipRun.ExitCode)
+            Assert-True -Condition ($skipPolicy -eq "skip") -Message "the document echoes the skip policy" | Out-Null
+            Assert-True -Condition ($skipWritten -eq 0) -Message "--on-conflict skip wrote nothing" | Out-Null
+            Assert-True -Condition ($skipConflicts -eq 1) -Message ("the taken name is counted as a conflict skip (got " + $skipConflicts + ")") | Out-Null
+        }
+        $skipCopyAfter = Get-Content -Path $skipUsersCopy -Raw -Encoding UTF8
+        Assert-True -Condition ($skipCopyAfter.Trim() -eq "the user's own newer draft") -Message "--on-conflict skip left the existing file alone" | Out-Null
+        Assert-True -Condition (-not (Test-Path (Join-Path $skipDir ($stem + " (recovered 1)" + $extension)))) -Message "--on-conflict skip did not create a numbered neighbour" | Out-Null
+
+        # `--on-conflict` and `--overwrite` are two instructions; asking for both answers is a
+        # usage error the user sees immediately rather than a silent choice between them.
+        $contradiction = Invoke-Svc -SvcArgs @("--recover", $latest.FullName, "--overwrite", "--on-conflict", "skip", "--json") -Label "recover-conflict-contradiction"
+        Assert-True -Condition ($contradiction.ExitCode -eq 2) -Message ("--overwrite with --on-conflict skip is refused as a usage error (exit " + $contradiction.ExitCode + ")") | Out-Null
     }
 
     # 10b-ter. Extreme-condition resilience (hardening wave 1): a damaged key file and a file
@@ -1543,7 +1771,7 @@ try {
         $doctorOverall = Get-JsonField -Document $doctorDocument -Name "overall"
         Write-Summary ("[smoke] doctor: schema=" + $doctorSchema + " overall=" + $doctorOverall + " checks=" + $doctorChecks.Count)
         Assert-True -Condition ($doctorSchema -eq 1) -Message ("doctor JSON schema_version is 1 (got " + $doctorSchema + ")") | Out-Null
-        Assert-True -Condition ($doctorChecks.Count -eq 13) -Message ("doctor reported 13 checks (got " + $doctorChecks.Count + ")") | Out-Null
+        Assert-True -Condition ($doctorChecks.Count -eq 14) -Message ("doctor reported 14 checks (got " + $doctorChecks.Count + ")") | Out-Null
         $doctorIds = @()
         foreach ($check in $doctorChecks) {
             $checkId = Get-JsonField -Document $check -Name "id"
@@ -1552,7 +1780,7 @@ try {
             Write-Summary ("[smoke] doctor check: " + $checkId + " = " + $checkStatus)
             Assert-True -Condition (@("PASS", "WARN", "FAIL") -contains [string]$checkStatus) -Message ("doctor check " + $checkId + " has a valid status") | Out-Null
         }
-        foreach ($requiredId in @("kernel-port", "etw", "intel-db", "config-json", "font", "data-dir", "driver-staging", "isolation-state", "retention", "startup-lock", "intel-rules", "service-recovery", "firewall-engine")) {
+        foreach ($requiredId in @("kernel-port", "etw", "intel-db", "config-json", "font", "data-dir", "driver-staging", "isolation-state", "retention", "startup-lock", "intel-rules", "service-recovery", "firewall-engine", "crash-loop")) {
             Assert-True -Condition ($doctorIds -contains $requiredId) -Message ("doctor reports the " + $requiredId + " check") | Out-Null
         }
         # No driver is loaded on a runner, so that check must never claim PASS.
@@ -1580,7 +1808,113 @@ try {
         }
     }
 
-    # 10c-bis. A BOM-prefixed allowlist must be *read*, not "repaired": the doctor's repair
+    # 10c-1. Crash history (hardening wave 11). A service that dies and is restarted by the
+    #           SCM looks exactly like a working one from the notification area, and a service
+    #           that dies before it opens its log leaves no trace at all. Three facts are
+    #           proven here on a real console run and on the doctor's fourteenth check:
+    #           a clean run writes its start *and* its clean exit, a start with no clean exit
+    #           is counted as an unclean one, and an unresolved loop is a FAIL that names the
+    #           support bundle.
+    $crashDir = Join-Path $env:TEMP ("BlackWallCrash_CI_" + $stamp)
+    New-Item -ItemType Directory -Path $crashDir -Force | Out-Null
+    $crashStatePath = Join-Path $crashDir "crash_state.json"
+    $crashDataArgs = @(
+        "--intel-dir", (Join-Path $crashDir "intel"),
+        "--quarantine-dir", (Join-Path $crashDir "Quarantine")
+    )
+    # `--no-etw`, `--no-flt`, `--no-watchdog` and `--no-canary`: the *main* service of this run
+    # still holds the kernel ETW session and the decoy registry, and this short run exists to
+    # write two lines into the ledger, not to protect anything a second time.
+    $shortRun = Invoke-Svc -SvcArgs (@("--console", "--watch-dir", $SandboxDir, "--max-seconds", "2", "--no-log-file", "--no-etw", "--no-flt", "--no-watchdog", "--no-canary") + $crashDataArgs) -Label "crash-run-clean" -TimeoutMs 40000
+    Assert-True -Condition ($shortRun.ExitCode -eq 0) -Message ("a short console run exits 0 (got " + $shortRun.ExitCode + ")") | Out-Null
+    Assert-True -Condition (Test-Path $crashStatePath) -Message ("the service wrote crash_state.json under its data folder (" + $crashStatePath + ")") | Out-Null
+    if (Test-Path $crashStatePath) {
+        $crashState = Get-Content -Path $crashStatePath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $crashStarts = Get-JsonField -Document $crashState -Name "starts_total"
+        $crashClean = Get-JsonField -Document $crashState -Name "clean_total"
+        $crashEvents = @(Get-JsonField -Document $crashState -Name "events")
+        $crashKinds = @($crashEvents | ForEach-Object { [string](Get-JsonField -Document $_ -Name "kind") })
+        Write-Summary ("[smoke] crash_state after one clean run: starts=" + $crashStarts + " clean=" + $crashClean + " events=" + ($crashKinds -join ","))
+        Assert-True -Condition ($crashStarts -eq 1) -Message ("the ledger counts one start (got " + $crashStarts + ")") | Out-Null
+        Assert-True -Condition ($crashClean -eq 1) -Message ("a run that stops on purpose records a clean exit (got " + $crashClean + ")") | Out-Null
+        Assert-True -Condition ($crashKinds -contains "start") -Message "the ledger keeps the start marker" | Out-Null
+        Assert-True -Condition ($crashKinds -contains "clean_exit") -Message "the ledger keeps the clean-shutdown marker" | Out-Null
+    }
+
+    # The doctor on that data folder: no loop, no death, so the check passes.
+    $crashDoctorRun = Invoke-Svc -SvcArgs (@("--doctor", "--json", "--watch-dir", $SandboxDir) + $crashDataArgs) -Label "doctor-crash-clean"
+    $crashDoctorDocument = ConvertFrom-JsonDocument -Text $crashDoctorRun.Output
+    if ($null -ne $crashDoctorDocument) {
+        $crashChecks = @(Get-JsonField -Document $crashDoctorDocument -Name "checks")
+        foreach ($check in $crashChecks) {
+            if ([string](Get-JsonField -Document $check -Name "id") -eq "crash-loop") {
+                $crashStatus = [string](Get-JsonField -Document $check -Name "status")
+                $crashDetail = [string](Get-JsonField -Document $check -Name "detail")
+                Write-Summary ("[smoke] doctor crash-loop (clean host): " + $crashStatus + " " + $crashDetail)
+                Assert-True -Condition ($crashStatus -eq "PASS") -Message ("a host with one clean run has no crash history to report (got " + $crashStatus + ")") | Out-Null
+            }
+        }
+    }
+
+    # Now the state a crash loop leaves behind: three starts, two of them never followed by a
+    # clean exit, all inside the ten-minute window. The doctor must call it what it is.
+    $loopNow = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    $loopDocument = [ordered]@{
+        schema_version = 1
+        events = @(
+            [ordered]@{ at_ms = ($loopNow - 8000); kind = "start" },
+            [ordered]@{ at_ms = ($loopNow - 8000); kind = "unclean_exit" },
+            [ordered]@{ at_ms = ($loopNow - 4000); kind = "start" },
+            [ordered]@{ at_ms = ($loopNow - 4000); kind = "unclean_exit" },
+            [ordered]@{ at_ms = ($loopNow - 1000); kind = "start" }
+        )
+        unclean_total = 2
+        clean_total = 1
+        starts_total = 3
+        crash_loop_at_ms = ($loopNow - 1000)
+    }
+    # `WriteAllText` with a BOM-less encoder: `Out-File -Encoding utf8` writes a BOM in
+    # PowerShell 5.1 and the ledger's parser (like every JSON parser) would refuse it. The
+    # service writes its own file without one; this is a hand-built fixture, so it matches.
+    $noBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($crashStatePath, ($loopDocument | ConvertTo-Json -Depth 6), $noBom)
+    $loopDoctorRun = Invoke-Svc -SvcArgs (@("--doctor", "--json", "--no-repair", "--watch-dir", $SandboxDir) + $crashDataArgs) -Label "doctor-crash-loop"
+    $loopDoctorDocument = ConvertFrom-JsonDocument -Text $loopDoctorRun.Output
+    Assert-True -Condition ($null -ne $loopDoctorDocument) -Message "--doctor printed a document for a crash-looping service" | Out-Null
+    if ($null -ne $loopDoctorDocument) {
+        $loopChecks = @(Get-JsonField -Document $loopDoctorDocument -Name "checks")
+        foreach ($check in $loopChecks) {
+            if ([string](Get-JsonField -Document $check -Name "id") -eq "crash-loop") {
+                $loopStatus = [string](Get-JsonField -Document $check -Name "status")
+                $loopDetail = [string](Get-JsonField -Document $check -Name "detail")
+                $loopHint = [string](Get-JsonField -Document $check -Name "remediation")
+                Write-Summary ("[smoke] doctor crash-loop (loop): " + $loopStatus + " " + $loopDetail)
+                Assert-True -Condition ($loopStatus -eq "FAIL") -Message ("a service restarted after two deaths is reported as a crash loop (got " + $loopStatus + ")") | Out-Null
+                Assert-True -Condition ($loopHint.Contains("--support-bundle")) -Message "the crash-loop hint tells the user to send a support bundle" | Out-Null
+            }
+        }
+        Assert-True -Condition ($loopDoctorRun.ExitCode -ne 0) -Message ("--doctor exits non-zero when protection keeps dying (got " + $loopDoctorRun.ExitCode + ")") | Out-Null
+    }
+
+    # And a clean shutdown retires the alarm: the file says the loop is history, so a machine
+    # that had one bad afternoon does not show a permanent red check.
+    $healedState = Get-Content -Path $crashStatePath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $healedState | Add-Member -NotePropertyName "last_clean_shutdown_ms" -NotePropertyValue $loopNow -Force
+    [System.IO.File]::WriteAllText($crashStatePath, ($healedState | ConvertTo-Json -Depth 6), $noBom)
+    $healedRun = Invoke-Svc -SvcArgs (@("--doctor", "--json", "--no-repair", "--watch-dir", $SandboxDir) + $crashDataArgs) -Label "doctor-crash-healed"
+    $healedDocument = ConvertFrom-JsonDocument -Text $healedRun.Output
+    if ($null -ne $healedDocument) {
+        $healedChecks = @(Get-JsonField -Document $healedDocument -Name "checks")
+        foreach ($check in $healedChecks) {
+            if ([string](Get-JsonField -Document $check -Name "id") -eq "crash-loop") {
+                $healedStatus = [string](Get-JsonField -Document $check -Name "status")
+                Write-Summary ("[smoke] doctor crash-loop (after a clean run): " + $healedStatus)
+                Assert-True -Condition ($healedStatus -ne "FAIL") -Message ("a clean shutdown after the loop retires the alarm (got " + $healedStatus + ")") | Out-Null
+            }
+        }
+    }
+
+    # 10c-2. A BOM-prefixed allowlist must be *read*, not "repaired": the doctor's repair
     #          path moves a corrupt allowlist aside and rewrites it empty, which would throw
     #          away every false-positive answer the user gave.
     $bomDoctorDir = Join-Path $env:TEMP ("BlackWallDoctorBom_CI_" + $stamp)
@@ -2588,6 +2922,25 @@ try {
     # step before it; on a healthy runner there is nothing to repair and it says so.
     Assert-True -Condition ($taskbarRun.Output.Contains("readd_failures=0")) -Message "no icon re-add was refused in the script" | Out-Null
 
+    # Hardening wave 11: an MSI upgrade or uninstall closes the tray with `WM_CLOSE` and waits
+    # ten seconds for the process to exit before terminating it. The installer cannot be run in
+    # a job, but the half that made every upgrade slow *can* be: a real window, a real posted
+    # `WM_CLOSE`, and the loop's own flag. `handled=false` here means the tray lets its window
+    # be destroyed and keeps running, which is exactly the ten-second wait and the ghost icon.
+    $closeRun = Invoke-Tray -TrayArgs @("--close-selftest")
+    Assert-True -Condition ($closeRun.ExitCode -eq 0) -Message ("blackwall-tray --close-selftest exited 0 (got " + $closeRun.ExitCode + ")") | Out-Null
+    Write-Summary "[smoke] tray --close-selftest:"
+    foreach ($closeLine in ($closeRun.Output -split "`r?`n")) {
+        if ($closeLine.Trim().Length -gt 0) {
+            Write-Summary ("[smoke] | " + $closeLine)
+        }
+    }
+    Assert-True -Condition ($closeRun.Output.Contains("close_window created=true")) -Message "the tray creates the top-level window an installer's close message reaches" | Out-Null
+    Assert-True -Condition ($closeRun.Output.Contains("requested_before=false")) -Message "the tray is not asking to exit before anything closes it" | Out-Null
+    Assert-True -Condition ($closeRun.Output.Contains("posted=true handled=true")) -Message "WM_CLOSE is turned into an exit request instead of a destroyed window" | Out-Null
+    Assert-True -Condition ($closeRun.Output.Contains("endsession_answer=1")) -Message "the tray agrees to be closed for logoff or shutdown" | Out-Null
+    Assert-True -Condition ($closeRun.Output.Contains("endsession_requested=true")) -Message "an end-of-session message stops the loop as well" | Out-Null
+
     # The same policy against the live service: one freeze is on screen, so exactly one
     # balloon is due — and the dump shows the cooldown the tray applies.
     $notifyLiveRun = Invoke-Tray -TrayArgs @("--print-notify")
@@ -3084,6 +3437,9 @@ finally {
     Remove-DirectoryWithRetry -Path $quarantineDir
     if (Test-Path $recoveredDir) { Remove-DirectoryWithRetry -Path $recoveredDir }
     if (Test-Path $onlyDir) { Remove-DirectoryWithRetry -Path $onlyDir }
+    if (-not [string]::IsNullOrWhiteSpace($conflictDir) -and (Test-Path -LiteralPath $conflictDir)) { Remove-DirectoryWithRetry -Path $conflictDir }
+    if (-not [string]::IsNullOrWhiteSpace($crashDir) -and (Test-Path -LiteralPath $crashDir)) { Remove-DirectoryWithRetry -Path $crashDir }
+    if (-not [string]::IsNullOrWhiteSpace($skipDir) -and (Test-Path -LiteralPath $skipDir)) { Remove-DirectoryWithRetry -Path $skipDir }
     if (Test-Path $doctorDir) { Remove-DirectoryWithRetry -Path $doctorDir }
     if (Test-Path $trayDoctorDir) { Remove-DirectoryWithRetry -Path $trayDoctorDir }
     if (Test-Path $resilienceDir) { Remove-DirectoryWithRetry -Path $resilienceDir }
@@ -3092,7 +3448,7 @@ finally {
 
     if ($script:failures -eq 0) {
         Write-Summary ("[smoke] packaging: driver staged in the MSI=" + $script:msiDriverStaged + " msi_bytes=" + $script:msiBytes + " driver_dir=" + $script:driverStagingDir)
-        Write-Summary "[smoke] RESULT: PASS - canary detection, suspension, dump, key recovery, the AES recovery assistant (dry run + byte-identical files), the extreme-condition recovery resilience (BOM, 0-byte and truncated key files, a file held open by another program, Korean/spaced names), the thirteen doctor checks, the offline feed-sync fallback, the WFP emergency escape (--unisolate deleting another process's filters and the live service reconciling), the retention/disk guard (--prune-only), the single-instance guards for service and tray, the installer upgrade/uninstall audit, kernel ETW attribution, the decoy watchdog freeze, the three-tab dashboard view model (protection cards, threat banner, timeline, recovery wizard, doctor tab), the recovery selection (--recover-only), the resumable recovery batch (--resume twice, a deleted output redone, a truncated checkpoint survived, JSONL progress on stderr), the free-space gate (a real GetDiskFreeSpaceExW plan and a rehearsed full disk refusing with exit 5 before writing a byte), the shell-restart recovery of both tray icons (TaskbarCreated re-add, folded broadcast, storm, balloon repair), the firewall-engine check and the escape hatch reporting BFE state, the doctor cleaning a stale isolation and leaving a locked database alone, and the tray IPC actions (resume/terminate/host isolation) verified"
+        Write-Summary "[smoke] RESULT: PASS - canary detection, suspension, dump, key recovery, the AES recovery assistant (dry run + byte-identical files), the extreme-condition recovery resilience (BOM, 0-byte and truncated key files, a file held open by another program, Korean/spaced names), the thirteen doctor checks, the offline feed-sync fallback, the WFP emergency escape (--unisolate deleting another process's filters and the live service reconciling), the retention/disk guard (--prune-only), the single-instance guards for service and tray, the installer upgrade/uninstall audit, kernel ETW attribution, the decoy watchdog freeze, the three-tab dashboard view model (protection cards, threat banner, timeline, recovery wizard, doctor tab), the recovery selection (--recover-only), the resumable recovery batch (--resume twice, a deleted output redone, a truncated checkpoint survived, JSONL progress on stderr), the free-space gate (a real GetDiskFreeSpaceExW plan and a rehearsed full disk refusing with exit 5 before writing a byte), the shell-restart recovery of both tray icons (TaskbarCreated re-add, folded broadcast, storm, balloon repair), the firewall-engine check and the escape hatch reporting BFE state, the doctor cleaning a stale isolation and leaving a locked database alone, the MSI unpacked content (both binaries byte-identical to the release build, the driver staged, no user data), the installer close handshake (WM_CLOSE stops the tray loop), the three --on-conflict policies (numbered neighbour, skip, no third copy on a rerun), the crash-history ledger and its FAIL/WARN/PASS doctor check, and the tray IPC actions (resume/terminate/host isolation) verified"
     } else {
         Write-Summary ("[smoke] RESULT: FAIL - " + $script:failures + " assertion(s) failed")
     }

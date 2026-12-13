@@ -67,6 +67,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use blackwall_core::crash::CrashLedger;
 use blackwall_core::scorer::Signal;
 use blackwall_core::singleton::InstanceCheck;
 use blackwall_core::traits::{FileAction, FileEvent, FsWatcher, ProcessId};
@@ -463,6 +464,7 @@ fn main() -> ExitCode {
             accept_probable: options.accept_probable,
             extra_keys: options.recover_keys.clone(),
             overwrite: options.overwrite,
+            on_conflict: options.on_conflict,
             only: options.recover_only.clone(),
             checkpoint: options.recover_checkpoint.clone(),
             resume: options.resume,
@@ -711,6 +713,74 @@ pub(crate) fn run_service_loop(
             other => other.guard(),
         }
     };
+
+    // 0b2. Crash ledger: is this start the second, third, tenth restart of a service that
+    //      keeps dying? Written *after* the instance lock (a duplicate start must never be
+    //      able to make the running service look dead) and before the first piece of
+    //      protection work (a crash in there is exactly what has to be counted). Every
+    //      failure here is a warning: bookkeeping must never be the reason the PC is
+    //      unprotected (KH-060).
+    let crash_state_path = blackwall_core::crash::path_in(&config::data_dir_from(options));
+    let (mut crash_ledger, crash_notes) = CrashLedger::load(&crash_state_path);
+    for note in &crash_notes {
+        logger.warn("crash_state_unreadable", &[("detail", note.clone())]);
+    }
+    let crash_report = crash_ledger.begin_start(now_ms());
+    if let Some(started_at) = crash_report.previous_unclean_start_ms {
+        logger.warn(
+            "previous_run_unclean",
+            &[
+                ("previous_start_ms", started_at.to_string()),
+                (
+                    "detail",
+                    "the previous run stopped without finishing its shutdown sequence (a crash, \
+                     a forced kill or a power loss); protection starts again from here"
+                        .to_string(),
+                ),
+                (
+                    "unclean_in_window",
+                    crash_report.unclean_in_window.to_string(),
+                ),
+            ],
+        );
+    }
+    if crash_report.crash_loop {
+        logger.warn(
+            "crash_loop",
+            &[
+                ("unclean_exits", crash_report.unclean_in_window.to_string()),
+                (
+                    "window_s",
+                    (blackwall_core::crash::CRASH_LOOP_WINDOW_MS / 1_000).to_string(),
+                ),
+                ("state_file", crash_state_path.display().to_string()),
+                (
+                    "detail",
+                    "this service has been restarted after dying more than once inside the \
+                     window; protection is starting but nothing is protected while it is not \
+                     running"
+                        .to_string(),
+                ),
+                (
+                    "remediation",
+                    "run blackwall-svc --doctor (the crash-loop check) and blackwall-svc \
+                     --support-bundle <DIR>, then send the bundle: it names the last start, the \
+                     log tail and the SCM recovery state"
+                        .to_string(),
+                ),
+            ],
+        );
+    }
+    match crash_ledger.save() {
+        Ok(()) => logger.info("crash_state", &[("state", crash_ledger.state().describe())]),
+        Err(err) => logger.warn(
+            "crash_state_unwritable",
+            &[
+                ("path", crash_state_path.display().to_string()),
+                ("detail", err.to_string()),
+            ],
+        ),
+    }
 
     // 0c. Did a previous run die while the host was isolated? The marker is the only trace it
     //     can leave, and any BlackWall filter that exists *before* this process installs one
@@ -1378,6 +1448,25 @@ pub(crate) fn run_service_loop(
     #[cfg(windows)]
     if let Some(session) = etw_session.as_mut() {
         session.stop();
+    }
+
+    // 7.1 The run is over and it ended on purpose: the ledger is what turns "the service is
+    //     not running" into "the service is not running *and the last time it ran it left
+    //     this way*". Written last, after the flush above, so a clean marker never claims a
+    //     shutdown that did not finish (KH-080).
+    crash_ledger.mark_clean(now_ms());
+    match crash_ledger.save() {
+        Ok(()) => logger.info(
+            "crash_state_clean_exit",
+            &[("state", crash_ledger.state().describe())],
+        ),
+        Err(err) => logger.warn(
+            "crash_state_unwritable",
+            &[
+                ("path", crash_state_path.display().to_string()),
+                ("detail", err.to_string()),
+            ],
+        ),
     }
 
     0

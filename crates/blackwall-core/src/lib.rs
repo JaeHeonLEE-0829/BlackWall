@@ -32,6 +32,7 @@
 #![forbid(unsafe_code)]
 
 pub mod canary;
+pub mod crash;
 pub mod decoy;
 pub mod entropy;
 pub mod high_entropy;

@@ -29,6 +29,7 @@
 //! a file instead of stdout: a GUI-launched tool has no console to redirect, and a caller
 //! that polls for a report should not have to own the child's stdout pipe.
 
+mod close_window;
 mod dashboard;
 mod instance;
 mod model;
@@ -85,6 +86,7 @@ fn main() -> ExitCode {
         Command::NotifySelftest => print_notify_selftest(&mut report),
         Command::ReconnectSelftest => print_reconnect_selftest(&mut report),
         Command::TaskbarSelftest => print_taskbar_selftest(&mut report),
+        Command::CloseSelftest => print_close_selftest(&mut report),
         Command::InstanceStatus => {
             // Probe and release: the lock is held only for the length of this call.
             let check = instance::acquire();
@@ -303,6 +305,28 @@ fn print_taskbar_selftest(report: &mut String) -> ExitCode {
         report.push('\n');
     }
     ExitCode::SUCCESS
+}
+
+/// Prints the proof that an installer's `WM_CLOSE` reaches the tray loop (`--close-selftest`).
+///
+/// The MSI cannot be installed inside the CI job, so the smoke test asserts this instead: the
+/// window exists, the close message is dispatched to it, and the loop's flag is set. A
+/// `handled=false` here means every upgrade still waits its ten seconds and then has the tray
+/// killed (hardening wave 11).
+fn print_close_selftest(report: &mut String) -> ExitCode {
+    let mut handled = false;
+    for line in close_window::selftest_lines() {
+        if line.starts_with("close_window posted=true handled=true") {
+            handled = true;
+        }
+        report.push_str(&line);
+        report.push('\n');
+    }
+    if handled {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(EXIT_USAGE)
+    }
 }
 
 /// Prints the service status snapshot as JSON.
