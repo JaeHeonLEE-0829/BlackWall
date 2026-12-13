@@ -539,12 +539,18 @@ mod imp {
 
         // SAFETY: reads the thread-local last error immediately after the failed call.
         let error = unsafe { GetLastError() };
-        if error != ERROR_ACCESS_DENIED {
+        // Two codes mean the same thing — "this name already has an instance": 5
+        // (`ERROR_ACCESS_DENIED`, the documented answer) and 231 (`ERROR_PIPE_BUSY`, what the
+        // kernel actually answers when every existing instance is connected or busy; measured
+        // on `windows-latest`, CI run 49173806238). Treating 231 as a generic failure made the
+        // probe report `unknown` for the service's *own* running pipe, which is the one case
+        // this check must read correctly.
+        if error != ERROR_ACCESS_DENIED && error != ERROR_PIPE_BUSY {
             return Claim::Failed(format!("CreateNamedPipeW (first instance): {error:?}"));
         }
 
-        // 5 means the name already has an instance (the documented answer). Fall through to
-        // "who is it?", which is the whole point of the claim failing.
+        // The name exists. Fall through to "who is it?", which is the whole point of the
+        // claim failing.
         match identify(name) {
             Ok(Some(holder)) => {
                 let state = classify(std::process::id(), our_image().as_deref(), &holder);

@@ -152,6 +152,10 @@
 | [KH-130](#kh-130-예약-레인을-직접-노린-폭주에-남는-것은-pid별-패널티다--그래서-4슬롯이면-충분하다) | 예약 레인을 직접 노린 폭주에 남는 것은 PID별 패널티다 — 그래서 4슬롯이면 충분하다 | `crates/blackwall-svc/src/pipe_server.rs`, `scripts/ci-smoke-windows.ps1`(10c-E) | `#ipc` `#performance` `#hardening` | 2026-12-14 |
 | [KH-131](#kh-131-허용-목록은-두-프로세스가-쓴다--3방향-병합과-실행-중-반영과-고유-임시-이름) | 허용 목록은 두 프로세스가 쓴다 — 3방향 병합·실행 중 반영·고유 임시 이름 | `crates/blackwall-svc/src/allowlist.rs`, `crates/blackwall-core/src/atomic.rs` | `#security` `#hardening` `#rust` | 2026-12-14 |
 | [KH-132](#kh-132-파이프-이름은-누구나-먼저-차지할-수-있다--연결한-상대의-신원을-물어라) | 파이프 이름은 누구나 먼저 차지할 수 있다 — 연결한 상대의 신원을 물어라 | `crates/blackwall-tray/src/pipe_client.rs`, `scripts/ci-smoke-windows.ps1`(0e) | `#windows-api` `#security` `#hardening` | 2026-12-14 |
+| [KH-133](#kh-133-첫-인스턴스-플래그는-이름이-아직-내-것인지를-커널에-묻는다--거절은-점유의-증거다) | 첫 인스턴스 플래그는 "이름이 아직 내 것인가"를 커널에 묻는다 — 거절은 점유의 증거다 | `crates/blackwall-svc/src/pipe_probe.rs`(신규), `pipe_server.rs`, `doctor.rs`, `scripts/ci-smoke-windows.ps1`(0f) | `#windows-api` `#security` `#ipc` `#hardening` | 2026-12-14 |
+| [KH-134](#kh-134-답이-프레임에-안-들어가면-정보를-버려라-보호-상태는-버리지-마라) | 답이 프레임에 안 들어가면 정보를 버려라 — 보호 상태는 버리지 마라 | `crates/blackwall-core/src/ipc.rs`(`fit_status_frame`), `crates/blackwall-svc/src/pipe_server.rs`, `crates/blackwall-tray/src/dashboard/overview.rs` | `#ipc` `#ui` `#hardening` | 2026-12-14 |
+| [KH-135](#kh-135-상한-없는-읽기는-언젠가-2gib짜리-파일을-읽는다--증거를-읽는-코드에-천장을-두어라) | 상한 없는 읽기는 언젠가 2 GiB짜리 파일을 읽는다 — 증거를 읽는 코드에 천장을 두어라 | `crates/blackwall-core/src/robust.rs`(`read_artifact_text_limited`), `crates/blackwall-tray/src/dashboard/incident.rs` | `#rust` `#hardening` `#ui` | 2026-12-14 |
+| [KH-136](#kh-136-창-없이는-누를-수-없는-버튼은-ci가-증명할-수-없다--덤프를-같은-경로로-만들어라) | 창 없이는 누를 수 없는 버튼은 CI가 증명할 수 없다 — 덤프를 같은 경로로 만들어라 | `crates/blackwall-tray/src/main.rs`(`--print-support-bundle`), `dashboard/doctor.rs`(`record_bundle`), `scripts/ci-smoke-windows.ps1`(12e) | `#ui` `#tooling` `#hardening` | 2026-12-14 |
 
 ---
 
@@ -1963,3 +1967,56 @@
   - **실패도 보고서에 쓴다**: `--status`는 `status_error=...`, `--status-latency`는 `status_latency_error=...`를 `--out` 파일에 남긴다(stderr는 세션 0·스크립트에서 아무도 읽지 않는다 — KH-128과 같은 교훈).
   - **CI 증명**: 서비스가 **뜨기 전**에 PowerShell로 `BlackWallIPCControl` impostor를 띄워 `9.9.9-impostor`라는 가짜 스냅샷을 답하게 하고, `--status --pipe control`이 (a) 0이 아닌 종료 (b) `status_error=` (c) "served by somebody else" (d) 가짜 버전 문자열이 **보고서에 없음** (e) 실제로 impostor가 연결을 받았음(카운트 ≥ 1)을 단정한다.
 - **재발 방지 주의사항**: 로컬 IPC 클라이언트를 만들 때 ① 이름을 **먼저** 차지할 수 있는가 ② 한 이름에 여러 서버가 붙을 수 있는가 ③ 응답을 **누가 보냈는지** 확인하는가(이미지·토큰·세션) ④ 확인할 수 없을 때 **열어 둘지 닫을지**를 근거와 함께 정했는가 ⑤ 그 판정이 **로그/보고서에 이름으로** 남는가를 확인하십시오.
+
+### [KH-133] 첫 인스턴스 플래그는 "이름이 아직 내 것인가"를 커널에 묻는다 — 거절은 점유의 증거다
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/pipe_probe.rs`(신규: `claim`, `identify`, `classify`, `LaneState`, `LaneProbe`), `crates/blackwall-svc/src/pipe_server.rs`(`claim_lane`, `worker`의 `initial` 핸들), `crates/blackwall-svc/src/doctor.rs`(`ipc-pipe`, `lane_verdict`), `crates/blackwall-svc/src/main.rs`(`--pipe-selfcheck`), `scripts/ci-smoke-windows.ps1`(0f·3a)
+- **태그**: `#windows-api` `#security` `#ipc` `#hardening`
+- **상황 / 증상**: 웨이브 17은 **클라이언트**를 지켰다(연결한 상대의 신원을 확인하고 impostor의 답을 거부, KH-132). 그런데 그 거부는 **아무 데도 기록되지 않았다**: 서비스 입장에서 자기 이름이 이미 남에게 잡혀 있었다는 사실을 알 방법이 없었고, 사용자는 "트레이가 갑자기 서비스에 못 붙는다"만 보았다. 지원 번들에도 닥터에도 근거가 없으니 support에 보낼 것이 없다. 반대 방향의 위험도 있었다: **"이름이 비었나?"를 확인한 뒤 만들면**, 확인과 생성 사이에 누가 먼저 만들면 그대로 점유당한다 — 검사와 생성이 **한 연산**이어야 한다.
+- **검증된 해결책**:
+  - **`FILE_FLAG_FIRST_PIPE_INSTANCE`가 그 한 연산이다**: `CreateNamedPipeW`에 이 플래그를 주면 **그 이름에 인스턴스가 하나도 없을 때만** 생성된다. 성공 = 이름은 우리 것(그 핸들을 그대로 **서빙 인스턴스로 쓴다** — 검사와 서빙이 같은 핸들이라 이름이 사라지는 창이 없다, KH-018).
+  - **거절 코드는 5만이 아니다 — 231도 "이미 있다"다**: 문서가 말하는 `ERROR_ACCESS_DENIED`(5)만 처리했더니, **이미 돌고 있는 우리 서비스**의 파이프에서 `ERROR_PIPE_BUSY`(231)가 돌아왔다(`windows-latest`, Run 49173806238). 인스턴스가 모두 붙어 있으면 5가 아니라 231이라고 답하는 것이다. 5·231을 모두 "이름이 점유됐다"로 읽어야 자기 서비스도, impostor도 **같은 경로로** 식별된다(231을 일반 실패로 넘기면 `unknown`이 되어, 이 검사가 가장 정확해야 하는 경우에 눈이 먼다).
+  - **거절은 질문으로 이어진다**: 5를 받으면 `CreateFileW`로 **클라이언트처럼** 붙어 `GetNamedPipeServerProcessId` → `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` → `QueryFullProcessImageNameW` + 토큰 `TokenElevation`으로 **누가 잡고 있는지**를 OS에 묻는다(트레이가 서버 신원을 묻는 것과 같은 증거, 반대 방향).
+  - **판정은 "관리자 없이 가능한가"**: ① pid가 우리 자신 → `ours` ② 이미지 경로가 우리 이미지와 같다 → `service`(같은 바이너리의 다른 복사본 = 포터블 설치/재시작 겹침, **공격이 아니다**) ③ 이름이 `blackwall-svc.exe`이고 **승격**되어 있다 → `service`(서비스는 절대 비승격으로 돌지 않는다) ④ 나머지 → `impostor` ⑤ 신원을 못 읽었다 → `unknown`(**거부가 아니다** — 자기 전임자를 거부하면 업그레이드마다 보안 사건이 찍힌다).
+  - **네 가지 마커, 네 가지 반응**: `ipc_pipe_claimed`(info) / `ipc_pipe_squatted`(warn, 점유 pid·이미지·승격 여부·`action=`) / `ipc_pipe_dual_service`(warn) / `ipc_pipe_holder_unknown`(warn). **점유당해도 서비스는 뜬다**: 탐지·동결·덤프·WFP는 파이프를 쓰지 않고, 트레이는 그 레인의 답을 거부하며(KH-132) 다른 레인으로 폴백한다. 여기서 기동을 거부하면 **비승격 프로그램이 BlackWall을 꺼 두는 권한**을 갖게 된다.
+  - **한 번 더, 같은 코드로**: `--pipe-selfcheck [--json]`(exit 0 = 아무도 안 잡음/우리 것, 3 = impostor, 4 = 이 플랫폼에서는 못 물어봄)이 **같은 `claim`**을 일회용으로 돌리고, 닥터의 15번째 `ipc-pipe` 검사가 같은 함수를 읽는다(`probe_lane`). 한쪽이 통과하면서 다른 쪽이 실패할 수 없는 구조다.
+  - **CI 증명(0f·3a)**: impostor가 제어 레인을 잡고 있는 동안 `--pipe-selfcheck`가 `state=impostor holder_pid=<impostor>`·exit 3, `--doctor`가 `ipc-pipe=FAIL`("another program")+`main: nothing holds`, 그리고 **실제 콘솔 서비스**를 띄워 로그에 `ipc_pipe_squatted lane=control holder_pid=<impostor>`가 남고 **빈 레인(`--pipe main`)은 답하는지**를 확인. 서비스가 뜬 뒤에는 `ipc_pipe_claimed` 두 줄(양 레인)과 `--pipe-selfcheck`가 `state=service holder_pid=<서비스 pid>`·exit 0.
+- **재발 방지 주의사항**: "이름을 가질 수 있는 자원"을 다룰 때 ① 검사와 생성이 **원자적인가**(아니면 검사는 장식이다) ② 생성 거절의 **문서화된 오류 코드**가 무엇인지 확인했는가 ③ 잡고 있는 쪽이 **누구인지 말할 수 있는가**(그리고 못 말할 때의 답을 정했는가) ④ 점유 상태에서 **서비스를 계속 돌릴지** 결정했는가(거부는 공격자에게 준 권한이다) ⑤ 그 판정이 **로그·닥터·원샷 도구** 어디서든 같은 이름으로 보이는가를 확인하십시오.
+
+### [KH-134] 답이 프레임에 안 들어가면 정보를 버려라 — 보호 상태는 버리지 마라
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `crates/blackwall-core/src/ipc.rs`(`fit_status_frame`, `StatusSnapshot::frozen_truncated`, `STATUS_PATH_CHARS`, `STATUS_WATCHED_DIRS`), `crates/blackwall-svc/src/pipe_server.rs`(`reply_for_noted`, `reply_for_request_noted`, `frame_for_message`, `ipc_status_trimmed`), `crates/blackwall-tray/src/dashboard/overview.rs`
+- **태그**: `#ipc` `#ui` `#hardening`
+- **상황 / 증상**: 상태 답변은 `IpcMessage::to_frame()`으로 1 MiB 상한을 넘으면 **실패**하고, 서비스는 `status_fallback()`으로 답했다 — 그 스냅샷은 `protected: false`다. 즉 **동결 목록이 길다**는 이유만으로, 랜섬웨어 사건 한가운데에서 트레이에 "보호되지 않음"이 그려질 수 있었다. `MAX_FROZEN_RECORDS` 512개 × Windows 경로 상한(~32k)이면 33 MiB까지 가능하므로 **이론적 상황이 아니다**. 반대로 조용히 잘라서 보내면 사용자는 "12건 중 4건"을 전체로 읽는다 — 거짓말을 **조용한 쪽으로** 옮기는 것뿐이다.
+- **검증된 해결책**:
+  - **양보의 순서를 정한다**: `fit_status_frame`은 ① 그대로 → ② 이미지/덤프 경로를 512자로 자르고(레코드는 유지) → ③ 오래된 레코드부터 버리고(최신 유지, 사용자가 판단할 대상) → ④ 감시 폴더를 8개로 자른다. **`protected`·`host_isolated`·`uptime_secs`는 절대 건드리지 않는다** — 방패가 되는 필드다.
+  - **버린 수를 말한다**: `StatusSnapshot::frozen_truncated`(serde `default` + 0이면 직렬화 생략 → **구버전 트레이는 보던 문서 그대로** 본다). 트레이 카드는 `2건 (일부 생략 10건)`으로 쓰고, 서비스는 같은 사실을 `ipc_status_trimmed dropped=`로 남긴다.
+  - **답하는 코드는 하나**: `frame_for_message`가 상태 답변을 `fit_status_frame`으로 보내고, `reply_for_noted`/`reply_for_request_noted`가 **버린 수를 함께** 돌려준다(기존 `reply_for`/`reply_for_request` 시그니처는 유지 → 호출부·테스트 무변경). 폴백은 "빈 스냅샷조차 안 들어갈 때"만 남는다.
+  - **테스트**: 512 × 30k 경로 → `dropped=0`, 경로가 `…`로 잘리고 `protected=true`; 5,000 레코드 → `kept + dropped == 5,000`·최신 유지·`protected=true`; 정상 답변은 **바이트까지 동일**(잘림 없음).
+- **재발 방지 주의사항**: 크기 상한이 있는 채널로 **진실을 말하는 답**을 보낼 때 ① 넘쳤을 때의 폴백이 **다른 뜻**을 말하고 있지 않은가(`protected:false` 사례) ② 무엇을 먼저 버릴지 **순서를 정했는가**(장식 → 개수 → 요약) ③ 버린 사실을 **수가 아니라 문장**으로 말하는가 ④ 새 필드가 **구버전 reader를 깨지 않는가**(default + 0 생략) ⑤ 그 필드가 UI에서 **보이는가**(잘린 목록을 전체로 읽지 않게)를 확인하십시오.
+
+### [KH-135] 상한 없는 읽기는 언젠가 2 GiB짜리 파일을 읽는다 — 증거를 읽는 코드에 천장을 두어라
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `crates/blackwall-core/src/robust.rs`(`read_artifact_text_limited`, `MAX_ARTIFACT_BYTES`), `crates/blackwall-tray/src/dashboard/incident.rs`(`read`)
+- **태그**: `#rust` `#hardening` `#ui`
+- **상황 / 증상**: 대시보드는 배너와 타임라인을 그리려고 격리 폴더의 `incident.json`을 `robust::read_artifact_text`로 읽었다 — **`fs::read`에 상한이 없다**. 정상적인 파일은 몇 KB지만, 잘린 쓰기·다른 프로그램이 채운 폴더·거대한 파일로 바뀐 경우가 바로 UI가 살아 있어야 하는 순간이다. 지원 번들은 이미 같은 이유로 `read_regular_limited`(4 MiB)를 갖고 있었지만(KH-129), **화면 쪽 독자는 그 교훈을 받지 않았었다**.
+- **검증된 해결책**:
+  - `read_artifact_text_limited(path, max)`: `metadata().len()`을 **읽기 전에** 보고, 넘으면 `io::ErrorKind::InvalidData`로 **두 수치를 문장에 담아** 거부한다("missing"·"denied"와 구별되게). `metadata`와 `read` 사이에 자라는 경우까지 `bytes.len()`으로 다시 확인.
+  - `MAX_ARTIFACT_BYTES = 4 MiB`(실제 문서의 3자리수 배, 유휴 25 MB 예산 안에서 디코딩 사본까지 감당). `const { assert!(...) }`로 **빌드 시점**에 하한을 고정.
+  - 대시보드는 그 거부를 한국어 한 문장으로 바꿔 보여주고("진단 파일로 보기에는 너무 큽니다 …이 사건 폴더는 배너와 타임라인 없이 열립니다") 원본은 **건드리지 않는다**.
+- **재발 방지 주의사항**: 증거·아티팩트를 읽는 코드를 쓸 때 ① 읽는 대상의 **현실적 크기**와 **최악의 크기**를 각각 말할 수 있는가 ② 상한을 `read` **뒤가 아니라 앞에** 두었는가 ③ 초과를 **어떤 오류 종류**로 돌려주는가(호출자가 문구를 파싱하지 않게) ④ 사용자에게 **무엇이 안 보이는지** 말하는가 ⑤ 원본을 고치지 않는가를 확인하십시오.
+
+### [KH-136] 창 없이는 누를 수 없는 버튼은 CI가 증명할 수 없다 — 덤프를 같은 경로로 만들어라
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `crates/blackwall-tray/src/main.rs`(`print_support_bundle`), `crates/blackwall-tray/src/options.rs`(`--print-support-bundle`), `crates/blackwall-tray/src/dashboard/doctor.rs`(`record_bundle`, `bundle_line`), `crates/blackwall-tray/src/dashboard.rs`(`poll_jobs`), `scripts/ci-smoke-windows.ps1`(12e)
+- **태그**: `#ui` `#tooling` `#hardening`
+- **상황 / 증상**: `[지원 번들 내보내기]` 버튼은 웨이브 8부터 있었지만 **`#[cfg(windows)]` 창 안에서만** 존재했다. CI 러너는 UAC 없이 창을 띄우고 버튼을 누를 수 없으므로, 그 버튼이 실제로 어떤 명령을 어떤 인자로 실행하고 결과를 어디에 접어 넣는지는 **한 번도 검증된 적이 없었다**. 그리고 창에서만 존재하는 기능은 "데스크톱 세션이 있는 사용자"만 쓸 수 있는 기능이다 — support에 번들이 도착하지 않는 이유가 될 수 있다.
+- **검증된 해결책**:
+  - **결과 접기는 뷰 모델의 메서드 하나**: `DoctorView::record_bundle(directory, redacted)` — 창(`poll_jobs`)과 덤프가 **같은** 메서드를 부르고, 화면 문장은 `bundle_line()` 하나에서 나온다(마스킹 수가 0이 아니면 `(비밀값 마스킹 N건)`).
+  - **덤프는 창과 같은 순서**: `--print-support-bundle`은 ① `--doctor --no-repair`(창이 탭을 열 때 하는 일) ② `--support-bundle <DIR> --json` ③ 접기 ④ 탭 전체 출력 + `bundle directory=… redacted=… exists=true|false`. 실패는 `bundle_error=` + exit 3(창의 footer 문장과 같은 내용).
+  - **CI는 폴더를 실제로 확인한다**: exit 0 · 버튼 `enabled=true` · `bundle directory=`의 경로가 `%LOCALAPPDATA%`(러너에서는 임시 폴더로 바꿔 둠) 아래에 **실재** · `manifest.json`이 유효 JSON이고 파일 목록이 비어 있지 않으며 `key_hex`를 담지 않음 · 화면 문장(`bundle_line=`)이 같은 폴더를 이름으로 부른다.
+- **재발 방지 주의사항**: 대시보드 버튼을 만들 때 ① 그 버튼이 실행하는 **명령·인자**를 창 없이 확인할 수 있는가 ② 결과 문장을 **한 곳**에서 만드는가(창과 덤프가 갈라지지 않게) ③ 덤프가 `--out`으로도 쓸 수 있는가(스크립트가 stdout 파이프를 소유하지 않게) ④ CI가 **산출물의 실체**(폴더·manifest)까지 확인하는가 ⑤ 실패도 **보고서에** 남는가를 확인하십시오.
