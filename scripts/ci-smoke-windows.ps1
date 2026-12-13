@@ -1233,10 +1233,13 @@ while (-not (Test-Path -LiteralPath $DeadlinePath)) {
                 $read = $read + $got
             }
         }
+        # Counted before the reply: a client that refuses the identity hangs up at once, and a
+        # write after that throws. What this file proves is "somebody connected", which is what
+        # makes the refusal above mean the probe really reached a stranger.
+        $served = $served + 1
+        [System.IO.File]::AppendAllText($CountPath, "served`r`n")
         $pipe.Write($frame, 0, $frame.Length)
         $pipe.Flush()
-        $served = $served + 1
-        Add-Content -LiteralPath $CountPath -Value "served" -Encoding ASCII
     } catch {
     } finally {
         if ($null -ne $pipe) { try { $pipe.Dispose() } catch { } }

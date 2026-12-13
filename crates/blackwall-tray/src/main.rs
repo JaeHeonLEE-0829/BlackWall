@@ -309,17 +309,28 @@ fn print_status_latency(
     let mut failures = 0u32;
     let mut lanes: Vec<&'static str> = Vec::new();
     let mut servers: Vec<&'static str> = Vec::new();
+    let mut identity_notes: Vec<String> = Vec::new();
     let mut last_error: Option<String> = None;
     for _ in 0..repeat {
         let watch = std::time::Instant::now();
         // One attempt per read: a retry would hide exactly the delay this probe looks for.
         let mut lane = "none";
         let mut server = "unverified";
+        let mut note: Option<String> = None;
         let result = with_client(pipe, |client| {
             lane = client.lane();
             server = client.server();
+            note = client.server_note();
             client.status_with_retry(1).map_err(describe)
         });
+        if server == "unverified" && note.is_none() {
+            note = Some("the server's process could not be identified".to_string());
+        }
+        if let Some(note) = note {
+            if !identity_notes.iter().any(|seen| seen == &note) {
+                identity_notes.push(note);
+            }
+        }
         let elapsed = watch.elapsed().as_millis();
         if !lanes.contains(&lane) {
             lanes.push(lane);
@@ -336,6 +347,12 @@ fn print_status_latency(
         }
     }
     report.push_str(&latency_line(&readings, failures, repeat, &lanes, &servers));
+    // Why an identity could not be read, when one could not: `server=unverified` on its own
+    // says "not checked", and the reason is what decides whether that is expected (a protected
+    // process) or a bug in this check.
+    for note in &identity_notes {
+        report.push_str(&format!("server_identity_error={note}\n"));
+    }
     // The reason a read failed is what tells an impostor apart from a busy lane, so it goes
     // into the report (a `--out` reader sees it) and to stderr (a human at a console does).
     // The one-line latency report keeps its shape.

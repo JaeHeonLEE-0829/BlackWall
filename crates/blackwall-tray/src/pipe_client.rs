@@ -144,6 +144,11 @@ pub trait PipeTransport {
     fn server(&self) -> &'static str {
         "unverified"
     }
+
+    /// Why `server()` says `unverified`, when it does.
+    fn server_note(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Which IPC lane a headless command talks to (hardening wave 16).
@@ -217,6 +222,9 @@ pub struct ServerIdentity {
     pub image: Option<std::path::PathBuf>,
     /// Whether that process's token is elevated (`None` when the token could not be read).
     pub elevated: Option<bool>,
+    /// Why a field is empty, when it is (the Win32 call and its error). Never shown to a user;
+    /// it is what a report says to explain `unverified` instead of shrugging.
+    pub detail: Option<String>,
 }
 
 impl ServerIdentity {
@@ -226,6 +234,7 @@ impl ServerIdentity {
             pid,
             image: None,
             elevated: None,
+            detail: None,
         }
     }
 
@@ -344,6 +353,11 @@ impl<T: PipeTransport> PipeClient<T> {
     /// How the server that answered was appraised (`installed`, `unverified`, ...).
     pub fn server(&self) -> &'static str {
         self.transport.server()
+    }
+
+    /// Why that appraisal is `unverified`, when it is.
+    pub fn server_note(&self) -> Option<String> {
+        self.transport.server_note()
     }
 
     /// Reads the current status snapshot, retrying a **read** up to `attempts` times.
@@ -553,6 +567,8 @@ mod windows_impl {
         lane: &'static str,
         /// How the server was appraised when this connection was made (wave 17).
         server: &'static str,
+        /// Why the appraisal needed `unverified`, when it did.
+        note: Option<String>,
     }
 
     impl WindowsPipeTransport {
@@ -651,6 +667,7 @@ mod windows_impl {
                             event: OwnedHandle(event),
                             lane: super::lane_of(name),
                             server: verdict.name(),
+                            note: identity.detail.clone(),
                         });
                     }
                     Err(err) => {
@@ -695,30 +712,51 @@ mod windows_impl {
         /// closed here.
         unsafe fn query_server_identity(handle: HANDLE) -> ServerIdentity {
             let mut pid = 0u32;
-            if GetNamedPipeServerProcessId(handle, &mut pid).is_err() {
-                // No pid means no identity at all: say so instead of guessing.
-                return ServerIdentity::unknown(0);
+            // A client handle can be connected before the server thread has returned from
+            // `ConnectNamedPipe`; the API answers `ERROR_PIPE_NOT_CONNECTED` in that window,
+            // and a millisecond is several orders of magnitude more than the window is wide.
+            let mut last: Option<windows::core::Error> = None;
+            for _ in 0..5 {
+                match GetNamedPipeServerProcessId(handle, &mut pid) {
+                    Ok(()) => {
+                        last = None;
+                        break;
+                    }
+                    Err(err) => {
+                        last = Some(err);
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                }
+            }
+            if let Some(err) = last {
+                // No pid means no identity at all: say why instead of guessing.
+                let mut identity = ServerIdentity::unknown(0);
+                identity.detail = Some(format!("GetNamedPipeServerProcessId: {err}"));
+                return identity;
             }
             let mut identity = ServerIdentity::unknown(pid);
 
             let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+                let error = windows::core::Error::from_win32();
+                identity.detail = Some(format!("OpenProcess({pid}): {error}"));
                 return identity;
             };
             let process = OwnedHandle(process);
 
             let mut buffer = [0u16; 1024];
             let mut size = buffer.len() as u32;
-            if QueryFullProcessImageNameW(
+            match QueryFullProcessImageNameW(
                 process.0,
                 PROCESS_NAME_WIN32,
                 windows::core::PWSTR(buffer.as_mut_ptr()),
                 &mut size,
-            )
-            .is_ok()
-            {
-                identity.image = Some(std::path::PathBuf::from(String::from_utf16_lossy(
-                    &buffer[..size as usize],
-                )));
+            ) {
+                Ok(()) => {
+                    identity.image = Some(std::path::PathBuf::from(String::from_utf16_lossy(
+                        &buffer[..size as usize],
+                    )));
+                }
+                Err(err) => identity.detail = Some(format!("QueryFullProcessImageNameW: {err}")),
             }
 
             identity.elevated = Self::token_is_elevated(process.0);
@@ -892,6 +930,7 @@ mod tests {
             pid: 4242,
             image: Some(std::path::PathBuf::from(image)),
             elevated,
+            detail: None,
         }
     }
 
