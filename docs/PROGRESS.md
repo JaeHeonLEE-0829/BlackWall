@@ -8,12 +8,12 @@
 
 | 항목 | 현재 값 |
 | :--- | :--- |
-| **현재 Phase** | Phase 1 완료(Milestone 1~3) → Phase 2 완료(Milestone 1~3) → **Phase 3 진행 중**: **Milestone 1**(커널 미니필터 + `ObRegisterCallbacks` 프로세스 보호 + 통신 포트) 완료, **Milestone 2**(스레드 핸들 보호 + 테스트 서명 + MSI 드라이버 스테이징) 완료, **Milestone 3**(추출 키 복구 어시스턴트 + `--doctor` 7항목 자가진단·자기치유 + WinHTTP 실제 TLS·재시도·오프라인 폴백) 완료, **Phase 3 후속 — 3탭 대시보드 UI 개편** 완료, **하드닝 Wave 1**(설치·기동·복구·장애 복원력) 완료, **하드닝 Wave 2**(네트워크 격리 영구 고립 방지 + 서비스 기동·중복 실행 복구 + 장기 운용 상한 + MSI 업그레이드/제거 안전성) 완료, **하드닝 Wave 3**(대용량 복구 중단·재개 체크포인트 + `intel.db` 동시성·스키마 다운그레이드 보호 + `--doctor` 격리 잔여 자동 정리) 완료, **하드닝 Wave 4**(복구 위저드 `[복구 중단]`/`[이어서 복구]` + 룰 번들 활성화 검증·마지막 정상 본·자기 치유 롤백 + `--doctor --json` `fixed` + 트레이 풍선 알림) 완료, **하드닝 Wave 5**(`--doctor` 11번째 `intel-rules` 검사 + 풍선 클릭 탭 이동(`NIN_BALLOONUSERCLICK`) + SCM `STOP`/`SHUTDOWN`/`PRESHUTDOWN` 체크포인트 플러시 + 디코이 자가 치유·시스템/백신/자기 제외) 완료, **하드닝 Wave 6**(`allowlist` 경로+해시 결속으로 바이너리 교체 방어 + SCM 재시작 5단계 사다리 자기 재적용(`--service-hardening`) + 10,000 이벤트 버스트 상한/백프레셔 + 트레이 재연결 전이 추적) 완료, **하드닝 Wave 7**(`--doctor` 12번째 `service-recovery` + SCM `QueryServiceConfig2W` 읽기·드리프트 재적용 + `allowlist_hash_mismatch` 사건 기록/배너/타임라인 + `--allowlist-remove` 원자적 관리 + 심볼릭 링크/정션 탈출·무한 루프 방어) 완료, **하드닝 Wave 8**(복구 위저드 `skipped_links` 표시 + `--support-bundle` 자가진단 번들(`key_hex` 마스킹·덤프 미포함·링크 미추적) + `incident.json` `score_breakdown`·고엔트로피 정상 확장자/버스트 방어 + 한글·공백 경로 인용 감사) 완료, **하드닝 Wave 9**(서비스 **기본 로그 경로** `<data>\logs\blackwall-svc.log`+8 MiB 회전과 번들 연결 + 업데이트 피드 **다운그레이드/버전 형식/비대 매니페스트/링크 스테이징** 방어 + `allowlist_hash_mismatch` **두 갈래 안내**(업데이트 vs 교체) ) 완료 — 커널 실기 로드/차단·풍선 실제 표시·실기 재시작 복구는 `[PENDING_WINDOWS_HOST_VERIFY]` |
+| **현재 Phase** | Phase 1 완료(Milestone 1~3) → Phase 2 완료(Milestone 1~3) → **Phase 3 진행 중**: **Milestone 1**(커널 미니필터 + `ObRegisterCallbacks` 프로세스 보호 + 통신 포트) 완료, **Milestone 2**(스레드 핸들 보호 + 테스트 서명 + MSI 드라이버 스테이징) 완료, **Milestone 3**(추출 키 복구 어시스턴트 + `--doctor` 7항목 자가진단·자기치유 + WinHTTP 실제 TLS·재시도·오프라인 폴백) 완료, **Phase 3 후속 — 3탭 대시보드 UI 개편** 완료, **하드닝 Wave 1**(설치·기동·복구·장애 복원력) 완료, **하드닝 Wave 2**(네트워크 격리 영구 고립 방지 + 서비스 기동·중복 실행 복구 + 장기 운용 상한 + MSI 업그레이드/제거 안전성) 완료, **하드닝 Wave 3**(대용량 복구 중단·재개 체크포인트 + `intel.db` 동시성·스키마 다운그레이드 보호 + `--doctor` 격리 잔여 자동 정리) 완료, **하드닝 Wave 4**(복구 위저드 `[복구 중단]`/`[이어서 복구]` + 룰 번들 활성화 검증·마지막 정상 본·자기 치유 롤백 + `--doctor --json` `fixed` + 트레이 풍선 알림) 완료, **하드닝 Wave 5**(`--doctor` 11번째 `intel-rules` 검사 + 풍선 클릭 탭 이동(`NIN_BALLOONUSERCLICK`) + SCM `STOP`/`SHUTDOWN`/`PRESHUTDOWN` 체크포인트 플러시 + 디코이 자가 치유·시스템/백신/자기 제외) 완료, **하드닝 Wave 6**(`allowlist` 경로+해시 결속으로 바이너리 교체 방어 + SCM 재시작 5단계 사다리 자기 재적용(`--service-hardening`) + 10,000 이벤트 버스트 상한/백프레셔 + 트레이 재연결 전이 추적) 완료, **하드닝 Wave 7**(`--doctor` 12번째 `service-recovery` + SCM `QueryServiceConfig2W` 읽기·드리프트 재적용 + `allowlist_hash_mismatch` 사건 기록/배너/타임라인 + `--allowlist-remove` 원자적 관리 + 심볼릭 링크/정션 탈출·무한 루프 방어) 완료, **하드닝 Wave 8**(복구 위저드 `skipped_links` 표시 + `--support-bundle` 자가진단 번들(`key_hex` 마스킹·덤프 미포함·링크 미추적) + `incident.json` `score_breakdown`·고엔트로피 정상 확장자/버스트 방어 + 한글·공백 경로 인용 감사) 완료, **하드닝 Wave 9**(서비스 **기본 로그 경로** `<data>\logs\blackwall-svc.log`+8 MiB 회전과 번들 연결 + 업데이트 피드 **다운그레이드/버전 형식/비대 매니페스트/링크 스테이징** 방어 + `allowlist_hash_mismatch` **두 갈래 안내**(업데이트 vs 교체) ) 완료, **하드닝 Wave 10**(트레이 **`TaskbarCreated`** 복구 — 셸 재시작 뒤 풍선 아이콘 재추가·폭주 스로틀·`NIM_MODIFY` 실패 자기치유 + 복구 **디스크 여유 공간 사전 점검**(exit 5)·읽기 전용 원본 백업 이동·임시 파일 정리 + `--doctor` 13번째 **`firewall-engine`**·미니필터 프로브 3초·WFP 정리 20초 유한 대기·`--unisolate` **BFE 상태** 보고) 완료 — 커널 실기 로드/차단·풍선 실제 표시·실기 재시작 복구는 `[PENDING_WINDOWS_HOST_VERIFY]` |
 | **에이전트 상태** | `ACTIVE` (가능한 상태: `ACTIVE` / `WAITING_QUOTA_RESET` / `BLOCKED`) |
-| **마지막 완료 커밋** | `01ef919` (Wave 9: 서비스 기본 로그 `<data>\logs\blackwall-svc.log`+8 MiB 회전·번들 연결, 업데이트 다운그레이드/버전 형식/비대 매니페스트/링크 스테이징 방어, `allowlist_hash_mismatch` 두 갈래 안내 — **Tier 1 PASS(881 tests)**, **Tier 2 PASS** Run [49082107853](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/49082107853) 두 잡 초록: Linux PASS / Windows 872 passed·0 failed·1 ignored, 스모크 `RESULT: PASS`). 직전 green: `53f046f` (Wave 7, Run [49043916939](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/49043916939) 두 잡 PASS, 809 tests). Wave 8(`76c3f0e`)은 `[CI_BLOCKED_BILLING]`로 실행되지 못했었고, 저장소 Public 전환 덕분에 이번 Run에서 그 스모크까지 함께 통과했다. 문서 커밋 `f2fbf07` Run [49083039685](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/49083039685)도 두 잡 PASS |
-| **현재 진행 중 작업** | 없음 (작업 트리 `CLEAN`) — 하드닝 Wave 9 완료(문서 커밋 포함), Tier 2 초록 |
-| **다음 예정 작업** | **하드닝 Wave 10 — 업데이트 피드 실활성화·VM 실기**: ① 서명된 릴리스 서버 URL·Ed25519 공개키 **실값 고정**과 정기 확인 스케줄(현재는 수동 `--feed-sync`; 다운그레이드·버전 형식·비대 매니페스트·링크 스테이징 방어는 Wave 9에서 완료) ② VM 실기 묶음: `testsigning` 드라이버 로드·`taskkill` 차단·Driver Verifier 24시간·유휴 RAM·1클릭 설치·SCM 읽기/드리프트 재적용·실제 사용자 폴더 정션 탈출·**기본 로그 실기**(ProgramData 실경로·고권한 ACL)·**지원 번들 실기** ③ 실사용 24시간 관찰(오탐률·유휴 CPU/RAM·`state_caps`/`watch_dropped`/`skipped_links`/`weak` 평탄성) ④ MSI 업그레이드/제거 실기(기본 로그 폴더 생성 권한 포함) ⑤ `allowlist_hash_mismatch` **정책** 결정(교체 이미지를 격리로 옮길지 — 현재는 동결+두 갈래 안내) ⑥ 트레이 `[지원 번들]` 버튼·배너 실기 캐처 |
-| **마지막 업데이트 (KST)** | `2026-12-13 16:28 KST` |
+| **마지막 완료 커밋** | `f1eb4f8` (Wave 10: 트레이 `TaskbarCreated` 복구 + 셸 재시작 아이콘 자기치유, 복구 **디스크 여유 공간 게이트**·`write_atomic` 임시 파일 정리·읽기 전용 원본 백업 이동, `--doctor` 13번째 `firewall-engine`·미니필터 3초/WFP 20초 유한 대기·`--unisolate` BFE 상태 — **Tier 1 PASS(929 tests)**, **Tier 2 PASS** Run [49089133778](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/49089133778) 두 잡 초록: Linux 199 / Windows **919 passed·0 failed·1 ignored**, 스모크 `RESULT: PASS`). 직전 green: `bbf9643` (Wave 9 문서, Run [49083818537](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/49083818537)) |
+| **현재 진행 중 작업** | 없음 (작업 트리 `CLEAN`) — 하드닝 Wave 10 완료(문서 커밋 포함), Tier 2 초록 |
+| **다음 예정 작업** | **하드닝 Wave 11 — VM 실기·업데이트 피드 실활성화**: ① VM 실기 묶음(`testsigning` 드라이버 로드·`taskkill` 차단·Driver Verifier 24시간·유휴 RAM·1클릭 설치·기본 로그/지원 번들 실기·**셸 재시작 실기**: 작업 관리자에서 `explorer.exe` 다시 시작 → 방패·풍선 아이콘 복귀와 `shell_restarted` 로그) ② **꽉 찬 디스크 실기**: `C:`에 큰 파일을 채운 뒤 `--recover`가 exit 5로 거부하고 `.tmp`가 남지 않는지(현재는 `--space-available` 예행 + 단위 테스트) ③ 업데이트 피드 **실활성화**(서명 URL·Ed25519 공개키 실값 고정, 정기 확인 스케줄) ④ 실사용 24시간 관찰 ⑤ MSI 업그레이드/제거 실기 ⑥ `allowlist_hash_mismatch` 정책 결정 ⑦ `--unisolate` **BFE 정지 실기**(`net stop bfe` → 보고 문구·exit code 확인) |
+| **마지막 업데이트 (KST)** | `2026-12-13 18:05 KST` |
 
 ### 환경 및 검증 경계 (2026-12-11, 사용자와 합의된 전제)
 
@@ -211,15 +211,56 @@
 | **도달 한도 유형** | `-` (`Daily` / `Weekly` / `Both`) |
 | **추정 사용률 (%)** | `-` |
 | **다음 초기화 예정 시각 (KST)** | `-` |
-| **안정 커밋 해시 (`main`)** | `01ef919` (하드닝 Wave 9 — 두 잡 PASS, Run [49082107853](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/49082107853); 기본 로그·회전·번들 연결, 업데이트 다운그레이드/버전 형식/링크 스테이징 방어, `allowlist_hash_mismatch` 두 갈래 안내, 881 tests) |
+| **안정 커밋 해시 (`main`)** | `f1eb4f8` (하드닝 Wave 10 — 두 잡 PASS, Run [49089133778](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/49089133778); TaskbarCreated 복구·셸 아이콘 자기치유, 디스크 여유 공간 게이트(exit 5), doctor 13번째 firewall-engine, 유한 대기 프로브, 929 tests) |
 | **작업 트리 청결 여부** | `CLEAN` |
-| **재개 시 첫 번째 실행 지시** | `1) AGENTS.md, docs/PROGRESS.md, docs/KNOWHOW.md(KH-037~097) 읽기 -> 2) Tier 1(fmt/clippy/test host+msvc, CC/AR/링커=.toolchain/bin, CC_x86_64_pc_windows_msvc=/bin/false) 재실행 -> 3) 하드닝 Wave 10 착수(업데이트 피드 실값 고정·정기 스케줄) 또는 VM 실기 검증(testsigning 드라이버 로드·taskkill 차단·기본 로그/지원 번들 실기)` |
+| **재개 시 첫 번째 실행 지시** | `1) AGENTS.md, docs/PROGRESS.md, docs/KNOWHOW.md(KH-037~101) 읽기 -> 2) Tier 1(fmt/clippy/test host+msvc, CC/AR/링커=.toolchain/bin, CC_x86_64_pc_windows_msvc=/bin/false) 재실행 -> 3) 하드닝 Wave 11 착수(VM 실기: 셸 재시작·꽉 찬 디스크·BFE 정지 포함) 또는 업데이트 피드 실값 고정` |
 
 ---
 
 ## 3. 누적 커밋 및 UI·실검증 보고 아카이브
 
 > 기능 구현 → 코드검증 → 실검증 완료 시마다 아래 형식으로 최상단에 최신 커밋 보고를 누적 기록하십시오. UI 스크린샷은 반드시 `docs/reports/screenshots/YYYYMMDD_<slug>.png`에 저장·커밋한 뒤 상대 경로로 첨부합니다.
+
+### [2026-12-13 18:00 KST] `f1eb4f8`(+`e77615f`) — 하드닝 Wave 10: 트레이 **`TaskbarCreated` 복구**(셸 재시작 뒤 아이콘·풍선 자기치유) · 복구 **디스크 여유 공간 게이트**(exit 5) · `--doctor` 13번째 **`firewall-engine`** · 미니필터/WFP **유한 대기**
+
+- **Phase / 마일스톤**: Phase 3 후속 — 사용자 지시("제가 그만하라고 할 때까지 … 온갖 상황과 오류에 대비해서 대책을 만들고 시험하고 업데이트해주세요")에 따른 **하드닝 Wave 10**. 이번 Wave의 질문은 **"`explorer.exe`가 재시작하면 트레이가 조용히 반쪽이 되지 않나, 꽉 찬 디스크에서 복구가 반쪽 파일을 남기지 않나, 서비스·드라이버·방화벽 엔진이 멈춰 있을 때 탈출구가 함께 멈추지 않나"** 였다.
+- **주요 변경점**:
+  - `crates/blackwall-tray/src/taskbar.rs` (신규 **14 tests**, `ShellRecovery`·`Action`·`Stats`·`selftest_lines`) + `notify.rs`(풍선 창·`pump_shell_recovery`·`repair_icon`) + `tray_win.rs` + `main.rs`/`options.rs`(`--taskbar-selftest`): **셸 재시작 복구**. ① 풍선 아이콘의 창을 **`HWND_MESSAGE` → 숨은 top-level 창**(`WS_POPUP`+`WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE`, 표시 안 함)으로 바꿨다 — 브로드캐스트는 top-level에만 오므로 메시지 전용 창은 `TaskbarCreated`를 **영원히 못 받는다**(그래서 셸 재시작 뒤 `NIM_MODIFY`가 조용히 `FALSE`였다). ② 창 프로시저는 메시지를 **세기만** 하고(`PENDING_RESTARTS`), `NIM_ADD`는 트레이 루프(50ms)·`BalloonSink::show`가 한다(창 프로시저 안 셸 호출 = 재진입). ③ 재추가 간격 **1초**, 그 안의 브로드캐스트는 **하나의 대기 재추가로 접되 due 시각은 가장 이른 값 유지**(폭주가 영구 지연을 만들지 않는다), 60초 4회 이상은 `storm=true`, 즉시 재추가가 대기분을 취소. ④ `NIM_MODIFY` 실패를 **증거로 승격**: 5초 간격으로 1회 `NIM_ADD` 후 재시도. ⑤ `--taskbar-selftest`가 결정표를 출력(고정 타임스탬프)해 Windows 스모크가 단언.
+  - `crates/blackwall-core/src/space.rs` (신규 **10 tests**, `SpacePolicy` 32 MiB/5%·`SpaceVerdict` fits/tight/short/unknown·`SpaceForecast` JSON) + `recover.rs` (+7 tests): **쓰기 전 디스크 계획**. 평문 크기는 `BWLK` 헤더에서 오므로 **정확한 합**이며, `files == 0`·`unknown`은 **막지 않는다**(공간을 모른다고 복구를 거부하는 것이 더 나쁘다). 계획은 **체크포인트보다 먼저**(거부된 배치는 출력 폴더에 아무것도 남기지 않는다), 16파일마다 재측정해 **파일 사이에서** 멈춘다. `write_atomic`은 쓰기 실패 시 `.bwrecover-*.tmp`를 지우고, 백업 이동은 읽기 전용 원본에서만 속성을 1회 풀고 `notes`에 남긴다.
+  - `crates/blackwall-svc/src/space_probe.rs` (신규 6 tests) + `recover_cli.rs`(+2 tests) + `cli.rs`: `GetDiskFreeSpaceExW`(Windows)/`df -P -k`(Linux)로 여유 공간을 읽고, `--recover`의 JSON에 **`space{verdict,needed_bytes,available_bytes,shortfall_bytes}`·`space_blocked`** 를 싣는다(드라이런에도). 부족하면 **`EXIT_NO_SPACE = 5`** — "복구할 것이 없다(4)"와 다른 답. `--space-available <BYTES>`로 **꽉 찬 디스크를 예행**한다.
+  - `crates/blackwall-core/src/robust.rs`(+3 tests, `with_deadline`) + `flt_port.rs`(`PortProbe::TimedOut`, `PORT_PROBE_BUDGET_MS=3_000`) + `doctor.rs` + `isolation.rs`(`PURGE_BUDGET_MS=20_000`, `PurgeOutcome.budget_exceeded`) + `wfp.rs`: **유한 대기**. 미니필터 프로브는 워커 스레드+`recv_timeout`으로 3초, WFP 정리는 레이어·삭제 루프에서 경과 확인 후 20초에 포기(`partial`+마커 유지+"재부팅" 안내). 무응답은 "실패"가 아니라 **별도 상태**다.
+  - `crates/blackwall-svc/src/firewall.rs` (신규 **6 tests**, `FirewallState`·`state_from_service_state`·`query`) + `isolation.rs`(`run_escape_with` +3 tests) + `doctor.rs`(**13번째 검사 `firewall-engine`**) + `dashboard/doctor.rs`: **BFE 상태**. WFP보다 먼저 SCM에서 `BFE`를 읽어 `--unisolate`가 "관리자 권한"이 아니라 **"BFE가 멈춰 아무 필터도 집행되지 않는다 + `net start bfe`"** 라고 말한다(엔진이 멈췄으면 WFP에 묻지 않고 마커만 정리). `--doctor`는 보호가 **실제로 꺼졌을 때만 FAIL**, 모르면 WARN(KH-090). 대시보드 슬롯 13개.
+  - `scripts/ci-smoke-windows.ps1`: 실제 여유 공간 계획·**예행 꽉 찬 디스크**(exit 5·아무것도 안 씀·드라이런 경고)·`--taskbar-selftest` 결정표·`--unisolate`의 `firewall_engine`/`elapsed_ms`·doctor 13검사 어서션 추가.
+- **코드 검증 결과 (Tier 1, Linux 로컬)**:
+  - `cargo fmt --all -- --check`: PASS
+  - `cargo clippy --workspace --all-targets -- -D warnings`: PASS
+  - `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings`: PASS (`CC_x86_64_pc_windows_msvc=/bin/false`)
+  - `cargo check --workspace --target x86_64-pc-windows-msvc`: PASS
+  - `cargo test --workspace`: PASS — **929 passed, 0 failed, 1 ignored** (core 199 + intel 130 + sim 28 + svc 394 + tray 178+1 ignored), 신규 **48개**.
+  - 로컬 실측: `blackwall-tray --taskbar-selftest` → `restart n=1 action=re_add` / `restart n=2 action=deferred wait_ms=800` / `deferred n=1 due_early=false` / `deferred n=2 action=re_add` / `storm restarts=7 storm=true` / `heal n=1 action=re_add_icon` / `heal n=2 action=skipped` / `taskbar summary restarts=7 readds=7 deferred=1 readd_failures=0 heals=2 heals_skipped=1`.
+- **실검증 결과 (Tier 2, `windows-latest`) — Run [49089133778](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/49089133778) (`f1eb4f8`), 두 잡 PASS**: Linux PASS(199 tests) / Windows **919 passed, 0 failed, 1 ignored**(core 190 + intel 130 + sim 28 + svc 393 + tray 178), 스모크 `RESULT: PASS`.
+
+  | 스모크 어서션 (Wave 10 신규) | 실측값 |
+  | :--- | :--- |
+  | 드라이런의 **실제** 여유 공간 계획 | PASS — `verdict=fits needed=33587200 available=28155797504` |
+  | **예행 꽉 찬 디스크**(`--space-available 1048576`) | PASS — `exit=5`, `verdict=short shortfall=32538624 written=0`, 출력 폴더 **비어 있음** |
+  | 꽉 찬 디스크 드라이런 | PASS — `exit=0`, 경고에 `not enough free space`·`Nothing was written` |
+  | `--taskbar-selftest` | PASS — `restart n=1 action=re_add`, `restart n=2 action=deferred`, `deferred n=2 action=re_add`, `storm=true`, `heal n=1 action=re_add_icon`, `heal n=2 action=skipped`, `taskbar summary restarts=7 readds=7 deferred=1 readd_failures=0 heals=2 heals_skipped=1` |
+  | `--doctor` 13검사 | PASS — `checks=13 passed=8 warned=5 failed=0`, **`firewall-engine = PASS`** (러너에 BFE 동작) |
+  | `--unisolate`의 방화벽 엔진 보고 | PASS — `status=clean found=12 removed=12 marker_cleared=True firewall=running engine_ms=39` |
+  | 기존 전 항목(카나리·동결·덤프·키 복구·보존 정리·중복 기동·MSI·드라이버 컴파일/서명·ETW·디코이·대시보드·`--recover-only`/`--resume`·지원 번들·트레이 IPC) | 전부 PASS |
+
+  - **Tier 2가 드러낸 결함 2건(이번 Wave에서 수정)**:
+    1. Run [49087273373](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/49087273373): `firewall::the_non_windows_answer_is_not_evaluated`가 Windows에서 실제 SCM 답을 받아 실패 → `#[cfg(not(windows))]`/`#[cfg(windows)]`로 답을 나눔(`e77615f`, KH-101에 "호스트 전용 단정" 주의로 기록).
+    2. Run [49087893089](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/49087893089): 거부된 배치의 출력 폴더에 `recover_checkpoint.json` 1개 → 계획을 **체크포인트보다 먼저** 옮겨 아무것도 남기지 않음(`f1eb4f8`).
+- **UI / 실행 화면 캡처**: 트레이 아이콘 실물·셸 재시작 장면은 데스크톱 세션이 필요해 여전히 `[PENDING_WINDOWS_UI_CAPTURE]`. 이번 Wave의 UI 표면은 텍스트로 고정: `--taskbar-selftest` 결정표, `--recover --json`의 `space`, `--unisolate`의 `firewall=`/`engine_ms=`, doctor 13번째 슬롯(방화벽 엔진).
+- **`[PENDING_WINDOWS_HOST_VERIFY]` 항목(이번 Wave에서 추가)**:
+  1. **셸 재시작 실기**: 작업 관리자에서 `explorer.exe` → "다시 시작" 후 방패 아이콘·(다음 동결 시) 풍선이 돌아오는지, 트레이 로그에 `shell_restarted restarts=…`가 남는지
+  2. **꽉 찬 디스크 실기**: `C:`를 실제로 채운 뒤 `--recover`가 exit 5로 거부하고 `.tmp`가 남지 않는지(현재는 예행 + 단위 테스트)
+  3. **BFE 정지 실기**: `net stop bfe` → `--unisolate`가 `firewall=stopped`·`status=clean`·`net start bfe` 안내로 끝나는지, `--doctor`가 `firewall-engine = FAIL`인지
+  4. **미니필터 무응답 실기**: 드라이버를 교착시켰을 때 `--doctor`가 3초 만에 `timed_out`으로 돌아오는지(Driver Verifier 환경에서만 재현 가능)
+- **신규 등록 노하우**: `KH-098`(멈출 수 있는 대상은 유한 대기로), `KH-099`(`TaskbarCreated`는 top-level 창에만 온다), `KH-100`(꽉 찬 디스크는 "권한 없음"으로 보인다 — 쓰기 전에 계산), `KH-101`(BFE가 멈췄다면 그렇게 말하라)
+- **Wave 11 제안**: ① VM 실기 묶음(위 1~4 + 기존: 드라이버 로드·`taskkill` 차단·Driver Verifier·유휴 RAM·1클릭 설치·기본 로그·지원 번들) ② 업데이트 피드 **실값 고정**(서명 URL·Ed25519 공개키·정기 스케줄) ③ 실사용 24시간 관찰 ④ MSI 업그레이드/제거 실기 ⑤ `allowlist_hash_mismatch` 정책 결정
 
 ### [2026-12-13 16:28 KST] 하드닝 Wave 9: 서비스 **기본 로그**(`<data>\logs\blackwall-svc.log` + 8 MiB 회전) → 번들 연결 · 업데이트 피드 **다운그레이드/버전 형식/비대 매니페스트/링크 스테이징** 방어 · `allowlist_hash_mismatch` **두 갈래 안내**
 
