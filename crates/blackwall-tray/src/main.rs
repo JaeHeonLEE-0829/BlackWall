@@ -25,7 +25,8 @@
 //!
 //! The same binary is also the headless client the Windows CI smoke test uses
 //! (`--status`, `--print-menu`, `--print-dashboard`, `--print-recover`, `--print-doctor`,
-//! `--action …`). Every headless command accepts `--out <PATH>`, which writes the report to
+//! `--print-support-bundle`, `--action …`). Every headless command accepts `--out <PATH>`,
+//! which writes the report to
 //! a file instead of stdout: a GUI-launched tool has no console to redirect, and a caller
 //! that polls for a report should not have to own the child's stdout pipe.
 
