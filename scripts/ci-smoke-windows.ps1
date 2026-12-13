@@ -2429,29 +2429,50 @@ try {
     $ipcLog = ""
     if (Test-Path $svcLog) { $ipcLog = Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue }
     if ($null -eq $ipcLog) { $ipcLog = "" }
-    $budgetLines = [regex]::Matches($ipcLog, 'ipc_idle_budget" budget_ms=(\d+) base_ms=(\d+) active=(\d+) limit=(\d+)')
+    $budgetLines = [regex]::Matches($ipcLog, 'ipc_idle_budget" budget_ms=(\d+) base_ms=(\d+) active=(\d+) limit=(\d+) pool_ms=(\d+) lane=(\w+)')
     # The line is written on every *change*, in both directions: a connection's budget collapses
     # when the pool fills and comes back to the base one when it empties. Both are the rule
     # working, so the assertions below are about the shrink side and about never exceeding base.
+    #
+    # Wave 16 added `pool_ms` beside `budget_ms`: the pool's own rule (2000/300) and the budget
+    # this connection is actually held to, which a recorded silence offence can shorten further
+    # (150/75). The *rule* is asserted on `pool_ms`; `budget_ms` is only ever checked to be at or
+    # below it, because a penalty that lengthened a budget would be a bug.
     $shrunkLines = 0
-    $pressureBudget = 0
+    $pressurePool = 0
     $pressureActive = 0
+    $penaltyLines = 0
     foreach ($budgetLine in $budgetLines) {
         $budget = [int]$budgetLine.Groups[1].Value
         $base = [int]$budgetLine.Groups[2].Value
         $active = [int]$budgetLine.Groups[3].Value
+        $pool = [int]$budgetLine.Groups[5].Value
         Assert-True -Condition ($budget -le $base) -Message ("a silence budget never exceeds the base one (" + $budget + " of " + $base + ")") | Out-Null
-        if ($budget -lt $base) {
-            $shrunkLines = $shrunkLines + 1
-            if ($active -gt $pressureActive) { $pressureActive = $active; $pressureBudget = $budget }
+        Assert-True -Condition ($budget -le $pool) -Message ("a reconnect penalty can only shorten the pool's budget (" + $budget + " of " + $pool + ")") | Out-Null
+        if ($budget -lt $base) { $shrunkLines = $shrunkLines + 1 }
+        if ($budget -lt $pool) { $penaltyLines = $penaltyLines + 1 }
+        if ($pool -lt $base -and $active -gt $pressureActive) {
+            $pressureActive = $active
+            $pressurePool = $pool
         }
     }
-    Write-Summary ("[smoke] pressure budget: lines=" + $budgetLines.Count + " shrunk=" + $shrunkLines + " worst_active=" + $pressureActive + " budget_ms=" + $pressureBudget)
+    Write-Summary ("[smoke] pressure budget: lines=" + $budgetLines.Count + " shrunk=" + $shrunkLines + " worst_active=" + $pressureActive + " pool_ms=" + $pressurePool + " penalised=" + $penaltyLines)
     Assert-True -Condition ($shrunkLines -ge 1) -Message "the service logged the collapsed silence budget under pressure (ipc_idle_budget)" | Out-Null
-    Assert-True -Condition ($pressureBudget -eq 300) -Message ("the pressure budget is the documented 300 ms (log says " + $pressureBudget + ")") | Out-Null
+    Assert-True -Condition ($pressurePool -eq 300) -Message ("the pressure budget is the documented 300 ms (log says " + $pressurePool + ")") | Out-Null
     Assert-True -Condition ($pressureActive -ge 6) -Message ("the rule fires at six of eight in use (log says " + $pressureActive + ")") | Out-Null
     Assert-True -Condition ($ipcLog.Contains("ipc_silent_evicted")) -Message "the silent peers were dropped and the drop was logged (ipc_silent_evicted)" | Out-Null
-    Assert-True -Condition ($ipcLog.Contains('ipc_silent_evicted" budget_ms=300 pressure=true')) -Message "at least one silent peer was dropped by the pressure budget, not the base one" | Out-Null
+    $pressureEvictions = 0
+    $pressureEvictionBudget = 0
+    foreach ($evictedLine in [regex]::Matches($ipcLog, 'ipc_silent_evicted" budget_ms=(\d+) pressure=true')) {
+        $pressureEvictions = $pressureEvictions + 1
+        $evictedBudget = [int]$evictedLine.Groups[1].Value
+        if ($evictedBudget -gt $pressureEvictionBudget) { $pressureEvictionBudget = $evictedBudget }
+    }
+    Write-Summary ("[smoke] pressure evictions: " + $pressureEvictions + " (largest budget " + $pressureEvictionBudget + " ms)")
+    Assert-True -Condition ($pressureEvictions -ge 1) -Message "at least one silent peer was dropped under pressure, not by the base budget" | Out-Null
+    # The ceiling, not an equality: 300 ms is the pool's rule, and a client that had already been
+    # dropped for silence is held to 150/75 ms instead — both are "dropped under pressure".
+    Assert-True -Condition ($pressureEvictionBudget -le 300) -Message ("a peer evicted under pressure waited at most the 300 ms budget (" + $pressureEvictionBudget + " ms)") | Out-Null
     $evictedUnderPressure = 0
     foreach ($evictedLine in [regex]::Matches($ipcLog, 'evicted_under_pressure=(\d+)')) {
         $count = [int]$evictedLine.Groups[1].Value
@@ -2496,7 +2517,7 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
         foreach ($floodIndex in 1..10) {
             $countPath = Join-Path $env:TEMP ("bw_flood_" + $stamp + "_" + $floodIndex + ".count")
             if (Test-Path -LiteralPath $countPath) { Remove-Item -LiteralPath $countPath -Force -ErrorAction SilentlyContinue }
-            $floodArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $floodScript, "BlackWallIPC", $floodDeadline, "250", $countPath)
+            $floodArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $floodScript, "BlackWallIPC", $floodDeadline, "600", $countPath)
             $proc = Start-Process -FilePath "powershell.exe" -ArgumentList (ConvertTo-ArgumentLine $floodArgs) -PassThru -WindowStyle Hidden
             if ($null -ne $proc) {
                 $floodProcs += $proc
@@ -2547,9 +2568,11 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
             }
         }
         Write-Summary ("[smoke] reconnect flood: connections made = " + $floodConnections)
-        # Each round trip is at least a connect + a 250 ms hold, so 14 s of ten processes is far
-        # more than twenty connections if the flood really ran. Fewer means the flood never
-        # reached the pipe and the latency numbers above measured nothing.
+        # Each round trip is at least a connect plus a 600 ms hold — longer than any silence
+        # budget, so the service is the one that drops the peer (which is what records an
+        # offence) — so 14 s of ten processes is far more than twenty connections if the flood
+        # really ran. Fewer means the flood never reached the pipe and the latency numbers above
+        # measured nothing.
         Assert-True -Condition ($floodConnections -ge 20) -Message ("the flood really reconnected (" + $floodConnections + " connections)") | Out-Null
 
         # The shared lane is still there after the storm: the flood exercised it, it did not
