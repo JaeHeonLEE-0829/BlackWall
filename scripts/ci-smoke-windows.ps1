@@ -685,41 +685,75 @@ function Invoke-MsiBuild {
     $script:msiPath = $msiOutput
 }
 
-function Test-MsiLockPermissions {
-    # Reads the `MsiLockPermissionsEx` table out of a built MSI.
-    #
-    # `util:PermissionEx` does not become a property of the package by itself: it compiles into
-    # this table, which a deferred custom action applies at install time. The `.wxs` assertions
-    # in Invoke-InstallerAudit prove the *source*; this proves the entry survived the build
-    # (a WiX version that silently ignored the element would fail here, not on the user's PC).
+function Read-MsiTable {
+    # Reads every row of one MSI table into objects, with the columns asked for.
     #
     # The COM API is `WindowsInstaller.Installer`, late-bound: PowerShell cannot call its
-    # methods directly, so every call goes through InvokeMember. The SQL is single-quoted
-    # because PowerShell has no backslash escapes and a backtick inside a double-quoted string
-    # would be read as an escape (KH-063).
+    # methods directly, so every call goes through InvokeMember, and every field is read as a
+    # string (MSI's `StringData` formats an integer field as its decimal text). The SQL is
+    # single-quoted because PowerShell has no backslash escapes and a backtick inside a
+    # double-quoted string would be read as an escape (KH-063).
+    param([string]$MsiPath, [string]$Table, [string[]]$Columns)
+    $installer = New-Object -ComObject WindowsInstaller.Installer
+    $database = $installer.GetType().InvokeMember("OpenDatabase", "InvokeMethod", $null, $installer, @($MsiPath, 0))
+    # A backtick, without fighting PowerShell's escape character: `[char]96`. The MSI SQL
+    # dialect quotes identifiers with it.
+    $tick = [char]96
+    $quoted = @($Columns | ForEach-Object { $tick + $_ + $tick }) -join ", "
+    $query = "SELECT " + $quoted + " FROM " + $tick + $Table + $tick
+    $view = $database.GetType().InvokeMember("OpenView", "InvokeMethod", $null, $database, @($query))
+    $view.GetType().InvokeMember("Execute", "InvokeMethod", $null, $view, $null) | Out-Null
+    $rows = @()
+    while ($true) {
+        $record = $view.GetType().InvokeMember("Fetch", "InvokeMethod", $null, $view, $null)
+        if ($null -eq $record) { break }
+        $row = [ordered]@{}
+        for ($index = 1; $index -le $Columns.Count; $index++) {
+            $value = ""
+            try { $value = [string]$record.GetType().InvokeMember("StringData", "GetProperty", $null, $record, @($index)) } catch { $value = "" }
+            $row[$Columns[$index - 1]] = $value
+        }
+        $rows += [pscustomobject]$row
+    }
+    $view.GetType().InvokeMember("Close", "InvokeMethod", $null, $view, $null) | Out-Null
+    return $rows
+}
+
+function Test-MsiAclTable {
+    # Reads the data folder ACL rows out of a built MSI.
+    #
+    # `util:PermissionEx` does not become a property of the package by itself: it compiles into
+    # a table that a deferred custom action applies at install time. The `.wxs` assertions in
+    # Invoke-InstallerAudit prove the *source*; this proves the entries survived the build.
+    #
+    # **The table name is a WiX-version detail, and the first run of wave 12 looked for the
+    # wrong one**: WiX v4/v5 author `Wix4SecureObject` (columns SecureObject/Table/User/
+    # Permission/Attributes) and apply it through `Wix4ExecSecureObjects_X64`, while the older
+    # `MsiLockPermissionsEx` table (LockObject/Table/SDDLText) belongs to the raw MSI schema.
+    # Both are read, newest first, so a future toolset change degrades to a fallback instead of
+    # a false failure. Also worth knowing: WiX rewrites `User="SYSTEM"` to the property
+    # `[WIX_ACCOUNT_LOCALSYSTEM]` so the ACL names the localized account; both spellings are
+    # accepted below.
     param([string]$MsiPath = "")
     $rows = @()
+    $table = ""
     try {
-        $installer = New-Object -ComObject WindowsInstaller.Installer
-        $database = $installer.GetType().InvokeMember("OpenDatabase", "InvokeMethod", $null, $installer, @($MsiPath, 0))
-        $query = 'SELECT `LockObject`, `Table`, `SDDLText` FROM `MsiLockPermissionsEx`'
-        $view = $database.GetType().InvokeMember("OpenView", "InvokeMethod", $null, $database, @($query))
-        $view.GetType().InvokeMember("Execute", "InvokeMethod", $null, $view, $null) | Out-Null
-        while ($true) {
-            $record = $view.GetType().InvokeMember("Fetch", "InvokeMethod", $null, $view, $null)
-            if ($null -eq $record) { break }
-            $row = @{}
-            $row["LockObject"] = [string]$record.GetType().InvokeMember("StringData", "GetProperty", $null, $record, @(1))
-            $row["Table"] = [string]$record.GetType().InvokeMember("StringData", "GetProperty", $null, $record, @(2))
-            $row["Sddl"] = [string]$record.GetType().InvokeMember("StringData", "GetProperty", $null, $record, @(3))
-            $rows += [pscustomobject]$row
-        }
-        $view.GetType().InvokeMember("Close", "InvokeMethod", $null, $view, $null) | Out-Null
+        $rows = @(Read-MsiTable -MsiPath $MsiPath -Table "Wix4SecureObject" -Columns @("SecureObject", "Table", "User", "Permission", "Attributes"))
+        $table = "Wix4SecureObject"
     } catch {
-        Write-Summary ("[smoke] MsiLockPermissionsEx is unreadable: " + $_.Exception.Message)
-        return $null
+        Write-Summary ("[smoke] no Wix4SecureObject table: " + $_.Exception.Message)
+        $rows = @()
     }
-    return $rows
+    if ($rows.Count -eq 0) {
+        try {
+            $rows = @(Read-MsiTable -MsiPath $MsiPath -Table "MsiLockPermissionsEx" -Columns @("LockObject", "Table", "SDDLText"))
+            $table = "MsiLockPermissionsEx"
+        } catch {
+            Write-Summary ("[smoke] no MsiLockPermissionsEx table either: " + $_.Exception.Message)
+            return $null
+        }
+    }
+    return @{ Table = $table; Rows = $rows }
 }
 
 function Invoke-MsiUnpackCheck {
@@ -880,21 +914,25 @@ function Invoke-MsiUnpackCheck {
     # objects = six folders. Whether the ACL really lands on the folder needs a real install
     # (scripts/vm-test/run-e2e.ps1 asserts the DACL there), but a package that lost the table
     # would install a data folder any standard user could edit.
-    $lockRows = Test-MsiLockPermissions -MsiPath $MsiPath
-    if ($null -eq $lockRows) {
-        Assert-True -Condition $false -Message "the MSI carries the data folder ACL (MsiLockPermissionsEx table)" | Out-Null
+    $acl = Test-MsiAclTable -MsiPath $MsiPath
+    if ($null -eq $acl) {
+        Assert-True -Condition $false -Message "the MSI carries the data folder ACL table (Wix4SecureObject / MsiLockPermissionsEx)" | Out-Null
     } else {
-        $lockObjects = @($lockRows | ForEach-Object { $_.LockObject } | Sort-Object -Unique)
-        Write-Summary ("[smoke] MSI ACL: " + $lockRows.Count + " PermissionEx row(s), " + $lockObjects.Count + " folder(s): " + ($lockObjects -join ","))
-        Assert-True -Condition ($lockRows.Count -eq 18) -Message ("the package carries six folders x three accounts of ACL rows (found " + $lockRows.Count + ")") | Out-Null
+        $lockRows = @($acl.Rows)
+        $objectColumn = "SecureObject"
+        if ($acl.Table -eq "MsiLockPermissionsEx") { $objectColumn = "LockObject" }
+        $lockObjects = @($lockRows | ForEach-Object { $_.$objectColumn } | Sort-Object -Unique)
+        Write-Summary ("[smoke] MSI ACL: table=" + $acl.Table + " rows=" + $lockRows.Count + " folders=" + $lockObjects.Count + " users=" + ((@($lockRows | ForEach-Object { $_.User } | Sort-Object -Unique)) -join ","))
+        Assert-True -Condition ($lockRows.Count -eq 18) -Message ("the package carries six folders x three accounts of ACL rows (found " + $lockRows.Count + " in " + $acl.Table + ")") | Out-Null
         Assert-True -Condition ($lockObjects.Count -eq 6) -Message ("the ACL rows cover six distinct data folders (found " + $lockObjects.Count + ")") | Out-Null
-        $emptySddl = @($lockRows | Where-Object { [string]::IsNullOrWhiteSpace($_.Sddl) })
-        Assert-True -Condition ($emptySddl.Count -eq 0) -Message "no ACL row is empty" | Out-Null
-        # BUILTIN\Users must appear (the unelevated tray reads the quarantine's JSON), and the
-        # SI SID spelling is accepted as well as the alias: both are the same account.
-        $usersRows = @($lockRows | Where-Object { $_.Sddl -match ';;;BU\)' -or $_.Sddl -match ';;;S-1-5-32-545\)' })
-        Assert-True -Condition ($usersRows.Count -eq 6) -Message ("every data folder has an ACL row for BUILTIN\Users (found " + $usersRows.Count + ")") | Out-Null
-        if ($lockRows.Count -gt 0) { Write-Summary ("[smoke] MSI ACL sample: " + $lockRows[0].LockObject + " -> " + $lockRows[0].Sddl) }
+        $usersRows = @($lockRows | Where-Object { $_.User -eq "Users" })
+        Assert-True -Condition ($usersRows.Count -eq 6) -Message ("every data folder has an ACL row for BUILTIN\\Users (found " + $usersRows.Count + ")") | Out-Null
+        # WiX keeps the system account as a property so the ACL can name the localized account.
+        $systemRows = @($lockRows | Where-Object { $_.User -eq "SYSTEM" -or $_.User -like "*WIX_ACCOUNT_LOCALSYSTEM*" -or $_.User -eq "LocalSystem" })
+        Assert-True -Condition ($systemRows.Count -eq 6) -Message ("every data folder has an ACL row for the system account (found " + $systemRows.Count + ")") | Out-Null
+        $adminRows = @($lockRows | Where-Object { $_.User -eq "Administrators" })
+        Assert-True -Condition ($adminRows.Count -eq 6) -Message ("every data folder has an ACL row for the administrators group (found " + $adminRows.Count + ")") | Out-Null
+        if ($lockRows.Count -gt 0) { Write-Summary ("[smoke] MSI ACL row: object=" + $lockRows[0].$objectColumn + " user=" + $lockRows[0].User + " attributes=" + $lockRows[0].Attributes + " permission=" + $lockRows[0].Permission + " table=" + $lockRows[0].Table) }
     }
 
     Remove-DirectoryWithRetry -Path $unpackRoot
@@ -3546,8 +3584,10 @@ try {
         # Older by index: #1 is the oldest and is removed first.
         (Get-Item -LiteralPath $damagedDir).LastWriteTime = $ancient.AddDays(-$i)
     }
-    $damagedOldest = Join-Path $damagedQuarantine "161000000001-1"
-    $damagedSecond = Join-Path $damagedQuarantine "161000000002-2"
+    # The oldest by timestamp are #7 and #6 (`LastWriteTime = ancient - i`), so those are the
+    # two the policy removes; the newest five survive.
+    $damagedOldest = Join-Path $damagedQuarantine "161000000007-7"
+    $damagedSecond = Join-Path $damagedQuarantine "161000000006-6"
     $damagedPrune = Invoke-Svc -SvcArgs @("--prune-only", "--json", "--quarantine-dir", $damagedQuarantine) -Label "prune-damaged"
     $damagedDocument = ConvertFrom-JsonDocument -Text $damagedPrune.Output
     Assert-True -Condition ($damagedPrune.ExitCode -eq 0) -Message ("--prune-only on a folder of 0-byte artifacts exits 0 (got " + $damagedPrune.ExitCode + ")") | Out-Null
