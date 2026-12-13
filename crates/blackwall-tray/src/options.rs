@@ -61,6 +61,16 @@ pub enum Command {
     },
     /// Run `--doctor --no-repair` and print its view model (`--print-doctor`).
     PrintDoctor,
+    /// Build a support bundle and print the doctor tab as the window shows it afterwards
+    /// (`--print-support-bundle`).
+    ///
+    /// The `[지원 번들 내보내기]` button is one press in the window; this is the same press
+    /// without a window: the same child command (`blackwall-svc --support-bundle <DIR> --json`),
+    /// the same result folded into the same view model. The Windows smoke test drives it
+    /// because a UAC-free CI runner cannot click a button, and because a bundle that exists
+    /// only when somebody has a desktop session is a bundle support never receives
+    /// (hardening wave 18).
+    PrintSupportBundle,
     /// Print the privilege decision for a rescan and for a repair (`--elevation-plan`).
     ///
     /// Read-only and side-effect free: it says whether a repair would go through UAC on this
@@ -143,6 +153,8 @@ USAGE:
     blackwall-tray --print-recover <DIR> [--scan-dir <DIR>] [--on-conflict rename|skip|overwrite]
                                          Run the recovery dry run and print its view model
     blackwall-tray --print-doctor        Run --doctor and print its view model
+    blackwall-tray --print-support-bundle
+                                         Build a support bundle and print where it went
     blackwall-tray --elevation-plan      Print whether a repair needs UAC, and where it writes
     blackwall-tray --doctor-from-out <P> Print the view model of an elevated --doctor --out file
     blackwall-tray --allowlist-remove <P> Drop PATH's approval from allowlist.json (UAC when needed)
@@ -228,6 +240,7 @@ where
             "--print-menu" => set_once(&mut command, Command::PrintMenu, &flag)?,
             "--print-dashboard" => set_once(&mut command, Command::PrintDashboard, &flag)?,
             "--print-doctor" => print_doctor = true,
+            "--print-support-bundle" => set_once(&mut command, Command::PrintSupportBundle, &flag)?,
             "--elevation-plan" => set_once(&mut command, Command::ElevationPlan, &flag)?,
             "--doctor-from-out" => {
                 let value = take_value(&flag, inline, &mut iter)?;
@@ -671,6 +684,19 @@ mod tests {
             parse_args(&["--print-recover"]).is_err(),
             "needs a directory"
         );
+    }
+
+    #[test]
+    fn the_support_bundle_dump_is_its_own_command() {
+        // Hardening wave 18: the `[지원 번들 내보내기]` button, pressable without a window.
+        let options = parse_args(&["--print-support-bundle"]).expect("parse");
+        assert_eq!(options.command, Command::PrintSupportBundle);
+        assert!(parse_args(&["--print-support-bundle", "--print-doctor"]).is_err());
+        assert!(parse_args(&["--print-support-bundle", "--print-menu"]).is_err());
+        // The report can still be written to a file, like every other headless command.
+        let options = parse_args(&["--print-support-bundle", "--out", "C:\\Temp\\bundle.txt"])
+            .expect("parse");
+        assert_eq!(options.out, Some(PathBuf::from("C:\\Temp\\bundle.txt")));
     }
 
     #[test]

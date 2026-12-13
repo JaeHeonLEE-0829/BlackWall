@@ -302,6 +302,7 @@ impl<C: ProcessControl + Send, N: NetworkIsolator + Send> ActionDispatcher for S
                     .map(|dir| dir.display().to_string())
                     .collect(),
                 captured_at_ms: now_ms,
+                frozen_truncated: 0,
             },
         }
     }

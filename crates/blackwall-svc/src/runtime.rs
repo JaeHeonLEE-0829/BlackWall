@@ -1063,6 +1063,7 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
                 .map(|dir| dir.display().to_string())
                 .collect(),
             captured_at_ms: now_ms,
+            frozen_truncated: 0,
         }
     }
 

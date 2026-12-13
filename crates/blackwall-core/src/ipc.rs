@@ -363,6 +363,96 @@ pub struct StatusSnapshot {
     pub watched_directories: Vec<String>,
     /// Capture time, Unix epoch milliseconds.
     pub captured_at_ms: u64,
+    /// Frozen processes this reply could **not** carry, because the whole list did not fit in
+    /// one frame (hardening wave 18).
+    ///
+    /// Zero (and then omitted from the JSON) in every normal case. It exists because the
+    /// alternative the service used to take — failing the snapshot and answering a fallback
+    /// that said `protected: false` — turned "the list was too long" into "nothing is
+    /// protected", which is the one lie a defence tool must never tell. A user who sees a
+    /// number here knows the list is partial; an older tray ignores the field.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub frozen_truncated: u32,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
+/// Longest image/dump path a status reply carries, in characters (hardening wave 18).
+///
+/// A Windows path can be ~32k UTF-16 units. `MAX_FROZEN_RECORDS` (512) of those would be
+/// three orders of magnitude over the frame budget, and a path that long is already a
+/// diagnosis in itself. 512 characters keeps the drive, the folders and the file name — what
+/// the user needs to recognise the program — and bounds the list at ~2 MiB before the trim.
+pub const STATUS_PATH_CHARS: usize = 512;
+
+/// How many watched directories a trimmed reply keeps.
+pub const STATUS_WATCHED_DIRS: usize = 8;
+
+/// Serialises a status snapshot into a frame that **fits**, keeping the truth.
+///
+/// Returns the frame and how many frozen entries it had to leave out. The order of the
+/// concessions is deliberate: detail first, then records, then directories — and never
+/// `protected`, `host_isolated` or `uptime_secs`, because those are the answers the tray turns
+/// into the shield. A reply that says "you are not protected" while protection runs is worse
+/// than a reply that shows four frozen processes out of twelve.
+///
+/// `Err` only when even the emptiest possible snapshot will not fit, which cannot happen with
+/// `MAX_FRAME_BYTES` = 1 MiB and three short strings; the caller answers its own minimal frame
+/// then, and the service logs that it did.
+pub fn fit_status_frame(snapshot: &StatusSnapshot) -> Result<(Vec<u8>, u32), IpcError> {
+    // 1. The whole answer, when it fits (the normal case: three kilobytes).
+    if let Ok(frame) = IpcMessage::Status(snapshot.clone()).to_frame() {
+        return Ok((frame, 0));
+    }
+
+    // 2. Shorter paths, same records: this alone covers a mass freeze whose image paths are
+    //    absurdly long.
+    let mut trimmed = snapshot.clone();
+    for process in &mut trimmed.frozen_processes {
+        process.image_path = truncate_chars(&process.image_path, STATUS_PATH_CHARS);
+        if let Some(dump) = &process.dump_path {
+            process.dump_path = Some(truncate_chars(dump, STATUS_PATH_CHARS));
+        }
+    }
+    if let Ok(frame) = IpcMessage::Status(trimmed.clone()).to_frame() {
+        return Ok((frame, 0));
+    }
+
+    // 3. Fewer records, newest kept (the ones a user acts on), the rest counted.
+    let total = trimmed.frozen_processes.len();
+    let mut keep = total / 2;
+    while keep > 0 {
+        let mut fewer = trimmed.clone();
+        fewer.frozen_processes = fewer.frozen_processes.split_off(total - keep);
+        fewer.frozen_truncated = (total - keep) as u32;
+        if let Ok(frame) = IpcMessage::Status(fewer).to_frame() {
+            return Ok((frame, (total - keep) as u32));
+        }
+        keep /= 2;
+    }
+
+    // 4. No records, and only the first watched directories: the shield, the counts and the
+    //    isolation state survive, which is what the tray needs to tell the truth.
+    let mut empty = trimmed.clone();
+    empty.frozen_truncated = total as u32;
+    empty.frozen_processes.clear();
+    empty.watched_directories.truncate(STATUS_WATCHED_DIRS);
+    match IpcMessage::Status(empty).to_frame() {
+        Ok(frame) => Ok((frame, total as u32)),
+        Err(err) => Err(err),
+    }
+}
+
+/// `value` cut to at most `max` characters, with an ellipsis marking the cut.
+fn truncate_chars(value: &str, max: usize) -> String {
+    if value.chars().count() <= max {
+        return value.to_string();
+    }
+    let mut out: String = value.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
 }
 
 fn default_protocol_version() -> u16 {
@@ -510,6 +600,7 @@ mod tests {
             active_alerts: 1,
             watched_directories: vec![r"C:\Users\test\Documents".to_string()],
             captured_at_ms: 1_700_000_002_000,
+            frozen_truncated: 0,
         }
     }
 
@@ -532,6 +623,126 @@ mod tests {
         } else {
             panic!("wrong variant");
         }
+    }
+
+    /// A frozen record whose image path is `path_len` characters long.
+    fn big_frozen(pid: u32, path_len: usize) -> FrozenProcess {
+        FrozenProcess {
+            pid,
+            group_id: u64::from(pid),
+            image_path: format!("C:\\{}\\sim.exe", "x".repeat(path_len)),
+            score: 100,
+            frozen_at_ms: 1,
+            dump_path: None,
+        }
+    }
+
+    #[test]
+    fn an_oversized_status_reply_keeps_the_shield_and_shortens_paths_first() {
+        // 512 records with 30k-character paths: ~15 MiB as JSON, far over the 1 MiB frame.
+        // The first concession is the path, so every record survives.
+        let mut snapshot = sample_status();
+        snapshot.frozen_processes.clear();
+        for pid in 0..512 {
+            snapshot.frozen_processes.push(big_frozen(pid, 30_000));
+        }
+        assert!(
+            IpcMessage::Status(snapshot.clone()).to_frame().is_err(),
+            "the fixture has to be over the budget, or the trim is never exercised"
+        );
+
+        let (frame, dropped) = fit_status_frame(&snapshot).expect("a fitted frame");
+        assert_eq!(dropped, 0, "only the paths had to go");
+        assert!(frame.len() <= FRAME_HEADER_LEN + MAX_FRAME_BYTES);
+        let (message, consumed) = IpcMessage::from_frame(&frame)
+            .expect("a decodable frame")
+            .expect("a whole frame");
+        assert_eq!(consumed, frame.len());
+        match message {
+            IpcMessage::Status(trimmed) => {
+                assert!(trimmed.protected, "protection is a fact, not a size");
+                assert_eq!(trimmed.frozen_processes.len(), 512);
+                assert_eq!(trimmed.frozen_truncated, 0);
+                let longest = trimmed
+                    .frozen_processes
+                    .iter()
+                    .map(|process| process.image_path.chars().count())
+                    .max()
+                    .expect("records");
+                assert_eq!(longest, STATUS_PATH_CHARS, "paths are cut, not dropped");
+                assert!(
+                    trimmed.frozen_processes[0].image_path.ends_with('…'),
+                    "a cut path says it was cut"
+                );
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_status_reply_that_still_does_not_fit_drops_the_oldest_records_and_counts_them() {
+        // 5,000 records with already-short paths: no shortening can save this one, so the
+        // oldest go and the reply says how many. `protected` survives either way.
+        let mut snapshot = sample_status();
+        snapshot.frozen_processes.clear();
+        for pid in 0..5_000 {
+            snapshot.frozen_processes.push(big_frozen(pid, 200));
+        }
+        let (frame, dropped) = fit_status_frame(&snapshot).expect("a fitted frame");
+        assert!(dropped > 0, "records had to go: dropped={dropped}");
+        assert!(frame.len() <= FRAME_HEADER_LEN + MAX_FRAME_BYTES);
+        let (message, _) = IpcMessage::from_frame(&frame)
+            .expect("a decodable frame")
+            .expect("a whole frame");
+        match message {
+            IpcMessage::Status(trimmed) => {
+                assert!(trimmed.protected);
+                assert!(trimmed.host_isolated == snapshot.host_isolated);
+                assert_eq!(trimmed.uptime_secs, snapshot.uptime_secs);
+                assert_eq!(trimmed.frozen_truncated, dropped);
+                assert_eq!(
+                    trimmed.frozen_processes.len() + dropped as usize,
+                    5_000,
+                    "every record is either carried or counted"
+                );
+                // The newest records are the ones a user acts on.
+                assert_eq!(trimmed.frozen_processes.last().expect("kept").pid, 4_999);
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_normal_status_reply_is_not_touched_and_says_nothing_about_truncation() {
+        let snapshot = sample_status();
+        let (frame, dropped) = fit_status_frame(&snapshot).expect("a frame");
+        assert_eq!(dropped, 0);
+        assert_eq!(
+            frame,
+            IpcMessage::Status(snapshot.clone())
+                .to_frame()
+                .expect("full")
+        );
+        let json = serde_json::to_string(&snapshot).expect("json");
+        assert!(
+            !json.contains("frozen_truncated"),
+            "a zero is omitted, so an old reader sees the document it always saw: {json}"
+        );
+    }
+
+    #[test]
+    fn a_truncation_count_survives_a_round_trip_and_is_ignored_by_an_old_reader() {
+        let mut snapshot = sample_status();
+        snapshot.frozen_truncated = 7;
+        let json = serde_json::to_string(&snapshot).expect("json");
+        assert!(json.contains("\"frozen_truncated\":7"), "{json}");
+        let back: StatusSnapshot = serde_json::from_str(&json).expect("parse");
+        assert_eq!(back.frozen_truncated, 7);
+
+        // A document from before wave 18 has no such field: it reads as zero, not an error.
+        let old = json.replace(",\"frozen_truncated\":7", "");
+        let old: StatusSnapshot = serde_json::from_str(&old).expect("parse old");
+        assert_eq!(old.frozen_truncated, 0);
     }
 
     #[test]

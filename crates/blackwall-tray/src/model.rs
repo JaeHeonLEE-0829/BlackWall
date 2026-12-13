@@ -513,6 +513,7 @@ mod tests {
             active_alerts: 0,
             watched_directories: vec![r"C:\BlackWallSandbox".to_string()],
             captured_at_ms: 1,
+            frozen_truncated: 0,
         }
     }
 

@@ -1021,7 +1021,9 @@ impl DashboardApp {
                             .get("redacted")
                             .and_then(serde_json::Value::as_u64)
                             .unwrap_or(0);
-                        self.doctor.last_bundle = Some(directory.clone());
+                        // One method folds the result into the tab, so the panel, the dump
+                        // (`--print-support-bundle`) and the footer cannot disagree.
+                        self.doctor.record_bundle(&directory, redacted);
                         self.footer = Some(format!(
                             "지원 번들을 만들었습니다: {directory} (비밀값 마스킹 {redacted}건)"
                         ));
@@ -1565,6 +1567,7 @@ mod tests {
                 active_alerts: 0,
                 watched_directories: vec![r"C:\Users\me\Documents".to_string()],
                 captured_at_ms: 1,
+                frozen_truncated: 0,
             })
         });
         assert!(state.connected);
@@ -1640,6 +1643,7 @@ mod tests {
             active_alerts: 1,
             watched_directories: vec![r"C:\BlackWallSandbox".to_string()],
             captured_at_ms: 1_765_500_030_000,
+            frozen_truncated: 0,
         });
 
         let incident = incident::parse(

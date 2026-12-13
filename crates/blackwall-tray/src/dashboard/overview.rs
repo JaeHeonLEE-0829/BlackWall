@@ -223,6 +223,11 @@ pub fn build_view_with(state: &TrayState, inputs: &DashboardInputs<'_>) -> Dashb
     let frozen = status
         .map(|snapshot| snapshot.frozen_processes.len())
         .unwrap_or(0);
+    // Hardening wave 18: a reply that left records out says so (`frozen_truncated`), so the
+    // card must not present the shorter list as the whole incident.
+    let truncated = status
+        .map(|snapshot| snapshot.frozen_truncated)
+        .unwrap_or(0);
 
     let protection = if !state.connected {
         StatusRow {
@@ -248,7 +253,11 @@ pub fn build_view_with(state: &TrayState, inputs: &DashboardInputs<'_>) -> Dashb
         protection,
         StatusRow {
             label: "동결된 프로세스".to_string(),
-            value: format!("{frozen}건"),
+            value: if truncated > 0 {
+                format!("{frozen}건 (일부 생략 {truncated}건)")
+            } else {
+                format!("{frozen}건")
+            },
             tone: if frozen > 0 { Tone::Bad } else { Tone::Good },
         },
         StatusRow {
@@ -863,6 +872,7 @@ mod tests {
             active_alerts,
             watched_directories: vec![r"C:\Users\me\Documents".to_string()],
             captured_at_ms: 1_000,
+            frozen_truncated: 0,
         }
     }
 
@@ -917,6 +927,26 @@ mod tests {
         );
         assert!(text.contains("tab id=recover active=false"), "{text}");
         assert!(text.contains("tab id=doctor active=false"), "{text}");
+    }
+
+    #[test]
+    fn a_reply_that_left_records_out_says_so_on_the_card() {
+        // Hardening wave 18: the service trims a reply over the frame budget and counts what
+        // it left out; the card must not present the shorter list as the whole incident.
+        let mut snapshot = status(vec![frozen(4242, 120, 900), frozen(5151, 100, 950)], false);
+        snapshot.frozen_truncated = 10;
+        let view = build_view(&connected(snapshot));
+        assert_eq!(view.status_rows[1].value, "2건 (일부 생략 10건)");
+        assert_eq!(view.status_rows[1].tone, Tone::Bad);
+        assert!(
+            view.render_text().contains("일부 생략 10건"),
+            "{}",
+            view.render_text()
+        );
+
+        // Without truncation the card is what it always was.
+        let plain = build_view(&connected(status(vec![frozen(4242, 120, 900)], false)));
+        assert_eq!(plain.status_rows[1].value, "1건");
     }
 
     #[test]

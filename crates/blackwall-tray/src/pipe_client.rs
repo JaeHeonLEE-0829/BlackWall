@@ -402,6 +402,7 @@ impl<T: PipeTransport> PipeClient<T> {
             active_alerts: 0,
             watched_directories: Vec::new(),
             captured_at_ms: 0,
+            frozen_truncated: 0,
         });
 
         match self.transport.round_trip(&probe)? {
@@ -1083,6 +1084,7 @@ mod tests {
             active_alerts: 1,
             watched_directories: vec![r"C:\BlackWallSandbox".to_string()],
             captured_at_ms: 9,
+            frozen_truncated: 0,
         }
     }
 

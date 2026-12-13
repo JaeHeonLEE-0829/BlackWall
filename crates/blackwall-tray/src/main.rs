@@ -86,6 +86,7 @@ fn main() -> ExitCode {
             on_conflict,
         } => print_recover(&mut report, incident, scan.as_deref(), *on_conflict),
         Command::PrintDoctor => print_doctor(&mut report),
+        Command::PrintSupportBundle => print_support_bundle(&mut report),
         Command::ElevationPlan => print_elevation_plan(&mut report),
         Command::DoctorFromOut(path) => print_doctor_from_out(&mut report, path),
         Command::AllowlistRemove(image) => print_allowlist_remove(&mut report, image),
@@ -234,6 +235,45 @@ fn print_doctor(report: &mut String) -> ExitCode {
     } else {
         ExitCode::SUCCESS
     }
+}
+
+/// Builds a support bundle and prints the doctor tab exactly as the window shows it after
+/// the user presses `[지원 번들 내보내기]` (`--print-support-bundle`).
+///
+/// The window does two things when that button is pressed: it folds the finished
+/// `--support-bundle` run into the tab ([`dashboard::DoctorView::record_bundle`]) and it
+/// leaves the folder on screen. This runs the same two child commands in the same order —
+/// the tab's own scan first, because the panel the user presses the button on has always been
+/// scanned — and prints the same view model and the same `bundle_line`.
+///
+/// Exit code `0` means a bundle folder exists and the report names it; `3` means the run
+/// failed and `bundle_error=` says why (a missing service binary, a full disk, a data folder
+/// nobody may read). A failure still prints the view model: the tab is the context of the
+/// result, and an empty report would hide which tab it came from.
+fn print_support_bundle(report: &mut String) -> ExitCode {
+    let runner = dashboard::run::ProcessRunner;
+    let program = dashboard::run::svc_program();
+    let dir = dashboard::doctor::support_bundle_dir();
+    let mut view = dashboard::run::run_doctor(&runner, &program, false);
+    let code = match dashboard::run::run_support_bundle(&runner, &program, &dir) {
+        Ok(outcome) => {
+            view.record_bundle(&outcome.directory, outcome.redacted);
+            report.push_str(&view.render_text());
+            report.push_str(&format!(
+                "bundle directory={} redacted={} exists={}\n",
+                outcome.directory,
+                outcome.redacted,
+                std::path::Path::new(&outcome.directory).is_dir()
+            ));
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            report.push_str(&view.render_text());
+            report.push_str(&format!("bundle_error={}\n", dashboard::one_line(&err)));
+            ExitCode::from(EXIT_UNAVAILABLE)
+        }
+    };
+    code
 }
 
 /// Prints what privilege a rescan and a repair need on **this** machine.

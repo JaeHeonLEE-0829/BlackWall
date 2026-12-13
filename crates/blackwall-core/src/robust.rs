@@ -88,6 +88,53 @@ pub fn read_artifact_text(path: &Path) -> io::Result<ArtifactText> {
     Ok(decode_artifact(&bytes))
 }
 
+/// Largest artifact a reader will load into memory (4 MiB).
+///
+/// Every document BlackWall writes as an artifact is measured in kilobytes: `incident.json`
+/// with a full score breakdown, `key_candidates.json`, `crash_state.json`,
+/// `recover_checkpoint.json`. Four mebibytes is three orders of magnitude of headroom, and it
+/// is small enough that a reader can hold the file and its decoded copy at once without
+/// touching the 25 MB idle budget the product promises (hardening wave 18).
+pub const MAX_ARTIFACT_BYTES: u64 = 4 * 1024 * 1024;
+
+/// [`read_artifact_text`] with a size ceiling, checked **before** the file is read.
+///
+/// The dashboard used to `fs::read` `incident.json` with no ceiling. The file is written by
+/// the service into a quarantined folder, so in a normal life it is a few kilobytes — but a
+/// truncated write, a folder somebody else filled, or a file replaced by a huge one is exactly
+/// the situation in which the UI has to stay usable. A refused read is a sentence the caller
+/// can show; an `fs::read` of two gigabytes is a dashboard that stops answering.
+///
+/// The error kind is [`io::ErrorKind::InvalidData`] so a caller can tell "too large to read"
+/// from "missing" or "denied" without matching on the wording.
+pub fn read_artifact_text_limited(path: &Path, max_bytes: u64) -> io::Result<ArtifactText> {
+    let metadata = std::fs::metadata(path)?;
+    if metadata.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "the file is {} bytes, larger than the {} byte limit for a diagnostic artifact",
+                metadata.len(),
+                max_bytes
+            ),
+        ));
+    }
+    // The metadata check is advisory: a file can grow between `metadata` and `read`, so the
+    // decoded length is checked too, and the caller still gets a bounded answer.
+    let bytes = std::fs::read(path)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "the file grew to {} bytes while it was being read (limit {})",
+                bytes.len(),
+                max_bytes
+            ),
+        ));
+    }
+    Ok(decode_artifact(&bytes))
+}
+
 /// Same as [`read_artifact_text`] for bytes already in memory (used by tests and callers
 /// that read the file for their own reasons).
 pub fn decode_artifact(bytes: &[u8]) -> ArtifactText {
@@ -633,5 +680,34 @@ mod tests {
             DeadlineError::Unavailable.to_string(),
             "cannot start a worker thread"
         );
+    }
+    #[test]
+    fn an_artifact_larger_than_the_ceiling_is_refused_before_it_is_read() {
+        let dir = temp_dir("limited");
+        let path = dir.join("incident.json");
+        std::fs::write(&path, "{\"schema_version\":1}").expect("write");
+        // Small files read normally.
+        let text = read_artifact_text_limited(&path, 1024).expect("read");
+        assert!(text.text.contains("schema_version"));
+
+        // A file over the ceiling is an InvalidData error naming both numbers, and a caller
+        // can tell it apart from "missing" without parsing the sentence.
+        let big = dir.join("huge.json");
+        std::fs::write(&big, vec![b' '; 4096]).expect("write");
+        let error = read_artifact_text_limited(&big, 1024).expect_err("too large");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("4096"), "{error}");
+        assert!(error.to_string().contains("1024"), "{error}");
+
+        // The production ceiling is four mebibytes, three orders of magnitude over the real
+        // documents. A compile-time check, so shrinking it to something an incident file could
+        // reach fails the build instead of a test nobody reads.
+        const { assert!(MAX_ARTIFACT_BYTES >= 1024 * 1024) };
+
+        // A missing file is still a NotFound, not a size error.
+        let absent =
+            read_artifact_text_limited(&dir.join("absent.json"), 1024).expect_err("missing");
+        assert_eq!(absent.kind(), std::io::ErrorKind::NotFound);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

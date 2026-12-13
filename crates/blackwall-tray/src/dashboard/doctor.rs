@@ -37,7 +37,7 @@ pub const TITLE: &str = "자가진단 (--doctor)";
 /// Every id the service emits has to be listed here, or the window would silently drop it:
 /// `ordered_checks()` shows these slots and nothing else, so a check missing from this list
 /// is invisible in the screenshot while `--print-doctor` still counts it (KH-074).
-pub const CHECK_IDS: [&str; 14] = [
+pub const CHECK_IDS: [&str; 15] = [
     "kernel-port",
     "etw",
     "intel-db",
@@ -54,6 +54,8 @@ pub const CHECK_IDS: [&str; 14] = [
     // Hardening wave 11: the crash-history check. Appended, never inserted: the screenshot
     // and the doctor tab keep the order the user has already seen (KH-082).
     "crash-loop",
+    // Hardening wave 18: who holds the IPC pipe names. Appended for the same reason.
+    "ipc-pipe",
 ];
 
 /// One check result.
@@ -119,6 +121,9 @@ pub struct DoctorView {
     pub last_export: Option<String>,
     /// Where the last support bundle went (`[지원 번들 내보내기]`, hardening wave 8).
     pub last_bundle: Option<String>,
+    /// Secret fields the bundle replaced with masks (the values themselves never leave the
+    /// machine). Reported next to the folder so "0건" is a visible result, not a silence.
+    pub last_bundle_redacted: u64,
 }
 
 impl Default for DoctorView {
@@ -150,6 +155,7 @@ impl DoctorView {
             raw_json: String::new(),
             last_export: None,
             last_bundle: None,
+            last_bundle_redacted: 0,
         };
         view.rebuild_buttons();
         view
@@ -296,10 +302,27 @@ impl DoctorView {
     }
 
     /// Where the last support bundle went, for the action bar.
+    ///
+    /// One method for both callers: the window folds a finished job in through it, and
+    /// `--print-support-bundle` prints the same line, so the headless dump cannot drift from
+    /// what the panel shows (hardening wave 18).
+    pub fn record_bundle(&mut self, directory: &str, redacted: u64) {
+        self.last_bundle = Some(directory.to_string());
+        self.last_bundle_redacted = redacted;
+    }
+
+    /// Where the last support bundle went, for the action bar.
     pub fn bundle_line(&self) -> Option<String> {
-        self.last_bundle
-            .as_ref()
-            .map(|path| format!("지원 번들: {path}"))
+        self.last_bundle.as_ref().map(|path| {
+            if self.last_bundle_redacted > 0 {
+                format!(
+                    "지원 번들: {path} (비밀값 마스킹 {}건)",
+                    self.last_bundle_redacted
+                )
+            } else {
+                format!("지원 번들: {path}")
+            }
+        })
     }
 
     /// Writes the last document next to the user's other BlackWall data.
@@ -486,6 +509,7 @@ pub fn id_title(id: &str) -> &'static str {
         "service-recovery" => "서비스 장애 복구 (SCM 재시작 사다리)",
         "firewall-engine" => "방화벽 엔진 (BFE · WFP 집행)",
         "crash-loop" => "서비스 크래시 이력 (반복 재기동)",
+        "ipc-pipe" => "IPC 파이프 소유권 (사칭 감지)",
         _ => "알 수 없는 점검",
     }
 }
@@ -794,6 +818,32 @@ mod tests {
     }
 
     #[test]
+    fn the_bundle_result_carries_the_folder_and_the_masking_count() {
+        let mut view = DoctorView::from_document(&document(), String::new());
+        view.record_bundle(
+            r"C:\Users\me\AppData\Local\BlackWall\support\blackwall-support-20261214-061500",
+            3,
+        );
+        let line = view.bundle_line().expect("a bundle line");
+        assert!(line.starts_with("지원 번들: "), "{line}");
+        assert!(line.ends_with("(비밀값 마스킹 3건)"), "{line}");
+        // The dump carries the same sentence the panel shows, so the smoke can read it.
+        assert!(
+            view.render_text().contains("bundle_line=지원 번들:"),
+            "{}",
+            view.render_text()
+        );
+
+        // A run that masked nothing says zero rather than going silent, and one line is
+        // replaced by the next bundle instead of piling up.
+        view.record_bundle(r"C:\Temp\b2", 0);
+        assert_eq!(
+            view.bundle_line().as_deref(),
+            Some(r"지원 번들: C:\Temp\b2")
+        );
+    }
+
+    #[test]
     fn the_text_dump_is_what_the_smoke_test_reads() {
         let view = DoctorView::from_document(&document(), String::new());
         let text = view.render_text();
@@ -871,9 +921,9 @@ mod tests {
         assert_eq!(slots.len(), CHECK_IDS.len());
         assert_eq!(
             slots.len(),
-            14,
+            15,
             "seven milestone checks, four hardening ones, intel-rules, service-recovery, \
-             firewall-engine and crash-loop"
+             firewall-engine, crash-loop and ipc-pipe"
         );
         assert_eq!(slots[7].id, "isolation-state");
         assert_eq!(slots[8].id, "retention");
@@ -882,6 +932,7 @@ mod tests {
         assert_eq!(slots[11].id, "service-recovery");
         assert_eq!(slots[12].id, "firewall-engine");
         assert_eq!(slots[13].id, "crash-loop");
+        assert_eq!(slots[14].id, "ipc-pipe");
         for slot in &slots {
             assert_ne!(slot.title, "알 수 없는 점검", "{} has no title", slot.id);
         }

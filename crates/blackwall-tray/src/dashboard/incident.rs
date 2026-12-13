@@ -317,7 +317,24 @@ impl IncidentSummary {
 /// keep working.
 pub fn read(dir: &Path) -> Result<IncidentSummary, String> {
     let path = dir.join(INCIDENT_FILE);
-    let artifact = blackwall_core::robust::read_artifact_text(&path).map_err(|err| {
+    // Bounded (hardening wave 18): `incident.json` is a few kilobytes in a normal life, and a
+    // dashboard that `fs::read`s a two-gigabyte one stops answering exactly when the user
+    // needs it. The ceiling is three orders of magnitude over the real document, so a refused
+    // read means the file is not an incident file any more.
+    let artifact = blackwall_core::robust::read_artifact_text_limited(
+        &path,
+        blackwall_core::robust::MAX_ARTIFACT_BYTES,
+    )
+    .map_err(|err| {
+        if err.kind() == std::io::ErrorKind::InvalidData {
+            // A sentence a user can act on, not the number alone.
+            return format!(
+                "{}: 진단 파일로 보기에는 너무 큽니다 ({}). 이 사건 폴더는 배너와 타임라인 없이 \
+                 열립니다",
+                path.display(),
+                err
+            );
+        }
         format!(
             "{}: {}",
             path.display(),
@@ -818,6 +835,36 @@ mod tests {
     }
 
     #[test]
+    fn an_incident_file_over_the_ceiling_is_refused_with_a_sentence() {
+        // Hardening wave 18: the dashboard reads `incident.json` with a 4 MiB ceiling, so a
+        // folder somebody filled with a huge file costs the banner and the timeline — not the
+        // dashboard.
+        let dir = std::env::temp_dir().join(format!(
+            "bw_tray_incident_huge_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join(INCIDENT_FILE);
+        let file = std::fs::File::create(&path).expect("create");
+        // Sparse-ish: the reader refuses on metadata, so the bytes are never read. Writing
+        // one byte past the ceiling is enough and keeps the test fast.
+        file.set_len(blackwall_core::robust::MAX_ARTIFACT_BYTES + 1)
+            .expect("len");
+        drop(file);
+
+        let error = read(&dir).expect_err("too large");
+        assert!(error.contains("너무 큽니다"), "{error}");
+        assert!(error.contains(&path.display().to_string()), "{error}");
+        // The quarantine folder itself is untouched: this is a read refusal, not a repair.
+        assert!(path.is_file());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn a_damaged_incident_file_is_described_not_panicked_on() {
         let dir = std::env::temp_dir().join(format!(
             "bw_tray_incident_damaged_{}_{}",
@@ -909,6 +956,7 @@ mod tests {
             active_alerts: 1,
             watched_directories: Vec::new(),
             captured_at_ms: 1,
+            frozen_truncated: 0,
         });
         assert_eq!(for_state(&state), None);
     }

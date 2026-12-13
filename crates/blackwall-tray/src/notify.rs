@@ -984,6 +984,7 @@ pub fn selftest_lines() -> Vec<String> {
             active_alerts: 0,
             watched_directories: Vec::new(),
             captured_at_ms: 0,
+            frozen_truncated: 0,
         });
         state
     }
@@ -1070,6 +1071,7 @@ mod tests {
             active_alerts: 0,
             watched_directories: vec![r"C:\BlackWallSandbox".to_string()],
             captured_at_ms: 1,
+            frozen_truncated: 0,
         }
     }
 
