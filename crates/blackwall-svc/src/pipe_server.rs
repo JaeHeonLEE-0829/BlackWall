@@ -28,10 +28,42 @@ use crate::authz::ClientPrivilege;
 /// SDDL that allows `SYSTEM` and `Administrators` full access and the interactive user
 /// read/write on the pipe.
 pub const PIPE_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)";
-/// Number of pipe instances the server creates.
-pub const PIPE_INSTANCES: u32 = 4;
-/// Pipe buffer size (also the largest single `ReadFile`).
+/// How many clients the service serves **at the same time** (hardening wave 14).
+///
+/// Until wave 14 the server was one thread serving one instance at a time: while it read a
+/// request from client A, client B waited — and during an active ransomware freeze the tray's
+/// `[오탐: 재개]`, `[프로세스 종료]` or `--status` would wait behind whoever got there first.
+/// A *silent* client (the pipe's DACL lets any interactive user connect) held that thread for
+/// its full idle budget, and a client that never read its reply held it forever (the flush had
+/// no deadline). Eight is the bound: enough that the tray, a second tray instance and a
+/// handful of stale connections never queue behind each other, small enough that a flood
+/// cannot spawn threads or buffers without limit.
+pub const IPC_MAX_CONCURRENT: usize = 8;
+/// Number of pipe instances the server creates = the number of serving threads.
+pub const PIPE_INSTANCES: u32 = IPC_MAX_CONCURRENT as u32;
+/// Kernel pipe buffer per instance (unchanged from wave 13).
+///
+/// It is also the largest single `WriteFile` a reply can be copied into without blocking, so a
+/// status snapshot of a few kilobytes never waits on the client.
 pub const PIPE_BUFFER_BYTES: u32 = 64 * 1024;
+/// Largest request body one connection may assemble, **independent of the protocol cap**.
+///
+/// A real request is a status query (~1 KiB) or a user action (a few hundred bytes); 64 KiB is
+/// dozens of times the largest one. Multiplied by [`IPC_MAX_CONCURRENT`] it bounds the request
+/// memory a flood of connections can make the service hold to 512 KiB, whatever the protocol's
+/// 1 MiB frame cap allows.
+pub const IPC_MAX_REQUEST_BYTES: usize = 64 * 1024;
+/// How much of a request is read per `ReadFile` (the user-space buffer per connection).
+const IPC_READ_CHUNK_BYTES: usize = 16 * 1024;
+/// How long one reply may wait for the client to take it before the instance is dropped.
+///
+/// `FlushFileBuffers` is the only call that proves delivery and it has no deadline, so the
+/// server no longer calls it: it watches for the client to close the pipe instead (which our
+/// own client does immediately after reading one frame). 1.5 s is ten times what a loaded
+/// machine needs, and when it runs out only *that* connection is lost — the worker moves on.
+pub const IPC_REPLY_DRAIN_MS: u64 = 1_500;
+/// How often the reply wait looks at the connection (and at the clock).
+const IPC_REPLY_POLL_MS: u64 = 10;
 /// How long one connected client may stay **silent** before the instance is dropped.
 ///
 /// The pipe's DACL lets any interactive user connect, so a client that connects and writes
@@ -264,6 +296,160 @@ pub const fn available() -> bool {
     cfg!(windows)
 }
 
+/// `true` when an assembled request has already outgrown [`IPC_MAX_REQUEST_BYTES`].
+///
+/// Checked after every read, so a client that keeps writing can make the server buffer at most
+/// one chunk past the budget before the connection is refused.
+pub fn request_over_budget(buffered: usize) -> bool {
+    buffered > IPC_MAX_REQUEST_BYTES
+}
+
+/// What the reply wait saw when it last looked at the connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClientState {
+    /// The pipe is still open: the client has not closed its handle yet.
+    Connected,
+    /// The client closed (it read the frame, or gave up and went away).
+    Closed,
+    /// The pipe answered an error that says nothing about the client: stop waiting.
+    Unreadable(String),
+}
+
+/// How one reply ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Delivery {
+    /// The client closed the pipe — the frame was taken (or deliberately dropped by it).
+    Taken,
+    /// The budget ran out with the connection still open: the reply is discarded.
+    GivenUp,
+    /// Waiting was impossible (`peek` failed); the reply is discarded.
+    Failed(String),
+}
+
+/// Waits, **bounded**, for the client to close after a reply was written.
+///
+/// The clock and the probe are arguments so the whole table is exercised on Linux; the Windows
+/// loop only supplies `PeekNamedPipe`. This is what replaces the unbounded
+/// `FlushFileBuffers` of wave 13: proof of delivery without the ability to hang forever.
+pub fn wait_for_client_close(
+    mut peek: impl FnMut() -> ClientState,
+    budget: std::time::Duration,
+    poll: std::time::Duration,
+) -> Delivery {
+    let started = std::time::Instant::now();
+    loop {
+        match peek() {
+            ClientState::Closed => return Delivery::Taken,
+            ClientState::Unreadable(reason) => return Delivery::Failed(reason),
+            ClientState::Connected => {}
+        }
+        if started.elapsed() >= budget {
+            return Delivery::GivenUp;
+        }
+        std::thread::sleep(poll);
+    }
+}
+
+/// The serving threads' shared budget: how many connections are being served right now.
+///
+/// The pool itself is the limit (there are [`IPC_MAX_CONCURRENT`] workers, and the pipe refuses
+/// a ninth instance), so this counter is the *same rule stated where it can be tested* — and it
+/// is what a worker consults before serving, so raising the thread count later cannot quietly
+/// raise the cap. A worker that finds no slot closes the connection instead of serving past it.
+#[derive(Debug)]
+pub struct Connections {
+    limit: usize,
+    active: std::sync::atomic::AtomicUsize,
+    peak: std::sync::atomic::AtomicUsize,
+    refused: std::sync::atomic::AtomicU64,
+}
+
+impl Connections {
+    /// A budget of `limit` simultaneous connections.
+    pub fn new(limit: usize) -> Self {
+        let limit = limit.max(1);
+        Self {
+            limit,
+            active: std::sync::atomic::AtomicUsize::new(0),
+            peak: std::sync::atomic::AtomicUsize::new(0),
+            refused: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// The documented cap.
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    /// Connections being served right now.
+    pub fn active(&self) -> usize {
+        self.active.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The highest number served at once since start.
+    pub fn peak(&self) -> usize {
+        self.peak.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// How many connections were refused because the budget was full.
+    pub fn refused(&self) -> u64 {
+        self.refused.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Takes a slot; `None` when the budget is full (and the refusal is counted).
+    ///
+    /// Returns `true` from [`Slot::raises_peak`] when this entry set a new high-water mark, so
+    /// the caller can log it once instead of on every connection.
+    pub fn try_enter(&self) -> Option<Slot<'_>> {
+        use std::sync::atomic::Ordering;
+        let mut current = self.active.load(Ordering::SeqCst);
+        loop {
+            if current >= self.limit {
+                self.refused.fetch_add(1, Ordering::SeqCst);
+                return None;
+            }
+            match self.active.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => {
+                    let now = current + 1;
+                    let previous = self.peak.fetch_max(now, Ordering::SeqCst);
+                    return Some(Slot {
+                        connections: self,
+                        raises_peak: now > previous,
+                    });
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+/// One connection's place in the budget; released when dropped.
+#[derive(Debug)]
+pub struct Slot<'a> {
+    connections: &'a Connections,
+    raises_peak: bool,
+}
+
+impl Slot<'_> {
+    /// `true` when this slot is a new high-water mark (log it once).
+    pub fn raises_peak(&self) -> bool {
+        self.raises_peak
+    }
+}
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        self.connections
+            .active
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Current wall-clock milliseconds.
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -280,12 +466,13 @@ mod imp {
     use blackwall_core::ipc::PIPE_NAME;
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{
-        CloseHandle, GetLastError, LocalFree, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL,
+        CloseHandle, GetLastError, LocalFree, ERROR_BROKEN_PIPE, ERROR_NO_DATA,
+        ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, HANDLE, HLOCAL,
     };
     use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
     use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
     use windows::Win32::Storage::FileSystem::{
-        FlushFileBuffers, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, PIPE_ACCESS_DUPLEX,
+        ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, PIPE_ACCESS_DUPLEX,
     };
     use windows::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PeekNamedPipe, NAMED_PIPE_MODE,
@@ -297,8 +484,8 @@ mod imp {
     use crate::logging::Logger;
 
     use super::{
-        now_ms, reply_for, reply_for_request, PipeServer, PIPE_BUFFER_BYTES, PIPE_INSTANCES,
-        PIPE_SDDL,
+        now_ms, reply_for, reply_for_request, Connections, PipeServer, PIPE_BUFFER_BYTES,
+        PIPE_INSTANCES, PIPE_SDDL,
     };
 
     /// SDDL revision 1.
@@ -338,17 +525,90 @@ mod imp {
         let server_stop = stop.clone();
 
         std::thread::Builder::new()
-            .name("bw-ipc-pipe".to_string())
-            .spawn(move || run(&server_stop, &dispatcher, &logger))
+            .name("bw-ipc-pool".to_string())
+            .spawn(move || run(server_stop, dispatcher, logger))
             .map_err(std::io::Error::other)?;
 
         Ok(PipeServer { stop })
     }
 
-    fn run(stop: &AtomicBool, dispatcher: &Arc<dyn ActionDispatcher>, logger: &Arc<Logger>) {
+    /// Owns the serving pool (hardening wave 14).
+    ///
+    /// [`super::IPC_MAX_CONCURRENT`] worker threads each run their own
+    /// create → accept → serve → close loop. That is the whole concurrency design: a worker
+    /// blocked on a client is not a worker accepting clients, and `CreateNamedPipeW` is told
+    /// the same number as its instance cap, so the ninth connection is refused by the kernel
+    /// (the tray retries a read) instead of queueing behind someone else's request.
+    ///
+    /// Before wave 14 there was one thread and one instance: `--status` during an incident
+    /// waited for whichever client was being served, and a client that never read its reply
+    /// could hold the only instance forever.
+    fn run(stop: Arc<AtomicBool>, dispatcher: Arc<dyn ActionDispatcher>, logger: Arc<Logger>) {
+        let connections = Arc::new(Connections::new(super::IPC_MAX_CONCURRENT));
+        logger.info(
+            "ipc_server_started",
+            &[
+                ("instances", connections.limit().to_string()),
+                ("request_cap", super::IPC_MAX_REQUEST_BYTES.to_string()),
+            ],
+        );
+
+        let mut workers = Vec::with_capacity(connections.limit());
+        for index in 0..connections.limit() {
+            let stop = stop.clone();
+            let dispatcher = dispatcher.clone();
+            let worker_logger = logger.clone();
+            let connections = connections.clone();
+            match std::thread::Builder::new()
+                .name(format!("bw-ipc-{index}"))
+                .spawn(move || worker(stop, dispatcher, worker_logger, connections))
+            {
+                Ok(handle) => workers.push(handle),
+                Err(err) => logger.warn(
+                    "ipc_worker_spawn_failed",
+                    &[("index", index.to_string()), ("detail", err.to_string())],
+                ),
+            }
+        }
+
+        if workers.is_empty() {
+            logger.error(
+                "ipc_server_failed",
+                &[(
+                    "detail",
+                    "no serving thread could be created; the tray will report the service as \
+                     unreachable while protection keeps running"
+                        .to_string(),
+                )],
+            );
+            return;
+        }
+
+        // A worker returns only when the service is stopping (or when the pipe name cannot be
+        // created at all), so joining them keeps this thread — and the `PipeServer` handle's
+        // lifetime — honest without any polling loop.
+        for handle in workers {
+            let _ = handle.join();
+        }
+    }
+
+    /// One serving thread: create an instance, wait for a client, serve it, start over.
+    ///
+    /// The instance is **not** pre-armed before serving (wave 13 did that with a single
+    /// thread to keep the pipe name from disappearing, KH-018); with a pool the other workers
+    /// are the ones that keep the name available, and holding two instances per worker would
+    /// double the kernel buffer of a bounded pool for no gain.
+    fn worker(
+        stop: Arc<AtomicBool>,
+        dispatcher: Arc<dyn ActionDispatcher>,
+        logger: Arc<Logger>,
+        connections: Arc<Connections>,
+    ) {
         let mut wide: Vec<u16> = PIPE_NAME.encode_utf16().collect();
         wide.push(0);
 
+        // Each worker converts the SDDL itself: `SECURITY_ATTRIBUTES` holds a raw pointer and
+        // is not `Send`, and converting a static string costs microseconds.
         let mut descriptor = PSECURITY_DESCRIPTOR::default();
         let mut attributes = SECURITY_ATTRIBUTES::default();
 
@@ -375,48 +635,50 @@ mod imp {
             );
             None
         };
-
-        // Keep one instance listening at all times: the next instance is created
-        // *before* the current client is served, so a client that connects in the gap
-        // between two requests never finds the pipe name missing (KH-018).
-        let Some(mut listening) =
-            arm_instance(&wide, &attributes, descriptor_guard.is_some(), stop, logger)
-        else {
-            return;
-        };
+        let secured = descriptor_guard.is_some();
 
         while !stop.load(Ordering::SeqCst) {
-            if !wait_for_client(listening.0, logger) {
-                // This instance is unusable (the name was closed or the wait failed):
-                // replace it instead of spinning on it.
-                match arm_instance(&wide, &attributes, descriptor_guard.is_some(), stop, logger) {
-                    Some(next) => listening = next,
-                    None => return,
-                }
+            let Some(listening) = arm_instance(&wide, &attributes, secured, &stop, &logger) else {
+                break;
+            };
+
+            if !wait_for_client(listening.0, &logger) {
+                // The instance is unusable (the name was closed or the wait failed): drop it
+                // and build a fresh one instead of spinning on this handle.
                 continue;
             }
 
-            // Best effort: arm the next instance first, so there is no gap while this
-            // client is being served.
-            let next = create_instance(&wide, &attributes, descriptor_guard.is_some())
-                .ok()
-                .map(OwnedHandle);
+            // The pool is the limit; this is the same rule where it can be tested, and it is
+            // what keeps a later change to the thread count from raising the cap.
+            let Some(slot) = connections.try_enter() else {
+                logger.warn(
+                    "ipc_over_capacity",
+                    &[
+                        ("limit", connections.limit().to_string()),
+                        ("refused", connections.refused().to_string()),
+                    ],
+                );
+                continue;
+            };
+            if slot.raises_peak() {
+                logger.info(
+                    "ipc_concurrency_peak",
+                    &[
+                        ("active", connections.active().to_string()),
+                        ("limit", connections.limit().to_string()),
+                    ],
+                );
+            }
 
-            serve_client(listening.0, dispatcher, logger);
+            serve_client(listening.0, dispatcher.as_ref(), &logger);
 
             // SAFETY: disconnects this instance before the guard closes it.
             unsafe {
                 let _ = DisconnectNamedPipe(listening.0);
             }
-
-            let next = match next {
-                Some(next) => Some(next),
-                None => arm_instance(&wide, &attributes, descriptor_guard.is_some(), stop, logger),
-            };
-            match next {
-                Some(next) => listening = next,
-                None => return,
-            }
+            drop(slot);
+            // `listening` is dropped here: the worker starts its next iteration with a fresh
+            // instance, and the pool's other workers were accepting while this one served.
         }
     }
 
@@ -490,7 +752,7 @@ mod imp {
         false
     }
 
-    fn serve_client(handle: HANDLE, dispatcher: &Arc<dyn ActionDispatcher>, logger: &Arc<Logger>) {
+    fn serve_client(handle: HANDLE, dispatcher: &dyn ActionDispatcher, logger: &Arc<Logger>) {
         // The client's own token decides whether a control action may run. This is read
         // per request: an unelevated tray cannot gain rights by reusing a connection.
         let privilege = authz::privilege(handle);
@@ -498,13 +760,13 @@ mod imp {
         let outcome = receive_request(handle, logger);
         let frame = match outcome {
             Received::Request(request) => {
-                reply_for_request(request, dispatcher.as_ref(), privilege, now_ms())
+                reply_for_request(request, dispatcher, privilege, now_ms())
             }
             // A whole frame whose body was not valid JSON: answer the health check instead
             // of going silent (the client reports a protocol mismatch).
             Received::Malformed(detail) => {
                 logger.warn("ipc_frame_malformed", &[("detail", detail)]);
-                reply_for(&[], dispatcher.as_ref(), privilege, now_ms())
+                reply_for(&[], dispatcher, privilege, now_ms())
             }
             // A silent, half-written, oversized or closed connection: nothing to answer.
             Received::Rejected(detail) => {
@@ -513,25 +775,78 @@ mod imp {
             }
         };
 
-        // SAFETY: our own frame buffer, written into the connected pipe.
+        deliver(handle, &frame, logger);
+    }
+
+    /// Writes one reply and waits, **bounded**, for the client to take it (hardening wave 14).
+    ///
+    /// `WriteFile` on a blocking pipe returns as soon as the bytes are in the pipe buffer, and
+    /// `FlushFileBuffers` — the only call that proves the client drained them — has no
+    /// deadline. Wave 13 called it after every reply, so **one** client that connected, asked
+    /// a question and never read the answer held the serving thread for the life of the
+    /// process. With a single thread that was a complete denial of IPC from an unelevated
+    /// account (the pipe's DACL lets any interactive user connect).
+    ///
+    /// Delivery is therefore *observed* instead of waited for: our client closes the pipe
+    /// immediately after reading one frame, and a closed pipe is visible from the server side
+    /// as `ERROR_BROKEN_PIPE`/`ERROR_PIPE_NOT_CONNECTED` on `PeekNamedPipe`. The wait is bounded
+    /// by [`super::IPC_REPLY_DRAIN_MS`]; when it runs out the reply is discarded and the worker
+    /// takes the next client, which is the whole point of a bounded pool.
+    fn deliver(handle: HANDLE, frame: &[u8], logger: &Arc<Logger>) {
         let mut written: u32 = 0;
-        let wrote = unsafe { WriteFile(handle, Some(&frame), Some(&mut written), None) };
-        if wrote.is_err() {
+        // SAFETY: our own frame buffer, written into the connected pipe.
+        if let Err(err) = unsafe { WriteFile(handle, Some(frame), Some(&mut written), None) } {
+            logger.warn(
+                "ipc_reply_write_failed",
+                &[("detail", format!("WriteFile: {err}"))],
+            );
             return;
         }
 
-        // Deliver before the instance is torn down. `DisconnectNamedPipe` (in the accept
-        // loop) discards data the client has not read yet, and the client reads the reply
-        // *after* its write completes — a few microseconds that a busy machine can stretch.
-        // A lost reply after a *successful* action is the worst outcome this protocol can
-        // produce: the user presses [프로세스 종료] again and is told "Access is denied",
-        // or believes the isolation was not lifted. On a blocking pipe `FlushFileBuffers`
-        // waits until the client has drained the buffer, which is exactly the guarantee
-        // needed here (KH-066). The client always reads and has its own 5 s deadline, so
-        // this cannot wait forever on one of our own clients.
-        // SAFETY: the handle is a connected pipe owned by this loop.
-        unsafe {
-            let _ = FlushFileBuffers(handle);
+        let outcome = super::wait_for_client_close(
+            || client_state(handle),
+            std::time::Duration::from_millis(super::IPC_REPLY_DRAIN_MS),
+            std::time::Duration::from_millis(super::IPC_REPLY_POLL_MS),
+        );
+        match outcome {
+            super::Delivery::Taken => {}
+            super::Delivery::GivenUp => logger.warn(
+                "ipc_reply_undelivered",
+                &[(
+                    "detail",
+                    format!(
+                        "the client did not take {written} bytes within {} ms",
+                        super::IPC_REPLY_DRAIN_MS
+                    ),
+                )],
+            ),
+            super::Delivery::Failed(reason) => {
+                logger.warn("ipc_reply_undelivered", &[("detail", reason)])
+            }
+        }
+    }
+
+    /// Whether the client is still there, as `PeekNamedPipe` reports it.
+    ///
+    /// Nothing is read: the wait only needs to know whether the pipe is still connected. The
+    /// three "gone" codes are all the ways a closed client shows up on this side.
+    fn client_state(handle: HANDLE) -> super::ClientState {
+        let mut available: u32 = 0;
+        // SAFETY: `available` is a valid out-parameter; no buffer is passed because we only
+        // ask whether the pipe is alive.
+        match unsafe { PeekNamedPipe(handle, None, 0, None, Some(&mut available), None) } {
+            Ok(()) => super::ClientState::Connected,
+            Err(err) => {
+                let code = err.code();
+                if code == ERROR_BROKEN_PIPE.to_hresult()
+                    || code == ERROR_PIPE_NOT_CONNECTED.to_hresult()
+                    || code == ERROR_NO_DATA.to_hresult()
+                {
+                    super::ClientState::Closed
+                } else {
+                    super::ClientState::Unreadable(format!("PeekNamedPipe: {err}"))
+                }
+            }
         }
     }
 
@@ -559,11 +874,14 @@ mod imp {
     ///
     /// Now the length is read first and checked ([`FrameReader`] refuses anything over
     /// `MAX_FRAME_BYTES` before a body byte is buffered), the body is read in as many chunks
-    /// as it needs, and the clock decides when to give up ([`ReceiveWatch`]).
+    /// as it needs, and the clock decides when to give up ([`ReceiveWatch`]). A **request**
+    /// budget ([`super::IPC_MAX_REQUEST_BYTES`]) sits under the protocol cap as well: eight
+    /// connections may exist at once since wave 14, and eight times 64 KiB is the most a flood
+    /// of half-written requests can make the service hold.
     fn receive_request(handle: HANDLE, logger: &Arc<Logger>) -> Received {
         let mut reader = blackwall_core::ipc::FrameReader::new();
         let mut watch = super::ReceiveWatch::new(std::time::Instant::now());
-        let mut chunk = vec![0u8; PIPE_BUFFER_BYTES as usize];
+        let mut chunk = vec![0u8; super::IPC_READ_CHUNK_BYTES];
 
         loop {
             match reader.try_decode() {
@@ -613,7 +931,7 @@ mod imp {
                 continue;
             }
 
-            let wanted = reader.missing().min(PIPE_BUFFER_BYTES as usize).max(1);
+            let wanted = reader.missing().min(chunk.len()).max(1);
             let wanted = wanted.min(available as usize);
             let mut read: u32 = 0;
             // SAFETY: the slice is inside `chunk` and `read` is a valid out-parameter.
@@ -629,6 +947,16 @@ mod imp {
             if let Err(err) = reader.push(&chunk[..read as usize]) {
                 // The declared length is over the cap: do not read the body at all.
                 return Received::Rejected(err.to_string());
+            }
+            if super::request_over_budget(reader.buffered()) {
+                // A frame that is legitimately this large is not a request; the protocol's
+                // own 1 MiB cap is for replies, and the in-flight memory bound depends on
+                // this one.
+                return Received::Rejected(format!(
+                    "a request grew to {} bytes (limit {}); refused before the rest was read",
+                    reader.buffered(),
+                    super::IPC_MAX_REQUEST_BYTES
+                ));
             }
         }
     }
@@ -970,5 +1298,201 @@ mod tests {
     #[test]
     fn now_ms_is_plausible() {
         assert!(now_ms() > 1_600_000_000_000);
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Hardening wave 14: bounded concurrency, a request budget of its own, and a reply wait
+    // that cannot outlive the connection
+    // -----------------------------------------------------------------------------------
+
+    #[test]
+    fn the_pool_is_as_large_as_the_documented_cap_and_the_buffers_add_up() {
+        assert_eq!(IPC_MAX_CONCURRENT, 8, "the documented pool size");
+        assert_eq!(PIPE_INSTANCES, IPC_MAX_CONCURRENT as u32);
+        assert_eq!(IPC_MAX_REQUEST_BYTES, 64 * 1024);
+        assert_eq!(IPC_REPLY_DRAIN_MS, 1_500);
+        // Compile-time invariants: the request budget is far below the protocol's frame cap
+        // (which exists for replies), a read chunk always fits in it, and eight in-flight
+        // requests cannot make the service hold more than 1 MiB of client data.
+        const {
+            assert!(IPC_MAX_REQUEST_BYTES < blackwall_core::ipc::MAX_FRAME_BYTES);
+            assert!(IPC_READ_CHUNK_BYTES <= IPC_MAX_REQUEST_BYTES);
+            assert!(IPC_MAX_REQUEST_BYTES * IPC_MAX_CONCURRENT <= 1024 * 1024);
+            assert!(IPC_REPLY_POLL_MS < IPC_REPLY_DRAIN_MS);
+            assert!(IPC_IDLE_TIMEOUT_MS < IPC_FRAME_TIMEOUT_MS);
+        }
+    }
+
+    #[test]
+    fn a_request_over_the_budget_is_refused_and_the_budget_is_inclusive() {
+        assert!(!request_over_budget(0));
+        assert!(!request_over_budget(IPC_MAX_REQUEST_BYTES));
+        assert!(request_over_budget(IPC_MAX_REQUEST_BYTES + 1));
+    }
+
+    #[test]
+    fn the_cap_refuses_the_connection_after_the_last_slot_and_frees_it_on_drop() {
+        let connections = Connections::new(3);
+        assert_eq!(connections.limit(), 3);
+
+        let first = connections.try_enter().expect("slot 1");
+        let _second = connections.try_enter().expect("slot 2");
+        let _third = connections.try_enter().expect("slot 3");
+        assert_eq!(connections.active(), 3);
+        assert_eq!(connections.peak(), 3);
+
+        assert!(
+            connections.try_enter().is_none(),
+            "a fourth connection must not be served past the cap"
+        );
+        assert_eq!(connections.refused(), 1);
+        assert_eq!(
+            connections.active(),
+            3,
+            "a refusal must not change the count"
+        );
+
+        drop(first);
+        assert_eq!(connections.active(), 2);
+        let again = connections.try_enter().expect("the freed slot is reusable");
+        drop(again);
+        assert_eq!(connections.active(), 2);
+        assert_eq!(connections.peak(), 3, "the peak is a high-water mark");
+    }
+
+    #[test]
+    fn a_new_high_water_mark_is_reported_only_when_it_is_one() {
+        let connections = Connections::new(4);
+        let first = connections.try_enter().expect("slot");
+        assert!(first.raises_peak(), "1 is a new peak");
+        let second = connections.try_enter().expect("slot");
+        assert!(second.raises_peak(), "2 is a new peak");
+        drop(second);
+        let third = connections.try_enter().expect("slot");
+        assert!(
+            !third.raises_peak(),
+            "re-entering at 2 after a peak of 2 is not news"
+        );
+        drop(first);
+        drop(third);
+        assert_eq!(connections.active(), 0);
+    }
+
+    #[test]
+    fn a_storm_of_threads_never_serves_more_than_the_cap() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let connections = std::sync::Arc::new(Connections::new(IPC_MAX_CONCURRENT));
+        let served = std::sync::Arc::new(AtomicUsize::new(0));
+        let mut threads = Vec::new();
+        for _ in 0..24 {
+            let connections = connections.clone();
+            let served = served.clone();
+            threads.push(std::thread::spawn(move || {
+                if let Some(slot) = connections.try_enter() {
+                    // Hold long enough that the attempts really overlap.
+                    served.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    drop(slot);
+                }
+            }));
+        }
+        for thread in threads {
+            thread.join().expect("thread");
+        }
+
+        let capped = connections.peak() <= IPC_MAX_CONCURRENT;
+        let accounted = connections.active() == 0;
+        let total = served.load(Ordering::SeqCst) as u64 + connections.refused();
+        assert!(capped, "peak {} exceeded the cap", connections.peak());
+        assert!(accounted, "every slot must be released");
+        assert_eq!(total, 24, "every attempt is either served or refused");
+    }
+
+    #[test]
+    fn a_reply_wait_ends_as_soon_as_the_client_closes() {
+        let looks = std::sync::atomic::AtomicUsize::new(0);
+        let outcome = wait_for_client_close(
+            || {
+                let seen = looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if seen < 2 {
+                    ClientState::Connected
+                } else {
+                    ClientState::Closed
+                }
+            },
+            std::time::Duration::from_millis(500),
+            std::time::Duration::from_millis(1),
+        );
+        assert_eq!(outcome, Delivery::Taken);
+        assert_eq!(looks.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn a_reply_wait_gives_up_on_a_client_that_never_closes() {
+        // This is the case that used to be unbounded: `FlushFileBuffers` never returned.
+        let started = std::time::Instant::now();
+        let outcome = wait_for_client_close(
+            || ClientState::Connected,
+            std::time::Duration::from_millis(30),
+            std::time::Duration::from_millis(5),
+        );
+        assert_eq!(outcome, Delivery::GivenUp);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "the wait must be bounded by its budget, not by the client"
+        );
+    }
+
+    #[test]
+    fn a_reply_wait_stops_on_a_pipe_it_cannot_interrogate() {
+        let outcome = wait_for_client_close(
+            || ClientState::Unreadable("PeekNamedPipe: access denied".to_string()),
+            std::time::Duration::from_millis(500),
+            std::time::Duration::from_millis(1),
+        );
+        match outcome {
+            Delivery::Failed(reason) => assert!(reason.contains("access denied")),
+            other => panic!("expected a failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn eight_replies_are_built_at_once_without_sharing_state() {
+        // The pool serves several connections in parallel now, so the answer path itself must
+        // be re-entrant: each thread has its own dispatcher and must see its own numbers.
+        let mut threads = Vec::new();
+        for pid in 1..=8u32 {
+            threads.push(std::thread::spawn(move || {
+                let dispatcher = RecordingDispatcher::new(true);
+                let reply = reply_for_request(
+                    Request::Action(UserAction::Terminate {
+                        pid,
+                        group_id: None,
+                    }),
+                    &dispatcher,
+                    ClientPrivilege::Elevated,
+                    u64::from(pid),
+                );
+                let (message, _) = IpcMessage::from_frame(&reply)
+                    .expect("parse")
+                    .expect("complete");
+                match message {
+                    IpcMessage::ActionResult(result) => (result.pid, result.completed_at_ms),
+                    other => panic!("expected an action result, got {other:?}"),
+                }
+            }));
+        }
+        let mut seen = Vec::new();
+        for thread in threads {
+            seen.push(thread.join().expect("thread"));
+        }
+        seen.sort_unstable();
+        assert_eq!(
+            seen,
+            (1..=8u32)
+                .map(|pid| (Some(pid), u64::from(pid)))
+                .collect::<Vec<_>>()
+        );
     }
 }
