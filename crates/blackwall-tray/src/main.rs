@@ -308,24 +308,41 @@ fn print_status_latency(
     let mut readings: Vec<u128> = Vec::new();
     let mut failures = 0u32;
     let mut lanes: Vec<&'static str> = Vec::new();
+    let mut servers: Vec<&'static str> = Vec::new();
+    let mut last_error: Option<String> = None;
     for _ in 0..repeat {
         let watch = std::time::Instant::now();
         // One attempt per read: a retry would hide exactly the delay this probe looks for.
         let mut lane = "none";
+        let mut server = "unverified";
         let result = with_client(pipe, |client| {
             lane = client.lane();
+            server = client.server();
             client.status_with_retry(1).map_err(describe)
         });
         let elapsed = watch.elapsed().as_millis();
         if !lanes.contains(&lane) {
             lanes.push(lane);
         }
+        if !servers.contains(&server) {
+            servers.push(server);
+        }
         match result {
             Ok(_) => readings.push(elapsed),
-            Err(_) => failures += 1,
+            Err(err) => {
+                failures += 1;
+                last_error = Some(err);
+            }
         }
     }
-    report.push_str(&latency_line(&readings, failures, repeat, &lanes));
+    report.push_str(&latency_line(&readings, failures, repeat, &lanes, &servers));
+    // The reason a read failed is what tells an impostor apart from a busy lane, so it goes
+    // into the report (a `--out` reader sees it) and to stderr (a human at a console does).
+    // The one-line latency report keeps its shape.
+    if let Some(error) = last_error.filter(|_| failures > 0) {
+        report.push_str(&format!("status_latency_error={error}\n"));
+        eprintln!("[tray] {error}");
+    }
     if failures == 0 {
         ExitCode::SUCCESS
     } else {
@@ -334,22 +351,33 @@ fn print_status_latency(
 }
 
 /// The one-line report of a latency probe (pure, so its arithmetic is tested).
-fn latency_line(readings: &[u128], failures: u32, repeat: u32, lanes: &[&'static str]) -> String {
+fn latency_line(
+    readings: &[u128],
+    failures: u32,
+    repeat: u32,
+    lanes: &[&'static str],
+    servers: &[&'static str],
+) -> String {
     let lane = if lanes.is_empty() {
         "none".to_string()
     } else {
         lanes.join(",")
     };
+    let server = if servers.is_empty() {
+        "unverified".to_string()
+    } else {
+        servers.join(",")
+    };
     if readings.is_empty() {
         return format!(
-            "status_latency repeat={repeat} ok=0 failed={failures} no_read_completed lane={lane}\n"
+            "status_latency repeat={repeat} ok=0 failed={failures} no_read_completed lane={lane} server={server}\n"
         );
     }
     let total: u128 = readings.iter().sum();
     let min = readings.iter().copied().min().unwrap_or(0);
     let max = readings.iter().copied().max().unwrap_or(0);
     format!(
-        "status_latency repeat={repeat} ok={} failed={failures} min_ms={min} max_ms={max} avg_ms={} lane={lane}\n",
+        "status_latency repeat={repeat} ok={} failed={failures} min_ms={min} max_ms={max} avg_ms={} lane={lane} server={server}\n",
         readings.len(),
         total / readings.len() as u128
     )
@@ -515,6 +543,11 @@ fn print_status(report: &mut String, pipe: pipe_client::PipeChoice) -> ExitCode 
             }
         },
         Err(message) => {
+            // The reason goes into the report as well as stderr (hardening wave 17): a script
+            // reads `--out`, and "the pipe is served by somebody else" is the one answer that
+            // must not be lost in a console nobody kept. A green-looking status is exactly what
+            // an impostor pipe tries to produce, so the report has to be able to say it failed.
+            report.push_str(&format!("status_error={message}\n"));
             eprintln!("[tray] {message}");
             ExitCode::from(EXIT_UNAVAILABLE)
         }
@@ -685,7 +718,7 @@ mod tests {
 
     #[test]
     fn a_latency_probe_reports_min_max_and_average() {
-        let line_with_readings = latency_line(&[3, 9, 6], 0, 3, &["control"]);
+        let line_with_readings = latency_line(&[3, 9, 6], 0, 3, &["control"], &["installed"]);
         assert!(
             line_with_readings.contains("repeat=3 ok=3 failed=0 min_ms=3 max_ms=9 avg_ms=6"),
             "{line_with_readings}"
@@ -697,7 +730,7 @@ mod tests {
         assert!(line_with_readings.ends_with('\n'));
 
         // A probe that never got an answer must say so instead of printing zeroes.
-        let empty = latency_line(&[], 5, 5, &[]);
+        let empty = latency_line(&[], 5, 5, &[], &[]);
         assert!(empty.contains("ok=0 failed=5 no_read_completed"), "{empty}");
         assert!(empty.contains("repeat=5"), "{empty}");
         assert!(empty.contains("lane=none"), "{empty}");
@@ -708,7 +741,7 @@ mod tests {
         // `--pipe auto` falls back to the shared lane when the control lane is missing (an
         // older service), so the report must be able to say both lanes answered — a single
         // lane name would hide the fallback.
-        let mixed = latency_line(&[1, 2], 0, 2, &["control", "main"]);
+        let mixed = latency_line(&[1, 2], 0, 2, &["control", "main"], &["installed"]);
         assert!(mixed.contains("lane=control,main"), "{mixed}");
     }
 
@@ -717,7 +750,7 @@ mod tests {
         // `min()`/`max()` on an empty slice are `None`; the guard above is what keeps the report
         // from showing `max_ms=0`, which would read as "instant" (KH-052: a number on screen is
         // a measurement, not a default).
-        let line_without_readings = latency_line(&[], 2, 2, &["none"]);
+        let line_without_readings = latency_line(&[], 2, 2, &["none"], &["unverified"]);
         assert!(
             !line_without_readings.contains("max_ms"),
             "{line_without_readings}"

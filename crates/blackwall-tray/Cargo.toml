@@ -37,4 +37,10 @@ features = [
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
   "Win32_System_Registry",
+  # `GetNamedPipeServerProcessId`: who is on the other end of the pipe (hardening wave 17).
+  "Win32_System_Pipes",
+  # `OpenProcess` / `QueryFullProcessImageNameW` / `OpenProcessToken`: that process's image
+  # and whether it runs elevated.
+  "Win32_System_Threading",
+  "Win32_Security",
 ]

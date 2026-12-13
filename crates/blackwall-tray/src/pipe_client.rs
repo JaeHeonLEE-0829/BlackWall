@@ -46,6 +46,15 @@ pub enum TransportError {
     Io(String),
     /// The reply was not a frame this client understands.
     Protocol(String),
+    /// The pipe name is served by a process that is not this installation's service
+    /// (hardening wave 17).
+    ///
+    /// A named pipe is created by whoever asks for the name first, and the same name accepts
+    /// more than one server. An unelevated program can therefore hold
+    /// `\\.\pipe\BlackWallIPCControl` and answer a status request with a snapshot that says
+    /// **protected** — the tray would paint a green shield over a machine nobody is guarding,
+    /// and a `[오탐: 재개]` would be "accepted" by a process that resumes nothing.
+    Impostor(String),
 }
 
 impl fmt::Display for TransportError {
@@ -55,6 +64,9 @@ impl fmt::Display for TransportError {
             TransportError::AccessDenied(detail) => write!(f, "pipe access denied: {detail}"),
             TransportError::Io(detail) => write!(f, "pipe I/O failed: {detail}"),
             TransportError::Protocol(detail) => write!(f, "unexpected reply: {detail}"),
+            TransportError::Impostor(detail) => {
+                write!(f, "the pipe is served by somebody else: {detail}")
+            }
         }
     }
 }
@@ -81,20 +93,31 @@ impl TransportError {
             TransportError::Protocol(_) => {
                 "서비스와 트레이의 버전이 맞지 않습니다. 설치 프로그램으로 같은 버전을 다시 설치하십시오."
             }
+            TransportError::Impostor(_) => {
+                "BlackWall 파이프를 다른 프로그램이 대신 열고 있습니다. 이 상태는 보호 상태가 아니므로 표시하지 않았습니다. 관리자 명령 창에서 `sc query BlackWall`로 서비스 상태를 확인하고, 계속되면 `--support-bundle`을 보낸 뒤 PC를 다시 시작하십시오."
+            }
         }
     }
 
     /// `true` when trying again later can succeed.
     pub fn retryable(&self) -> bool {
-        matches!(
-            self,
-            TransportError::Unavailable(_) | TransportError::Io(_) | TransportError::Protocol(_)
-        )
+        match self {
+            TransportError::Unavailable(_)
+            | TransportError::Io(_)
+            | TransportError::Protocol(_) => true,
+            // Trying again only asks the same stranger the same question.
+            TransportError::AccessDenied(_) | TransportError::Impostor(_) => false,
+        }
     }
 
     /// `true` when the failure is about permissions, not availability.
     pub fn is_access_denied(&self) -> bool {
         matches!(self, TransportError::AccessDenied(_))
+    }
+
+    /// `true` when somebody else is holding the pipe name.
+    pub fn is_impostor(&self) -> bool {
+        matches!(self, TransportError::Impostor(_))
     }
 }
 
@@ -111,6 +134,15 @@ pub trait PipeTransport {
     /// measurement instead of assuming the one it flooded (hardening wave 16).
     fn lane(&self) -> &'static str {
         "unknown"
+    }
+
+    /// What the process on the other end is, as far as the OS would say (wave 17).
+    ///
+    /// `unverified` is not a failure: a platform without the query, or a server whose image
+    /// could not be read, still gets its answers used — the value just says so, so a report
+    /// never claims an identity it did not check.
+    fn server(&self) -> &'static str {
+        "unverified"
     }
 }
 
@@ -176,6 +208,113 @@ pub fn lane_of(name: &str) -> &'static str {
     }
 }
 
+/// What the tray could learn about the process serving a pipe (hardening wave 17).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerIdentity {
+    /// Process id of the server, when the OS answered.
+    pub pid: u32,
+    /// Image path of that process, when it could be read.
+    pub image: Option<std::path::PathBuf>,
+    /// Whether that process's token is elevated (`None` when the token could not be read).
+    pub elevated: Option<bool>,
+}
+
+impl ServerIdentity {
+    /// An identity nothing could be learned about.
+    pub fn unknown(pid: u32) -> Self {
+        Self {
+            pid,
+            image: None,
+            elevated: None,
+        }
+    }
+
+    /// `<image> (pid <n>)` for a message, or `pid <n>` when the image is unknown.
+    pub fn describe(&self) -> String {
+        match &self.image {
+            Some(image) => format!("{} (pid {})", image.display(), self.pid),
+            None => format!("pid {}", self.pid),
+        }
+    }
+}
+
+/// How the tray appraises the process on the other end of the pipe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerVerdict {
+    /// The image is the `blackwall-svc.exe` that sits beside this tray: an installed pair.
+    Installed,
+    /// The image is called `blackwall-svc.exe` and runs elevated: a portable layout, where the
+    /// two binaries were not installed side by side (program files and data folder moved).
+    ServiceImage,
+    /// The identity could not be read. The answers are used and the report says `unverified` —
+    /// refusing here would take the tray offline on a platform that cannot answer the query.
+    Unverified,
+    /// Somebody else is serving the pipe name.
+    Impostor,
+}
+
+impl ServerVerdict {
+    /// The word the report uses (`--status-latency`'s `server=` field, logs, tests).
+    pub const fn name(self) -> &'static str {
+        match self {
+            ServerVerdict::Installed => "installed",
+            ServerVerdict::ServiceImage => "service-image",
+            ServerVerdict::Unverified => "unverified",
+            ServerVerdict::Impostor => "impostor",
+        }
+    }
+}
+
+/// The service binary this tray expects beside itself.
+///
+/// Both binaries are installed into the same folder (`%ProgramFiles%\BlackWall`), and the CI
+/// smoke runs both out of one build directory, so the tray's own directory is the answer that
+/// needs no registry read and no assumption about where the product was installed. `None`
+/// when the tray cannot name its own executable (the check then falls back to the image name).
+pub fn expected_service_image() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let parent = exe.parent()?;
+    Some(parent.join("blackwall-svc.exe"))
+}
+
+/// Appraises `server` against the service this tray belongs to.
+///
+/// The rule is deliberately about **who can do this without administrator rights**:
+///
+/// * the same image path as the installed service → trusted (only an administrator can write
+///   to `%ProgramFiles%`),
+/// * `blackwall-svc.exe` running elevated → trusted (a portable or moved install; replacing
+///   that binary or starting it needs the same rights the service already has),
+/// * anything else — including a user-space copy of `blackwall-svc.exe` started by the user —
+///   is somebody else, because the service never runs unelevated.
+///
+/// An unreadable identity is [`ServerVerdict::Unverified`] rather than a refusal: the query
+/// can fail for a protected process, and a tray that refused to read its own service on such a
+/// machine would be worse than one that says it could not check.
+pub fn judge_server(expected: Option<&std::path::Path>, server: &ServerIdentity) -> ServerVerdict {
+    let Some(image) = server.image.as_deref() else {
+        return ServerVerdict::Unverified;
+    };
+    if let Some(expected) = expected {
+        if blackwall_core::links::path_key(expected) == blackwall_core::links::path_key(image) {
+            return ServerVerdict::Installed;
+        }
+    }
+    // The name is taken by splitting on both separators rather than with `file_name()`: the
+    // tests (and a copied report) name Windows paths while running on Linux, and a path that
+    // is not split there would look like an unknown program.
+    let named_service = image
+        .to_string_lossy()
+        .rsplit(['\\', '/'])
+        .next()
+        .map(|name| name.eq_ignore_ascii_case("blackwall-svc.exe"))
+        .unwrap_or(false);
+    if named_service && server.elevated == Some(true) {
+        return ServerVerdict::ServiceImage;
+    }
+    ServerVerdict::Impostor
+}
+
 /// Reply to a user action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActionReply {
@@ -200,6 +339,11 @@ impl<T: PipeTransport> PipeClient<T> {
     /// Which lane this client is connected to (`control`, `main`, ...).
     pub fn lane(&self) -> &'static str {
         self.transport.lane()
+    }
+
+    /// How the server that answered was appraised (`installed`, `unverified`, ...).
+    pub fn server(&self) -> &'static str {
+        self.transport.server()
     }
 
     /// Reads the current status snapshot, retrying a **read** up to `attempts` times.
@@ -345,15 +489,23 @@ mod windows_impl {
     use windows::Win32::Foundation::{
         CloseHandle, ERROR_ACCESS_DENIED, ERROR_IO_PENDING, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
+    use windows::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED,
         FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING,
     };
-    use windows::Win32::System::Pipes::WaitNamedPipeW;
-    use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
+    use windows::Win32::System::Pipes::{GetNamedPipeServerProcessId, WaitNamedPipeW};
+    use windows::Win32::System::Threading::{
+        CreateEventW, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, ResetEvent,
+        WaitForSingleObject, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
     use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
 
-    use super::{read_reply, PipeTransport, TransportError};
+    use super::{
+        judge_server, read_reply, PipeTransport, ServerIdentity, ServerVerdict, TransportError,
+    };
 
     /// How many times a client retries before calling the service unreachable.
     ///
@@ -399,6 +551,8 @@ mod windows_impl {
         handle: OwnedHandle,
         event: OwnedHandle,
         lane: &'static str,
+        /// How the server was appraised when this connection was made (wave 17).
+        server: &'static str,
     }
 
     impl WindowsPipeTransport {
@@ -437,6 +591,11 @@ mod windows_impl {
             self.lane
         }
 
+        /// How the server was appraised (`installed`, `service-image`, `unverified`).
+        pub fn server(&self) -> &'static str {
+            self.server
+        }
+
         /// Tries one pipe name up to `attempts` times.
         fn connect_one(name: &'static str, attempts: usize) -> Result<Self, TransportError> {
             let mut wide: Vec<u16> = name.encode_utf16().collect();
@@ -460,6 +619,20 @@ mod windows_impl {
 
                 match handle {
                     Ok(handle) => {
+                        // Wave 17: ask the OS who answered before a single byte of its reply is
+                        // used. A named pipe's name is first-come and multi-instance, so a
+                        // program that is not the service can be on the other end.
+                        let identity = unsafe { Self::query_server_identity(handle) };
+                        let verdict =
+                            judge_server(super::expected_service_image().as_deref(), &identity);
+                        if verdict == ServerVerdict::Impostor {
+                            drop(OwnedHandle(handle));
+                            return Err(TransportError::Impostor(format!(
+                                "{} is served by {}, not by this installation's blackwall-svc.exe",
+                                name,
+                                identity.describe()
+                            )));
+                        }
                         // One manual-reset event, reused by every operation of this
                         // connection; each operation resets it first.
                         // SAFETY: no name, no attributes; the handle is owned here.
@@ -477,6 +650,7 @@ mod windows_impl {
                             handle: OwnedHandle(handle),
                             event: OwnedHandle(event),
                             lane: super::lane_of(name),
+                            server: verdict.name(),
                         });
                     }
                     Err(err) => {
@@ -505,6 +679,82 @@ mod windows_impl {
             Err(TransportError::Unavailable(format!(
                 "{last_error} (after {attempts} attempts)"
             )))
+        }
+
+        /// Who is on the other end of `handle` (hardening wave 17).
+        ///
+        /// Every step is best effort: the process id comes from the pipe itself, the image path
+        /// from `QueryFullProcessImageNameW`, and the elevation from the process token. A step
+        /// that fails leaves that field `None`, which [`judge_server`] reads as "unverified"
+        /// rather than inventing a verdict — the one thing worse than not checking a pipe would
+        /// be refusing the user's own service on a machine where the query is blocked.
+        ///
+        /// # Safety
+        ///
+        /// `handle` must be a connected named-pipe handle; everything else is created and
+        /// closed here.
+        unsafe fn query_server_identity(handle: HANDLE) -> ServerIdentity {
+            let mut pid = 0u32;
+            if GetNamedPipeServerProcessId(handle, &mut pid).is_err() {
+                // No pid means no identity at all: say so instead of guessing.
+                return ServerIdentity::unknown(0);
+            }
+            let mut identity = ServerIdentity::unknown(pid);
+
+            let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+                return identity;
+            };
+            let process = OwnedHandle(process);
+
+            let mut buffer = [0u16; 1024];
+            let mut size = buffer.len() as u32;
+            if QueryFullProcessImageNameW(
+                process.0,
+                PROCESS_NAME_WIN32,
+                windows::core::PWSTR(buffer.as_mut_ptr()),
+                &mut size,
+            )
+            .is_ok()
+            {
+                identity.image = Some(std::path::PathBuf::from(String::from_utf16_lossy(
+                    &buffer[..size as usize],
+                )));
+            }
+
+            identity.elevated = Self::token_is_elevated(process.0);
+            identity
+        }
+
+        /// Whether `process`'s token is elevated, or `None` when the token cannot be read.
+        ///
+        /// The same query `blackwall-svc` runs on its clients (`authz::privilege`), asked in
+        /// the other direction: the service always runs elevated, so a `blackwall-svc.exe` that
+        /// does **not** is a copy somebody started as themselves.
+        ///
+        /// # Safety
+        ///
+        /// `process` must be a handle opened with at least `PROCESS_QUERY_LIMITED_INFORMATION`.
+        unsafe fn token_is_elevated(process: HANDLE) -> Option<bool> {
+            let mut token = HANDLE::default();
+            if OpenProcessToken(process, TOKEN_QUERY, &mut token).is_err() {
+                return None;
+            }
+            let token = OwnedHandle(token);
+            let mut elevation = TOKEN_ELEVATION::default();
+            let mut returned = 0u32;
+            let size = std::mem::size_of::<TOKEN_ELEVATION>() as u32;
+            if GetTokenInformation(
+                token.0,
+                TokenElevation,
+                Some(&mut elevation as *mut _ as *mut std::ffi::c_void),
+                size,
+                &mut returned,
+            )
+            .is_err()
+            {
+                return None;
+            }
+            Some(elevation.TokenIsElevated != 0)
         }
 
         /// Waits for the event after an overlapped call and reports the transferred bytes.
@@ -631,6 +881,83 @@ mod tests {
         // A lane name that could be confused for the other would silently make the fallback
         // a second attempt at the same pipe.
         assert_ne!(PipeChoice::Control.lanes()[0], PipeChoice::Main.lanes()[0]);
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Hardening wave 17: who is allowed to answer that pipe
+    // -----------------------------------------------------------------------------------
+
+    fn identity(image: &str, elevated: Option<bool>) -> ServerIdentity {
+        ServerIdentity {
+            pid: 4242,
+            image: Some(std::path::PathBuf::from(image)),
+            elevated,
+        }
+    }
+
+    #[test]
+    fn the_service_beside_this_tray_is_the_one_it_trusts() {
+        let expected = std::path::Path::new(r"C:\Program Files\BlackWall\blackwall-svc.exe");
+        // The same install, spelled the way the OS spells it (a verbatim prefix, another case).
+        let installed = identity(
+            r"\\?\c:\program files\blackwall\blackwall-svc.exe",
+            Some(true),
+        );
+        assert_eq!(
+            judge_server(Some(expected), &installed),
+            ServerVerdict::Installed
+        );
+        assert_eq!(ServerVerdict::Installed.name(), "installed");
+    }
+
+    #[test]
+    fn a_moved_or_portable_service_still_counts_when_it_runs_elevated() {
+        let expected = std::path::Path::new(r"C:\Program Files\BlackWall\blackwall-svc.exe");
+        let portable = identity(r"D:\Tools\BlackWall\blackwall-svc.exe", Some(true));
+        assert_eq!(
+            judge_server(Some(expected), &portable),
+            ServerVerdict::ServiceImage
+        );
+    }
+
+    #[test]
+    fn a_user_space_copy_of_the_service_binary_is_not_the_service() {
+        // The cheap attack this check exists for: an unelevated program called
+        // `blackwall-svc.exe` (or anything else) holding the pipe name and answering
+        // "protected". The service itself never runs unelevated.
+        let expected = std::path::Path::new(r"C:\Program Files\BlackWall\blackwall-svc.exe");
+        let squatter = identity(
+            r"C:\Users\me\AppData\Local\Temp\blackwall-svc.exe",
+            Some(false),
+        );
+        assert_eq!(
+            judge_server(Some(expected), &squatter),
+            ServerVerdict::Impostor
+        );
+        assert_eq!(ServerVerdict::Impostor.name(), "impostor");
+
+        let stranger = identity(r"C:\Users\me\fake-status.exe", Some(true));
+        let expected = std::path::Path::new(r"C:\Program Files\BlackWall\blackwall-svc.exe");
+        assert_eq!(
+            judge_server(Some(expected), &stranger),
+            ServerVerdict::Impostor,
+            "an elevated program that is not called blackwall-svc.exe is still somebody else"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_identity_is_reported_not_treated_as_success() {
+        let expected = std::path::Path::new(r"C:\Program Files\BlackWall\blackwall-svc.exe");
+        let unknown = ServerIdentity::unknown(9001);
+        assert_eq!(
+            judge_server(Some(expected), &unknown),
+            ServerVerdict::Unverified
+        );
+        assert_eq!(ServerVerdict::Unverified.name(), "unverified");
+        assert!(unknown.describe().contains("pid 9001"));
+        assert!(identity(r"C:\x\blackwall-svc.exe", Some(true))
+            .describe()
+            .contains("blackwall-svc.exe (pid 4242)"));
     }
 
     #[test]
