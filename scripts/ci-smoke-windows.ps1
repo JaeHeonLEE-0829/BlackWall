@@ -932,6 +932,23 @@ function Invoke-MsiUnpackCheck {
         Assert-True -Condition ($systemRows.Count -eq 6) -Message ("every data folder has an ACL row for the system account (found " + $systemRows.Count + ")") | Out-Null
         $adminRows = @($lockRows | Where-Object { $_.User -eq "Administrators" })
         Assert-True -Condition ($adminRows.Count -eq 6) -Message ("every data folder has an ACL row for the administrators group (found " + $adminRows.Count + ")") | Out-Null
+        if ($acl.Table -eq "Wix4SecureObject") {
+            # `Permission` is the access mask the custom action will hand to SetNamedSecurityInfo,
+            # so the package itself can be asked the question that matters: does the reader's
+            # row carry a write right? Measured on this runner: the SYSTEM row is
+            # 268435456 = 0x10000000 (GENERIC_ALL), which is how we know the encoding.
+            $writeBits = [int64]0x10000000 -bor [int64]0x40000000 -bor [int64]0x00080000 -bor [int64]0x00040000 -bor [int64]0x00010000 -bor [int64]0x00000010 -bor [int64]0x00000004 -bor [int64]0x00000002
+            $usersMasks = @()
+            foreach ($row in $usersRows) {
+                $mask = [int64]0
+                try { $mask = [int64]$row.Permission } catch { $mask = [int64]0 }
+                $usersMasks += $mask
+                Assert-True -Condition (($mask -band $writeBits) -eq 0) -Message ("the package grants BUILTIN\Users no write right on " + $row.SecureObject + " (mask " + $mask + ")") | Out-Null
+            }
+            Write-Summary ("[smoke] MSI ACL Users mask: " + ($usersMasks -join ","))
+            $systemMasks = @($systemRows | ForEach-Object { [int64]$_.Permission })
+            Assert-True -Condition (@($systemMasks | Where-Object { ($_ -band [int64]0x10000000) -eq 0 }).Count -eq 0) -Message ("the system account holds GENERIC_ALL on every data folder (masks " + ($systemMasks -join ",") + ")") | Out-Null
+        }
         if ($lockRows.Count -gt 0) { Write-Summary ("[smoke] MSI ACL row: object=" + $lockRows[0].$objectColumn + " user=" + $lockRows[0].User + " attributes=" + $lockRows[0].Attributes + " permission=" + $lockRows[0].Permission + " table=" + $lockRows[0].Table) }
     }
 
