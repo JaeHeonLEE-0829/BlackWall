@@ -377,6 +377,11 @@ function Invoke-Svc {
     $stderrText = ""
     if (Test-Path $outPath) { $stdoutText = (Get-Content -Path $outPath -Raw -Encoding UTF8) }
     if (Test-Path $errPath) { $stderrText = (Get-Content -Path $errPath -Raw -Encoding UTF8) }
+    # `Get-Content -Raw` answers $null for an empty file, and `$null.Trim()` is a *terminating*
+    # error in PowerShell 5.1 (`--doctor --out` legitimately writes no stdout). Normalise here
+    # so every caller can treat Output/Stdout/Stderr as strings.
+    if ($null -eq $stdoutText) { $stdoutText = "" }
+    if ($null -eq $stderrText) { $stderrText = "" }
     # `Output` stays the concatenation every caller already uses; the two halves are returned
     # separately because `--progress-jsonl` writes JSON lines to stderr (KH-068).
     return @{ ExitCode = $child.ExitCode; Output = ($stdoutText + $stderrText); Stdout = $stdoutText; Stderr = $stderrText }
@@ -2058,7 +2063,10 @@ try {
     # `Get-Content -Raw` on an empty file answers $null, and `$null.Trim()` ends the whole
     # script with "You cannot call a method on a null-valued expression" (the first run of this
     # block died exactly there). Everything read back is therefore cast to [string] first.
-    $outStdout = [string]$outRun.Stdout
+    # Parentheses matter: `[string]$outRun.Stdout` casts `$outRun` first and then reads a
+    # `Stdout` property off the resulting string (which is $null), so the cast has to wrap
+    # the whole member access.
+    $outStdout = [string]($outRun.Stdout)
     Write-Summary ("[smoke] doctor --out: exit=" + $outRun.ExitCode + " stdout_bytes=" + $outStdout.Length)
     Assert-True -Condition ($outRun.ExitCode -eq 0) -Message ("--doctor --out exits 0 (got " + $outRun.ExitCode + ")") | Out-Null
     Assert-True -Condition ($outStdout.Trim().Length -eq 0) -Message ("--doctor --out writes nothing to stdout (got " + $outStdout.Length + " chars)") | Out-Null
