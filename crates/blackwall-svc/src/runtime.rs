@@ -2910,12 +2910,13 @@ mod tests {
         assert_eq!(breakdown["facts"]["allowlist"], "not_listed");
         assert_eq!(breakdown["lines"][0]["weight"], 100);
         assert_eq!(breakdown["lines"][0]["occurrences"], 1);
+        // The sentence uses the same platform vocabulary: `인증서 없음` where the signature
+        // could be checked, `서명 확인 불가` where it could not.
+        let note = breakdown["note"].as_str().unwrap_or_default();
         assert!(
-            breakdown["note"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("서명 확인 불가"),
+            note.contains("인증서 없음") || note.contains("서명 확인 불가"),
             "{breakdown}"
         );
+        assert!(note.contains("제외 목록"), "{breakdown}");
     }
 }
