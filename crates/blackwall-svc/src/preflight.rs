@@ -197,10 +197,17 @@ mod tests {
             blackwall_core::retention::now_ms()
         ));
         std::fs::create_dir_all(root.join("Quarantine")).expect("dir");
+        // Every folder the checks probe is inside the temporary root. Leaving them at their
+        // defaults would make these tests depend on the *machine*: `intel_dir` defaults to
+        // `%ProgramData%\BlackWall\intel`, and a runner where that folder exists with the
+        // installer's ACL (Users read-only, wave 12) turns "a healthy folder" into a real
+        // finding — which is exactly what one Windows CI run reported (hardening wave 13).
         let options = CliOptions {
             console: true,
             watch_dirs: vec![root.clone()],
             quarantine_dir: Some(root.join("Quarantine")),
+            intel_dir: Some(root.join("intel")),
+            allowlist_file: Some(root.join("allowlist.json")),
             ..CliOptions::default()
         };
         (ServiceConfig::from_cli(&options).expect("config"), root)
