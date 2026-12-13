@@ -138,12 +138,12 @@ pub trait PipeTransport {
 
     /// What the process on the other end is, as far as the OS would say (wave 17).
     ///
-    /// `unverified` is not a failure: a platform without the query, or a server whose image
-    /// could not be read, still gets its answers used — the value just says so, so a report
-    /// never claims an identity it did not check.
-    fn server(&self) -> &'static str {
-        "unverified"
-    }
+    /// Required rather than defaulted on purpose: a transport that forgets to answer this is a
+    /// transport whose report silently claims `unverified`, and the first CI run of this check
+    /// did exactly that for the real service (the trait default answered while the Windows
+    /// implementation's field was ignored). `unverified` is a legitimate answer for a platform
+    /// without the query — it just has to be given on purpose.
+    fn server(&self) -> &'static str;
 
     /// Why `server()` says `unverified`, when it does.
     fn server_note(&self) -> Option<String> {
@@ -491,6 +491,12 @@ impl PipeTransport for UnavailableTransport {
     fn lane(&self) -> &'static str {
         "none"
     }
+
+    fn server(&self) -> &'static str {
+        // There is no pipe on this platform, so there is nobody to appraise. `none` says that;
+        // `unverified` would suggest a connection that was never made.
+        "none"
+    }
 }
 
 #[cfg(windows)]
@@ -829,6 +835,18 @@ mod windows_impl {
             self.lane
         }
 
+        /// The appraisal made at connect time (wave 17). Without this override the trait's
+        /// `unverified` default would be reported for every connection — which is exactly how
+        /// the first CI run managed to say `server=unverified` about its own service while the
+        /// impostor was being identified correctly.
+        fn server(&self) -> &'static str {
+            self.server
+        }
+
+        fn server_note(&self) -> Option<String> {
+            self.note.clone()
+        }
+
         fn round_trip(&mut self, request: &IpcMessage) -> Result<IpcMessage, TransportError> {
             let frame = request
                 .to_frame()
@@ -1032,6 +1050,10 @@ mod tests {
     }
 
     impl PipeTransport for ScriptedTransport {
+        fn server(&self) -> &'static str {
+            "installed"
+        }
+
         fn round_trip(&mut self, request: &IpcMessage) -> Result<IpcMessage, TransportError> {
             self.requests.push(request.clone());
             if let Some(error) = self.error.clone() {
@@ -1273,6 +1295,10 @@ mod tests {
     }
 
     impl PipeTransport for FlakyTransport {
+        fn server(&self) -> &'static str {
+            "installed"
+        }
+
         fn round_trip(&mut self, _request: &IpcMessage) -> Result<IpcMessage, TransportError> {
             self.calls.set(self.calls.get() + 1);
             let remaining = self.remaining_failures.get();

@@ -744,6 +744,10 @@ mod tests {
             line_with_readings.contains("lane=control"),
             "the line says which lane answered: {line_with_readings}"
         );
+        assert!(
+            line_with_readings.contains("server=installed"),
+            "the line says who answered it: {line_with_readings}"
+        );
         assert!(line_with_readings.ends_with('\n'));
 
         // A probe that never got an answer must say so instead of printing zeroes.
