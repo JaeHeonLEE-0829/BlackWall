@@ -2127,30 +2127,26 @@ try {
     Assert-True -Condition ($planRun.Output.Contains("--repair")) -Message "the repair plan spells out --repair for the elevated child" | Out-Null
     Remove-DirectoryWithRetry -Path $elevOutDir
 
-    # (e) The tray never asks Windows for elevation in its own manifest. The MSI cannot start an
-    #     unelevated process, so the guarantee has to be that the tray — whenever and however it
-    #     starts — runs with the user's own token. `mt.exe` reads the manifest the linker embedded.
-    $mtExe = $null
-    foreach ($kitsRoot in @("${env:ProgramFiles(x86)}\Windows Kits\10\bin", "${env:ProgramFiles}\Windows Kits\10\bin")) {
-        if (Test-Path -LiteralPath $kitsRoot) {
-            $found = Get-ChildItem -Path $kitsRoot -Filter "mt.exe" -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match '\\x64\\mt\.exe$' } | Select-Object -First 1
-            if ($null -ne $found) { $mtExe = $found.FullName; break }
-        }
-    }
-    if ($null -ne $mtExe) {
-        $trayManifestPath = Join-Path $artifactsDir ("tray-manifest-" + $stamp + ".xml")
-        & $mtExe -nologo ("-inputresource:{0};#1" -f $trayExe) ("-out:{0}" -f $trayManifestPath) | Out-Null
-        if (Test-Path -LiteralPath $trayManifestPath) {
-            $manifestText = Get-Content -Path $trayManifestPath -Raw -Encoding UTF8
-            if ($null -eq $manifestText) { $manifestText = "" }
-            Write-Summary ("[smoke] tray manifest: " + (($manifestText -replace "\s+", " ").Trim()))
-            Assert-True -Condition (-not ($manifestText -match 'requireAdministrator|highestAvailable')) -Message "blackwall-tray.exe never requests elevation in its manifest" | Out-Null
-        } else {
-            Write-Summary "[smoke] WARNING: mt.exe produced no manifest (SKIP the tray manifest assertion)"
-        }
+    # (e) The tray never asks Windows for elevation. The MSI cannot start an unelevated
+    #     process, so the guarantee has to be that the tray — whenever and however it starts —
+    #     runs with the user's own token. Read the release binary's bytes and look for an
+    #     elevation request: `requireAdministrator` or `highestAvailable` in an embedded
+    #     manifest is exactly what would trigger UAC. (`mt.exe` was the first attempt and it
+    #     answered "no manifest": rustc embeds none by default, and a manifest that does not
+    #     exist cannot ask for anything — the byte scan states that positively instead of
+    #     skipping. It also covers a manifest added later by a build script.)
+    $trayBytes = [System.IO.File]::ReadAllBytes($trayExe)
+    $trayAscii = [System.Text.Encoding]::ASCII.GetString($trayBytes)
+    $trayUnicode = [System.Text.Encoding]::Unicode.GetString($trayBytes)
+    $elevationRequested = ($trayAscii.Contains("requireAdministrator") -or $trayAscii.Contains("highestAvailable") -or $trayUnicode.Contains("requireAdministrator") -or $trayUnicode.Contains("highestAvailable"))
+    $manifestFind = [regex]::Match($trayAscii, '<requestedExecutionLevel[^>]*level="([a-zA-Z]+)"')
+    if ($manifestFind.Success) {
+        Write-Summary ("[smoke] tray manifest request: " + $manifestFind.Groups[1].Value)
     } else {
-        Write-Summary "[smoke] WARNING: mt.exe not found (SKIP the tray manifest assertion)"
+        Write-Summary ("[smoke] tray manifest: none embedded (" + $trayBytes.Length + " bytes scanned) — the Windows default is asInvoker")
     }
+    Assert-True -Condition (-not $elevationRequested) -Message "blackwall-tray.exe contains no requireAdministrator/highestAvailable request" | Out-Null
+    Assert-True -Condition (-not ($manifestFind.Success -and $manifestFind.Groups[1].Value -match '^(requireAdministrator|highestAvailable)$')) -Message "the tray's requested execution level, if any, is asInvoker" | Out-Null
 
     # 10c-B. Hardening wave 13: a pipe peer that lies. The pipe's DACL lets any interactive
     #        user connect, so the service's receive loop must survive a client that declares a

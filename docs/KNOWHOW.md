@@ -134,6 +134,7 @@
 | [KH-112](#kh-112-바이트-모드-파이프는-한-번의-readfile로-끝나지-않는다--길이-헤더를-먼저-두-개의-예산-그리고-peek) | 바이트 모드 파이프는 한 번의 `ReadFile`로 끝나지 않는다 — 길이 헤더를 먼저, 두 개의 예산, 그리고 `Peek` | `crates/blackwall-core/src/ipc.rs`(`FrameReader`), `crates/blackwall-svc/src/pipe_server.rs`, `crates/blackwall-tray/src/pipe_client.rs` | `#win32` `#hardening` `#rust` | 2026-12-13 |
 | [KH-113](#kh-113-uac-프롬프트는-자동화할-수-없다--결정-표를-순수-함수로-꺼내-실기-토큰에-대고-단정하라) | UAC 프롬프트는 자동화할 수 없다 — 결정 표를 순수 함수로 꺼내 실기 토큰에 대고 단정하라 | `crates/blackwall-tray/src/{elevate,dashboard/run}.rs`, `crates/blackwall-tray/src/main.rs`(`--elevation-plan`) | `#tooling` `#hardening` `#ui` | 2026-12-13 |
 | [KH-114](#kh-114-상승된-msi는-비승격-세션-1-프로세스를-띄울-수-없다--제약을-문서화하고-매니페스트를-ci가-검사한다) | 상승된 MSI는 비승격 세션 1 프로세스를 띄울 수 없다 — 제약을 문서화하고 매니페스트를 CI가 검사한다 | `installer/BlackWall.wxs`, `scripts/ci-smoke-windows.ps1` | `#installer` `#tray` `#security` | 2026-12-13 |
+| [KH-115](#kh-115-단위-테스트가-programdata를-만지면-그-테스트는-러너의-상태를-검사한다) | 단위 테스트가 `%ProgramData%`를 만지면 그 테스트는 러너의 상태를 검사한다 | `crates/blackwall-svc/src/preflight.rs`(tests) | `#tooling` `#vm-test` `#rust` | 2026-12-13 |
 
 ---
 
@@ -1705,6 +1706,17 @@
 - **상황 / 증상**: Wave 11이 업그레이드 때 트레이를 정중히 닫는 데까지 갔지만, **업그레이드 뒤 트레이가 돌아오는 것**은 다음 로그온(HKLM `Run`)까지 기다린다. "설치 직후 자동 복귀"를 넣으려 했으나 Windows Installer의 구조가 그것을 막는다: 대화형 설치/업그레이드는 **이미 승격**된 프로세스에서 돌고(부트스트래퍼가 관리자 권한을 먼저 받는다), immediate CA는 그 승격 토큰으로, deferred CA는 `SYSTEM`(세션 0)으로 실행된다. `msiexec`은 토큰을 **낮출 수 없고**, 세션 0에는 아이콘을 놓을 데스크톱이 없다. 즉 MSI가 트레이를 띄우면 **관리자 권한 트레이**가 되고, 그것은 트레이 설계(비승격, 세션 1, 요청마다 서버가 토큰 재확인 — KH-015)를 정면으로 깬다.
 - **검증된 해결책**:
   - **하지 않는다, 그리고 이유를 적는다**: 패키지는 ① `util:CloseApplication`으로 트레이를 닫고 ② `HKLM\...\Run`(로그온 사용자 토큰으로 실행됨)을 유지하고 ③ 사용자가 `%ProgramFiles%\BlackWall\blackwall-tray.exe`를 직접 실행할 수 있게 둔다. `RunOnce`·예약 작업·`explorer.exe` 핸드오프는 **검증할 수 없거나** 토큰이 확인되지 않으므로 넣지 않았고, 그 사실을 WXS 머리말에 **제약 그대로** 적었다.
-  - **검증 가능한 두 가지로 대체**: ① 스모크가 `.wxs`(주석 제거 후)에서 `SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run` + `Name="BlackWallTray"`가 있는지, `CustomAction`이 `blackwall-tray`를 실행하지 **않는지**, 패키지 어디에도 `requireAdministrator|highestAvailable|requestedExecutionLevel`이 없는지를 단정한다 ② 릴리스 빌드 **바이너리의 내장 매니페스트**를 `mt.exe -inputresource:<exe>;#1 -out:<xml>`로 풀어 `requireAdministrator`/`highestAvailable`이 **없음**을 단정한다. 설치는 CI 잡에서 못 하지만, "트레이는 누가 어떻게 띄우든 승격을 요구하지 않는다"는 제품 불변식은 이렇게 실측된다.
-  - `%Windows Kits%\10\bin` 아래 `x64\mt.exe`를 찾고, 없으면 **SKIP**(빌드 툴 부재는 산출물 결함이 아니다 — WiX SKIP과 같은 규칙).
+  - **검증 가능한 두 가지로 대체**: ① 스모크가 `.wxs`(주석 제거 후)에서 `SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run` + `Name="BlackWallTray"`가 있는지, `CustomAction`이 `blackwall-tray`를 실행하지 **않는지**, 패키지 어디에도 `requireAdministrator|highestAvailable|requestedExecutionLevel`이 없는지를 단정한다 ② 릴리스 빌드 **바이너리 바이트**(ASCII·UTF-16LE 두 디코딩)에서 `requireAdministrator`/`highestAvailable`이 없고, `<requestedExecutionLevel level="…">`가 있다면 그 값이 `asInvoker`임을 단정한다. 설치는 CI 잡에서 못 하지만, "트레이는 누가 어떻게 띄우든 승격을 요구하지 않는다"는 제품 불변식은 이렇게 실측된다.
+  - **`mt.exe -inputresource:<exe>;#1`는 이 리포지토리에서 아무것도 못 준다**: rustc는 매니페스트를 **기본으로 넣지 않으므로** 리소스 #1이 없고, 첫 실행은 `mt.exe produced no manifest (SKIP)`로 끝났다. 없는 매니페스트는 아무것도 요구하지 않는다(윈도 기본값 `asInvoker`) — 그래서 "추출해서 검사" 대신 **바이트 스캔**으로 바꿨다: 툴 부재·리소스 부재로 SKIP 되는 검사는 아무것도 보증하지 않는다. 빌드 스크립트가 나중에 매니페스트를 넣어도 같은 검사가 잡는다.
 - **재발 방지 주의사항**: 설치 프로그램이 앱을 "다시 띄우게" 만들고 싶을 때 ① 그 앱이 **어떤 토큰**으로 돌아야 하는지 먼저 정했는가 ② MSI의 CA가 그 토큰을 만들 수 있는가(없다) ③ 대안이 **CI에서 검증되는가** ④ 검증 불가능한 마법을 넣는 대신 **제약과 우회 절차**를 문서화했는가를 확인하십시오.
+
+### [KH-115] 단위 테스트가 `%ProgramData%`를 만지면 그 테스트는 러너의 상태를 검사한다
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/preflight.rs`(tests), `crates/blackwall-svc/src/{hygiene,instance}.rs`(tests)
+- **태그**: `#tooling` `#vm-test` `#rust`
+- **상황 / 증상**: Wave 13의 세 번째 Windows 실행에서 `preflight::tests::a_healthy_data_folder_produces_no_findings`가 갑자기 실패했다. 같은 테스트는 두 실행 전에 통과했고 코드는 바뀌지 않았다. 원인: 헬퍼가 `CliOptions { quarantine_dir, ..Default::default() }`로 설정을 만들었고 `intel_dir`가 **머신 전역** `%ProgramData%\BlackWall\intel`로 해석됐다. 그 폴더가 설치본 ACL(Wave 12: Users 읽기 전용)로 존재하면 "건강한 폴더"가 실제 발견사항(`intel_dir_readonly`)을 낸다 — 테스트가 **러너의 상태**를 검사한 것이다.
+- **검증된 해결책**:
+  - 테스트 헬퍼에서 **검사 대상 폴더를 전부** 임시 루트 안으로 지정한다(`intel_dir`, `allowlist_file`, `quarantine_dir`). 기본값에 기대는 설정은 단위 테스트에서 금지.
+  - 증상이 **환경 의존**이라 재현이 안 될 때는 ① 그 테스트가 만지지 않은 경로가 있는가 ② CI 러너에서만 존재하는 폴더·ACL이 있는가를 먼저 본다. 이번에는 실패 메시지가 경로를 그대로 알려 줬다.
+- **재발 방지 주의사항**: "건강하다"를 단정하는 테스트를 쓸 때 ① 그 판정이 읽는 모든 경로가 테스트가 만든 것인가 ② 기본값이 머신 전역 경로로 해석되는 설정을 쓰지 않았는가 ③ 러너 이미지가 바뀌어도 같은 답이 나오는가를 확인하십시오.
