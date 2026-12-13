@@ -31,6 +31,7 @@
 
 mod close_window;
 mod dashboard;
+mod elevate;
 mod instance;
 mod model;
 mod notify;
@@ -85,6 +86,8 @@ fn main() -> ExitCode {
             on_conflict,
         } => print_recover(&mut report, incident, scan.as_deref(), *on_conflict),
         Command::PrintDoctor => print_doctor(&mut report),
+        Command::ElevationPlan => print_elevation_plan(&mut report),
+        Command::DoctorFromOut(path) => print_doctor_from_out(&mut report, path),
         Command::PrintNotify => print_notify(&mut report),
         Command::NotifySelftest => print_notify_selftest(&mut report),
         Command::ReconnectSelftest => print_reconnect_selftest(&mut report),
@@ -221,6 +224,56 @@ fn print_doctor(report: &mut String) -> ExitCode {
     let runner = dashboard::run::ProcessRunner;
     let program = dashboard::run::svc_program();
     let view = dashboard::run::run_doctor(&runner, &program, false);
+    report.push_str(&view.render_text());
+    if view.error.is_some() {
+        ExitCode::from(EXIT_UNAVAILABLE)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+/// Prints what privilege a rescan and a repair need on **this** machine.
+///
+/// ```text
+/// elevation elevated=false temp=…\BlackWall\temp timeout_secs=180
+/// plan repair=false runas=false args=--doctor --no-repair --json out=none
+/// plan repair=true runas=true args=--doctor --repair --json --out …\doctor-elevated-…json out=…
+/// ```
+///
+/// The smoke test reads `elevated=` and asserts `runas` follows it: an elevated runner must
+/// not ask UAC for rights it already holds, and an unelevated one must. That is the whole
+/// decision table of [`dashboard::run::doctor_outcome`], on real hardware, without a UAC
+/// prompt (hardening wave 13).
+fn print_elevation_plan(report: &mut String) -> ExitCode {
+    let elevated = elevate::is_elevated();
+    let temp = paths::temp_dir();
+    let stamp = elevate::now_ms();
+    report.push_str(&format!(
+        "elevation elevated={} temp={} timeout_secs={} pid={}\n",
+        elevated,
+        temp.display(),
+        elevate::timeout().as_secs(),
+        std::process::id()
+    ));
+    for repair in [false, true] {
+        let launch = elevate::plan(repair, elevated, &temp, stamp, std::process::id());
+        report.push_str(&format!(
+            "plan repair={} runas={} out={} args={}\n",
+            repair,
+            launch.needs_elevation(),
+            launch
+                .out_path()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "none".to_string()),
+            launch.args().join(" ")
+        ));
+    }
+    ExitCode::SUCCESS
+}
+
+/// Prints the view model of a doctor document an elevated run left on disk.
+fn print_doctor_from_out(report: &mut String, path: &std::path::Path) -> ExitCode {
+    let view = dashboard::run::run_doctor_from_out(path);
     report.push_str(&view.render_text());
     if view.error.is_some() {
         ExitCode::from(EXIT_UNAVAILABLE)

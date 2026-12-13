@@ -25,6 +25,7 @@ use serde_json::Value;
 
 use super::doctor::DoctorView;
 use super::recover::{RecoverRequestModel, RecoverView};
+use crate::elevate::{self, ElevatedAnswer, ElevationOutcome};
 
 /// Environment variable that points at a specific `blackwall-svc` binary.
 pub const SVC_ENV: &str = "BLACKWALL_SVC_EXE";
@@ -572,6 +573,103 @@ pub fn run_doctor(runner: &dyn Runner, program: &Path, repair: bool) -> DoctorVi
     }
 }
 
+/// What one doctor run produced.
+///
+/// Three outcomes, not two, because "no document" is not always "broken": a user who
+/// declines the UAC prompt (or whose repair is still running after the wait) gets a notice,
+/// and the tab must keep showing the last real report behind it instead of a red failure
+/// (hardening wave 13).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DoctorOutcome {
+    /// A complete document.
+    Document(Value),
+    /// Nothing was measured, and nothing is wrong — the run was declined or is still going.
+    Notice(String),
+    /// The run failed and the reason is for the user.
+    Failed(String),
+}
+
+/// Launches an elevated child; the real one is the shell, the tests use a fake.
+pub trait ElevatedLauncher {
+    /// Runs `program` with `args` under a raised token, bounded by `wait`.
+    fn launch(
+        &self,
+        program: &Path,
+        args: &[String],
+        wait: std::time::Duration,
+    ) -> ElevationOutcome;
+}
+
+/// The real launcher: `ShellExecuteExW` with the `runas` verb.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ShellLauncher;
+
+impl ElevatedLauncher for ShellLauncher {
+    fn launch(
+        &self,
+        program: &Path,
+        args: &[String],
+        wait: std::time::Duration,
+    ) -> ElevationOutcome {
+        elevate::run_elevated(program, args, wait)
+    }
+}
+
+/// Runs `--doctor` the way the user's token and the requested pass allow.
+///
+/// * rescan, or an already-elevated tray → an ordinary child, stdout is the document;
+/// * repair from a standard user → `ShellExecuteExW runas` and the `--out` file.
+///
+/// The decision is [`elevate::plan`], which is pure and tested; this function only performs
+/// it, and folds every way it can end (document, declined, still running, failed).
+pub fn doctor_outcome(
+    runner: &dyn Runner,
+    launcher: &dyn ElevatedLauncher,
+    program: &Path,
+    repair: bool,
+    already_elevated: bool,
+    out_dir: &Path,
+    stamp: u64,
+) -> DoctorOutcome {
+    let launch = elevate::plan(repair, already_elevated, out_dir, stamp, std::process::id());
+    match &launch {
+        elevate::Launch::Direct { args } => match runner.run(program, args) {
+            Ok(output) => match parse_json(&output, "doctor") {
+                Ok(document) => DoctorOutcome::Document(document),
+                Err(err) => DoctorOutcome::Failed(err),
+            },
+            Err(err) => DoctorOutcome::Failed(err),
+        },
+        elevate::Launch::Elevated { out_path, args } => {
+            let outcome = launcher.launch(program, args, elevate::timeout());
+            match elevate::finish(out_path, outcome) {
+                ElevatedAnswer::Document(text) => match elevate::parse_document(&text) {
+                    Ok(document) => DoctorOutcome::Document(document),
+                    Err(err) => DoctorOutcome::Failed(err),
+                },
+                ElevatedAnswer::Declined => {
+                    DoctorOutcome::Notice(elevate::DECLINED_NOTICE.to_string())
+                }
+                ElevatedAnswer::StillRunning(message) => DoctorOutcome::Notice(message),
+                ElevatedAnswer::Failed(error) => DoctorOutcome::Failed(error),
+            }
+        }
+    }
+}
+
+/// Builds a view from a doctor document that an earlier (elevated) run left on disk
+/// (`--doctor-from-out <PATH>`).
+///
+/// Same guard as the live path: the file is read through [`elevate::read_out`] — no links, a
+/// size cap — so a support engineer can look at what the elevated run reported without the
+/// tray having to run again.
+pub fn run_doctor_from_out(path: &Path) -> DoctorView {
+    match elevate::read_out(path).and_then(|text| elevate::parse_document(&text)) {
+        Ok(document) => DoctorView::from_document(&document, String::new()),
+        Err(err) => DoctorView::failed(err),
+    }
+}
+
 /// Runs the recovery assistant and builds the tab's view model.
 pub fn run_recover(
     runner: &dyn Runner,
@@ -789,6 +887,253 @@ mod tests {
             blackwall_core::recover::ConflictPolicy::Rename,
             "the view starts from the request's policy"
         );
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Hardening wave 13: the repair that has to ask UAC
+    // -----------------------------------------------------------------------------------
+
+    /// A launcher that records its call and (optionally) writes the `--out` document.
+    struct FakeLauncher {
+        outcome: ElevationOutcome,
+        document: Option<&'static str>,
+        calls: RefCell<Vec<(PathBuf, Vec<String>)>>,
+    }
+
+    impl FakeLauncher {
+        fn new(outcome: ElevationOutcome) -> Self {
+            Self {
+                outcome,
+                document: None,
+                calls: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn writing(mut self, document: &'static str) -> Self {
+            self.document = Some(document);
+            self
+        }
+
+        fn called(&self) -> bool {
+            !self.calls.borrow().is_empty()
+        }
+    }
+
+    impl ElevatedLauncher for FakeLauncher {
+        fn launch(
+            &self,
+            program: &Path,
+            args: &[String],
+            _wait: std::time::Duration,
+        ) -> ElevationOutcome {
+            self.calls
+                .borrow_mut()
+                .push((program.to_path_buf(), args.to_vec()));
+            if let Some(document) = self.document {
+                if let Some(index) = args.iter().position(|arg| arg == "--out") {
+                    if let Some(path) = args.get(index + 1) {
+                        std::fs::create_dir_all(Path::new(path).parent().unwrap_or(Path::new(".")))
+                            .ok();
+                        std::fs::write(path, document).expect("write the out document");
+                    }
+                }
+            }
+            self.outcome.clone()
+        }
+    }
+
+    #[test]
+    fn a_rescan_never_launches_an_elevated_child() {
+        let fake = Fake::ok(DOCTOR_JSON);
+        let launcher = FakeLauncher::new(ElevationOutcome::Failed("must not run".to_string()));
+        let outcome = doctor_outcome(
+            &fake,
+            &launcher,
+            Path::new("blackwall-svc.exe"),
+            false,
+            false,
+            &std::env::temp_dir(),
+            1,
+        );
+        assert!(matches!(outcome, DoctorOutcome::Document(_)));
+        assert!(
+            !launcher.called(),
+            "a read-only rescan must not ask for UAC"
+        );
+        assert_eq!(fake.last_args(), vec!["--doctor", "--no-repair", "--json"]);
+    }
+
+    #[test]
+    fn an_elevated_tray_repairs_without_a_uac_prompt() {
+        let fake = Fake::ok(DOCTOR_JSON);
+        let launcher = FakeLauncher::new(ElevationOutcome::Failed("must not run".to_string()));
+        let outcome = doctor_outcome(
+            &fake,
+            &launcher,
+            Path::new("blackwall-svc.exe"),
+            true,
+            true,
+            &std::env::temp_dir(),
+            2,
+        );
+        assert!(matches!(outcome, DoctorOutcome::Document(_)));
+        assert!(!launcher.called());
+        assert_eq!(fake.last_args(), vec!["--doctor", "--repair", "--json"]);
+    }
+
+    #[test]
+    fn a_standard_user_repair_goes_through_runas_and_reads_the_document_back() {
+        let fake = Fake::ok("stdout must not be used");
+        let launcher = FakeLauncher::new(ElevationOutcome::Finished {
+            exit_code: 1,
+            elapsed_ms: 1_200,
+        })
+        .writing(DOCTOR_JSON);
+        let outcome = doctor_outcome(
+            &fake,
+            &launcher,
+            Path::new("blackwall-svc.exe"),
+            true,
+            false,
+            &std::env::temp_dir(),
+            3,
+        );
+        match outcome {
+            DoctorOutcome::Document(document) => assert_eq!(document["overall"], "WARN"),
+            other => panic!("expected a document, got {other:?}"),
+        }
+        assert!(
+            fake.calls.borrow().is_empty(),
+            "the unelevated direct child is not started at all"
+        );
+        let calls = launcher.calls.borrow();
+        assert_eq!(calls.len(), 1);
+        let args = &calls[0].1;
+        assert_eq!(args[0], "--doctor");
+        assert_eq!(args[1], "--repair");
+        assert!(args.contains(&"--json".to_string()));
+        let out = args
+            .iter()
+            .position(|arg| arg == "--out")
+            .map(|index| PathBuf::from(&args[index + 1]))
+            .expect("--out is passed to the elevated child");
+        assert!(
+            !out.exists(),
+            "the report is deleted after it is read: {}",
+            out.display()
+        );
+    }
+
+    #[test]
+    fn a_declined_uac_prompt_is_a_notice_not_an_error() {
+        let fake = Fake::ok(DOCTOR_JSON);
+        let launcher = FakeLauncher::new(ElevationOutcome::Declined);
+        let outcome = doctor_outcome(
+            &fake,
+            &launcher,
+            Path::new("svc"),
+            true,
+            false,
+            &std::env::temp_dir(),
+            4,
+        );
+        match outcome {
+            DoctorOutcome::Notice(notice) => {
+                assert!(notice.contains("취소"), "{notice}");
+            }
+            other => panic!("expected a notice, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_timed_out_repair_with_a_report_is_an_answer_and_without_one_is_a_notice() {
+        let fake = Fake::ok(DOCTOR_JSON);
+        let late = FakeLauncher::new(ElevationOutcome::TimedOut { elapsed_ms: 5_000 })
+            .writing(DOCTOR_JSON);
+        let outcome = doctor_outcome(
+            &fake,
+            &late,
+            Path::new("svc"),
+            true,
+            false,
+            &std::env::temp_dir(),
+            5,
+        );
+        assert!(matches!(outcome, DoctorOutcome::Document(_)));
+
+        let silent = FakeLauncher::new(ElevationOutcome::TimedOut { elapsed_ms: 5_000 });
+        let outcome = doctor_outcome(
+            &fake,
+            &silent,
+            Path::new("svc"),
+            true,
+            false,
+            &std::env::temp_dir(),
+            6,
+        );
+        match outcome {
+            DoctorOutcome::Notice(notice) => assert!(notice.contains("계속 진행"), "{notice}"),
+            other => panic!("expected a notice, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_launch_that_never_started_is_a_failure() {
+        let fake = Fake::ok(DOCTOR_JSON);
+        let launcher = FakeLauncher::new(ElevationOutcome::Failed(
+            "ShellExecuteExW runas failed: access is denied".to_string(),
+        ));
+        let outcome = doctor_outcome(
+            &fake,
+            &launcher,
+            Path::new("svc"),
+            true,
+            false,
+            &std::env::temp_dir(),
+            7,
+        );
+        match outcome {
+            DoctorOutcome::Failed(error) => assert!(error.contains("runas failed"), "{error}"),
+            other => panic!("expected a failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_elevated_report_read_back_from_disk_is_the_same_view_model() {
+        let dir = std::env::temp_dir().join(format!(
+            "bw_tray_from_out_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("doctor-elevated.json");
+        std::fs::write(&path, DOCTOR_JSON).expect("write");
+
+        let view = run_doctor_from_out(&path);
+        assert!(view.loaded);
+        assert!(
+            view.elevated,
+            "the document says the run was elevated (it is the service's own field, not the tray's guess)"
+        );
+        assert_eq!(view.overall, "WARN");
+        assert_eq!(view.checks.len(), 2);
+        assert!(
+            path.exists(),
+            "reading a file the user named does not delete it (only the live repair discards its own temp file)"
+        );
+
+        // A missing file is a failure with a reason, not a panic.
+        let gone = dir.join("no-such-report.json");
+        let missing = run_doctor_from_out(&gone);
+        assert!(!missing.loaded);
+        assert!(missing
+            .error
+            .unwrap_or_default()
+            .contains("no-such-report.json"));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

@@ -69,6 +69,17 @@ pub fn state_dir() -> PathBuf {
     per_user_root().join("state")
 }
 
+/// `…\BlackWall\temp` — one-shot files that must not outlive the run.
+///
+/// The elevated doctor repair writes its `--out` document here (hardening wave 13). The
+/// folder is under `%LOCALAPPDATA%` for the same reason everything else is: the elevated
+/// child runs as *this user* with a raised token, so it can write here, and the unelevated
+/// tray can read the answer back and delete it. A file under `%ProgramData%` would fail for
+/// the standard user who needs the repair most.
+pub fn temp_dir() -> PathBuf {
+    per_user_root().join("temp")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -81,6 +92,7 @@ mod tests {
             ("exports", root.join("exports")),
             ("support", root.join("support")),
             ("state", root.join("state")),
+            ("temp", root.join("temp")),
         ]
     }
 
@@ -125,5 +137,6 @@ mod tests {
         assert_eq!(exports_dir(), root.join("exports"));
         assert_eq!(support_dir(), root.join("support"));
         assert_eq!(state_dir(), root.join("state"));
+        assert_eq!(temp_dir(), root.join("temp"));
     }
 }

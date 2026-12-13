@@ -12,6 +12,8 @@
 //! blackwall-tray.exe --print-dashboard                 # dump the dashboard view model (3 tabs)
 //! blackwall-tray.exe --print-recover <DIR> [--scan-dir <DIR>] [--on-conflict rename|skip|overwrite]
 //! blackwall-tray.exe --print-doctor
+//! blackwall-tray.exe --elevation-plan                  # does a repair need UAC here?
+//! blackwall-tray.exe --doctor-from-out <PATH>          # read an elevated run's report
 //! blackwall-tray.exe --action false-positive-resume --pid 4242
 //! blackwall-tray.exe --action terminate --pid 4242
 //! blackwall-tray.exe --action host-isolate | host-unisolate
@@ -48,6 +50,17 @@ pub enum Command {
     },
     /// Run `--doctor --no-repair` and print its view model (`--print-doctor`).
     PrintDoctor,
+    /// Print the privilege decision for a rescan and for a repair (`--elevation-plan`).
+    ///
+    /// Read-only and side-effect free: it says whether a repair would go through UAC on this
+    /// machine and where its `--out` document would be written. The Windows smoke test
+    /// asserts that decision against the token the runner actually holds, which is the one
+    /// part of the elevation path that can be proven without answering a UAC prompt
+    /// (hardening wave 13).
+    ElevationPlan,
+    /// Read the report an elevated `--doctor --out` run left and print its view model
+    /// (`--doctor-from-out <PATH>`). Same link and size guard as the live path.
+    DoctorFromOut(PathBuf),
     /// Observe the live state once and print the notifications it would raise (`--print-notify`).
     PrintNotify,
     /// Print the scripted notification sequence with its rate-limiting decisions
@@ -103,6 +116,8 @@ USAGE:
     blackwall-tray --print-recover <DIR> [--scan-dir <DIR>] [--on-conflict rename|skip|overwrite]
                                          Run the recovery dry run and print its view model
     blackwall-tray --print-doctor        Run --doctor and print its view model
+    blackwall-tray --elevation-plan      Print whether a repair needs UAC, and where it writes
+    blackwall-tray --doctor-from-out <P> Print the view model of an elevated --doctor --out file
     blackwall-tray --print-notify        Print the balloon notifications this moment would raise
     blackwall-tray --notify-selftest     Print the scripted notification sequence (rate limiting)
     blackwall-tray --reconnect-selftest  Print the scripted service reconnect sequence
@@ -158,6 +173,18 @@ where
             "--print-menu" => set_once(&mut command, Command::PrintMenu, &flag)?,
             "--print-dashboard" => set_once(&mut command, Command::PrintDashboard, &flag)?,
             "--print-doctor" => print_doctor = true,
+            "--elevation-plan" => set_once(&mut command, Command::ElevationPlan, &flag)?,
+            "--doctor-from-out" => {
+                let value = take_value(&flag, inline, &mut iter)?;
+                if value.trim().is_empty() {
+                    return Err("--doctor-from-out expects a file path".to_string());
+                }
+                set_once(
+                    &mut command,
+                    Command::DoctorFromOut(PathBuf::from(value)),
+                    &flag,
+                )?;
+            }
             "--print-notify" => set_once(&mut command, Command::PrintNotify, &flag)?,
             "--notify-selftest" => set_once(&mut command, Command::NotifySelftest, &flag)?,
             "--reconnect-selftest" => set_once(&mut command, Command::ReconnectSelftest, &flag)?,

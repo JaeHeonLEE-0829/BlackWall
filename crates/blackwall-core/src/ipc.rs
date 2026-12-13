@@ -136,6 +136,113 @@ impl std::error::Error for IpcError {
     }
 }
 
+/// Incremental frame reader for one stream of bytes (`\\.\pipe\BlackWallIPC`).
+///
+/// The service and the tray both read frames from a **byte-mode** pipe, which makes no
+/// promise that a write arrives as one read: a frame can be split across several reads, and
+/// two frames can arrive together. [`IpcMessage::from_frame`] answers "is the buffer a whole
+/// frame yet?", but a reader that simply grows a `Vec` for every read still has two ways to
+/// hurt itself, and both were real gaps before hardening wave 13:
+///
+/// 1. **A forged length prefix.** The 4 header bytes are attacker-controlled on the server
+///    side (any interactive user may connect). Buffering "until the frame is complete" then
+///    means trusting that number: a client that declares 4 GiB pins memory until the reader
+///    gives up. This reader reads the header first and refuses the frame *before* a byte of
+///    body is buffered.
+/// 2. **Unbounded growth.** Even a legal 1 MiB frame plus 4 KiB reads overshoots; the buffer
+///    is capped at exactly `FRAME_HEADER_LEN + MAX_FRAME_BYTES` and nothing past the declared
+///    body is kept (one connection carries exactly one request).
+///
+/// The state machine itself is platform independent, so the partial / oversized / malformed
+/// cases are unit tested on Linux and the Windows pipe loop only has to feed it.
+#[derive(Debug, Default)]
+pub struct FrameReader {
+    buffer: Vec<u8>,
+}
+
+impl FrameReader {
+    /// An empty reader.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Bytes buffered so far (a whole frame once [`Self::try_decode`] succeeds).
+    pub fn buffered(&self) -> usize {
+        self.buffer.len()
+    }
+
+    /// Body length declared by the header, once the four header bytes are in.
+    pub fn declared_body_len(&self) -> Option<usize> {
+        if self.buffer.len() < FRAME_HEADER_LEN {
+            return None;
+        }
+        let mut header = [0u8; FRAME_HEADER_LEN];
+        header.copy_from_slice(&self.buffer[..FRAME_HEADER_LEN]);
+        Some(u32::from_le_bytes(header) as usize)
+    }
+
+    /// Appends bytes from a read, keeping only what the declared frame needs.
+    ///
+    /// Returns [`IpcError::FrameTooLarge`] as soon as the header declares more than
+    /// [`MAX_FRAME_BYTES`], so the caller can reject the connection instead of reading a
+    /// body it will never accept. Extra bytes past the declared body are discarded: the
+    /// protocol is one request per connection, and keeping them would let a client make the
+    /// reader hold arbitrary data.
+    pub fn push(&mut self, chunk: &[u8]) -> Result<(), IpcError> {
+        if self.buffer.len() < FRAME_HEADER_LEN {
+            let take = (FRAME_HEADER_LEN - self.buffer.len()).min(chunk.len());
+            self.buffer.extend_from_slice(&chunk[..take]);
+            if self.buffer.len() >= FRAME_HEADER_LEN {
+                if let Some(declared) = self.declared_body_len() {
+                    if declared > MAX_FRAME_BYTES {
+                        return Err(IpcError::FrameTooLarge {
+                            size: declared,
+                            limit: MAX_FRAME_BYTES,
+                        });
+                    }
+                }
+            }
+            if take == chunk.len() {
+                return Ok(());
+            }
+            return self.push(&chunk[take..]);
+        }
+
+        let declared = self.declared_body_len().unwrap_or(0);
+        let needed = FRAME_HEADER_LEN + declared;
+        let room = needed.saturating_sub(self.buffer.len());
+        let take = room.min(chunk.len());
+        self.buffer.extend_from_slice(&chunk[..take]);
+        Ok(())
+    }
+
+    /// Returns the message once the buffer holds a whole frame, consuming it.
+    ///
+    /// `Ok(None)` means "read more"; a complete frame whose body is not valid JSON is
+    /// [`IpcError::Json`] (the caller answers it and drops the connection).
+    pub fn try_decode(&mut self) -> Result<Option<IpcMessage>, IpcError> {
+        match IpcMessage::from_frame(&self.buffer)? {
+            Some((message, consumed)) => {
+                self.buffer.drain(..consumed);
+                Ok(Some(message))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// How many more bytes the declared frame still needs (0 when it is complete).
+    ///
+    /// The read loop uses it to ask for exactly the rest of the frame instead of a fixed
+    /// 64 KiB, so a legitimate message is one read and a forged header is one rejection.
+    pub fn missing(&self) -> usize {
+        let declared = match self.declared_body_len() {
+            Some(declared) => declared.min(MAX_FRAME_BYTES),
+            None => 0,
+        };
+        (FRAME_HEADER_LEN + declared).saturating_sub(self.buffer.len())
+    }
+}
+
 /// One signal recorded in an alert.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignalHit {
@@ -548,6 +655,111 @@ mod tests {
             IpcMessage::from_frame(&malformed),
             Err(IpcError::Json(_))
         ));
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Hardening wave 13: a byte-mode pipe can split, pad, forge or truncate a frame
+    // -----------------------------------------------------------------------------------
+
+    #[test]
+    fn the_reader_assembles_a_frame_that_arrives_one_byte_at_a_time() {
+        let message = IpcMessage::Status(sample_status());
+        let frame = message.to_frame().expect("frame");
+        let mut reader = FrameReader::new();
+        for byte in &frame {
+            assert!(reader.try_decode().expect("decode").is_none());
+            reader.push(std::slice::from_ref(byte)).expect("push");
+        }
+        assert_eq!(reader.try_decode().expect("decode"), Some(message));
+        assert_eq!(reader.buffered(), 0, "the frame is consumed");
+    }
+
+    #[test]
+    fn the_reader_survives_a_header_split_across_two_reads() {
+        let message = IpcMessage::UserAction(UserAction::HostUnisolate);
+        let frame = message.to_frame().expect("frame");
+        let mut reader = FrameReader::new();
+
+        reader.push(&frame[..2]).expect("two header bytes");
+        assert_eq!(
+            reader.declared_body_len(),
+            None,
+            "a partial header declares nothing"
+        );
+        reader.push(&frame[2..]).expect("the rest");
+        assert_eq!(
+            reader.declared_body_len(),
+            Some(frame.len() - FRAME_HEADER_LEN)
+        );
+        assert_eq!(reader.try_decode().expect("decode"), Some(message));
+    }
+
+    #[test]
+    fn a_forged_length_prefix_is_refused_before_any_body_is_buffered() {
+        let mut reader = FrameReader::new();
+        let forged = 0xFFFF_FFFFu32.to_le_bytes();
+        let error = reader.push(&forged).expect_err("must reject the header");
+        assert!(matches!(
+            error,
+            IpcError::FrameTooLarge { size, limit }
+                if size == 0xFFFF_FFFFusize && limit == MAX_FRAME_BYTES
+        ));
+        assert_eq!(
+            reader.buffered(),
+            FRAME_HEADER_LEN,
+            "only the four header bytes were kept"
+        );
+
+        // One byte over the limit is refused the same way, and nothing is allocated for it.
+        let mut reader = FrameReader::new();
+        let over = ((MAX_FRAME_BYTES + 1) as u32).to_le_bytes();
+        assert!(matches!(
+            reader.push(&over),
+            Err(IpcError::FrameTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn a_large_but_legal_frame_is_buffered_exactly_and_no_more() {
+        let body = format!(
+            r#"{{"type":"status","payload":{{"protocol_version":2,"service_version":"{}","protected":false,"host_isolated":false,"uptime_secs":0,"frozen_processes":[],"active_alerts":0,"watched_directories":[],"captured_at_ms":0}}}}"#,
+            "v".repeat(MAX_FRAME_BYTES - 400)
+        );
+        let message = IpcMessage::from_json(&body).expect("a legal frame just under the cap");
+        let frame = message.to_frame().expect("frame");
+        let mut reader = FrameReader::new();
+
+        // Two reads: the header plus one byte, then a read that overshoots the frame.
+        reader.push(&frame[..FRAME_HEADER_LEN + 1]).expect("push");
+        let mut padded = frame[FRAME_HEADER_LEN + 1..].to_vec();
+        padded.extend_from_slice(&[0xAA; 4096]);
+        reader.push(&padded).expect("push");
+        assert_eq!(
+            reader.buffered(),
+            frame.len(),
+            "bytes past the declared body are discarded, not memorised"
+        );
+        assert_eq!(reader.missing(), 0);
+        assert_eq!(reader.try_decode().expect("decode"), Some(message));
+    }
+
+    #[test]
+    fn a_complete_frame_with_broken_json_is_an_error_not_a_hang() {
+        let body = b"{not json at all}";
+        let mut frame = (body.len() as u32).to_le_bytes().to_vec();
+        frame.extend_from_slice(body);
+        let mut reader = FrameReader::new();
+        reader.push(&frame).expect("push");
+        assert!(matches!(reader.try_decode(), Err(IpcError::Json(_))));
+    }
+
+    #[test]
+    fn an_empty_read_changes_nothing() {
+        let mut reader = FrameReader::new();
+        reader.push(&[]).expect("no bytes");
+        assert_eq!(reader.buffered(), 0);
+        assert_eq!(reader.missing(), FRAME_HEADER_LEN);
+        assert_eq!(reader.try_decode().expect("nothing to decode"), None);
     }
 
     #[test]

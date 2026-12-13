@@ -30,8 +30,20 @@ use crate::authz::ClientPrivilege;
 pub const PIPE_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)";
 /// Number of pipe instances the server creates.
 pub const PIPE_INSTANCES: u32 = 4;
-/// Pipe buffer size.
+/// Pipe buffer size (also the largest single `ReadFile`).
 pub const PIPE_BUFFER_BYTES: u32 = 64 * 1024;
+/// How long one connected client may stay **silent** before the instance is dropped.
+///
+/// The pipe's DACL lets any interactive user connect, so a client that connects and writes
+/// nothing is not hypothetical — it is the cheapest way to occupy the one thread that serves
+/// the tray. Two seconds is far longer than a real client needs (the tray writes its frame
+/// immediately after `CreateFileW`) and short enough that a status read still lands inside
+/// the tray's own retry budget.
+pub const IPC_IDLE_TIMEOUT_MS: u64 = 2_000;
+/// How long one **started** frame may take to arrive (a slow writer cannot hold forever).
+pub const IPC_FRAME_TIMEOUT_MS: u64 = 4_000;
+/// How often the receive loop looks for bytes (and at the clock).
+const IPC_POLL_MS: u64 = 10;
 
 /// A request decoded from one frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +75,79 @@ impl std::fmt::Display for RequestError {
     }
 }
 
+/// What one tick of a receive loop should do next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceiveAction {
+    /// Keep reading.
+    Continue,
+    /// Nothing arrived in time (the client is silent, or stopped half-way).
+    TimedOut,
+}
+
+/// The deadline rule of one client connection, as a pure state machine.
+///
+/// The clock is an argument, not `Instant::now()`, so the whole table (silent client,
+/// slow writer, a frame that arrives in one burst) is tested on Linux — the Windows loop
+/// only has to obey the answer. The two budgets are separate on purpose: a silent client
+/// gets [`IPC_IDLE_TIMEOUT_MS`], while a client that has started a frame gets the longer
+/// [`IPC_FRAME_TIMEOUT_MS`] (a 1 MiB body over a busy machine is still legitimate).
+#[derive(Debug)]
+pub struct ReceiveWatch {
+    idle: std::time::Duration,
+    total: std::time::Duration,
+    opened_at: std::time::Instant,
+    first_byte_at: Option<std::time::Instant>,
+}
+
+impl ReceiveWatch {
+    /// A watch that starts now.
+    pub fn new(now: std::time::Instant) -> Self {
+        Self {
+            idle: std::time::Duration::from_millis(IPC_IDLE_TIMEOUT_MS),
+            total: std::time::Duration::from_millis(IPC_FRAME_TIMEOUT_MS),
+            opened_at: now,
+            first_byte_at: None,
+        }
+    }
+
+    /// A watch with explicit budgets (tests use milliseconds).
+    pub fn with_budgets(
+        now: std::time::Instant,
+        idle: std::time::Duration,
+        total: std::time::Duration,
+    ) -> Self {
+        Self {
+            idle,
+            total,
+            opened_at: now,
+            first_byte_at: None,
+        }
+    }
+
+    /// Feeds one tick: `has_bytes` is whether anything has arrived yet.
+    pub fn tick(&mut self, now: std::time::Instant, has_bytes: bool) -> ReceiveAction {
+        if has_bytes && self.first_byte_at.is_none() {
+            self.first_byte_at = Some(now);
+        }
+        match self.first_byte_at {
+            None => {
+                if now.duration_since(self.opened_at) >= self.idle {
+                    ReceiveAction::TimedOut
+                } else {
+                    ReceiveAction::Continue
+                }
+            }
+            Some(first) => {
+                if now.duration_since(first) >= self.total {
+                    ReceiveAction::TimedOut
+                } else {
+                    ReceiveAction::Continue
+                }
+            }
+        }
+    }
+}
+
 /// Decodes one frame into a [`Request`].
 pub fn parse_request(frame: &[u8]) -> Result<Request, RequestError> {
     match IpcMessage::from_frame(frame) {
@@ -85,11 +170,33 @@ pub fn reply_for(
     privilege: ClientPrivilege,
     now_ms: u64,
 ) -> Vec<u8> {
-    let message = match parse_request(frame) {
-        Ok(Request::Action(action)) => {
+    match parse_request(frame) {
+        Ok(request) => reply_for_request(request, dispatcher, privilege, now_ms),
+        // An undecodable frame still gets a status snapshot: the tray's polling loop uses
+        // "write a status query, read a status reply" as its only health check, and a silent
+        // connection would look like a dead service. It never executes anything.
+        Err(_) => IpcMessage::Status(dispatcher.status(now_ms))
+            .to_frame()
+            .unwrap_or_else(|_| status_fallback(now_ms)),
+    }
+}
+
+/// Produces the reply frame for one decoded request.
+///
+/// Split out of [`reply_for`] so the Windows receive loop can decode a frame it assembled
+/// itself (hardening wave 13) and still take the exact same decision path the unit tests
+/// cover on Linux.
+pub fn reply_for_request(
+    request: Request,
+    dispatcher: &dyn ActionDispatcher,
+    privilege: ClientPrivilege,
+    now_ms: u64,
+) -> Vec<u8> {
+    let message = match request {
+        Request::Action(action) => {
             IpcMessage::ActionResult(dispatcher.dispatch(&action, privilege, now_ms))
         }
-        Ok(Request::Status) | Err(_) => IpcMessage::Status(dispatcher.status(now_ms)),
+        Request::Status => IpcMessage::Status(dispatcher.status(now_ms)),
     };
 
     message
@@ -181,7 +288,7 @@ mod imp {
         FlushFileBuffers, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, PIPE_ACCESS_DUPLEX,
     };
     use windows::Win32::System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, NAMED_PIPE_MODE,
+        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PeekNamedPipe, NAMED_PIPE_MODE,
         PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
 
@@ -189,7 +296,10 @@ mod imp {
     use crate::authz;
     use crate::logging::Logger;
 
-    use super::{now_ms, reply_for, PipeServer, PIPE_BUFFER_BYTES, PIPE_INSTANCES, PIPE_SDDL};
+    use super::{
+        now_ms, reply_for, reply_for_request, PipeServer, PIPE_BUFFER_BYTES, PIPE_INSTANCES,
+        PIPE_SDDL,
+    };
 
     /// SDDL revision 1.
     const SDDL_REVISION_1: u32 = 1;
@@ -292,7 +402,7 @@ mod imp {
                 .ok()
                 .map(OwnedHandle);
 
-            serve_client(listening.0, dispatcher);
+            serve_client(listening.0, dispatcher, logger);
 
             // SAFETY: disconnects this instance before the guard closes it.
             unsafe {
@@ -380,26 +490,28 @@ mod imp {
         false
     }
 
-    fn serve_client(handle: HANDLE, dispatcher: &Arc<dyn ActionDispatcher>) {
-        let mut buffer = vec![0u8; PIPE_BUFFER_BYTES as usize];
-        let mut read: u32 = 0;
-
-        // SAFETY: buffer and count are valid; the handle is a connected pipe.
-        let ok = unsafe { ReadFile(handle, Some(&mut buffer), Some(&mut read), None) };
-
-        if ok.is_err() || read == 0 {
-            return;
-        }
-
+    fn serve_client(handle: HANDLE, dispatcher: &Arc<dyn ActionDispatcher>, logger: &Arc<Logger>) {
         // The client's own token decides whether a control action may run. This is read
         // per request: an unelevated tray cannot gain rights by reusing a connection.
         let privilege = authz::privilege(handle);
-        let frame = reply_for(
-            &buffer[..read as usize],
-            dispatcher.as_ref(),
-            privilege,
-            now_ms(),
-        );
+
+        let outcome = receive_request(handle, logger);
+        let frame = match outcome {
+            Received::Request(request) => {
+                reply_for_request(request, dispatcher.as_ref(), privilege, now_ms())
+            }
+            // A whole frame whose body was not valid JSON: answer the health check instead
+            // of going silent (the client reports a protocol mismatch).
+            Received::Malformed(detail) => {
+                logger.warn("ipc_frame_malformed", &[("detail", detail)]);
+                reply_for(&[], dispatcher.as_ref(), privilege, now_ms())
+            }
+            // A silent, half-written, oversized or closed connection: nothing to answer.
+            Received::Rejected(detail) => {
+                logger.warn("ipc_frame_rejected", &[("detail", detail)]);
+                return;
+            }
+        };
 
         // SAFETY: our own frame buffer, written into the connected pipe.
         let mut written: u32 = 0;
@@ -420,6 +532,104 @@ mod imp {
         // SAFETY: the handle is a connected pipe owned by this loop.
         unsafe {
             let _ = FlushFileBuffers(handle);
+        }
+    }
+
+    /// What one connection produced.
+    enum Received {
+        /// A complete, decodable request.
+        Request(super::Request),
+        /// A complete frame whose body was not a message this build understands.
+        Malformed(String),
+        /// No usable frame: the client was silent, stopped half-way, sent an oversized
+        /// length prefix, or closed the pipe.
+        Rejected(String),
+    }
+
+    /// Reads one framed request with **two deadlines and a hard size cap**.
+    ///
+    /// The pipe is byte-mode and its DACL lets any interactive user connect, so nothing here
+    /// may trust the client: not that it sends anything, not that it finishes, and certainly
+    /// not the 4-byte length prefix it sends first. Before hardening wave 13 the server did
+    /// one blocking `ReadFile` into a 64 KiB buffer, which meant:
+    ///
+    /// * a silent client blocked the single serving thread **forever** (no deadline),
+    /// * a frame larger than 64 KiB arrived truncated and was answered as a status query,
+    /// * a body split across two writes was answered as a status query as well.
+    ///
+    /// Now the length is read first and checked ([`FrameReader`] refuses anything over
+    /// `MAX_FRAME_BYTES` before a body byte is buffered), the body is read in as many chunks
+    /// as it needs, and the clock decides when to give up ([`ReceiveWatch`]).
+    fn receive_request(handle: HANDLE, logger: &Arc<Logger>) -> Received {
+        let mut reader = blackwall_core::ipc::FrameReader::new();
+        let mut watch = super::ReceiveWatch::new(std::time::Instant::now());
+        let mut chunk = vec![0u8; PIPE_BUFFER_BYTES as usize];
+
+        loop {
+            match reader.try_decode() {
+                Ok(Some(message)) => {
+                    let request = match message {
+                        blackwall_core::ipc::IpcMessage::UserAction(action) => {
+                            super::Request::Action(action)
+                        }
+                        blackwall_core::ipc::IpcMessage::Status(_) => super::Request::Status,
+                        // `Alert` and `ActionResult` are service → tray only. A client that
+                        // sends one is not asking anything, so the health check answers.
+                        other => {
+                            return Received::Malformed(format!(
+                                "message kind is not a request: {other:?}"
+                            ))
+                        }
+                    };
+                    return Received::Request(request);
+                }
+                Ok(None) => {}
+                Err(err) => return Received::Malformed(err.to_string()),
+            }
+
+            if watch.tick(std::time::Instant::now(), reader.buffered() > 0)
+                == super::ReceiveAction::TimedOut
+            {
+                logger.warn(
+                    "ipc_client_timeout",
+                    &[("buffered", reader.buffered().to_string())],
+                );
+                return Received::Rejected(format!(
+                    "the client sent {} of a frame and stopped",
+                    reader.buffered()
+                ));
+            }
+
+            let mut available: u32 = 0;
+            // SAFETY: the handle is a connected pipe; `available` is a valid out-parameter and
+            // no buffer is passed (we only ask how much there is).
+            if let Err(err) =
+                unsafe { PeekNamedPipe(handle, None, 0, None, Some(&mut available), None) }
+            {
+                return Received::Rejected(format!("PeekNamedPipe: {err}"));
+            }
+            if available == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(super::IPC_POLL_MS));
+                continue;
+            }
+
+            let wanted = reader.missing().min(PIPE_BUFFER_BYTES as usize).max(1);
+            let wanted = wanted.min(available as usize);
+            let mut read: u32 = 0;
+            // SAFETY: the slice is inside `chunk` and `read` is a valid out-parameter.
+            match unsafe { ReadFile(handle, Some(&mut chunk[..wanted]), Some(&mut read), None) } {
+                Ok(()) => {}
+                Err(err) => return Received::Rejected(format!("ReadFile: {err}")),
+            }
+            if read == 0 {
+                return Received::Rejected(
+                    "the client closed the pipe before sending a frame".to_string(),
+                );
+            }
+            if let Err(err) = reader.push(&chunk[..read as usize]) {
+                // The declared length is over the cap: do not read the body at all.
+                return Received::Rejected(err.to_string());
+            }
         }
     }
 
@@ -623,6 +833,105 @@ mod tests {
             ClientPrivilege::Unknown,
             4,
         );
+        let (message, _) = IpcMessage::from_frame(&reply)
+            .expect("parse")
+            .expect("complete");
+        assert!(matches!(message, IpcMessage::Status(_)));
+        assert!(dispatcher.calls.lock().expect("lock").is_empty());
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Hardening wave 13: a pipe message that is silent, partial, oversized or corrupt
+    // -----------------------------------------------------------------------------------
+
+    #[test]
+    fn a_silent_client_is_dropped_after_the_idle_budget() {
+        let t0 = std::time::Instant::now();
+        let mut watch = ReceiveWatch::with_budgets(
+            t0,
+            std::time::Duration::from_millis(2_000),
+            std::time::Duration::from_millis(4_000),
+        );
+        assert_eq!(watch.tick(t0, false), ReceiveAction::Continue);
+        assert_eq!(
+            watch.tick(t0 + std::time::Duration::from_millis(1_999), false),
+            ReceiveAction::Continue
+        );
+        assert_eq!(
+            watch.tick(t0 + std::time::Duration::from_millis(2_000), false),
+            ReceiveAction::TimedOut,
+            "a client that connects and says nothing must not hold the thread"
+        );
+    }
+
+    #[test]
+    fn a_frame_that_started_gets_the_longer_budget() {
+        let t0 = std::time::Instant::now();
+        let mut watch = ReceiveWatch::with_budgets(
+            t0,
+            std::time::Duration::from_millis(2_000),
+            std::time::Duration::from_millis(4_000),
+        );
+        // The first bytes arrive just before the idle budget would have expired.
+        let first = t0 + std::time::Duration::from_millis(1_500);
+        assert_eq!(watch.tick(first, true), ReceiveAction::Continue);
+        assert_eq!(
+            watch.tick(first + std::time::Duration::from_millis(3_000), true),
+            ReceiveAction::Continue,
+            "a started frame has its own budget, not the idle one"
+        );
+        assert_eq!(
+            watch.tick(first + std::time::Duration::from_millis(4_000), true),
+            ReceiveAction::TimedOut
+        );
+    }
+
+    #[test]
+    fn the_budgets_are_the_documented_ones() {
+        assert_eq!(IPC_IDLE_TIMEOUT_MS, 2_000);
+        assert_eq!(IPC_FRAME_TIMEOUT_MS, 4_000);
+        // Compile-time invariants: a silent client is dropped sooner than a slow writer, and
+        // the loop wakes often enough that a stop request is noticed promptly.
+        const {
+            assert!(IPC_IDLE_TIMEOUT_MS < IPC_FRAME_TIMEOUT_MS);
+            assert!(IPC_POLL_MS <= 50);
+        }
+    }
+
+    #[test]
+    fn a_decoded_action_takes_the_same_path_as_a_raw_frame() {
+        let dispatcher = RecordingDispatcher::new(true);
+        let action = UserAction::Terminate {
+            pid: 11,
+            group_id: None,
+        };
+        let raw = reply_for(
+            &frame_of(action.clone()),
+            &dispatcher,
+            ClientPrivilege::Elevated,
+            5,
+        );
+        let decoded = reply_for_request(
+            Request::Action(action),
+            &dispatcher,
+            ClientPrivilege::Elevated,
+            5,
+        );
+        assert_eq!(
+            raw, decoded,
+            "assembling a frame must not change the decision"
+        );
+    }
+
+    #[test]
+    fn a_partial_frame_never_executes_anything() {
+        // A header that declares a 100-byte body and a body of three bytes: the old server
+        // answered this with a status snapshot and *dropped* the rest. What matters is that
+        // nothing ran and the answer is still a valid frame.
+        let dispatcher = RecordingDispatcher::new(true);
+        let mut partial = 100u32.to_le_bytes().to_vec();
+        partial.extend_from_slice(b"{\"t");
+        let reply = reply_for(&partial, &dispatcher, ClientPrivilege::Elevated, 2);
         let (message, _) = IpcMessage::from_frame(&reply)
             .expect("parse")
             .expect("complete");

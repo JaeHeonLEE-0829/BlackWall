@@ -194,25 +194,41 @@ impl<T: PipeTransport> PipeClient<T> {
     }
 }
 
-/// Reads one complete frame out of a byte buffer, growing it as needed.
+/// Reads one complete framed reply from a byte stream.
 ///
-/// `read` is called for more bytes; it returns `Ok(0)` at end of stream.
+/// `read` is called for more bytes; it returns `Ok(0)` at end of stream. `buffer` holds
+/// bytes that were read before this call and is empty afterwards: one connection carries
+/// exactly one request and one reply, so anything past the frame is not a second message.
+///
+/// The assembly is [`blackwall_core::ipc::FrameReader`], the same state machine the service
+/// uses, which gives the tray three guarantees the old grow-a-`Vec` loop did not (hardening
+/// wave 13):
+///
+/// * a **declared** reply length over [`MAX_REPLY_BYTES`] is refused from the four header
+///   bytes alone, before a single body byte is buffered;
+/// * the buffer can never grow past one maximum frame, whatever the peer writes;
+/// * a frame split across any number of reads is assembled, and a frame whose body is not
+///   the expected JSON is a [`TransportError::Protocol`] rather than a panic or a hang.
 pub fn read_reply(
     buffer: &mut Vec<u8>,
     mut read: impl FnMut(&mut [u8]) -> Result<usize, TransportError>,
 ) -> Result<IpcMessage, TransportError> {
+    let mut reader = blackwall_core::ipc::FrameReader::new();
+    reader
+        .push(buffer)
+        .map_err(|err| TransportError::Protocol(err.to_string()))?;
+    buffer.clear();
+
     let mut chunk = [0u8; 4096];
     loop {
-        if let Some((message, consumed)) = IpcMessage::from_frame(buffer)
-            .map_err(|err| TransportError::Protocol(err.to_string()))?
-        {
-            buffer.drain(..consumed);
-            return Ok(message);
-        }
-        if buffer.len() > MAX_REPLY_BYTES {
-            return Err(TransportError::Protocol(
-                "reply exceeds the frame limit".to_string(),
-            ));
+        match reader.try_decode() {
+            Ok(Some(message)) => return Ok(message),
+            Ok(None) => {}
+            Err(err) => {
+                return Err(TransportError::Protocol(format!(
+                    "reply is not a frame this build understands: {err}"
+                )))
+            }
         }
         let count = read(&mut chunk)?;
         if count == 0 {
@@ -220,7 +236,9 @@ pub fn read_reply(
                 "service closed the pipe before replying".to_string(),
             ));
         }
-        buffer.extend_from_slice(&chunk[..count]);
+        reader
+            .push(&chunk[..count])
+            .map_err(|err| TransportError::Protocol(err.to_string()))?;
     }
 }
 
@@ -594,6 +612,83 @@ mod tests {
         let mut buffer = Vec::new();
         let error = read_reply(&mut buffer, |_chunk| Ok(0)).expect_err("must fail");
         assert!(error.to_string().contains("closed the pipe"));
+    }
+
+    #[test]
+    fn read_reply_ignores_bytes_past_the_frame_instead_of_keeping_them() {
+        let message = IpcMessage::Status(status());
+        let mut frame = message.to_frame().expect("frame");
+        frame.extend_from_slice(b"trailing garbage that is not a frame");
+        let mut buffer = Vec::new();
+        let mut sent = 0usize;
+
+        let parsed = read_reply(&mut buffer, |chunk| {
+            let remaining = frame.len() - sent;
+            let take = remaining.min(chunk.len());
+            chunk[..take].copy_from_slice(&frame[sent..sent + take]);
+            sent += take;
+            Ok(take)
+        })
+        .expect("reply");
+        assert_eq!(parsed, message);
+        assert!(buffer.is_empty(), "the caller's buffer is consumed");
+    }
+
+    #[test]
+    fn a_reply_that_declares_an_oversized_frame_is_refused_before_it_is_read() {
+        let mut buffer = 0xFFFF_FFFFu32.to_le_bytes().to_vec();
+        let mut reads = 0usize;
+        let error = read_reply(&mut buffer, |_chunk| {
+            reads += 1;
+            Ok(0)
+        })
+        .expect_err("must refuse");
+        assert!(
+            error.to_string().contains("exceeds limit") || error.to_string().contains("frame"),
+            "{error}"
+        );
+        assert_eq!(reads, 0, "the body is never read: the header was enough");
+    }
+
+    #[test]
+    fn a_reply_body_that_is_not_json_is_a_protocol_error() {
+        let body = b"not a message";
+        let mut frame = (body.len() as u32).to_le_bytes().to_vec();
+        frame.extend_from_slice(body);
+        let mut buffer = Vec::new();
+        let mut sent = 0usize;
+        let error = read_reply(&mut buffer, |chunk| {
+            let take = chunk.len().min(frame.len() - sent);
+            chunk[..take].copy_from_slice(&frame[sent..sent + take]);
+            sent += take;
+            Ok(take)
+        })
+        .expect_err("must fail");
+        assert!(matches!(error, TransportError::Protocol(_)), "{error}");
+        assert!(error.to_string().contains("not a frame"), "{error}");
+    }
+
+    #[test]
+    fn read_reply_uses_bytes_the_caller_already_holds() {
+        // The Windows transport may have read a partial frame before handing it over; the
+        // reader must consume those bytes instead of asking for them again.
+        let message = IpcMessage::Status(status());
+        let frame = message.to_frame().expect("frame");
+        let mut buffer = frame[..3].to_vec();
+        let mut sent = 0usize;
+        let parsed = read_reply(&mut buffer, |chunk| {
+            let start = 3 + sent;
+            if start >= frame.len() {
+                return Ok(0);
+            }
+            let take = chunk.len().min(frame.len() - start);
+            chunk[..take].copy_from_slice(&frame[start..start + take]);
+            sent += take;
+            Ok(take)
+        })
+        .expect("reply");
+        assert_eq!(parsed, message);
+        assert!(buffer.is_empty());
     }
 
     // -----------------------------------------------------------------------------------

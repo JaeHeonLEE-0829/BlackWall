@@ -106,6 +106,9 @@ pub struct DoctorView {
     pub buttons: Vec<ActionButton>,
     /// Failure of the last run, when it failed.
     pub error: Option<String>,
+    /// A non-fatal message about the last run (a declined UAC prompt, a repair still
+    /// running). It is a notice, not a failure: nothing was measured, nothing broke.
+    pub notice: Option<String>,
     /// How long the last run took.
     pub elapsed: String,
     /// The next run is the repair pass.
@@ -141,6 +144,7 @@ impl DoctorView {
             checks: Vec::new(),
             buttons: Vec::new(),
             error: None,
+            notice: None,
             elapsed: String::new(),
             repair_pending: false,
             raw_json: String::new(),
@@ -230,10 +234,26 @@ impl DoctorView {
         self.repair_pending = repair;
     }
 
+    /// Records a non-fatal notice about the last run (hardening wave 13).
+    ///
+    /// `None` clears it. A new document's [`DoctorView::from_document`] starts without one, so
+    /// a stale "승인을 취소했습니다" can never sit under a fresh report.
+    pub fn set_notice(&mut self, notice: Option<String>) {
+        self.notice = notice;
+    }
+
+    /// The notice line, for the panel and the dump.
+    pub fn notice_line(&self) -> Option<String> {
+        self.notice.clone()
+    }
+
     /// One-line result for the footer.
     pub fn summary_line(&self) -> String {
         if let Some(error) = &self.error {
             return format!("자가진단 실행 실패: {error}");
+        }
+        if let Some(notice) = &self.notice {
+            return notice.clone();
         }
         if !self.loaded {
             return "자가진단을 아직 실행하지 않았습니다.".to_string();
@@ -383,6 +403,9 @@ impl DoctorView {
                 button.enabled,
                 super::one_line(&button.label)
             ));
+        }
+        if let Some(notice) = self.notice_line() {
+            out.push_str(&format!("notice={}\n", super::one_line(&notice)));
         }
         super::push_field(&mut out, "error", self.error.as_deref());
         if out.ends_with(' ') {
@@ -645,6 +668,14 @@ pub fn draw(ui: &mut eframe::egui::Ui, view: &DoctorView) {
                         .color(rgb(super::Tone::Bad.rgb())),
                 );
             }
+            // A notice is amber, not red: a declined UAC prompt changed nothing.
+            if let Some(notice) = &view.notice {
+                ui.label(
+                    RichText::new(notice)
+                        .size(11.5)
+                        .color(rgb(super::Tone::Warn.rgb())),
+                );
+            }
             if let Some(export) = view.export_line() {
                 ui.label(RichText::new(export).size(11.0).color(rgb(theme::MUTED)));
             }
@@ -874,6 +905,34 @@ mod tests {
             "no run, no count"
         );
         assert!(view.fixed_line().is_none());
+    }
+
+    #[test]
+    fn a_notice_is_not_a_failure_and_a_fresh_report_clears_it() {
+        let mut view = DoctorView::from_document(&document(), "0.4s".to_string());
+        view.set_notice(Some("관리자 권한 승인을 취소했습니다".to_string()));
+        assert!(
+            view.summary_line().contains("취소"),
+            "{}",
+            view.summary_line()
+        );
+        assert!(view.loaded, "the last real report is still on screen");
+        let text = view.render_text();
+        assert!(
+            text.contains("notice=관리자 권한 승인을 취소했습니다"),
+            "{text}"
+        );
+
+        // A new document starts clean: a stale notice must never sit under a fresh report.
+        let fresh = DoctorView::from_document(&document(), String::new());
+        assert!(fresh.notice_line().is_none());
+        assert!(!fresh.render_text().contains("notice="));
+
+        // A notice on an empty tab still says something, and is not an error line.
+        let mut empty = DoctorView::new();
+        empty.set_notice(Some("수리가 계속 진행 중입니다".to_string()));
+        assert!(!empty.render_text().contains("error="));
+        assert!(empty.summary_line().contains("계속 진행"));
     }
 
     #[test]

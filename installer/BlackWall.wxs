@@ -100,6 +100,46 @@
     Group names (`SYSTEM`, `Administrators`, `Users`) rather than localized display names:
     these are the SAM account names of the built-in groups and do not change with the display
     language, which is what keeps the package working on a Korean Windows.
+
+  Where the tray comes back after an upgrade (hardening waves 11 and 13) — the honest answer:
+
+    An interactive MSI install or upgrade runs **elevated**: the bootstrapper asks for
+    administrator rights before `msiexec` starts, every immediate custom action runs in that
+    elevated process, and deferred custom actions run as `SYSTEM` in Session 0. None of those
+    can start `blackwall-tray.exe` in the user's *unelevated* session: a tray launched from an
+    elevated MSI would hold administrator rights for the whole session (exactly what the tray
+    must never do — it draws a notification icon and talks to the service over a pipe whose
+    server re-checks the caller's token per request), and a Session 0 launch has no desktop to
+    put an icon on at all. `msiexec` cannot lower a token.
+
+    So this package deliberately does **not** launch the tray. It:
+
+    1. closes the running tray politely before replacing its binary (`util:CloseApplication`,
+       10 s, then terminate — wave 11; the tray answers `WM_CLOSE` by ending its loop),
+    2. keeps the logon auto-start (`HKLM\...\CurrentVersion\Run`, value `BlackWallTray`),
+       which Windows starts **as the logging-on user**, unelevated, and
+    3. leaves the installed `blackwall-tray.exe` runnable by hand: a user who wants the icon
+       back before the next logon double-clicks it in `%ProgramFiles%\BlackWall` (or starts
+       it from a shortcut they made), and Explorer starts it with their own token. The
+       package does not create a Start-menu shortcut yet — a cosmetic gap, recorded in
+       `docs/PROGRESS.md` for the next wave rather than smuggled into an upgrade fix.
+
+    The protection itself never stops across an upgrade: `blackwall-svc.exe` is stopped and
+    restarted by the SCM (`ServiceControl Start="install" Wait="yes"`), not by the tray.
+
+    Two things are verified instead of assumed, because they are the parts a comment cannot
+    prove: `blackwall-tray.exe --elevation-plan` prints the UAC decision for a repair against
+    the token the process really holds, and the smoke test reads the tray's **embedded
+    manifest** (`mt.exe -inputresource:...;#1`) and fails if it ever says
+    `requireAdministrator` or `highestAvailable`. A tray that asked for elevation on its own
+    would break the security model regardless of who started it.
+
+    What is *not* implemented, on purpose: a scheduled task, a `RunOnce` value written by the
+    MSI, or an `explorer.exe` hand-off to relaunch the tray immediately after an upgrade.
+    Each of those either still needs a logon, runs under a token nobody verified, or hands a
+    path from an elevated process to the shell — and none of them can be proven in CI. The
+    logon start is the supported, non-elevated path; the constraint is written down here
+    rather than hidden behind a mechanism that only works on the developer's machine.
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">

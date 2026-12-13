@@ -31,6 +31,10 @@ features = [
   "Win32_Graphics_Gdi",
   "Win32_System_LibraryLoader",
   # `Shell_NotifyIconW` + `NOTIFYICONDATAW`: the balloon a frozen process earns.
+  # `ShellExecuteExW` + `SHELLEXECUTEINFOW`: the UAC (`runas`) launch of the doctor repair
+  # (hardening wave 13). `SHELLEXECUTEINFOW` carries an `HKEY` field, so the registry feature
+  # is part of the binding even though BlackWall never touches the registry from the tray.
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
+  "Win32_System_Registry",
 ]

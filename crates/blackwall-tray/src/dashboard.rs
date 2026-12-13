@@ -679,6 +679,45 @@ impl Job {
     }
 }
 
+/// The `--doctor` worker: same shape as [`Job`], but its answer is a [`run::DoctorOutcome`].
+///
+/// A doctor run can end **without a document** and still be fine (a declined UAC prompt, a
+/// repair still running after the bounded wait), so its channel carries a three-way outcome
+/// rather than `Result<Value, String>` (hardening wave 13).
+#[cfg(windows)]
+struct DoctorJob {
+    rx: std::sync::mpsc::Receiver<run::DoctorOutcome>,
+    started: std::time::Instant,
+}
+
+#[cfg(windows)]
+impl DoctorJob {
+    fn spawn(work: impl FnOnce() -> run::DoctorOutcome + Send + 'static) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(work());
+        });
+        Self {
+            rx,
+            started: std::time::Instant::now(),
+        }
+    }
+
+    fn poll(&self) -> Option<run::DoctorOutcome> {
+        match self.rx.try_recv() {
+            Ok(result) => Some(result),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(run::DoctorOutcome::Failed(
+                "자가진단 작업이 예기치 않게 중단되었습니다".to_string(),
+            )),
+        }
+    }
+
+    fn elapsed_label(&self) -> String {
+        format!("{:.1}s", self.started.elapsed().as_secs_f32())
+    }
+}
+
 #[cfg(windows)]
 struct DashboardApp {
     tab: Tab,
@@ -688,7 +727,7 @@ struct DashboardApp {
     doctor: DoctorView,
     incident: Option<incident::IncidentSummary>,
     incident_key: Option<(u32, u64)>,
-    doctor_job: Option<Job>,
+    doctor_job: Option<DoctorJob>,
     bundle_job: Option<Job>,
     recover_job: Option<Job>,
     status_job: Option<StatusJob>,
@@ -791,19 +830,40 @@ impl DashboardApp {
     }
 
     /// Runs `--doctor` (optionally with the repairs) on a worker thread.
+    ///
+    /// A repair from a standard-user tray goes through UAC (`ShellExecuteExW runas`) and the
+    /// answer comes back from a file, so the worker returns a [`run::DoctorOutcome`] rather
+    /// than a bare document: a declined prompt is a notice, not a failure (hardening wave 13).
     fn start_doctor(&mut self, repair: bool) {
         if self.doctor_job.is_some() {
             return;
         }
         self.doctor.set_repair_pending(repair);
+        self.doctor.set_notice(None);
         let program = run::svc_program();
+        let elevated = crate::elevate::is_elevated();
+        let out_dir = crate::paths::temp_dir();
+        let stamp = crate::elevate::now_ms();
         self.footer = Some(if repair {
-            "손상 파일 자동 복구를 실행하는 중…".to_string()
+            if elevated {
+                "손상 파일 자동 복구를 실행하는 중… (관리자 권한)".to_string()
+            } else {
+                "손상 파일 자동 복구를 실행하는 중… (관리자 권한 승인 창이 뜨면 [예]를 눌러 주십시오)"
+                    .to_string()
+            }
         } else {
             "자가진단을 실행하는 중…".to_string()
         });
-        self.doctor_job = Some(Job::spawn(move || {
-            run::doctor_json(&run::ProcessRunner, &program, repair)
+        self.doctor_job = Some(DoctorJob::spawn(move || {
+            run::doctor_outcome(
+                &run::ProcessRunner,
+                &run::ShellLauncher,
+                &program,
+                repair,
+                elevated,
+                &out_dir,
+                stamp,
+            )
         }));
     }
 
@@ -887,28 +947,41 @@ impl DashboardApp {
         if let Some(job) = &self.doctor_job {
             if let Some(result) = job.poll() {
                 let elapsed = job.elapsed_label();
-                match result {
-                    Ok(document) => {
-                        let repair_ran = self.doctor.repair_pending;
+                let repair_ran = self.doctor.repair_pending;
+                let notice = match result {
+                    run::DoctorOutcome::Notice(notice) => {
+                        // Nothing was measured and nothing broke (a declined UAC prompt, or a
+                        // repair still running): keep the last report on screen and say what
+                        // happened in the notice line.
+                        self.doctor.set_notice(Some(notice.clone()));
+                        Some(notice)
+                    }
+                    run::DoctorOutcome::Failed(err) => {
+                        self.doctor = DoctorView::failed(err);
+                        None
+                    }
+                    run::DoctorOutcome::Document(document) => {
                         self.doctor = DoctorView::from_document(&document, elapsed);
                         if repair_ran {
                             self.incident = incident::for_state(&self.state);
                         }
-                        // A failed check that protection depends on is worth a balloon even
-                        // when the user is looking at the window: they may close it next
-                        // second and forget. The center's cooldown keeps a repeated rescan
-                        // from chattering.
-                        let due = self.notifier.doctor(
-                            &self.doctor.overall,
-                            self.doctor.failed,
-                            std::time::Instant::now(),
-                        );
-                        if !due.is_empty() {
-                            let sink = crate::notify::doctor_sink();
-                            self.notifier.dispatch(due, sink.as_ref());
-                        }
+                        None
                     }
-                    Err(err) => self.doctor = DoctorView::failed(err),
+                };
+                // A failed check that protection depends on is worth a balloon even when the
+                // user is looking at the window: they may close it next second and forget.
+                // The center's cooldown keeps a repeated rescan from chattering. A notice
+                // (no measurement at all) raises nothing.
+                if notice.is_none() && self.doctor.loaded {
+                    let due = self.notifier.doctor(
+                        &self.doctor.overall,
+                        self.doctor.failed,
+                        std::time::Instant::now(),
+                    );
+                    if !due.is_empty() {
+                        let sink = crate::notify::doctor_sink();
+                        self.notifier.dispatch(due, sink.as_ref());
+                    }
                 }
                 self.doctor_job = None;
                 self.footer = Some(self.doctor.summary_line());
@@ -1156,11 +1229,13 @@ impl eframe::App for DashboardApp {
                 if let Some(hint) = hint {
                     line(&hint, Tone::Neutral);
                 }
-                if let Some(job) = self.doctor_job.as_ref().or(self.recover_job.as_ref()) {
-                    line(
-                        &format!("작업 진행 중 · {}", job.elapsed_label()),
-                        Tone::Accent,
-                    );
+                let busy = self
+                    .doctor_job
+                    .as_ref()
+                    .map(DoctorJob::elapsed_label)
+                    .or_else(|| self.recover_job.as_ref().map(Job::elapsed_label));
+                if let Some(elapsed) = busy {
+                    line(&format!("작업 진행 중 · {elapsed}"), Tone::Accent);
                 }
                 if let Some(footer) = self.footer.clone() {
                     line(&one_line(&footer), Tone::Neutral);

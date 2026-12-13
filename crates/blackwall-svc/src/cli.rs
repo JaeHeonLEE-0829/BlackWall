@@ -167,6 +167,16 @@ pub struct CliOptions {
     pub protect_pids: Vec<u32>,
     /// Doctor: report problems but repair nothing.
     pub no_repair: bool,
+    /// Doctor: repair (the default; written out so an elevated launch says what it does).
+    pub repair: bool,
+    /// Write the report (`--json` document or the human report) to this file instead of
+    /// stdout, then exit (`--out <PATH>`).
+    ///
+    /// The tray's `[손상 파일 자동 복구]` runs `--doctor` through `ShellExecuteExW runas`,
+    /// which hands the parent no pipe: the elevated child writes one file and the tray reads
+    /// it back with a link and size guard (hardening wave 13). Atomic (temp + rename) so a
+    /// reader never sees half a document.
+    pub out: Option<PathBuf>,
     /// Run one abuse.ch Tier 1 sync at start-up (service mode does this by default).
     pub feed_sync: bool,
     /// Run one Tier 1 sync and exit (no service loop).
@@ -236,6 +246,8 @@ impl Default for CliOptions {
             allow_multiple: false,
             protect_pids: Vec::new(),
             no_repair: false,
+            repair: false,
+            out: None,
             feed_sync: false,
             feed_sync_only: false,
             feed_sync_url: None,
@@ -254,7 +266,7 @@ USAGE:
     blackwall-svc --console --watch-dir <DIR> [--watch-dir <DIR> ...] [OPTIONS]
     blackwall-svc --service
     blackwall-svc --recover <INCIDENT_DIR> [--dry-run] [OPTIONS]
-    blackwall-svc --doctor [--json] [--no-repair]
+    blackwall-svc --doctor [--json] [--no-repair] [--out <PATH>]
     blackwall-svc --support-bundle <DIR> [--json]
     blackwall-svc --decoy-heal-check <DIR> [--json]
     blackwall-svc --exclusion-check <IMAGE> [--json]
@@ -319,6 +331,9 @@ OPTIONS:
                              metadata) into DIR\\blackwall-support-<stamp>. No dump, no AES key,
                              no links followed, and nothing repaired.
     --no-repair              With --doctor: report corrupt files but repair nothing.
+    --repair                 With --doctor: repair (the default; explicit for clarity).
+    --out <PATH>             Write the report to PATH instead of stdout (--doctor, and the
+                             tray's elevated repair, which cannot receive a pipe).
     --decoy-heal-check DIR   Re-create the decoys missing from DIR (as the service does every 5 s).
     --exclusion-check IMAGE  Would this process image be excluded from freezing? (OS/AV/sync/self)
     --allowlist-check IMAGE  What does the allowlist (--allowlist-file) say about IMAGE?
@@ -425,6 +440,14 @@ where
                     .push(u32::try_from(value).unwrap_or(u32::MAX));
             }
             "--no-repair" => options.no_repair = true,
+            "--repair" => options.repair = true,
+            "--out" => {
+                let value = take_value(&flag, inline, &mut iter)?;
+                if value.trim().is_empty() {
+                    return Err("--out expects a file path".to_string());
+                }
+                options.out = Some(PathBuf::from(value));
+            }
             "--sync-feed" => options.feed_sync = true,
             "--sync-feed-only" => {
                 options.feed_sync_only = true;
@@ -542,6 +565,13 @@ where
         return Err(
             "--overwrite and --on-conflict skip contradict each other; use --on-conflict overwrite \
              or drop --overwrite"
+                .to_string(),
+        );
+    }
+
+    if options.repair && options.no_repair {
+        return Err(
+            "--repair and --no-repair contradict each other; --repair is the default, so drop one"
                 .to_string(),
         );
     }
@@ -904,6 +934,42 @@ mod tests {
         let defaults = parse_args(&[]).expect("parse");
         assert!(!defaults.doctor && !defaults.feed_sync && !defaults.feed_sync_only);
         assert!(!defaults.json);
+        assert!(
+            !defaults.repair,
+            "repair is the default behaviour, not a set flag"
+        );
+        assert!(defaults.out.is_none());
+    }
+
+    #[test]
+    fn the_elevated_repair_argument_list_is_parsed() {
+        // Exactly the vector `blackwall_tray::elevate::doctor_args(true, Some(out))` builds:
+        // the elevated child must be started with the same switch meanings a user would type.
+        let options = parse_args(&[
+            "--doctor",
+            "--repair",
+            "--json",
+            "--out",
+            "C:\\Users\\me\\AppData\\Local\\BlackWall\\temp\\doctor-elevated-1-2.json",
+        ])
+        .expect("parse");
+        assert!(options.doctor && options.repair && options.json);
+        assert!(!options.no_repair);
+        assert_eq!(
+            options.out,
+            Some(PathBuf::from(
+                "C:\\Users\\me\\AppData\\Local\\BlackWall\\temp\\doctor-elevated-1-2.json"
+            ))
+        );
+
+        // Contradictions are refused instead of silently picking a winner.
+        assert!(parse_args(&["--doctor", "--repair", "--no-repair"]).is_err());
+        assert!(parse_args(&["--doctor", "--out"]).is_err());
+        assert!(parse_args(&["--doctor", "--out", "  "]).is_err());
+
+        // The rescan vector the tray uses has no `--out` and no repair.
+        let rescan = parse_args(&["--doctor", "--no-repair", "--json"]).expect("parse");
+        assert!(rescan.no_repair && !rescan.repair && rescan.out.is_none());
     }
 
     #[test]

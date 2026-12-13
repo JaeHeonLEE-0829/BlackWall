@@ -1884,21 +1884,36 @@ fn check_service_recovery(env: &DoctorEnv, recovery: &dyn RecoveryBackend) -> Ch
     }
 }
 
-/// Runs the doctor, prints the report and returns the process exit code.
+/// Runs the doctor, prints (or writes) the report and returns the process exit code.
+///
+/// `--out <PATH>` writes the same bytes stdout would carry to a file instead, atomically
+/// (temp in the same folder, then rename) so a reader can never see half a document.
+/// That path exists for one caller: the tray's elevated repair, which is launched with
+/// `ShellExecuteExW` and therefore has no pipe to its parent (hardening wave 13).
 pub fn run(options: &CliOptions) -> u8 {
     let env = DoctorEnv::from_cli(options);
     let report = check_all(&env);
 
-    if options.json {
+    let text = if options.json {
         match serde_json::to_string_pretty(&report) {
-            Ok(text) => println!("{text}"),
+            Ok(text) => text,
             Err(err) => {
                 eprintln!("[doctor] cannot serialise the report: {err}");
                 return crate::recover_cli::EXIT_USAGE;
             }
         }
     } else {
-        print_human(&report);
+        human_report(&report)
+    };
+
+    match options.out.as_deref() {
+        Some(path) => {
+            if let Err(err) = write_report(path, &text) {
+                eprintln!("[doctor] cannot write {}: {err}", path.display());
+                return crate::recover_cli::EXIT_USAGE;
+            }
+        }
+        None => println!("{text}"),
     }
 
     if report.has_failures() {
@@ -1908,47 +1923,82 @@ pub fn run(options: &CliOptions) -> u8 {
     }
 }
 
-fn print_human(report: &DoctorReport) {
-    println!(
-        "BlackWall doctor — schema {} platform={} elevated={}",
+/// Writes the report atomically: `<name>.tmp-<pid>` then rename over the target.
+///
+/// The rename is the moment the file becomes the report; a tray that reads the path at any
+/// other time either sees the previous file or the complete new one. The temporary file is
+/// removed on failure so a repaired run never leaves a `.tmp-…` behind in the user's folder.
+fn write_report(path: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let temporary = path.with_file_name(format!(
+        "{}.tmp-{}",
+        path.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "doctor.json".to_string()),
+        std::process::id()
+    ));
+    if let Err(err) = std::fs::write(&temporary, text.as_bytes()) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&temporary, path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// The human report as a string (the same text `print_human` used to print).
+fn human_report(report: &DoctorReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "BlackWall doctor — schema {} platform={} elevated={}\n",
         report.schema_version, report.platform, report.elevated
-    );
+    ));
     for check in &report.checks {
-        println!(
-            "{:<4}  {:<15} {}",
+        out.push_str(&format!(
+            "{:<4}  {:<15} {}\n",
             check.status.name(),
             check.id,
             check.detail
-        );
+        ));
         if let Some(hint) = &check.remediation {
-            println!("      hint: {hint}");
+            out.push_str(&format!("      hint: {hint}\n"));
         }
         if let Some(action) = &check.action {
-            println!("      did:  {action}");
+            out.push_str(&format!("      did:  {action}\n"));
         }
     }
     if report.fixed > 0 {
-        println!(
-            "auto-fixed: {} check(s) were repaired by this run",
+        out.push_str(&format!(
+            "auto-fixed: {} check(s) were repaired by this run\n",
             report.fixed
-        );
+        ));
     }
-    println!(
-        "summary: {} pass, {} warn, {} fail, {} auto-fixed — overall {}",
+    out.push_str(&format!(
+        "summary: {} pass, {} warn, {} fail, {} auto-fixed — overall {}\n",
         report.passed,
         report.warned,
         report.failed,
         report.fixed,
         report.overall.name()
-    );
+    ));
     if let Some(reason) = report
         .checks
         .iter()
         .find(|check| check.status == CheckStatus::Fail)
         .map(|check| check.id)
     {
-        println!("first failure: {reason}");
+        out.push_str(&format!("first failure: {reason}\n"));
     }
+    out
+}
+
+#[allow(dead_code)]
+fn print_human(report: &DoctorReport) {
+    print!("{}", human_report(report));
 }
 
 /// Convenience used by `--doctor` tests and by the installer: the number of failing checks.
@@ -3243,6 +3293,81 @@ mod tests {
             .expect("service-recovery in the document");
         assert_eq!(recovery["fixed"], true);
         assert_eq!(recovery["status"], "WARN");
+        std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Hardening wave 13: the elevated repair's `--out` contract
+    // -----------------------------------------------------------------------------------
+
+    #[test]
+    fn a_report_written_with_out_is_the_same_bytes_and_leaves_no_temp_file() {
+        let dir = temp_dir("out-json");
+        let path = dir.join("doctor.json");
+        let text = r#"{"schema_version":1,"overall":"PASS","checks":[]}"#;
+
+        write_report(&path, text).expect("write");
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), text);
+
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .expect("dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "the atomic write leaves no temporary file: {leftovers:?}"
+        );
+
+        // A second write replaces the first (that is what the rename is for): the elevated
+        // run must never append to, or leave, an older document.
+        write_report(&path, r#"{"overall":"WARN"}"#).expect("replace");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            r#"{"overall":"WARN"}"#
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_missing_parent_folder_is_created_for_the_out_report() {
+        let dir = temp_dir("out-parent");
+        let path = dir.join("nested").join("deeper").join("doctor.json");
+        write_report(&path, "{}").expect("write");
+        assert!(path.is_file());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_failed_out_write_reports_the_error_and_leaves_nothing_behind() {
+        let dir = temp_dir("out-fail");
+        // A directory where the file should go: the rename cannot replace it.
+        let path = dir.join("doctor.json");
+        std::fs::create_dir_all(&path).expect("dir in the way");
+        assert!(write_report(&path, "{}").is_err());
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .expect("dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            leftovers,
+            vec!["doctor.json".to_string()],
+            "the temporary file is removed when the rename fails"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_human_report_is_the_same_text_with_or_without_out() {
+        let env = healthy_env("out-human");
+        let report = check_all(&env);
+        let text = human_report(&report);
+        assert!(text.starts_with("BlackWall doctor — schema"));
+        assert!(text.contains("summary: "));
+        assert!(text.contains("overall "));
+        assert!(text.lines().count() >= report.checks.len());
         std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
     }
 }

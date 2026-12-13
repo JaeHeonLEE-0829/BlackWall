@@ -594,6 +594,20 @@ function Invoke-StaticChecks {
         if (Test-Path $closeWindowSource) { $closeWindowText = Get-Content -Path $closeWindowSource -Raw -Encoding UTF8 }
         Assert-True -Condition ($closeWindowText -match 'WM_CLOSE') -Message "the tray has a window procedure that answers WM_CLOSE (crates/blackwall-tray/src/close_window.rs)" | Out-Null
         Assert-True -Condition ($closeWindowText -match 'WS_OVERLAPPED') -Message "the close window is an ordinary top-level window, so EnumWindows (and CloseApplication) reaches it" | Out-Null
+
+        # Hardening wave 13: where the tray comes back after an upgrade, and what must never
+        # launch it. Windows Installer runs every custom action elevated or as SYSTEM, so it
+        # *cannot* start a process in the user's unelevated session; a tray started by the MSI
+        # would hold administrator rights for a notification icon. The package therefore
+        # registers the logon auto-start (HKLM ...\Run, which Windows starts as the logging-on
+        # user) and nothing else, and the binary's own manifest is checked at run time so the
+        # tray is never elevated whichever way it is started.
+        Assert-True -Condition ($wxsCode -match 'Key="SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run"') -Message "the MSI registers the tray's logon auto-start — the only non-elevated start path" | Out-Null
+        Assert-True -Condition ($wxsCode -match 'Name="BlackWallTray"') -Message "the logon value is named BlackWallTray" | Out-Null
+        $trayLaunchAction = $wxsCode -match '(?s)<CustomAction[^>]*blackwall-tray'
+        Assert-True -Condition (-not $trayLaunchAction) -Message "no custom action launches the tray (an MSI-launched tray would run elevated)" | Out-Null
+        $elevationInPackage = $wxsCode -match 'requireAdministrator|highestAvailable|requestedExecutionLevel'
+        Assert-True -Condition (-not $elevationInPackage) -Message "the package never asks for elevation on the tray's behalf" | Out-Null
     }
 
 }
@@ -2020,6 +2034,158 @@ try {
             Write-Summary ("[smoke] saved the doctor report to " + $doctorCopy)
         }
     }
+
+    # 10c-A. Hardening wave 13: the elevated repair's file contract, and a pipe peer that
+    #        lies. Four facts, all of them things a comment cannot prove:
+    #        (a) `blackwall-svc --doctor --json --out <file>` writes the document to a file and
+    #            nothing to stdout — the only channel an elevated child has (`ShellExecuteExW`
+    #            hands the parent no pipe),
+    #        (b) `blackwall-tray --doctor-from-out` reads that file back through the same link
+    #            and size guard the live path uses, and consumes it,
+    #        (c) a report that is too large is refused, not loaded,
+    #        (d) `--elevation-plan` names the privilege decision, and `runas` follows the token
+    #            this process actually holds.
+    $elevOutDir = Join-Path $env:TEMP ("BlackWallElevOut_CI_" + $stamp)
+    New-Item -ItemType Directory -Path $elevOutDir -Force | Out-Null
+    $elevOut = Join-Path $elevOutDir "doctor-elevated.json"
+    $outRun = Invoke-Svc -SvcArgs @(
+        "--doctor", "--repair", "--json", "--out", $elevOut,
+        "--intel-dir", (Join-Path $elevOutDir "intel"),
+        "--quarantine-dir", (Join-Path $elevOutDir "Quarantine"),
+        "--allowlist-file", (Join-Path $elevOutDir "allowlist.json"),
+        "--watch-dir", $SandboxDir
+    ) -Label "doctor-out"
+    Write-Summary ("[smoke] doctor --out: exit=" + $outRun.ExitCode + " stdout_bytes=" + $outRun.Stdout.Length)
+    Assert-True -Condition ($outRun.ExitCode -eq 0) -Message ("--doctor --out exits 0 (got " + $outRun.ExitCode + ")") | Out-Null
+    Assert-True -Condition ($outRun.Stdout.Trim().Length -eq 0) -Message ("--doctor --out writes nothing to stdout (got " + $outRun.Stdout.Length + " chars)") | Out-Null
+    Assert-True -Condition (Test-Path -LiteralPath $elevOut) -Message ("--doctor --out created " + $elevOut) | Out-Null
+    $elevDocument = $null
+    if (Test-Path -LiteralPath $elevOut) {
+        $elevDocument = ConvertFrom-JsonDocument -Text (Get-Content -Path $elevOut -Raw -Encoding UTF8)
+    }
+    Assert-True -Condition ($null -ne $elevDocument) -Message "the --out document is valid JSON" | Out-Null
+    if ($null -ne $elevDocument) {
+        $elevChecks = @(Get-JsonField -Document $elevDocument -Name "checks")
+        $elevSchema = Get-JsonField -Document $elevDocument -Name "schema_version"
+        Write-Summary ("[smoke] doctor --out document: schema=" + $elevSchema + " checks=" + $elevChecks.Count)
+        Assert-True -Condition ($elevSchema -eq 1) -Message ("the --out document keeps schema 1 (got " + $elevSchema + ")") | Out-Null
+        Assert-True -Condition ($elevChecks.Count -eq 14) -Message ("the --out document carries 14 checks (got " + $elevChecks.Count + ")") | Out-Null
+    }
+
+    # (b) The tray reads it back exactly as the elevated worker would, and deletes it.
+    $fromOut = Invoke-Tray -TrayArgs @("--doctor-from-out", $elevOut)
+    Write-Summary ("[smoke] tray --doctor-from-out: exit=" + $fromOut.ExitCode)
+    Assert-True -Condition ($fromOut.ExitCode -eq 0) -Message ("--doctor-from-out reads an elevated report (got " + $fromOut.ExitCode + ")") | Out-Null
+    Assert-True -Condition ($fromOut.Output.Contains("doctor overall=")) -Message ("the read-back became the doctor view model") | Out-Null
+    Assert-True -Condition ($fromOut.Output.Contains("checks=14")) -Message ("the read-back carries all 14 checks") | Out-Null
+    Assert-True -Condition ($fromOut.Output.Contains("elevated=")) -Message "the read-back carries the run's own elevation field" | Out-Null
+    Assert-True -Condition (Test-Path -LiteralPath $elevOut) -Message "reading a named report does not delete it (only the live repair discards its own temp file)" | Out-Null
+
+    # (c) The size cap is a guard, not a sentence: a 5 MiB file is refused unread.
+    $hugeOut = Join-Path $elevOutDir "huge-report.json"
+    [System.IO.File]::WriteAllBytes($hugeOut, (New-Object byte[] (5 * 1024 * 1024)))
+    $hugeRun = Invoke-Tray -TrayArgs @("--doctor-from-out", $hugeOut)
+    Write-Summary ("[smoke] tray refused an oversized report: exit=" + $hugeRun.ExitCode)
+    Assert-True -Condition ($hugeRun.ExitCode -eq 3) -Message ("an oversized report is a failure, not a load (got " + $hugeRun.ExitCode + ")") | Out-Null
+    Assert-True -Condition ($hugeRun.Output.Contains("report cap")) -Message ("the refusal names the report cap: " + $hugeRun.Output) | Out-Null
+    Assert-True -Condition (Test-Path -LiteralPath $hugeOut) -Message "a refused report is left where its owner put it" | Out-Null
+
+    # (d) The privilege decision, against the token this runner really holds.
+    $planRun = Invoke-Tray -TrayArgs @("--elevation-plan")
+    Write-Summary ("[smoke] tray --elevation-plan: exit=" + $planRun.ExitCode)
+    Assert-True -Condition ($planRun.ExitCode -eq 0) -Message ("--elevation-plan exits 0 (got " + $planRun.ExitCode + ")") | Out-Null
+    $tokenElevated = $null
+    $rescanRunas = $null
+    $repairRunas = $null
+    foreach ($planLine in ($planRun.Output -split "`r?`n")) {
+        if ($planLine -like "elevation *") {
+            if ($planLine -match "elevated=(true|false)") { $tokenElevated = ($matches[1] -eq "true") }
+        }
+        if ($planLine -like "plan repair=false *") {
+            if ($planLine -match "runas=(true|false)") { $rescanRunas = ($matches[1] -eq "true") }
+        }
+        if ($planLine -like "plan repair=true *") {
+            if ($planLine -match "runas=(true|false)") { $repairRunas = ($matches[1] -eq "true") }
+        }
+    }
+    Write-Summary ("[smoke] elevation plan: token_elevated=" + $tokenElevated + " rescan_runas=" + $rescanRunas + " repair_runas=" + $repairRunas)
+    Assert-True -Condition ($null -ne $tokenElevated) -Message "the plan reports whether this token is elevated" | Out-Null
+    Assert-True -Condition ($rescanRunas -eq $false) -Message "a read-only rescan never asks for elevation" | Out-Null
+    Assert-True -Condition ($repairRunas -eq (-not $tokenElevated)) -Message ("a repair asks for UAC exactly when the tray is not elevated (token=" + $tokenElevated + ", runas=" + $repairRunas + ")") | Out-Null
+    Assert-True -Condition ($planRun.Output.Contains("--repair")) -Message "the repair plan spells out --repair for the elevated child" | Out-Null
+    Remove-DirectoryWithRetry -Path $elevOutDir
+
+    # (e) The tray never asks Windows for elevation in its own manifest. The MSI cannot start an
+    #     unelevated process, so the guarantee has to be that the tray — whenever and however it
+    #     starts — runs with the user's own token. `mt.exe` reads the manifest the linker embedded.
+    $mtExe = $null
+    foreach ($kitsRoot in @("${env:ProgramFiles(x86)}\Windows Kits\10\bin", "${env:ProgramFiles}\Windows Kits\10\bin")) {
+        if (Test-Path -LiteralPath $kitsRoot) {
+            $found = Get-ChildItem -Path $kitsRoot -Filter "mt.exe" -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match '\\x64\\mt\.exe$' } | Select-Object -First 1
+            if ($null -ne $found) { $mtExe = $found.FullName; break }
+        }
+    }
+    if ($null -ne $mtExe) {
+        $trayManifestPath = Join-Path $artifactsDir ("tray-manifest-" + $stamp + ".xml")
+        & $mtExe -nologo ("-inputresource:{0};#1" -f $trayExe) ("-out:{0}" -f $trayManifestPath) | Out-Null
+        if (Test-Path -LiteralPath $trayManifestPath) {
+            $manifestText = Get-Content -Path $trayManifestPath -Raw -Encoding UTF8
+            if ($null -eq $manifestText) { $manifestText = "" }
+            Write-Summary ("[smoke] tray manifest: " + (($manifestText -replace "\s+", " ").Trim()))
+            Assert-True -Condition (-not ($manifestText -match 'requireAdministrator|highestAvailable')) -Message "blackwall-tray.exe never requests elevation in its manifest" | Out-Null
+        } else {
+            Write-Summary "[smoke] WARNING: mt.exe produced no manifest (SKIP the tray manifest assertion)"
+        }
+    } else {
+        Write-Summary "[smoke] WARNING: mt.exe not found (SKIP the tray manifest assertion)"
+    }
+
+    # 10c-B. Hardening wave 13: a pipe peer that lies. The pipe's DACL lets any interactive
+    #        user connect, so the service's receive loop must survive a client that declares a
+    #        4 GiB frame, sends half a frame and leaves, sends garbage, or just sits there.
+    #        After each one the service must still answer `--status` — the difference between
+    #        "refused the message" and "the IPC thread is gone" is the whole point.
+    $statusBefore = Invoke-Tray -TrayArgs @("--status")
+    Assert-True -Condition ($statusBefore.ExitCode -eq 0) -Message ("the IPC pipe answers before the hostile peers (got " + $statusBefore.ExitCode + ")") | Out-Null
+
+    $hostileCases = @(
+        @{ Name = "oversized-header"; Bytes = ([byte[]]([BitConverter]::GetBytes([uint32]1073741824) + (New-Object byte[] 8))); Hold = 0 },
+        @{ Name = "truncated-frame"; Bytes = ([byte[]](([BitConverter]::GetBytes([uint32]200)) + (New-Object byte[] 10))); Hold = 0 },
+        @{ Name = "garbage-json"; Bytes = ([byte[]](([BitConverter]::GetBytes([uint32]8)) + [System.Text.Encoding]::UTF8.GetBytes("not json"))); Hold = 0 },
+        @{ Name = "silent-client"; Bytes = $null; Hold = 2600 }
+    )
+    foreach ($hostile in $hostileCases) {
+        $pipe = $null
+        try {
+            $pipe = New-Object System.IO.Pipes.NamedPipeClientStream(".", "BlackWallIPC", [System.IO.Pipes.PipeDirection]::InOut)
+            $pipe.Connect(4000)
+            if ($hostile.Hold -gt 0) { Start-Sleep -Milliseconds $hostile.Hold }
+            if ($null -ne $hostile.Bytes) {
+                $pipe.Write($hostile.Bytes, 0, $hostile.Bytes.Length)
+                $pipe.Flush()
+            }
+            Write-Summary ("[smoke] hostile pipe peer sent: " + $hostile.Name)
+        } catch {
+            Write-Summary ("[smoke] WARNING: hostile pipe peer " + $hostile.Name + " could not connect: " + $_)
+        } finally {
+            if ($null -ne $pipe) { $pipe.Dispose() }
+        }
+        # Give the service its idle/frame budget plus the client's own retry budget to recover.
+        $recovered = $false
+        $recoverDeadline = (Get-Date).AddSeconds(12)
+        while ((Get-Date) -lt $recoverDeadline) {
+            $probe = Invoke-Tray -TrayArgs @("--status")
+            if ($probe.ExitCode -eq 0) { $recovered = $true; break }
+            Start-Sleep -Milliseconds 500
+        }
+        Assert-True -Condition $recovered -Message ("the IPC pipe still answers after the " + $hostile.Name + " peer") | Out-Null
+    }
+    $ipcLog = ""
+    if (Test-Path $svcLog) { $ipcLog = Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue }
+    if ($null -eq $ipcLog) { $ipcLog = "" }
+    Assert-True -Condition ($ipcLog.Contains("ipc_frame_rejected")) -Message "the service logged the rejected hostile frames (ipc_frame_rejected)" | Out-Null
+    Assert-True -Condition ($ipcLog.Contains("ipc_frame_malformed")) -Message "the service logged the garbage frame (ipc_frame_malformed)" | Out-Null
+    Assert-True -Condition ($ipcLog.Contains("ipc_client_timeout")) -Message "the service dropped the silent client on its idle deadline (ipc_client_timeout)" | Out-Null
 
     # 10c-1. Crash history (hardening wave 11). A service that dies and is restarted by the
     #           SCM looks exactly like a working one from the notification area, and a service

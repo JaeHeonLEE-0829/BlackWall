@@ -130,6 +130,10 @@
 | [KH-108](#kh-108-재개-체크포인트는-최적화이므로-크기를-정해야-한다--상한과-묶음-쓰기) | 재개 체크포인트는 최적화이므로 크기를 정해야 한다 — 상한과 묶음 쓰기 | `crates/blackwall-core/src/recover.rs` | `#recovery` `#performance` `#rust` | 2026-12-13 |
 | [KH-109](#kh-109-경로는-pathbuf가-아니라-정체성으로-비교하라--verbatim-접두사와-대소문자가-살아있는-사건을-지운다) | 경로는 `PathBuf`가 아니라 정체성으로 비교하라 — verbatim 접두사와 대소문자가 살아있는 사건을 지운다 | `crates/blackwall-core/src/{links,retention}.rs`, `crates/blackwall-svc/src/hygiene.rs` | `#security` `#rust` `#hardening` | 2026-12-13 |
 | [KH-110](#kh-110-지울-수-없는-아티팩트는-지웠거나-이름을-대라--0바이트-인덱스와-읽기-전용-덤프) | 지울 수 없는 아티팩트는 "지웠거나 이름을 대라" — 0바이트 인덱스와 읽기 전용 덤프 | `crates/blackwall-core/src/retention.rs`, `scripts/ci-smoke-windows.ps1` | `#hardening` `#vm-test` `#rust` | 2026-12-13 |
+| [KH-111](#kh-111-shellexecuteexw-runas는-파이프를-주지-않는다---out-파일과-링크크기-가드를-한-쌍으로) | `ShellExecuteExW runas`는 파이프를 주지 않는다 — `--out` 파일과 링크·크기 가드를 한 쌍으로 | `crates/blackwall-tray/src/elevate.rs`, `crates/blackwall-svc/src/{cli,doctor}.rs` | `#security` `#installer` `#rust` | 2026-12-13 |
+| [KH-112](#kh-112-바이트-모드-파이프는-한-번의-readfile로-끝나지-않는다--길이-헤더를-먼저-두-개의-예산-그리고-peek) | 바이트 모드 파이프는 한 번의 `ReadFile`로 끝나지 않는다 — 길이 헤더를 먼저, 두 개의 예산, 그리고 `Peek` | `crates/blackwall-core/src/ipc.rs`(`FrameReader`), `crates/blackwall-svc/src/pipe_server.rs`, `crates/blackwall-tray/src/pipe_client.rs` | `#win32` `#hardening` `#rust` | 2026-12-13 |
+| [KH-113](#kh-113-uac-프롬프트는-자동화할-수-없다--결정-표를-순수-함수로-꺼내-실기-토큰에-대고-단정하라) | UAC 프롬프트는 자동화할 수 없다 — 결정 표를 순수 함수로 꺼내 실기 토큰에 대고 단정하라 | `crates/blackwall-tray/src/{elevate,dashboard/run}.rs`, `crates/blackwall-tray/src/main.rs`(`--elevation-plan`) | `#tooling` `#hardening` `#ui` | 2026-12-13 |
+| [KH-114](#kh-114-상승된-msi는-비승격-세션-1-프로세스를-띄울-수-없다--제약을-문서화하고-매니페스트를-ci가-검사한다) | 상승된 MSI는 비승격 세션 1 프로세스를 띄울 수 없다 — 제약을 문서화하고 매니페스트를 CI가 검사한다 | `installer/BlackWall.wxs`, `scripts/ci-smoke-windows.ps1` | `#installer` `#tray` `#security` | 2026-12-13 |
 
 ---
 
@@ -1648,3 +1652,59 @@
   - **0바이트 인덱스 파일은 판정에 쓰이지 않는다**: 사건 폴더의 나이는 폴더의 mtime이고, `Entry::read`는 링크만 거부한다. 스모크가 0바이트 3종을 가진 오래된 폴더 7개를 만들어 "가장 오래된 2개가 사라지고 5개가 남는다"를 단정한다.
   - **읽기 전용 덤프**는 플랫폼에 따라 결과가 다르다(러스트의 `remove_dir_all`은 Windows에서 POSIX 삭제 + `IGNORE_READONLY_ATTRIBUTE`를 시도한다). 그래서 스모크는 결과를 고정하지 않고 **규칙**을 단정한다: "전부 지웠거나(removed=2, errors=0) 전부 거부했고 이름을 댔거나(errors=2, exit=1)" — 어느 쪽이든 **조용히 건너뛰는 경우는 없다**. 단위 테스트는 같은 규칙을 권한 있는 계정(루트/시스템)에서도 거짓 통과하지 않도록 **장애물 자체를 프로브**해 분기한다.
 - **재발 방지 주의사항**: 무인 정리 패스를 만들 때 ① 실패가 패스를 멈추지 않는가 ② 실패가 **보고**되는가(exit 코드 포함) ③ 손상된 메타데이터가 판정을 막지 않는가 ④ 플랫폼별로 결과가 달라질 수 있는 부분을 "규칙"으로 단정했는가를 확인하십시오.
+
+### [KH-111] `ShellExecuteExW runas`는 파이프를 주지 않는다 — `--out` 파일과 링크·크기 가드를 한 쌍으로
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `crates/blackwall-tray/src/elevate.rs`, `crates/blackwall-svc/src/cli.rs`(`--out`, `--repair`), `crates/blackwall-svc/src/doctor.rs`(`write_report`), `crates/blackwall-tray/src/dashboard/run.rs`(`doctor_outcome`), `scripts/ci-smoke-windows.ps1`
+- **태그**: `#security` `#installer` `#rust`
+- **상황 / 증상**: Wave 12가 `%ProgramData%\BlackWall`을 `SYSTEM`/`Administrators` 쓰기·`Users` 읽기로 잠그자, 표준 사용자가 `[손상 파일 자동 복구]`를 눌러도 손상된 `intel.db`/`allowlist.json`을 옆으로 옮길 수 없다(의사는 "관리자 권한으로 실행"이라는 문장만 냈다). 수리는 **승격**되어야 하는데, 비승격 프로세스가 승격을 얻는 유일한 지원 경로는 셸의 `runas` 동사이고, `ShellExecuteExW`는 부모에게 **stdout 파이프를 줄 수 없다**(`hProcess`만 준다). `CreateProcess` + `STARTUPINFO`로 파이프를 물려줄 수는 있지만 그건 이미 승격된 자식이 아니라 같은 토큰의 자식이다.
+- **검증된 해결책**:
+  - 자식이 **파일에 쓴다**: `blackwall-svc --doctor --repair --json --out <PATH>`. 새 플래그 `--out`은 stdout에 쓸 바이트를 **같은 폴더의 `.tmp-<pid>` → rename**으로 쓴다(반쯤 쓰인 문서를 읽는 순간이 없다). `--repair`는 기본 동작의 **명시적 표기**이고 `--no-repair`와 함께 오면 오류다(둘 다 받아 조용히 하나를 고르면 사용자는 무엇이 바뀌었는지 모른다).
+  - 경로는 **사용자 소유 폴더**: `%LOCALAPPDATA%\BlackWall\temp\doctor-elevated-<stamp>-<pid>.json`. 승격된 자식은 같은 사용자 SID로 도는 승격 토큰이라 쓸 수 있고, 비승격 트레이는 읽고 지울 수 있다. `%ProgramData%`에 두면 정확히 그 사용자에게 `ACCESS_DENIED`가 난다(KH-106의 연장).
+  - **읽기 가드 3종**: ① `links::link_at` — 사용자가 쓸 수 있는 폴더의 재파스 포인트가 **관리자 권한으로 쓰인 파일**을 다른 곳으로 돌릴 수 있다 ② 정규 파일만 ③ 4 MiB 상한(실제 문서는 수십 KiB). 크기 초과는 **읽지 않고** 거부하며, 읽기는 **삭제하지 않는다** — 경로를 소유한 호출자(`finish`)만 자기 임시 파일을 지운다(`--doctor-from-out`으로 사용자가 지목한 파일은 남긴다).
+  - **취소는 오류가 아니다**: `ERROR_CANCELLED`(1223, `HRESULT_FROM_WIN32`)는 사용자가 UAC에서 [아니오]를 누른 것이고, 아무것도 시도되지 않았고 아무것도 바뀌지 않았다. 트레이는 이를 **통지**로 표시한다(`DoctorView.notice`, 앰버색): "관리자 권한 승인을 취소했습니다 — 수리는 실행하지 않았고, 보호 상태는 그대로입니다." 마지막 실제 보고서는 화면에 그대로 남는다.
+  - **이미 승격된 트레이는 `runas`를 쓰지 않는다**(`TokenElevation`). 갖고 있는 권리에 UAC를 다시 묻는 것은 답할 수 없는 질문이다.
+  - **시간 초과는 죽이지 않는다**: 180초(환경변수로 조정) 안에 끝나지 않으면 `TimedOut`이고, 문서가 이미 있으면 그것이 답, 없으면 "계속 진행 중"이라는 통지다. 승격된 수리를 `rename`과 `recreate` 사이에서 죽이는 것이 느린 수리보다 나쁘다.
+  - `--out` 문서는 아직 `--json`일 때만 쓴다(사람용 보고도 같은 경로를 쓸 수 있게 `human_report`를 문자열화했다 — 출력 바이트가 stdout과 **동일**하다는 것을 테스트가 단정한다).
+- **재발 방지 주의사항**: 승격이 필요한 기능을 만들 때 ① 승격된 자식과 **어떻게 대화하는가**(파이프는 없다) ② 그 파일을 **누가 쓸 수 있고 누가 읽을 수 있는가** ③ 읽기 전에 링크·크기를 검사하는가 ④ **취소를 실패로 보고하지 않는가** ⑤ 시간 초과에 프로세스를 죽여 부분 상태를 만드는가를 확인하십시오.
+
+### [KH-112] 바이트 모드 파이프는 한 번의 `ReadFile`로 끝나지 않는다 — 길이 헤더를 먼저, 두 개의 예산, 그리고 `Peek`
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `crates/blackwall-core/src/ipc.rs`(`FrameReader`), `crates/blackwall-svc/src/pipe_server.rs`(`receive_request`, `ReceiveWatch`), `crates/blackwall-tray/src/pipe_client.rs`(`read_reply`), `scripts/ci-smoke-windows.ps1`
+- **태그**: `#win32` `#hardening` `#rust`
+- **상황 / 증상**: 서비스의 `serve_client`는 `ReadFile`을 **한 번**, 64 KiB 버퍼로 호출하고 그 바이트를 `reply_for`에 넘겼다. 파이프는 `PIPE_TYPE_BYTE`이므로 그 가정은 세 가지로 깨진다: ① **아무것도 쓰지 않는 클라이언트**가 연결만 하면 `ReadFile`이 **영원히** 블록하고, 인스턴스를 하나씩 서비스하는 **단일 스레드**가 죽어 트레이 전체가 "서비스 응답 없음"이 된다(파이프 DACL은 모든 대화형 사용자에게 GRGW를 준다 — 악의가 없어도 된다) ② 64 KiB를 넘는 프레임은 **잘려서** `Incomplete`가 되고, 그 요청은 조용히 *상태 조회*로 분류되어 **액션이 실행되지 않은 채** 정상 응답처럼 보인다 ③ 두 번의 쓰기로 나뉜 프레임도 같은 방식으로 오분류된다.
+- **검증된 해결책**:
+  - **길이 헤더를 먼저 믿지 않고 검사한다**: `FrameReader`가 4바이트를 받는 즉시 선언 길이를 `MAX_FRAME_BYTES`(1 MiB)와 비교해 **본문을 한 바이트도 버퍼링하기 전에** 거부한다. 버퍼는 `4 + MAX_FRAME_BYTES`를 넘지 않고, 선언된 본문 뒤의 바이트는 **버리지 않고 무시**한다(연결당 요청 1개).
+  - **두 개의 예산**(`ReceiveWatch`, 순수 상태 기계): 첫 바이트 전에는 **2초**(`IPC_IDLE_TIMEOUT_MS`), 첫 바이트 뒤에는 **4초**(`IPC_FRAME_TIMEOUT_MS`). 시계는 인자로 주입되어 Linux에서 표 전체가 테스트된다. 2초는 트레이의 재시도 예산(연결 12회 × 100ms + 3회 읽기) 안에 들어온다.
+  - **`PeekNamedPipe` 폴링**: 10ms 간격으로 도착 바이트 수를 보고, **프레임에 아직 필요한 만큼만** `ReadFile`한다(`missing()`). 1 MiB 프레임 하나는 몇 번의 읽기로 조립되고, 위조된 헤더는 한 번의 거부로 끝난다. `PIPE_WAIT`+블로킹 핸들을 그대로 두고 overlapped로 바꾸지 않은 이유: `ConnectNamedPipe(None)`도 overlapped 규약을 요구하게 되어 수락 경로 전체를 고쳐야 한다.
+  - **클라이언트도 같은 리더**: `read_reply`가 `FrameReader`를 쓰므로 ① 선언 길이가 큰 응답은 헤더만으로 거부 ② 버퍼가 최대 프레임을 넘지 않음 ③ JSON이 아닌 본문은 `Protocol` 오류(패닉·행 없음)다.
+  - **로그로 구분**: `ipc_client_timeout`(무언 클라이언트), `ipc_frame_rejected`(위조/절단/닫힘), `ipc_frame_malformed`(완성됐지만 JSON이 아님 — 이 경우는 **상태 스냅샷**으로 답해 헬스체크를 살려 둔다). 스모크가 `System.IO.Pipes.NamedPipeClientStream`으로 네 가지 적대적 피어(4 GiB 헤더·절단 프레임·쓰레기 JSON·2.6초 침묵)를 실제로 보내고, **각각 뒤에 `--status`가 다시 답하는지**를 12초 예산으로 확인한다.
+- **재발 방지 주의사항**: 파이프/소켓 서버를 쓸 때 ① 한 번의 읽기가 메시지 하나라고 가정했는가 ② **침묵**하는 피어가 스레드를 영원히 잡을 수 있는가 ③ 길이 필드를 신뢰하는가 ④ 읽기 상한이 선언 길이와 **독립**인가 ⑤ 거부를 로그로 구분해 사후에 원인을 알 수 있는가를 확인하십시오.
+
+### [KH-113] UAC 프롬프트는 자동화할 수 없다 — 결정 표를 순수 함수로 꺼내 실기 토큰에 대고 단정하라
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `crates/blackwall-tray/src/elevate.rs`(`plan`, `finish`, `quote_argument`), `crates/blackwall-tray/src/dashboard/run.rs`(`doctor_outcome`, `ElevatedLauncher`), `crates/blackwall-tray/src/main.rs`(`--elevation-plan`, `--doctor-from-out`), `scripts/ci-smoke-windows.ps1`
+- **태그**: `#tooling` `#hardening` `#ui`
+- **상황 / 증상**: 승격 경로의 **성공**은 사람이 UAC 창에서 [예]를 눌러야만 일어나고, CI 러너는 그 창을 볼 수도 누를 수도 없다(러너 자체가 이미 승격이거나, 무인이라 프롬프트가 뜨면 잡이 멈춘다). 그런데 승격 코드를 `#[cfg(windows)]` 안에만 두면 Linux 단위 테스트는 아무것도 못 보고, Windows 스모크는 "실행해 봤더니 된다/안 된다"만 말할 수 있다.
+- **검증된 해결책**:
+  - **결정은 순수 함수**: `elevate::plan(repair, already_elevated, out_dir, stamp, pid) -> Launch { Direct{args} | Elevated{out,args} }`. 표 전체(재점검=승격 없음, 승격된 트레이의 수리=직접 실행, 표준 사용자의 수리=`runas`+`--out`)가 Linux에서 인자 벡터까지 단정된다.
+  - **실행은 주입**: `trait ElevatedLauncher`(실제는 `ShellLauncher`=`ShellExecuteExW`, 테스트는 파일을 쓰는 가짜)로 `doctor_outcome`을 통과시키면 **모든 종료 방식**(문서/거부/시간 초과+문서/시간 초과+무문서/실행 실패)이 한 번씩 검증된다. 실패 경로가 성공 경로보다 중요하다 — 거부된 UAC가 빨간 오류가 되면 사용자는 보호가 깨졌다고 믿는다.
+  - **Windows 실기에서는 토큰에 대고 단정**: `blackwall-tray --elevation-plan`이 `elevation elevated=<bool> …`와 `plan repair=false runas=…`, `plan repair=true runas=…`를 출력하고, 스모크는 **`runas`가 그 프로세스의 실제 토큰과 정확히 반대**인지 확인한다(승격이면 false, 아니면 true). UAC 창 없이 결정 표 전부를 실기에서 검증하는 방법이다.
+  - **파일 계약은 실제로 왕복**: `blackwall-svc --doctor --out`이 stdout에 **아무것도 쓰지 않고** 파일에 14검사 문서를 쓰는지, `blackwall-tray --doctor-from-out`이 그 문서를 뷰 모델로 읽는지, 5 MiB 파일은 **거부**되는지를 스모크가 실측한다(플래그가 UI 거짓말이 되지 않게 — KH-052의 규칙).
+  - **인자 인용은 따로 단정**: `ShellExecuteExW`는 `lpParameters` **한 문자열**을 받으므로 `CommandLineToArgvW` 규칙(공백·탭·따옴표에만 인용, 인용 앞 백슬래시 2배, 끝 백슬래시 2배)을 직접 구현했고, 한국어·공백·끝 백슬래시·내장 따옴표 케이스를 단위 테스트한다. 여기서 틀리면 **관리자 권한으로 다른 경로의 프로그램**이 실행된다.
+- **재발 방지 주의사항**: 자동화할 수 없는 상호작용(동의 창, 결제 확인, 서명)이 낀 기능을 만들 때 ① **결정**과 **실행**을 분리했는가 ② 실패·취소·시간 초과를 각각 테스트했는가 ③ 실기에서 **관측 가능한 형태**(출력 한 줄, 파일 하나)로 결정을 노출했는가 ④ 인자·경로 인용을 별도 테스트했는가를 확인하십시오.
+
+### [KH-114] 상승된 MSI는 비승격 세션 1 프로세스를 띄울 수 없다 — 제약을 문서화하고 매니페스트를 CI가 검사한다
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `installer/BlackWall.wxs`(머리말 "Where the tray comes back after an upgrade"), `scripts/ci-smoke-windows.ps1`(`mt.exe` 매니페스트 검사, WXS 정적 감사)
+- **태그**: `#installer` `#tray` `#security`
+- **상황 / 증상**: Wave 11이 업그레이드 때 트레이를 정중히 닫는 데까지 갔지만, **업그레이드 뒤 트레이가 돌아오는 것**은 다음 로그온(HKLM `Run`)까지 기다린다. "설치 직후 자동 복귀"를 넣으려 했으나 Windows Installer의 구조가 그것을 막는다: 대화형 설치/업그레이드는 **이미 승격**된 프로세스에서 돌고(부트스트래퍼가 관리자 권한을 먼저 받는다), immediate CA는 그 승격 토큰으로, deferred CA는 `SYSTEM`(세션 0)으로 실행된다. `msiexec`은 토큰을 **낮출 수 없고**, 세션 0에는 아이콘을 놓을 데스크톱이 없다. 즉 MSI가 트레이를 띄우면 **관리자 권한 트레이**가 되고, 그것은 트레이 설계(비승격, 세션 1, 요청마다 서버가 토큰 재확인 — KH-015)를 정면으로 깬다.
+- **검증된 해결책**:
+  - **하지 않는다, 그리고 이유를 적는다**: 패키지는 ① `util:CloseApplication`으로 트레이를 닫고 ② `HKLM\...\Run`(로그온 사용자 토큰으로 실행됨)을 유지하고 ③ 사용자가 `%ProgramFiles%\BlackWall\blackwall-tray.exe`를 직접 실행할 수 있게 둔다. `RunOnce`·예약 작업·`explorer.exe` 핸드오프는 **검증할 수 없거나** 토큰이 확인되지 않으므로 넣지 않았고, 그 사실을 WXS 머리말에 **제약 그대로** 적었다.
+  - **검증 가능한 두 가지로 대체**: ① 스모크가 `.wxs`(주석 제거 후)에서 `SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run` + `Name="BlackWallTray"`가 있는지, `CustomAction`이 `blackwall-tray`를 실행하지 **않는지**, 패키지 어디에도 `requireAdministrator|highestAvailable|requestedExecutionLevel`이 없는지를 단정한다 ② 릴리스 빌드 **바이너리의 내장 매니페스트**를 `mt.exe -inputresource:<exe>;#1 -out:<xml>`로 풀어 `requireAdministrator`/`highestAvailable`이 **없음**을 단정한다. 설치는 CI 잡에서 못 하지만, "트레이는 누가 어떻게 띄우든 승격을 요구하지 않는다"는 제품 불변식은 이렇게 실측된다.
+  - `%Windows Kits%\10\bin` 아래 `x64\mt.exe`를 찾고, 없으면 **SKIP**(빌드 툴 부재는 산출물 결함이 아니다 — WiX SKIP과 같은 규칙).
+- **재발 방지 주의사항**: 설치 프로그램이 앱을 "다시 띄우게" 만들고 싶을 때 ① 그 앱이 **어떤 토큰**으로 돌아야 하는지 먼저 정했는가 ② MSI의 CA가 그 토큰을 만들 수 있는가(없다) ③ 대안이 **CI에서 검증되는가** ④ 검증 불가능한 마법을 넣는 대신 **제약과 우회 절차**를 문서화했는가를 확인하십시오.
