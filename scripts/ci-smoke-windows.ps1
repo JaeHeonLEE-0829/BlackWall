@@ -131,6 +131,32 @@ function Write-Summary {
     Add-Content -Path $summaryPath -Value $Message -Encoding utf8
 }
 
+
+function ConvertTo-ArgumentLine {
+    # Start-Process joins -ArgumentList with single spaces and does not quote, so one argument
+    # that contains a space (a user folder, a note) arrives at the child as several arguments.
+    # Quote it here — and double a trailing backslash first, because the Win32 command-line
+    # parser reads a backslash-quote pair as an escaped quote: `"C:\Users\me\My Folder\"` would
+    # otherwise swallow its own closing quote and merge with the next argument (KH-093).
+    # Korean text needs no quoting by itself, but a Korean folder under `C:\Users\<name>`
+    # usually brings a space somewhere in the path, so both travel together.
+    param([string[]]$Arguments)
+    $parts = @()
+    foreach ($argument in $Arguments) {
+        $text = [string]$argument
+        if ($text -match '[\s"]') {
+            $trailing = [regex]::Match($text, '\\+$').Value
+            if ($trailing.Length -gt 0) {
+                $text = $text.Substring(0, $text.Length - $trailing.Length) + ($trailing + $trailing)
+            }
+            $text = $text -replace '"', '\"'
+            $text = '"' + $text + '"'
+        }
+        $parts += $text
+    }
+    return ($parts -join " ")
+}
+
 function Write-Failure {
     param([string]$Message)
     $script:failures = $script:failures + 1
@@ -249,12 +275,8 @@ function Invoke-Tray {
         }
         $reportArgs = @($TrayArgs) + @("--out", $outPath)
         # Start-Process joins -ArgumentList with spaces and does not quote, so an argument
-        # with a space (a --note) would be split into several arguments. Quote it here.
-        $quotedArgs = @()
-        foreach ($trayArg in $reportArgs) {
-            if ($trayArg -match '\s') { $quotedArgs += ('"' + $trayArg + '"') } else { $quotedArgs += $trayArg }
-        }
-        $argLine = $quotedArgs -join " "
+        # with a space (a --note, a user folder) would be split into several arguments.
+        $argLine = ConvertTo-ArgumentLine $reportArgs
         $child = Start-Process -FilePath $trayExe -ArgumentList $argLine -PassThru -NoNewWindow
         if ($null -eq $child) {
             $text = "failed to start blackwall-tray.exe"
@@ -318,11 +340,7 @@ function Invoke-Svc {
     $script:traySeq = $script:traySeq + 1
     $outPath = Join-Path $artifactsDir ($Label + "-" + $stamp + "-" + $script:traySeq + ".log")
     $errPath = $outPath + ".err"
-    $quotedArgs = @()
-    foreach ($svcArg in $SvcArgs) {
-        if ($svcArg -match '\s') { $quotedArgs += ('"' + $svcArg + '"') } else { $quotedArgs += $svcArg }
-    }
-    $argLine = $quotedArgs -join " "
+    $argLine = ConvertTo-ArgumentLine $SvcArgs
     $child = Start-Process -FilePath $svcExe -ArgumentList $argLine -PassThru -NoNewWindow -RedirectStandardOutput $outPath -RedirectStandardError $errPath
     if ($null -eq $child) {
         return @{ ExitCode = 99; Output = "failed to start blackwall-svc.exe" }
@@ -789,7 +807,7 @@ try {
         "--watchdog-report-dir", $watchdogReportDir
     ) + $protectArgs
     Write-Summary ("[smoke] starting service: " + $svcExe + " " + ($svcArgs -join " "))
-    $script:svcProcess = Start-Process -FilePath $svcExe -ArgumentList $svcArgs -PassThru -NoNewWindow -RedirectStandardOutput $svcOut -RedirectStandardError $svcErr
+    $script:svcProcess = Start-Process -FilePath $svcExe -ArgumentList (ConvertTo-ArgumentLine $svcArgs) -PassThru -NoNewWindow -RedirectStandardOutput $svcOut -RedirectStandardError $svcErr
     if ($null -eq $script:svcProcess) {
         throw "failed to start blackwall-svc"
     }
@@ -877,7 +895,7 @@ try {
     )
     Write-Summary ("[smoke] starting simulator: " + $simExe + " " + ($simArgs -join " "))
     $simStart = Get-Date
-    $script:simProcess = Start-Process -FilePath $simExe -ArgumentList $simArgs -PassThru -NoNewWindow -RedirectStandardOutput $simOut -RedirectStandardError $simErr
+    $script:simProcess = Start-Process -FilePath $simExe -ArgumentList (ConvertTo-ArgumentLine $simArgs) -PassThru -NoNewWindow -RedirectStandardOutput $simOut -RedirectStandardError $simErr
     if ($null -eq $script:simProcess) {
         throw "failed to start blackwall-sim"
     }
@@ -2110,6 +2128,113 @@ try {
         }
     }
 
+    # 10d-duodecies-a. Hardening wave 8: the recovery tab says which links it skipped.
+    #
+    #      The scan above counted two junctions. The user only sees the wizard, so the same
+    #      dry run through `--print-recover` must say "N개는 안전하게 건너뜀" in the tab and
+    #      carry the number in its text dump instead of leaving the user to wonder which
+    #      files were missing.
+    if ($null -ne $latest -and (Test-Path $linkScan)) {
+        $linkWizard = Invoke-TrayExpect -TrayArgs @("--print-recover", $latest.FullName, "--scan-dir", $linkScan) -Expected "recover links skipped="
+        Assert-True -Condition ($linkWizard.ExitCode -eq 0) -Message ("blackwall-tray --print-recover on a folder of junctions exited 0 (got " + $linkWizard.ExitCode + ")") | Out-Null
+        Assert-True -Condition ($linkWizard.Output.Contains("recover links skipped=2")) -Message "the recovery tab carries the skipped-link count from the service document" | Out-Null
+        Assert-True -Condition ($linkWizard.Output.Contains("links_note=")) -Message "the wizard prints one calm sentence about the skipped links" | Out-Null
+        $skippedTwice = ($linkWizard.Output -split "`r?`n") | Where-Object { $_.StartsWith("links_note=") -and $_.Contains("2") }
+        Assert-True -Condition ($null -ne $skippedTwice) -Message ("the sentence names the number 2: " + $linkWizard.Output) | Out-Null
+        Assert-True -Condition (-not ($linkWizard.Output -match "error=\S")) -Message "the skipped links are not reported as an error" | Out-Null
+        Write-Summary ("[smoke] tray --print-recover with junctions: " + ((($linkWizard.Output -split "`r?`n") | Where-Object { $_ -like "recover links*" -or $_ -like "links_note=*" }) -join " | "))
+    }
+
+    # 10d-duodecies-b. Hardening wave 8: every path is a Korean path with a space.
+    #
+    #      The user's Windows account is `C:\Users\이재헌` and his folders have spaces, so the
+    #      worst case for argument quoting is the *normal* case for this product. Every
+    #      command below is started through Start-Process -ArgumentList, which joins with
+    #      spaces and does not quote (KH-093), so this section is what proves the quoting.
+    $hangulRoot = Join-Path $env:TEMP ($([string]([char]0xD55C)) + $([string]([char]0xAE00)) + " " + $([string]([char]0xACBD)) + $([string]([char]0xB85C)) + " " + $([string]([char]0xD14C)) + $([string]([char]0xC2A4)))
+    Remove-Item -LiteralPath $hangulRoot -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Path $hangulRoot -Force | Out-Null
+    Write-Summary ("[smoke] hangul path: " + $hangulRoot)
+    Assert-True -Condition (Test-Path -LiteralPath $hangulRoot) -Message "the runner can create a folder whose name is Korean with a space" | Out-Null
+    if (Test-Path -LiteralPath $hangulRoot) {
+        # The recovery assistant in that folder: the document must echo the path unchanged
+        # (a mojibake or truncated path is what a broken encoding looks like).
+        $hangulIncident = Join-Path $hangulRoot ("incident_" + $stamp)
+        if ($null -ne $latest) {
+            Copy-Item -LiteralPath $latest.FullName -Destination $hangulIncident -Recurse -Force
+            $hangulRecover = Invoke-Svc -SvcArgs @("--recover", $hangulIncident, "--dry-run", "--json") -Label "recover-hangul"
+            Write-Summary ("[smoke] recover in a Korean path: exit=" + $hangulRecover.ExitCode)
+            Assert-True -Condition (@(0, 3, 4) -contains [int]$hangulRecover.ExitCode) -Message ("a recovery run in a Korean path with a space answers normally (got " + $hangulRecover.ExitCode + "); 99 would be a timeout") | Out-Null
+            $hangulDocument = ConvertFrom-JsonDocument -Text $hangulRecover.Output
+            Assert-True -Condition ($null -ne $hangulDocument) -Message "the recovery document in a Korean path is valid JSON" | Out-Null
+            if ($null -ne $hangulDocument) {
+                $echoed = [string](Get-JsonField -Document $hangulDocument -Name "incident_dir")
+                Assert-True -Condition ($echoed.Contains($([string]([char]0xD55C)) + $([string]([char]0xAE00)))) -Message ("the document echoes the Korean folder name: " + $echoed) | Out-Null
+            }
+        }
+
+        # The allowlist file and the binary live under the same Korean path.
+        $hangulList = Join-Path $hangulRoot "allowlist.json"
+        $hangulCheck = Invoke-Svc -SvcArgs @("--allowlist-check", $simExe, "--allowlist-file", $hangulList) -Label "allowlist-hangul"
+        Write-Summary ("[smoke] allowlist in a Korean path: exit=" + $hangulCheck.ExitCode)
+        Assert-True -Condition ($hangulCheck.ExitCode -eq 0) -Message ("an allowlist check in a Korean path with a space exits 0 (got " + $hangulCheck.ExitCode + ")") | Out-Null
+        Assert-True -Condition ($hangulCheck.Output.Contains($([string]([char]0xD55C)) + $([string]([char]0xAE00)))) -Message "the allowlist report echoes the Korean path" | Out-Null
+
+        # The support bundle: one folder a user can hand to a support engineer.
+        #     Built inside the Korean path, from a quarantine folder that holds a planted AES
+        #     key, so the assertions below are about the same bytes a real incident has.
+        $bundleQuarantine = Join-Path $hangulRoot "Quarantine"
+        $bundleIncidentDir = Join-Path $bundleQuarantine ("1765000000000_" + $simPid)
+        New-Item -ItemType Directory -Path $bundleQuarantine -Force | Out-Null
+        New-Item -ItemType Directory -Path $bundleIncidentDir -Force | Out-Null
+        $plantedKey = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+        $plantedKeysJson = '{"schema_version":1,"pid":1,"dump_path":"fast_rw_dump.bin","dump_bytes":64,"scanned_at_ms":1,"candidate_count":1,"truncated":false,"candidates":[{"offset":1024,"variant":"AES-256","key_len":32,"schedule_len":240,"key_hex":"' + $plantedKey + '"}]}'
+        Set-Content -LiteralPath (Join-Path $bundleIncidentDir "key_candidates.json") -Value $plantedKeysJson -Encoding ASCII
+        $plantedIncidentJson = '{"schema_version":1,"event_id":"1765000000000-1","pid":1,"group_id":1,"image_path":"C:\\BlackWallSandbox_CI\\blackwall-sim.exe","score":100,"severity":"critical","signals":[{"code":"canary_modify","weight":100,"occurrences":1,"first_seen_ms":1}],"detected_at_ms":1765000000000,"generated_at_ms":1765000000100,"frozen":true,"suspended_pids":[1],"terminated":false,"latency_ms":5,"quarantine_dir":"x","key_scan":{"path":"key_candidates.json","candidate_count":1,"truncated":false},"score_breakdown":{"total":100,"critical_threshold":100,"decisive":["canary_modify"],"lines":[],"facts":{"canary_hit":true,"trigger":"canary_file","rename_burst":0,"mass_modify":false,"entropy_spike":false,"intel_match":false,"watchdog_kill":false,"recovery_disable":false,"c2_attempt":false,"authenticode":"unsigned","exclusion":"not_excluded"},"suppressed":[],"note":"score 100 - canary modify"},"response_steps":["suspend:1:ok"],"errors":[]}'
+        Set-Content -LiteralPath (Join-Path $bundleIncidentDir "incident.json") -Value $plantedIncidentJson -Encoding UTF8
+        Set-Content -LiteralPath (Join-Path $bundleIncidentDir "fast_rw_dump.bin") -Value "RAW-PROCESS-MEMORY-MARKER" -Encoding ASCII
+
+        $bundleRun = Invoke-Svc -SvcArgs @("--support-bundle", $hangulRoot, "--quarantine-dir", $bundleQuarantine, "--json") -Label "support-bundle"
+        Write-Summary ("[smoke] support bundle: exit=" + $bundleRun.ExitCode)
+        Assert-True -Condition ($bundleRun.ExitCode -eq 0) -Message ("--support-bundle in a Korean path with a space exits 0 (got " + $bundleRun.ExitCode + ")") | Out-Null
+        $bundleReport = ConvertFrom-JsonDocument -Text $bundleRun.Output
+        Assert-True -Condition ($null -ne $bundleReport) -Message "the bundle report is valid JSON" | Out-Null
+        if ($null -ne $bundleReport) {
+            $bundleDir = [string]$bundleReport.directory
+            $bundleManifest = [string]$bundleReport.manifest
+            Write-Summary ("[smoke] support bundle directory: " + $bundleDir)
+            Assert-True -Condition ($bundleDir.Contains($([string]([char]0xD55C)) + $([string]([char]0xAE00)))) -Message "the bundle lives inside the Korean path the user named" | Out-Null
+            Assert-True -Condition ((Split-Path -Leaf $bundleDir).StartsWith("blackwall-support-")) -Message "the bundle folder is timestamped, so two exports never collide" | Out-Null
+            Assert-True -Condition (Test-Path -LiteralPath $bundleManifest) -Message "the manifest exists" | Out-Null
+            foreach ($bundleFile in @("doctor.json", "service-recovery.json", "incidents.json", "manifest.json")) {
+                Assert-True -Condition (Test-Path -LiteralPath (Join-Path $bundleDir $bundleFile)) -Message ("the bundle holds " + $bundleFile) | Out-Null
+            }
+            $bundleDoctor = Get-Content -LiteralPath (Join-Path $bundleDir "doctor.json") -Raw -Encoding UTF8 | ConvertFrom-Json
+            Assert-True -Condition (@($bundleDoctor.checks).Count -eq 12) -Message ("the bundle's doctor report has all twelve checks (got " + @($bundleDoctor.checks).Count + ")") | Out-Null
+            Assert-True -Condition ([int]$bundleDoctor.fixed -eq 0) -Message "exporting a bundle repaired nothing (fixed=0)" | Out-Null
+            $bundleText = ""
+            foreach ($bundleJson in @(Get-ChildItem -LiteralPath $bundleDir -Recurse -Filter *.json -File)) {
+                $bundleText = $bundleText + [System.IO.File]::ReadAllText($bundleJson.FullName)
+            }
+            Assert-True -Condition (-not $bundleText.Contains($plantedKey)) -Message "the recovered AES key is not in the bundle" | Out-Null
+            Assert-True -Condition (-not $bundleText.Contains("RAW-PROCESS-MEMORY-MARKER")) -Message "the memory dump is not in the bundle" | Out-Null
+            Assert-True -Condition ($bundleText.Contains("**redacted**")) -Message "the redaction placeholder is present where the planted key was" | Out-Null
+            $bundleKeys = @(Get-ChildItem -LiteralPath $bundleDir -Recurse -File -Include "key_candidates.json", "fast_rw_dump.bin")
+            Assert-True -Condition ($bundleKeys.Count -eq 0) -Message "neither key_candidates.json nor the dump was copied" | Out-Null
+            $bundleIncidents = Get-Content -LiteralPath (Join-Path $bundleDir "incidents.json") -Raw -Encoding UTF8 | ConvertFrom-Json
+            Assert-True -Condition (@($bundleIncidents).Count -ge 1) -Message "the newest incidents are summarised" | Out-Null
+            if (@($bundleIncidents).Count -ge 1) {
+                $firstIncident = @($bundleIncidents)[0]
+                Assert-True -Condition ([int]$firstIncident.key_candidates -eq 1) -Message ("the incident carries the key count, not the keys (got " + $firstIncident.key_candidates + ")") | Out-Null
+                Assert-True -Condition (@($firstIncident.signals) -contains "canary_modify") -Message "the incident summary names the signals" | Out-Null
+            }
+            $bundleManifestDoc = Get-Content -LiteralPath $bundleManifest -Raw -Encoding UTF8 | ConvertFrom-Json
+            Assert-True -Condition ([int]$bundleManifestDoc.redacted_fields -ge 1) -Message ("the manifest counts the redacted fields (" + $bundleManifestDoc.redacted_fields + ")") | Out-Null
+            Assert-True -Condition (@($bundleReport.files).Count -ge 4) -Message ("the report lists what it wrote (" + @($bundleReport.files).Count + " files)") | Out-Null
+        }
+        Assert-True -Condition (-not (Test-Path -LiteralPath (Join-Path $bundleIncidentDir "key_candidates.json.bak"))) -Message "the incident folder was not modified by the export" | Out-Null
+    }
+
     # 10d-terdecies. Hardening wave 7: the same door in the quarantine root.
     #
     #      An incident-shaped junction whose target is older than every retention budget must
@@ -2576,7 +2701,7 @@ try {
             "--run-seconds", "30"
         )
         Write-Summary ("[smoke] starting watchdog scenario: " + $simExe + " " + ($watchArgs -join " "))
-        $script:simProcess = Start-Process -FilePath $simExe -ArgumentList $watchArgs -PassThru -NoNewWindow -RedirectStandardOutput $watchSimOut -RedirectStandardError $watchSimErr
+        $script:simProcess = Start-Process -FilePath $simExe -ArgumentList (ConvertTo-ArgumentLine $watchArgs) -PassThru -NoNewWindow -RedirectStandardOutput $watchSimOut -RedirectStandardError $watchSimErr
         if ($null -eq $script:simProcess) {
             throw "failed to start blackwall-sim (watchdog scenario)"
         }
@@ -2729,8 +2854,7 @@ try {
     #     while the other probes it.
     if (Test-Path $trayExe) {
         $holdOut = Join-Path $artifactsDir ("tray-hold-" + $stamp + ".log")
-        $holdArgLine = '--instance-hold 4000 --out "' + $holdOut + '"'
-        $hold = Start-Process -FilePath $trayExe -ArgumentList $holdArgLine -PassThru -NoNewWindow
+        $hold = Start-Process -FilePath $trayExe -ArgumentList (ConvertTo-ArgumentLine @("--instance-hold", "4000", "--out", $holdOut)) -PassThru -NoNewWindow
         Start-Sleep -Milliseconds 900
         $duplicateProbe = Invoke-Tray -TrayArgs @("--instance-status")
         Write-Summary ("[smoke] tray --instance-status while a tray holds the lock: exit=" + $duplicateProbe.ExitCode)

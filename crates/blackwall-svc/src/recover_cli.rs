@@ -761,6 +761,64 @@ mod tests {
     }
 
     #[test]
+    fn a_korean_path_with_spaces_is_just_a_path() {
+        // The user's account is `C:\Users\이재헌` and his document folder has a space in it
+        // on many machines. Every path here goes through `PathBuf` and the Windows wide API,
+        // never through a command line, so the test is about the whole batch (scan, output
+        // mirroring, checkpoint, JSON) and not only about the parser (hardening wave 8).
+        let (dir, plaintext) = incident("한글 경로 테스트");
+        assert!(
+            dir.to_string_lossy().contains("한글 경로 테스트"),
+            "{}",
+            dir.display()
+        );
+        let korean_name = dir.join("분기 보고서 2026.docx.locked");
+        std::fs::write(
+            &korean_name,
+            encrypt_container(&KEY, AesMode::Cbc, &[2u8; 16], &plaintext).expect("encrypt"),
+        )
+        .expect("write");
+
+        let output = dir.join("복구 결과");
+        let request = RecoverRequest {
+            incident_dir: dir.clone(),
+            dry_run: false,
+            json: true,
+            output_dir: Some(output.clone()),
+            checkpoint: Some(output.clone()),
+            ..RecoverRequest::default()
+        };
+        assert_eq!(run(&request), EXIT_OK);
+
+        for name in ["!00_bw_canary_01.docx", "분기 보고서 2026.docx"] {
+            let written = output.join(name);
+            assert!(written.is_file(), "{} is missing", written.display());
+            assert_eq!(std::fs::read(&written).expect("read"), plaintext);
+        }
+        // The original stays, the checkpoint is a file in the Korean folder, and a resume
+        // pass proves every file the way it would on any other path.
+        assert!(dir.join("분기 보고서 2026.docx.locked").is_file());
+        assert!(
+            output
+                .join(blackwall_core::recover::CHECKPOINT_FILE)
+                .is_file(),
+            "the checkpoint lives beside the recovered files"
+        );
+        let resume = RecoverRequest {
+            incident_dir: dir.clone(),
+            dry_run: false,
+            json: true,
+            output_dir: Some(output.clone()),
+            checkpoint: Some(output.clone()),
+            resume: true,
+            ..RecoverRequest::default()
+        };
+        assert_eq!(run(&resume), EXIT_OK);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn a_dry_run_reports_without_writing() {
         let (dir, plaintext) = incident("dry");
         let request = RecoverRequest {

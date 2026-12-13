@@ -238,23 +238,51 @@ function Get-FilterAltitude {
     return ""
 }
 
+function ConvertTo-ArgumentLine {
+    # Start-Process joins -ArgumentList with single spaces and does not quote, so one argument
+    # that contains a space (a user folder, a note) arrives at the child as several arguments.
+    # Quote it here — and double a trailing backslash first, because the Win32 command-line
+    # parser reads a backslash-quote pair as an escaped quote: `"C:\Users\me\My Folder\"` would
+    # otherwise swallow its own closing quote and merge with the next argument (KH-093).
+    # Korean text needs no quoting by itself, but a Korean folder under `C:\Users\<name>`
+    # usually brings a space somewhere in the path, so both travel together.
+    param([string[]]$Arguments)
+    $parts = @()
+    foreach ($argument in $Arguments) {
+        $text = [string]$argument
+        if ($text -match '[\s"]') {
+            $trailing = [regex]::Match($text, '\\+$').Value
+            if ($trailing.Length -gt 0) {
+                $text = $text.Substring(0, $text.Length - $trailing.Length) + ($trailing + $trailing)
+            }
+            $text = $text -replace '"', '\"'
+            $text = '"' + $text + '"'
+        }
+        $parts += $text
+    }
+    return ($parts -join " ")
+}
+
 function Start-ConsoleService {
     if (-not (Test-Path $workDir)) {
         New-Item -ItemType Directory -Path $workDir -Force | Out-Null
     }
-    $arguments = @(
+    # Each argument is quoted once, by the helper: a user folder with a space (and a Korean
+    # user name) is exactly the path this product is installed under.
+    $arguments = ConvertTo-ArgumentLine @(
         "--console",
-        "--watch-dir", ('"' + $SandboxDir + '"'),
-        "--quarantine-dir", ('"' + $quarantineDir + '"'),
+        "--watch-dir", $SandboxDir,
+        "--quarantine-dir", $quarantineDir,
         "--max-seconds", $ServiceSeconds.ToString(),
-        "--log-file", ('"' + $svcLog + '"'),
+        "--log-file", $svcLog,
         "--watchdog-count", "1",
         "--verbose"
-    ) -join " "
+    )
     $script:svcProcess = Start-Process -FilePath $ServiceExe -ArgumentList $arguments -PassThru `
         -RedirectStandardOutput $svcOut -RedirectStandardError $svcErr
     Write-Line ("[driver-verify] started console service pid=" + $script:svcProcess.Id)
 }
+
 
 function Test-LogContains {
     param([string]$Path, [string]$Pattern)

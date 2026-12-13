@@ -50,6 +50,7 @@ mod recover_cli;
 mod runtime;
 mod scm_hardening;
 mod shutdown;
+mod support_bundle;
 mod watchdog;
 mod watcher;
 mod wfp;
@@ -439,6 +440,11 @@ fn main() -> ExitCode {
             .clone()
             .unwrap_or_else(config::default_allowlist_path);
         return ExitCode::from(allowlist_check(&image, &list_file, options.json));
+    }
+
+    // One-shot: one folder that says what this machine thinks (hardening wave 8).
+    if let Some(directory) = options.support_bundle.clone() {
+        return ExitCode::from(support_bundle::run(&options, &directory));
     }
 
     // One-shot: remove one decision from the allowlist file, atomically (hardening wave 7).
@@ -1056,7 +1062,13 @@ pub(crate) fn run_service_loop(
         }
 
         for event in events.drain(..) {
-            let verdict = state.on_file_event(&event, now_ms());
+            let now = now_ms();
+            // Weak evidence is collected for every event (a rename burst and a canary touch),
+            // and only the rare burst scores something (hardening wave 8).
+            if let Some(verdict) = state.note_file_activity(&event, now) {
+                log_verdict(&logger, &verdict);
+            }
+            let verdict = state.on_file_event(&event, now);
             log_verdict(&logger, &verdict);
         }
 
@@ -1083,6 +1095,9 @@ pub(crate) fn run_service_loop(
                     pid: Some(ProcessId(kernel_event.pid)),
                     old_path: None,
                 };
+                if let Some(verdict) = state.note_file_activity(&event, now) {
+                    log_verdict(&logger, &verdict);
+                }
                 let verdict = state.on_file_event(&event, now);
                 log_verdict(&logger, &verdict);
             },
@@ -1568,6 +1583,9 @@ fn handle_etw_outcome(
                 pid: Some(ProcessId(pid)),
                 old_path: None,
             };
+            if let Some(verdict) = state.note_file_activity(&event, now) {
+                log_verdict(logger, &verdict);
+            }
             let verdict = state.on_file_event(&event, now);
             log_verdict(logger, &verdict);
         }

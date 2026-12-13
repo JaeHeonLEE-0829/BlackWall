@@ -151,6 +151,15 @@ impl<C: ProcessControl + Send, N: NetworkIsolator + Send> ServiceState<C, N> {
     }
 
     /// Feeds one behavioural signal from the ETW consumer into the detector.
+    /// Feeds one ordinary file event to the weak-signal guard (renames and canary touches).
+    ///
+    /// Never fails loudly: a poisoned lock means the runtime is gone, and the caller's next
+    /// call reports that. The burst signal, when it fires, is the only scored outcome.
+    pub fn note_file_activity(&self, event: &FileEvent, now_ms: u64) -> Option<EventVerdict> {
+        let mut runtime = self.runtime.lock().ok()?;
+        runtime.note_file_activity(event, now_ms)
+    }
+
     pub fn on_signal(
         &self,
         pid: ProcessId,

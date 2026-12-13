@@ -29,6 +29,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use blackwall_core::canary;
+use blackwall_core::high_entropy::{RenameVerdict, WeakSignalGuard};
 use blackwall_core::ipc::{AlertEvent, FrozenProcess, SignalHit, StatusSnapshot, UserAction};
 use blackwall_core::pipeline::{DefenderPipeline, ResponseOutcome, FAST_DUMP_FILE};
 use blackwall_core::scorer::{BehavioralScorer, ScoreSnapshot, Severity, Signal};
@@ -42,6 +43,40 @@ use crate::allowlist::{AllowlistEntry, AllowlistMatch, AllowlistStore};
 use crate::artifacts::{self, ArtifactReport};
 use crate::exclusions::ExclusionTable;
 use crate::intel::IntelService;
+use crate::whitelist;
+
+/// What started a critical response, kept so `incident.json` can say *why*.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Trigger {
+    /// A decoy file was modified (the file is carried for the incident).
+    CanaryFile(PathBuf),
+    /// A behavioural signal reached the threshold.
+    Signal(Signal),
+    /// A decoy watchdog process was killed.
+    WatchdogKill,
+    /// A process-start hash/rule scan matched.
+    BinaryScan,
+}
+
+impl Trigger {
+    /// Stable name written to the incident (`canary_file`, `signal`, ...).
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::CanaryFile(_) => "canary_file",
+            Self::Signal(_) => "signal",
+            Self::WatchdogKill => "watchdog_kill",
+            Self::BinaryScan => "binary_scan",
+        }
+    }
+
+    /// The file that started it, when the trigger was a file event.
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            Self::CanaryFile(path) => Some(path),
+            _ => None,
+        }
+    }
+}
 
 /// Maximum depth used when walking the process tree of a suspect.
 pub const MAX_TREE_DEPTH: u8 = 8;
@@ -331,6 +366,9 @@ pub struct Runtime<C: ProcessControl, N: NetworkIsolator> {
     /// Never-freeze table (OS / AV / cloud sync / BlackWall itself), matched by image *and*
     /// directory so a payload named `svchost.exe` in `%TEMP%` is not excluded (KH-077).
     exclusions: ExclusionTable,
+    /// Bounds how often the two weak signals (high-entropy write, rename burst) may be
+    /// scored: archive work and archive unpacking must never add up to a freeze (KH-091).
+    weak: WeakSignalGuard,
 }
 
 impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
@@ -372,7 +410,17 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
             intel: None,
             ignored: 0,
             exclusions: ExclusionTable::for_this_process(),
+            weak: WeakSignalGuard::new(),
         }
+    }
+
+    /// What the weak-signal guard knows about `pid` (tests and the incident breakdown).
+    pub fn weak_signal_facts(
+        &self,
+        pid: u32,
+        now_ms: u64,
+    ) -> blackwall_core::high_entropy::WeakSignalFacts {
+        self.weak.facts(pid, now_ms)
     }
 
     /// The never-freeze table in use (tests and the doctor).
@@ -482,6 +530,10 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
         let snapshot = self
             .scorer
             .record_for_pid(pid.as_u32(), Signal::CanaryModify, now_ms);
+        // The strongest evidence there is, remembered for the weak-signal guard: a canary
+        // touch makes the next high-entropy write on a `.zip` score instead of being
+        // dismissed as archive work.
+        self.weak.note_canary(pid.as_u32(), now_ms);
 
         // `Score >= 60` is the Slow-Path band: the image is worth a digest lookup and, for
         // a suspicious process, a `yara-x` scan. A match adds +100 and escalates to Critical
@@ -495,7 +547,14 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
             };
         }
 
-        self.respond_critical(pid, &root, &snapshot, event.at_ms, now_ms)
+        self.respond_critical(
+            pid,
+            &root,
+            &snapshot,
+            &Trigger::CanaryFile(event.path.clone()),
+            event.at_ms,
+            now_ms,
+        )
     }
 
     /// Handles one behavioural signal that is not a canary event.
@@ -509,6 +568,46 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
         pid: ProcessId,
         image: &Path,
         signal: Signal,
+        now_ms: u64,
+    ) -> EventVerdict {
+        // The two weak signals are gated here too, not only in the path-aware entry points: a
+        // caller that passes `EntropySpike` without saying which file was written must not be
+        // able to score an archive save, and no caller may score one PID's weak signal twice
+        // inside a window (KH-091).
+        match signal {
+            Signal::EntropySpike => {
+                let verdict = self
+                    .weak
+                    .judge_entropy(pid.as_u32(), Path::new(""), false, now_ms);
+                if !verdict.records() {
+                    return EventVerdict::Ignored(verdict.reason());
+                }
+            }
+            Signal::MassModifyOrExtChange if !self.weak.note_direct_burst(pid.as_u32(), now_ms) => {
+                return EventVerdict::Ignored("rename_burst_already_counted");
+            }
+            _ => {}
+        }
+
+        let trigger = if signal == Signal::WatchdogKillAttempt {
+            Trigger::WatchdogKill
+        } else {
+            Trigger::Signal(signal)
+        };
+        self.score_and_respond(pid, image, signal, &trigger, now_ms)
+    }
+
+    /// Scores one signal for `pid` and responds when it is critical.
+    ///
+    /// Everything that produces a signal funnels through here, so the protected-PID check,
+    /// the signature/allowlist fast path, the never-freeze table, the intelligence escalation
+    /// and the response are the same sequence no matter which observer saw the event.
+    fn score_and_respond(
+        &mut self,
+        pid: ProcessId,
+        image: &Path,
+        signal: Signal,
+        trigger: &Trigger,
         now_ms: u64,
     ) -> EventVerdict {
         if self.protected.contains(&pid.as_u32()) {
@@ -532,7 +631,9 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
         let snapshot = self.maybe_intel_escalation(pid, &root, snapshot, now_ms, now_ms);
 
         match snapshot.severity {
-            Severity::Critical => self.respond_critical(pid, &root, &snapshot, now_ms, now_ms),
+            Severity::Critical => {
+                self.respond_critical(pid, &root, &snapshot, trigger, now_ms, now_ms)
+            }
             Severity::Suspicious => EventVerdict::Suspicious {
                 pid: pid.as_u32(),
                 score: snapshot.score,
@@ -552,6 +653,81 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
     /// Phase 2 DoD line "a decoy kill attempt freezes the attacking process immediately".
     pub fn on_watchdog_kill(&mut self, pid: ProcessId, image: &Path, now_ms: u64) -> EventVerdict {
         self.on_signal(pid, image, Signal::WatchdogKillAttempt, now_ms)
+    }
+
+    /// Handles one high-entropy write by `pid` into `written`.
+    ///
+    /// The entry point for an entropy observer (ETW `Kernel-File` naming the file object, or
+    /// the watcher's sampling pass). It is *not* an event handler that scores unconditionally:
+    /// [`blackwall_core::high_entropy::WeakSignalGuard`] refuses archive and document formats
+    /// (`benign_container`) and scores at most once per scoring window, so a program saving
+    /// three `.zip` files in ten seconds cannot add up to a freeze (KH-091).
+    pub fn on_entropy_write(
+        &mut self,
+        pid: ProcessId,
+        image: &Path,
+        written: &Path,
+        canary_hit: bool,
+        now_ms: u64,
+    ) -> EventVerdict {
+        if self.protected.contains(&pid.as_u32()) {
+            return EventVerdict::Ignored("protected_process");
+        }
+        if let Some(reason) = self.filter.skip_reason(pid, image) {
+            return EventVerdict::Ignored(reason);
+        }
+        if let Some(exclusion) = self.exclusions.classify(image) {
+            return EventVerdict::Ignored(exclusion.reason());
+        }
+
+        let verdict = self
+            .weak
+            .judge_entropy(pid.as_u32(), written, canary_hit, now_ms);
+        if !verdict.records() {
+            // Not scored, but never silent: the reason travels with the PID's facts so the
+            // next incident for this process can say why the evidence was refused.
+            return EventVerdict::Ignored(verdict.reason());
+        }
+
+        self.score_and_respond(
+            pid,
+            image,
+            Signal::EntropySpike,
+            &Trigger::Signal(Signal::EntropySpike),
+            now_ms,
+        )
+    }
+
+    /// Feeds one ordinary file event to the weak-signal guard (called for **every** event).
+    ///
+    /// Only two things are learned here and both are cheap — one window lookup per event:
+    /// a canary touch (`note_canary`) and a rename to a non-container name. When the renames
+    /// reach [`blackwall_core::high_entropy::RENAME_BURST_MIN`] the burst signal is scored
+    /// through [`Self::on_signal`] (once per window), which resolves the image and applies the
+    /// never-freeze table before anything is suspended. Returns the verdict only for the rare
+    /// event that scored something, so the caller logs bursts and nothing else (KH-084).
+    pub fn note_file_activity(&mut self, event: &FileEvent, now_ms: u64) -> Option<EventVerdict> {
+        let pid = event.pid?.as_u32();
+        if is_canary_event(event) {
+            self.weak.note_canary(pid, now_ms);
+            return None;
+        }
+        if event.action != blackwall_core::traits::FileAction::Renamed {
+            return None;
+        }
+        let verdict =
+            self.weak
+                .note_rename(Some(pid), event.old_path.as_deref(), &event.path, now_ms);
+        let RenameVerdict::Burst { .. } = verdict else {
+            return None;
+        };
+        Some(self.score_and_respond(
+            ProcessId(pid),
+            &event.path,
+            Signal::MassModifyOrExtChange,
+            &Trigger::Signal(Signal::MassModifyOrExtChange),
+            now_ms,
+        ))
     }
 
     /// Evaluates one executable against the intelligence layer and responds on a match.
@@ -585,7 +761,7 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
         let snapshot =
             self.scorer
                 .record_for_pid(pid.as_u32(), Signal::ThreatIntelOrYaraMatch, now_ms);
-        match self.respond_critical(pid, &root, &snapshot, now_ms, now_ms) {
+        match self.respond_critical(pid, &root, &snapshot, &Trigger::BinaryScan, now_ms, now_ms) {
             EventVerdict::Frozen(outcome) => IntelVerdict::Frozen(outcome),
             _ => IntelVerdict::AlreadyFrozen { pid: pid.as_u32() },
         }
@@ -635,6 +811,7 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
         pid: ProcessId,
         root: &ProcessInfo,
         snapshot: &ScoreSnapshot,
+        trigger: &Trigger,
         signal_at_ms: u64,
         now_ms: u64,
     ) -> EventVerdict {
@@ -670,13 +847,19 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
             // was recorded for another binary, so it does not apply — and that has to be in the
             // incident, not only in a log line, or the dashboard shows a freeze with no reason.
             let allowlist_evidence = self.allowlist_evidence(root);
-            match artifacts::write_quarantine_artifacts_with(
+            // Why the score justified the freeze (hardening wave 8): the arithmetic plus the
+            // measurements behind it, so the banner and the support bundle can answer "why".
+            let breakdown = self.score_breakdown_for(root, &alert, trigger, now_ms);
+            match artifacts::write_quarantine_artifacts_full(
                 dir,
                 &reported,
                 &response,
                 latency_ms,
                 now_ms,
-                allowlist_evidence.as_ref(),
+                artifacts::IncidentEvidence {
+                    allowlist: allowlist_evidence.as_ref(),
+                    breakdown: Some(&breakdown),
+                },
             ) {
                 Ok(report) => artifacts = Some(report),
                 Err(err) => artifact_error = Some(err.to_string()),
@@ -763,6 +946,60 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
             }
             _ => None,
         }
+    }
+
+    /// The score arithmetic and the measurements behind it, for `incident.json`.
+    ///
+    /// Three of the four facts come from the fast path rather than from the scorer, and they
+    /// are the ones a user asks about: was the file signed, was the program on the never-freeze
+    /// table, and what does *my* allowlist say about it. The Authenticode verdict costs one
+    /// `WinVerifyTrust` call and only on a freeze, never on the hot path.
+    fn score_breakdown_for(
+        &self,
+        root: &ProcessInfo,
+        alert: &AlertEvent,
+        trigger: &Trigger,
+        now_ms: u64,
+    ) -> artifacts::ScoreBreakdown {
+        let facts = self.weak.facts(root.pid.as_u32(), now_ms);
+        let authenticode = if root.image_path.as_os_str().is_empty() {
+            "unknown".to_string()
+        } else {
+            match whitelist::verify_authenticode(&root.image_path) {
+                whitelist::Verdict::Signed => "signed".to_string(),
+                whitelist::Verdict::Unsigned => "unsigned".to_string(),
+                whitelist::Verdict::Unknown => "unknown".to_string(),
+            }
+        };
+        let allowlist = if root.image_path.as_os_str().is_empty() {
+            None
+        } else {
+            Some(
+                self.allowlist
+                    .verdict_quietly(&root.image_path)
+                    .label()
+                    .to_string(),
+            )
+        };
+        let mut suppressed = Vec::new();
+        if let Some(reason) = facts.suppressed_entropy {
+            suppressed.push(format!("entropy_spike: {reason}"));
+        }
+        let escalated = alert.severity == Severity::Critical
+            && alert.score < blackwall_core::scorer::CRITICAL_THRESHOLD;
+        artifacts::score_breakdown(
+            alert,
+            &artifacts::BreakdownInput {
+                trigger: trigger.name().to_string(),
+                trigger_path: trigger.path().map(|path| path.display().to_string()),
+                rename_burst: facts.suspect_renames,
+                suppressed,
+                authenticode,
+                exclusion: "not_excluded".to_string(),
+                allowlist,
+                escalated,
+            },
+        )
     }
 
     /// Builds a status snapshot for the tray / pipe server.
@@ -1121,6 +1358,7 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
         }
         self.bound_actions();
         self.scorer.purge_expired(now_ms);
+        self.weak.prune(now_ms);
         self.state_stats()
     }
 
@@ -2395,5 +2633,280 @@ mod tests {
         // One housekeeping pass after the window empties the map: long uptime is flat.
         let stats = runtime.prune_stale(10_000 + blackwall_core::scorer::WINDOW_MS + 1);
         assert_eq!(stats.tracked_processes, 0, "{stats:?}");
+    }
+
+    // --------------------------------------------- weak signals (hardening wave 8)
+
+    /// A runtime whose only suspect is an unsigned program in a temp folder.
+    fn runtime_with_weak_signal_image(
+        pid: u32,
+        name: &str,
+    ) -> (
+        Runtime<MockProcessControl, MockNetworkIsolator>,
+        PathBuf,
+        CallLog,
+    ) {
+        let dir = quarantine_root(name);
+        let image = dir.join(format!("archiver_{pid}.exe"));
+        std::fs::write(&image, b"MZ-blackwall-weak-signal").expect("image");
+        let log = CallLog::new();
+        let control = MockProcessControl::with_log(log.clone());
+        control.set_tree(vec![ProcessInfo::root(pid, image.clone(), 1)]);
+        let isolator = MockNetworkIsolator::with_log(log.clone());
+        let runtime = Runtime::new(
+            RuntimeConfig::new(dir),
+            control,
+            isolator,
+            Box::new(NoFastPathFilter),
+        );
+        (runtime, image, log)
+    }
+
+    #[test]
+    fn saving_archives_is_never_evidence_of_ransomware() {
+        let (mut runtime, image, log) = runtime_with_weak_signal_image(700, "zip_saves");
+        let written = Path::new(r"C:\Users\me\Documents");
+
+        let names = ["a.zip", "b.7z", "c.gz", "d.zst", "e.docx", "f.mp4", "g.pdf"];
+        for (index, name) in names.iter().enumerate() {
+            let path = written.join(format!("{index}_{name}"));
+            let verdict = runtime.on_entropy_write(
+                ProcessId(700),
+                &image,
+                &path,
+                false,
+                1_000 + index as u64 * 100,
+            );
+            assert_eq!(
+                verdict,
+                EventVerdict::Ignored("benign_container"),
+                "{name} must not be scored"
+            );
+        }
+
+        assert!(
+            log.calls().is_empty(),
+            "nothing may be suspended: {:?}",
+            log.calls()
+        );
+        assert!(runtime.frozen_records().is_empty());
+        assert_eq!(runtime.score(700, 2_000), 0, "no points at all");
+    }
+
+    #[test]
+    fn unknown_extension_writes_score_once_per_window_and_never_reach_critical() {
+        let (mut runtime, image, log) = runtime_with_weak_signal_image(701, "unknown_writes");
+        let written = Path::new(r"C:\Users\me\Documents");
+
+        let first =
+            runtime.on_entropy_write(ProcessId(701), &image, &written.join("a.bin"), false, 1_000);
+        assert_eq!(
+            first,
+            EventVerdict::Watched {
+                pid: 701,
+                score: 45
+            }
+        );
+
+        for (index, at) in [1_100u64, 1_200, 1_300, 1_400].iter().enumerate() {
+            assert_eq!(
+                runtime.on_entropy_write(
+                    ProcessId(701),
+                    &image,
+                    &written.join(format!("{index}.bin")),
+                    false,
+                    *at,
+                ),
+                EventVerdict::Ignored("already_counted_this_window"),
+                "one window scores one write"
+            );
+        }
+        assert_eq!(runtime.score(701, 1_500), 45);
+        assert!(runtime.frozen_records().is_empty());
+        assert!(log.calls().is_empty());
+
+        // The next window may score once more: 45 again, never 90 inside one window.
+        let next = runtime.on_entropy_write(
+            ProcessId(701),
+            &image,
+            &written.join("later.bin"),
+            false,
+            1_000 + blackwall_core::high_entropy::WINDOW_MS + 1,
+        );
+        assert_eq!(
+            next,
+            EventVerdict::Watched {
+                pid: 701,
+                score: 45
+            }
+        );
+        assert!(runtime.frozen_records().is_empty(), "45 is not a freeze");
+    }
+
+    #[test]
+    fn a_rename_burst_alone_never_reaches_the_critical_threshold() {
+        let (mut runtime, _image, log) = runtime_with_weak_signal_image(702, "rename_burst");
+        let mut burst_verdict = None;
+        for index in 0..blackwall_core::high_entropy::RENAME_BURST_MIN {
+            let event = FileEvent {
+                path: PathBuf::from(format!("sandbox/report{index}.docx.locked")),
+                action: FileAction::Renamed,
+                at_ms: 1_000 + u64::from(index),
+                pid: Some(ProcessId(702)),
+                old_path: Some(PathBuf::from(format!("sandbox/report{index}.docx"))),
+            };
+            if let Some(verdict) = runtime.note_file_activity(&event, 1_000 + u64::from(index)) {
+                burst_verdict = Some(verdict);
+            }
+        }
+        assert_eq!(
+            burst_verdict,
+            Some(EventVerdict::Watched {
+                pid: 702,
+                score: 50
+            }),
+            "the burst is scored once, as a weak signal"
+        );
+
+        // A second burst in the same window scores nothing.
+        for index in 0..blackwall_core::high_entropy::RENAME_BURST_MIN {
+            let event = FileEvent {
+                path: PathBuf::from(format!("sandbox/again{index}.docx.locked")),
+                action: FileAction::Renamed,
+                at_ms: 2_000 + u64::from(index),
+                pid: Some(ProcessId(702)),
+                old_path: Some(PathBuf::from(format!("sandbox/again{index}.docx"))),
+            };
+            assert!(
+                runtime
+                    .note_file_activity(&event, 2_000 + u64::from(index))
+                    .is_none(),
+                "one window records one burst"
+            );
+        }
+
+        // A burst in the next window is 50 again: the previous one has left the window.
+        for index in 0..blackwall_core::high_entropy::RENAME_BURST_MIN {
+            let at = blackwall_core::high_entropy::WINDOW_MS + 2_000 + u64::from(index);
+            let event = FileEvent {
+                path: PathBuf::from(format!("sandbox/later{index}.docx.locked")),
+                action: FileAction::Renamed,
+                at_ms: at,
+                pid: Some(ProcessId(702)),
+                old_path: Some(PathBuf::from(format!("sandbox/later{index}.docx"))),
+            };
+            let verdict = runtime.note_file_activity(&event, at);
+            if index + 1 == blackwall_core::high_entropy::RENAME_BURST_MIN {
+                assert_eq!(
+                    verdict,
+                    Some(EventVerdict::Watched {
+                        pid: 702,
+                        score: 50
+                    })
+                );
+            }
+        }
+
+        assert!(
+            runtime.frozen_records().is_empty(),
+            "a rename burst alone must never freeze a program: {:?}",
+            log.calls()
+        );
+        assert!(!log
+            .calls()
+            .iter()
+            .any(|call| matches!(call, PlatformCall::Suspend(_))));
+    }
+
+    #[test]
+    fn a_burst_then_a_canary_records_both_lines_and_the_burst_count() {
+        let (mut runtime, _image, _log) = runtime_with_weak_signal_image(703, "burst_incident");
+        for index in 0..blackwall_core::high_entropy::RENAME_BURST_MIN {
+            let event = FileEvent {
+                path: PathBuf::from(format!("sandbox/doc{index}.locked")),
+                action: FileAction::Renamed,
+                at_ms: 1_000 + u64::from(index),
+                pid: Some(ProcessId(703)),
+                old_path: Some(PathBuf::from(format!("sandbox/doc{index}.docx"))),
+            };
+            runtime.note_file_activity(&event, 1_000 + u64::from(index));
+        }
+
+        let verdict = runtime.on_file_event(&canary_event(703), 1_500);
+        let EventVerdict::Frozen(outcome) = verdict else {
+            panic!("the canary must freeze, got {verdict:?}");
+        };
+        assert_eq!(outcome.alert.score, 150, "50 from the burst plus 100");
+
+        let document = std::fs::read_to_string(
+            outcome
+                .artifacts
+                .as_ref()
+                .expect("artifacts")
+                .incident_path
+                .clone(),
+        )
+        .expect("incident.json");
+        let document: serde_json::Value = serde_json::from_str(&document).expect("json");
+        let breakdown = &document["score_breakdown"];
+        assert_eq!(breakdown["total"], 150);
+        assert_eq!(breakdown["decisive"][0], "canary_modify");
+        assert_eq!(breakdown["facts"]["trigger"], "canary_file");
+        assert_eq!(
+            breakdown["facts"]["rename_burst"],
+            blackwall_core::high_entropy::RENAME_BURST_MIN
+        );
+        assert_eq!(breakdown["facts"]["mass_modify"], true);
+        assert!(
+            breakdown["note"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("대량 변경/확장자 변조 +50"),
+            "{breakdown}"
+        );
+    }
+
+    #[test]
+    fn the_incident_says_which_file_signature_and_allowlist_decided() {
+        let mut runtime = runtime_with_image(4242, "why");
+        let verdict = runtime.on_file_event(&canary_event(4242), 1_000);
+        let EventVerdict::Frozen(outcome) = verdict else {
+            panic!("expected a freeze");
+        };
+
+        let text = std::fs::read_to_string(
+            outcome
+                .artifacts
+                .as_ref()
+                .expect("artifacts")
+                .incident_path
+                .clone(),
+        )
+        .expect("incident.json");
+        let document: serde_json::Value = serde_json::from_str(&text).expect("json");
+        let breakdown = &document["score_breakdown"];
+
+        assert_eq!(breakdown["critical_threshold"], 100);
+        assert_eq!(breakdown["facts"]["canary_hit"], true);
+        assert!(
+            breakdown["facts"]["canary_path"]
+                .as_str()
+                .unwrap_or_default()
+                .ends_with("!00_bw_canary_01.docx"),
+            "{breakdown}"
+        );
+        // Linux has no WinVerifyTrust, so the honest answer is `unknown`, not `unsigned`.
+        assert_eq!(breakdown["facts"]["authenticode"], "unknown");
+        assert_eq!(breakdown["facts"]["exclusion"], "not_excluded");
+        assert_eq!(breakdown["facts"]["allowlist"], "not_listed");
+        assert_eq!(breakdown["lines"][0]["weight"], 100);
+        assert_eq!(breakdown["lines"][0]["occurrences"], 1);
+        assert!(
+            breakdown["note"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("서명 확인 불가"),
+            "{breakdown}"
+        );
     }
 }

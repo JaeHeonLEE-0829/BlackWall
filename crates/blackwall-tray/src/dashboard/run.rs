@@ -460,6 +460,59 @@ pub fn doctor_args(repair: bool) -> Vec<String> {
     args
 }
 
+/// Arguments for one `--support-bundle` run.
+///
+/// The bundle command takes the **parent** folder and creates `blackwall-support-<stamp>`
+/// inside it, so two exports on the same day never overwrite each other.
+pub fn support_bundle_args(dir: &Path) -> Vec<String> {
+    vec![
+        "--support-bundle".to_string(),
+        dir.display().to_string(),
+        "--json".to_string(),
+    ]
+}
+
+/// Runs `--support-bundle` and returns its report document.
+pub fn support_bundle_json(
+    runner: &dyn Runner,
+    program: &Path,
+    dir: &Path,
+) -> Result<Value, String> {
+    let output = runner.run(program, &support_bundle_args(dir))?;
+    parse_json(&output, "support-bundle")
+}
+
+/// What one `--support-bundle` run produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BundleOutcome {
+    /// Folder the bundle was created in.
+    pub directory: String,
+    /// Secret fields the service replaced (never the values themselves).
+    pub redacted: u64,
+}
+
+/// Runs `--support-bundle` and returns where the bundle went.
+pub fn run_support_bundle(
+    runner: &dyn Runner,
+    program: &Path,
+    dir: &Path,
+) -> Result<BundleOutcome, String> {
+    let document = support_bundle_json(runner, program, dir)?;
+    let directory = document
+        .get("directory")
+        .and_then(Value::as_str)
+        .filter(|directory| !directory.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| "support-bundle JSON: the report names no directory".to_string())?;
+    Ok(BundleOutcome {
+        directory,
+        redacted: document
+            .get("redacted")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+    })
+}
+
 /// Runs `--doctor` and returns the raw JSON document.
 ///
 /// The exit code is `1` when a check failed, and that document is still the answer, so the
@@ -618,6 +671,51 @@ mod tests {
             vec!["--doctor", "--json", "--no-repair"]
         );
         assert_eq!(doctor_args(true), vec!["--doctor", "--json"]);
+    }
+
+    #[test]
+    fn the_support_bundle_command_is_exactly_what_the_user_would_type() {
+        let args = support_bundle_args(Path::new(r"C:\Users\me\AppData\Local\BlackWall\support"));
+        assert_eq!(
+            args,
+            vec![
+                "--support-bundle",
+                r"C:\Users\me\AppData\Local\BlackWall\support",
+                "--json"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_support_bundle_run_reports_the_folder_it_created() {
+        let fake = Fake::ok(
+            r#"{"schema_version":1,"directory":"C:\\Users\\me\\AppData\\Local\\BlackWall\\support\\blackwall-support-20261213-093000","manifest":"…\\manifest.json","files":[],"redacted":0,"skipped_links":[],"missing":[],"warnings":[]}"#,
+        );
+        let outcome = run_support_bundle(
+            &fake,
+            Path::new("blackwall-svc.exe"),
+            Path::new(r"C:\Users\me\AppData\Local\BlackWall\support"),
+        )
+        .expect("bundle");
+        assert!(
+            outcome
+                .directory
+                .ends_with("blackwall-support-20261213-093000"),
+            "{outcome:?}"
+        );
+        assert_eq!(outcome.redacted, 0);
+        assert_eq!(
+            fake.last_args(),
+            support_bundle_args(Path::new(r"C:\Users\me\AppData\Local\BlackWall\support"))
+        );
+    }
+
+    #[test]
+    fn a_support_bundle_without_a_directory_is_an_error_not_a_guess() {
+        let fake = Fake::ok(r#"{"schema_version":1,"status":"failed","error":"denied"}"#);
+        let error = run_support_bundle(&fake, Path::new("svc"), Path::new("out"))
+            .expect_err("no directory");
+        assert!(error.contains("names no directory"), "{error}");
     }
 
     #[test]

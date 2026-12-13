@@ -317,6 +317,12 @@ pub struct RecoverView {
     pub elapsed: String,
     /// Files a previous run had already recovered (proved by digest).
     pub already_done: usize,
+    /// Links (symbolic links, junctions, mount points) the scan refused to follow.
+    ///
+    /// Reported as a calm number rather than an alarm: skipping a link is the correct
+    /// behaviour (it can point at another disk or back at the folder itself), and the user
+    /// only needs to know that some files were deliberately left out (hardening wave 8).
+    pub skipped_links: usize,
     /// `true` when the last run trusted (and re-verified) a resume checkpoint.
     pub resumed: bool,
     /// The checkpoint file the last run used.
@@ -368,6 +374,7 @@ impl RecoverView {
             error: None,
             elapsed: String::new(),
             already_done: 0,
+            skipped_links: 0,
             resumed: false,
             checkpoint: None,
             progress: None,
@@ -453,6 +460,7 @@ impl RecoverView {
         self.probable = 0;
         self.unmatched = 0;
         self.files_scanned = 0;
+        self.skipped_links = 0;
         self.summary = "사건 폴더를 지정하면 추출 키로 열 수 있는 파일을 확인합니다.".to_string();
         self.error = None;
         self.autofill_scan_dir();
@@ -568,6 +576,7 @@ impl RecoverView {
         self.failed = number(document, "failed");
         self.key_candidates = number(document, "key_candidates");
         self.already_done = number(document, "already_done");
+        self.skipped_links = number(document, "skipped_links");
         self.resumed = document
             .get("resumed")
             .and_then(Value::as_bool)
@@ -921,6 +930,22 @@ impl RecoverView {
         ))
     }
 
+    /// The calm one-liner about links the scan refused to follow.
+    ///
+    /// Wording matters: "건너뜀" plus the reason, never "위험" or "오류". A junction inside a
+    /// document folder is normal (OneDrive, a second drive), and the user's next step is to
+    /// know their files were not touched — not to worry.
+    pub fn link_notice(&self) -> Option<String> {
+        if self.skipped_links == 0 {
+            return None;
+        }
+        Some(format!(
+            "심볼릭 링크·정션 {}개는 안전하게 건너뜀 — 링크가 가리키는 다른 폴더의 파일은 \
+             읽지도 쓰지도 않았습니다",
+            self.skipped_links
+        ))
+    }
+
     /// Tab 2 as `--print-recover` prints it.
     pub fn render_text(&self) -> String {
         let mut out = String::new();
@@ -948,6 +973,10 @@ impl RecoverView {
             self.resumed,
             super::one_line(self.checkpoint.as_deref().unwrap_or("-"))
         ));
+        out.push_str(&format!("recover links skipped={}\n", self.skipped_links));
+        if let Some(notice) = self.link_notice() {
+            out.push_str(&format!("links_note={}\n", super::one_line(&notice)));
+        }
         out.push_str(&format!(
             "progress={}\n",
             super::one_line(&self.progress_line().unwrap_or_else(|| "none".to_string()))
@@ -1398,6 +1427,19 @@ pub fn draw(ui: &mut eframe::egui::Ui, view: &mut RecoverView) {
                 });
             ui.add_space(6.0);
         }
+        if let Some(notice) = view.link_notice() {
+            // Neutral, not alarming: the scan did the right thing, and the user only needs
+            // to know that a link's target was left alone (hardening wave 8).
+            egui::Frame::none()
+                .fill(mix(theme::CARD, theme::ACCENT, 0.08))
+                .stroke(Stroke::new(1.0_f32, rgb(theme::LINE)))
+                .rounding(6.0)
+                .inner_margin(Margin::same(6.0))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(&notice).size(11.5).color(rgb(theme::TEXT)));
+                });
+            ui.add_space(4.0);
+        }
         for warning in &view.warnings {
             ui.label(
                 RichText::new(format!("주의: {warning}"))
@@ -1503,6 +1545,40 @@ mod tests {
         for line in text.lines() {
             assert!(line.contains('='), "unexpected line: {line}");
         }
+    }
+
+    #[test]
+    fn links_that_were_skipped_are_reported_calmly_and_do_not_outlive_their_run() {
+        let mut with_links = document();
+        with_links["skipped_links"] = serde_json::json!(2);
+        let mut view = RecoverView::new().with_incident("C:\\q\\inc_1_14820");
+        view.apply_document(&with_links, String::new(), false);
+
+        assert_eq!(view.skipped_links, 2);
+        let notice = view.link_notice().expect("a notice");
+        assert!(
+            notice.contains("심볼릭 링크·정션 2개는 안전하게 건너뜀"),
+            "{notice}"
+        );
+        assert!(notice.contains("읽지도 쓰지도 않았습니다"), "{notice}");
+        assert!(!notice.contains("위험"), "a skipped link is not a danger");
+
+        let text = view.render_text();
+        assert!(text.contains("recover links skipped=2"), "{text}");
+        assert!(
+            text.contains("links_note=심볼릭 링크·정션 2개는 안전하게 건너뜀"),
+            "{text}"
+        );
+
+        // The next run had no links: the notice disappears with the run it described.
+        view.apply_document(&document(), String::new(), false);
+        assert_eq!(view.skipped_links, 0);
+        assert!(view.link_notice().is_none());
+        assert!(view.render_text().contains("recover links skipped=0"));
+        assert!(!view.render_text().contains("links_note="));
+
+        // A fresh wizard says nothing at all.
+        assert!(RecoverView::new().link_notice().is_none());
     }
 
     #[test]

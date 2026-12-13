@@ -320,6 +320,31 @@ function Get-WorkingSetMb {
 
 # ---------------------------------------------------------------- tray IPC helpers
 
+function ConvertTo-ArgumentLine {
+    # Start-Process joins -ArgumentList with single spaces and does not quote, so one argument
+    # that contains a space (a user folder, a note) arrives at the child as several arguments.
+    # Quote it here — and double a trailing backslash first, because the Win32 command-line
+    # parser reads a backslash-quote pair as an escaped quote: `"C:\Users\me\My Folder\"` would
+    # otherwise swallow its own closing quote and merge with the next argument (KH-093).
+    # Korean text needs no quoting by itself, but a Korean folder under `C:\Users\<name>`
+    # usually brings a space somewhere in the path, so both travel together.
+    param([string[]]$Arguments)
+    $parts = @()
+    foreach ($argument in $Arguments) {
+        $text = [string]$argument
+        if ($text -match '[\s"]') {
+            $trailing = [regex]::Match($text, '\\+$').Value
+            if ($trailing.Length -gt 0) {
+                $text = $text.Substring(0, $text.Length - $trailing.Length) + ($trailing + $trailing)
+            }
+            $text = $text -replace '"', '\"'
+            $text = '"' + $text + '"'
+        }
+        $parts += $text
+    }
+    return ($parts -join " ")
+}
+
 function Invoke-Tray {
     # Runs blackwall-tray.exe headlessly with a 15 s deadline (a wedged child must not hang
     # the run, KH-021/KH-022) and returns @{ ExitCode; Output }.
@@ -330,11 +355,7 @@ function Invoke-Tray {
         $script:traySeq = $script:traySeq + 1
         $outPath = Join-Path $workDir ("tray-" + $script:traySeq + ".log")
         $errPath = $outPath + ".err"
-        $quoted = @()
-        foreach ($trayArg in $TrayArgs) {
-            if ($trayArg -match '\s') { $quoted += ('"' + $trayArg + '"') } else { $quoted += $trayArg }
-        }
-        $argLine = $quoted -join " "
+        $argLine = ConvertTo-ArgumentLine $TrayArgs
         $child = Start-Process -FilePath $trayExe -ArgumentList $argLine -PassThru -NoNewWindow -RedirectStandardOutput $outPath -RedirectStandardError $errPath
         if ($null -eq $child) {
             $text = "failed to start blackwall-tray.exe"
@@ -763,7 +784,7 @@ function Invoke-ConsolePipeline {
         "--watchdog-report-dir", $watchdogReportDir
     )
     Write-ReportLine ("[e2e] starting service: " + $svcExe + " " + ($consoleArgs -join " "))
-    $script:svcProcess = Start-Process -FilePath $svcExe -ArgumentList $consoleArgs -PassThru -NoNewWindow -RedirectStandardOutput $svcOut -RedirectStandardError $svcErr
+    $script:svcProcess = Start-Process -FilePath $svcExe -ArgumentList (ConvertTo-ArgumentLine $consoleArgs) -PassThru -NoNewWindow -RedirectStandardOutput $svcOut -RedirectStandardError $svcErr
     if ($null -eq $script:svcProcess) {
         Add-Check -Section $section -Name "console service starts" -Condition $false -Detail "Start-Process returned null" | Out-Null
         return
@@ -820,7 +841,7 @@ function Invoke-ConsolePipeline {
     $simArgs = @("--target-dir", $SandboxDir, "--run-seconds", ([string]$TimeoutSec), "--rewrites", "12")
     Write-ReportLine ("[e2e] starting simulator: " + $simExe + " " + ($simArgs -join " "))
     $simStart = Get-Date
-    $script:simProcess = Start-Process -FilePath $simExe -ArgumentList $simArgs -PassThru -NoNewWindow -RedirectStandardOutput $simOut -RedirectStandardError $simErr
+    $script:simProcess = Start-Process -FilePath $simExe -ArgumentList (ConvertTo-ArgumentLine $simArgs) -PassThru -NoNewWindow -RedirectStandardOutput $simOut -RedirectStandardError $simErr
     if ($null -eq $script:simProcess) {
         Add-Check -Section $section -Name "simulator starts" -Condition $false -Detail "Start-Process returned null" | Out-Null
         return
@@ -1000,7 +1021,7 @@ function Invoke-WatchdogScenario {
         "--run-seconds", ([string]$TimeoutSec)
     )
     Write-ReportLine ("[e2e] starting watchdog simulator: " + $simExe + " " + ($watchArgs -join " "))
-    $script:simProcess = Start-Process -FilePath $simExe -ArgumentList $watchArgs -PassThru -NoNewWindow -RedirectStandardOutput $simOut -RedirectStandardError $simErr
+    $script:simProcess = Start-Process -FilePath $simExe -ArgumentList (ConvertTo-ArgumentLine $watchArgs) -PassThru -NoNewWindow -RedirectStandardOutput $simOut -RedirectStandardError $simErr
     if ($null -eq $script:simProcess) {
         Add-Check -Section $Section -Name "watchdog simulator starts" -Condition $false -Detail "Start-Process returned null" | Out-Null
         return

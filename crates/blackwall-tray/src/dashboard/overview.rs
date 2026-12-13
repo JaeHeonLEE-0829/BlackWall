@@ -440,14 +440,18 @@ fn banner_for(row: &IncidentRow, incident: Option<&IncidentSummary>) -> ThreatBa
                     Tone::Warn
                 },
             ),
-            note: incident.allowlist.as_ref().map(|row| {
-                format!(
+            // The allowlist reason outranks the general explanation: it is the unusual case
+            // and it carries the action the user has to take. Otherwise the banner says why
+            // the score justified the freeze (score_breakdown, hardening wave 8).
+            note: match (&incident.allowlist, incident.why_line()) {
+                (Some(row), _) => Some(format!(
                     "{} — {}. 허용 목록에서 이 경로를 빼려면 `blackwall-svc --allowlist-remove`를 \
                      사용하십시오.",
                     row.headline(),
                     row.digests()
-                )
-            }),
+                )),
+                (None, why) => why,
+            },
         },
         None => ThreatBanner {
             pid: row.pid,
@@ -1144,6 +1148,42 @@ mod tests {
         assert!(
             text.contains("허용 목록 경로에서 바이너리 해시가 변경되어"),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn the_banner_says_why_the_score_justified_the_freeze() {
+        let incident = incident::parse(
+            r#"{
+                "schema_version": 1, "pid": 4242, "image_path": "C:\\x\\sim_4242.exe",
+                "score": 100, "severity": "critical", "frozen": true, "latency_ms": 12,
+                "detected_at_ms": 1000, "generated_at_ms": 1012,
+                "signals": [{"code": "canary_modify", "weight": 100, "occurrences": 1}],
+                "score_breakdown": {"total": 100, "note": "점수 100 (임계값 100) — 카나리(미끼 문서) 변조 +100 · 인증서 없음 · 제외 목록(OS/백신/동기화/자기 자신) 해당 없음"},
+                "response_steps": ["suspend:4242:ok"]
+            }"#,
+        )
+        .expect("parse");
+        let view = build_view_with(
+            &connected(status(vec![frozen(4242, 100, 1_500)], false)),
+            &DashboardInputs {
+                incident: Some(&incident),
+                ..DashboardInputs::default()
+            },
+        );
+        let note = view
+            .banner
+            .as_ref()
+            .expect("banner")
+            .note
+            .as_deref()
+            .expect("the reason is on the banner");
+        assert!(note.contains("점수 100"), "{note}");
+        assert!(note.contains("카나리(미끼 문서) 변조"), "{note}");
+        assert!(
+            view.render_text().contains("note=점수 100"),
+            "{}",
+            view.render_text()
         );
     }
 

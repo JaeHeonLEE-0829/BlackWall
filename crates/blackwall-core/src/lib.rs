@@ -33,6 +33,7 @@
 pub mod canary;
 pub mod decoy;
 pub mod entropy;
+pub mod high_entropy;
 pub mod ipc;
 pub mod key_scanner;
 pub mod links;
@@ -47,6 +48,9 @@ pub mod traits;
 pub use canary::{CanaryKind, CanaryPosition, CanarySpec};
 pub use decoy::{DecoyRecord, KillAttemptReport, RegistryFile};
 pub use entropy::{EntropySample, SampleSpan};
+pub use high_entropy::{
+    is_benign_container, EntropyVerdict, RenameVerdict, WeakSignalFacts, WeakSignalGuard,
+};
 pub use ipc::{AlertEvent, IpcMessage, SignalHit, StatusSnapshot, UserAction};
 pub use key_scanner::{AesVariant, ScheduleHit};
 pub use links::{is_link, link_at, link_kind_of, LinkKind};

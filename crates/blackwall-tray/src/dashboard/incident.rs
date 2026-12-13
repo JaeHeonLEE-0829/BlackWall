@@ -154,6 +154,9 @@ pub struct IncidentSummary {
     pub key_scan_error: Option<String>,
     /// Why an allowlisted path was frozen anyway, when that is what happened.
     pub allowlist: Option<AllowlistRow>,
+    /// Why the score justified the freeze, in the service's own words
+    /// (`score_breakdown.note`, hardening wave 8).
+    pub why: Option<String>,
     /// Quarantine directory recorded by the service.
     pub quarantine_dir: String,
     /// Errors the response recorded.
@@ -218,6 +221,27 @@ impl IncidentSummary {
             })
             .collect::<Vec<_>>()
             .join(" · ")
+    }
+}
+
+impl IncidentSummary {
+    /// One line that says *why* this process was frozen, for the banner note.
+    ///
+    /// Prefers the service's own sentence (`score_breakdown.note`); a document from before the
+    /// breakdown existed still gets an answer built from the signals it does carry, so the
+    /// banner never shows a freeze with no reason.
+    pub fn why_line(&self) -> Option<String> {
+        if let Some(why) = &self.why {
+            return Some(why.clone());
+        }
+        if self.signals.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "동결 근거: {} (점수 {})",
+            self.signal_summary(),
+            self.score
+        ))
     }
 }
 
@@ -352,6 +376,11 @@ pub fn parse(text: &str) -> Result<IncidentSummary, String> {
             full_dump: dump.full_dump,
         }),
         key_candidates: document.key_scan.as_ref().map(|scan| scan.candidate_count),
+        why: document
+            .score_breakdown
+            .as_ref()
+            .map(|breakdown| breakdown.note.trim().to_string())
+            .filter(|note| !note.is_empty()),
         allowlist: document.allowlist.map(|section| AllowlistRow {
             status: section.status,
             image_path: section.image_path,
@@ -493,6 +522,8 @@ struct Document {
     #[serde(default)]
     allowlist: Option<AllowlistDoc>,
     #[serde(default)]
+    score_breakdown: Option<ScoreBreakdownDoc>,
+    #[serde(default)]
     response_steps: Vec<String>,
     #[serde(default)]
     errors: Vec<String>,
@@ -526,6 +557,14 @@ struct Dump {
 struct KeyScan {
     #[serde(default)]
     candidate_count: usize,
+}
+
+/// `score_breakdown` as far as the banner needs it: the service's own one-sentence answer to
+/// "why was this frozen?" (hardening wave 8).
+#[derive(Debug, Deserialize)]
+struct ScoreBreakdownDoc {
+    #[serde(default)]
+    note: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -579,6 +618,31 @@ mod tests {
         ],
         "errors": []
     }"#;
+
+    #[test]
+    fn a_score_breakdown_becomes_the_banners_reason() {
+        // Hardening wave 8: the service writes why the score justified the freeze.
+        let sample = SAMPLE.replacen(
+            "\"errors\": []",
+            "\"score_breakdown\": {\"total\": 125, \"decisive\": [\"canary_modify\"], \"note\": \"점수 125 (임계값 100) — 카나리(미끼 문서) 변조 +100×3; 결정적 신호: 카나리(미끼 문서) 변조 · 인증서 없음\"}, \"errors\": []",
+            1,
+        );
+        let incident = parse(&sample).expect("parse");
+        let why = incident.why_line().expect("a reason");
+        assert!(why.starts_with("점수 125 (임계값 100)"), "{why}");
+        assert!(why.contains("인증서 없음"), "{why}");
+        // The signals still drive the detail line; the sentence is only the note.
+        assert_eq!(incident.signals.len(), 2);
+    }
+
+    #[test]
+    fn an_incident_without_a_breakdown_still_says_why() {
+        let incident = parse(SAMPLE).expect("parse");
+        let why = incident.why_line().expect("a fallback sentence");
+        assert!(why.contains("동결 근거"), "{why}");
+        assert!(why.contains("카나리 변조 시도"), "{why}");
+        assert!(why.contains("125"), "{why}");
+    }
 
     #[test]
     fn a_real_document_is_parsed_into_ui_facts() {

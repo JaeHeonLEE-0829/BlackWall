@@ -433,6 +433,10 @@ foreach ($object in @("blackwall_flt.obj", "blackwall_policy.obj", "blackwall_co
     $linkArgs += ('"' + (Join-Path $objDir $object) + '"')
 }
 
+# The batch file carries the absolute path of the repository (and of the WDK), so its
+# encoding is not cosmetic: `-Encoding ascii` would turn every Korean character in
+# `C:\Users\이재헌\...` into `?`, and cmd.exe would then fail on a path that exists.
+# cmd.exe reads a `.cmd` file in the OEM code page, so that is what is written (KH-093).
 $commandFile = Join-Path $OutDir "build.cmd"
 $clLine = "cl " + ($clArgs -join " ")
 Write-Step ("cl: " + $clLine)
@@ -452,7 +456,7 @@ $commandLines = @(
     "echo BW_STEP_LINK=%ERRORLEVEL%",
     "exit /b 0"
 )
-Set-Content -Path $commandFile -Value $commandLines -Encoding ascii
+Set-Content -Path $commandFile -Value $commandLines -Encoding Oem
 
 Write-Step ("compiling 4 files with " + $Configuration)
 $output = (& $commandFile 2>&1 | Out-String)

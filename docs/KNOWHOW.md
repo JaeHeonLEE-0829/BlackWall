@@ -110,6 +110,10 @@
 | [KH-089](#kh-089-scm을-읽어라--적용했다와-그대로다-사이에는-query_서비스_config2w가-있다) | SCM을 읽어라 — "적용했다"와 "그대로다" 사이에는 `QueryServiceConfig2W`가 있다 | `crates/blackwall-svc/src/scm_hardening.rs`, `doctor.rs` | `#windows-api` `#security` `#rust` | 2026-12-13 |
 | [KH-090](#kh-090-자의진단의-fail은-지금-보호가-안-될-때만-쓴다--드리프트는-warn--fixed다) | 자가진단의 FAIL은 "지금 보호가 안 될 때"만 쓴다 — 드리프트는 WARN + FIXED다 | `crates/blackwall-svc/src/doctor.rs` | `#tooling` `#rust` `#security` | 2026-12-13 |
 
+| [KH-091](#kh-091-약한-신호는-한-번만-점수화한다--고엔트로피-쓰기와-리네임-버스트가-동결을-만들지-않게) | 약한 신호는 한 번만 점수화한다 — 고엔트로피 쓰기와 리네임 버스트가 동결을 만들지 않게 | `crates/blackwall-core/src/high_entropy.rs`, `crates/blackwall-svc/src/runtime.rs` | `#security` `#rust` `#performance` | 2026-12-13 |
+| [KH-092](#kh-092-지원-번들은-키를-담지-않는다--key_hex-마스킹-덤프-미포함-링크-미추적) | 지원 번들은 키를 담지 않는다 — `key_hex` 마스킹, 덤프 미포함, 링크 미추적 | `crates/blackwall-svc/src/support_bundle.rs` | `#security` `#tooling` `#rust` | 2026-12-13 |
+| [KH-093](#kh-093-start-process는-인자를-인용하지-않는다--한글경로는-따옴표와-인코딩-둘-다-필요하다) | `Start-Process`는 인자를 인용하지 않는다 — 한글·공백 경로는 따옴표와 인코딩 둘 다 필요하다 | `scripts/ci-smoke-windows.ps1`, `scripts/vm-test/*.ps1`, `driver/build-driver.ps1` | `#tooling` `#vm-test` | 2026-12-13 |
+
 ---
 
 ## 3. 신규 노하우 기록 템플릿 (복사용)
@@ -1356,3 +1360,43 @@
   - 드리프트는 WARN + `remediation`(직접 칠 명령: `blackwall-svc --service-hardening` 또는 `sc.exe failure …`), 수리했으면 `fixed=true` + `action`("re-applied … (was actions 3/5 …)"). 수리는 `env.repair && env.elevated`일 때만 시도하고, **쓰기 후 다시 읽어** 결과를 보고한다(수용되었지만 여전히 다르면 `fixed=false` + "still reads differently").
   - 검사는 `check_all_with(env, &dyn RecoveryBackend)`로 주입 가능하게 만들어, Windows에만 있는 5가지 분기(미설치·읽기 실패·일치·드리프트·수리 실패)를 Linux에서 가짜 SCM으로 전부 테스트한다. 실제 백엔드는 `PlatformRecovery` 하나뿐이다.
 - **재발 방지 주의사항**: 새 검사를 추가할 때 ① 이 실패가 **지금** 보호를 멈추는가 ② 사용자가 **한 줄로** 고칠 수 있는가 ③ **고칠 수 있는데 고쳤는가**(fixed)를 먼저 정하십시오. 붉은색은 비상용이고, 비상이 아닌 붉은색은 곧 무시됩니다.
+
+### [KH-091] 약한 신호는 한 번만 점수화한다 — 고엔트로피 쓰기와 리네임 버스트가 동결을 만들지 않게
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `crates/blackwall-core/src/high_entropy.rs`, `crates/blackwall-svc/src/runtime.rs`
+- **태그**: `#security` `#rust` `#performance`
+- **상황 / 증상**: TDD의 `EntropySpike`(+45)와 `MassModifyOrExtChange`(+50)는 **가중치만 보면 안전**하다(60/100 아래). 그러나 10초 윈도우는 **횟수**를 세므로, 정상 프로그램이 10초에 압축 파일을 세 번 저장하거나 압축을 풀면 135점이 되어 동결된다. 사용자 입장에서 이것은 오탐이 아니라 "제품이 미쳤다"이다. 두 신호는 원래 ETW/관측기가 **경로를 모른 채** 던질 수 있어서, "무엇을 썼는지"로 걸러낼 자리도 없었다.
+- **검증된 해결책**:
+  - `WeakSignalGuard`(코어, PID당 창 하나·이벤트 이력 없음)가 **횟수 상한**을 진다. 고엔트로피 쓰기는 창당 1회만, 리네임 버스트도 창당 1회만 점수화된다 → 첫 신호가 만료되기 전에 같은 신호가 두 번 들어갈 수 없으므로 **약한 신호 두 개로 100점에 도달하는 경로가 사라진다**(`a_rename_burst_alone_never_reaches_the_critical_threshold`).
+  - **정상 컨테이너 표**: `.zip .7z .gz .zst .xz .tar .docx .pdf .jpg .mp4 …`처럼 **압축이 설계인** 확장자는 `benign_container`로 점수화하지 않는다. 확장자는 마지막 성분만(`report.gz.locked`는 해당 없음), 대소문자 무시. `.exe`/`.dll`은 표에 넣지 않는다(패킹된 PE는 slow path 가치가 있다).
+  - 리네임은 **새 이름**의 확장자로 판정한다: `report.tmp → report.docx`(압축 해제)는 세지 않고, `report.docx → report.docx.locked`(랜섬웨어)는 센다. 카나리 리네임은 +100 신호와 중복되므로 세지 않는다.
+  - 판정 근거는 `incident.json`의 `score_breakdown`으로 나간다 — `facts.rename_burst`, `facts.canary_hit`, `facts.authenticode`, `facts.exclusion`, `suppressed`(거부한 근거)까지. 화면과 지원 번들이 "왜 동결했나"를 추측하지 않게 하려면 숫자를 함께 저장해야 한다.
+- **재발 방지 주의사항**: 새 신호를 추가할 때 ① **가중치 × 가능한 횟수**가 임계값을 넘는지 ② 경로를 알 수 있는가(안다면 표로 걸러라) ③ 같은 신호가 한 창에서 두 번 들어올 수 있는가를 먼저 확인하십시오. `on_signal`은 **직접 호출자도** 게이트를 통과한다(우회 경로를 남기면 미래의 관측기가 그리로 간다).
+
+### [KH-092] 지원 번들은 키를 담지 않는다 — `key_hex` 마스킹, 덤프 미포함, 링크 미추적
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/support_bundle.rs`, `crates/blackwall-tray/src/dashboard/{doctor,run}.rs`
+- **태그**: `#security` `#tooling` `#rust`
+- **상황 / 증상**: "지원 번들 보내주세요"는 사용자가 **가장 위험한 순간**에 하는 행동이다. 격리 폴더에는 복구용 AES 후보 키(`key_candidates.json`)와 프로세스 메모리 원본(`fast_rw_dump.bin`)이 있고, 이 둘이 메일로 나가면 암호화된 문서가 그대로 복호화된다. 반대로 "아무것도 못 보냄"이면 지원이 불가능하다.
+- **검증된 해결책**:
+  - **복사하지 않는 것**: 덤프와 `key_candidates.json`은 목록에도 없다. 사건은 `pid·score·signals·key_scan.candidate_count·score_breakdown`만 요약한다(개수는 진단에 필요하고 키는 아니다).
+  - **필드 단위 마스킹**: JSON을 재귀 순회하며 `SECRET_FIELDS`(=`key_hex`, `auth_key`, `password`, `token`, `secret`, `private_key` …)의 **문자열 값을** `**redacted**`로 바꾸고 개수를 센다. 이름 정확 일치(대소문자 무시)인 이유: "key"를 포함하는 모든 필드를 지우면 `key_scan`·`key_candidates`까지 사라져 보고서가 무의미해진다. 개수는 `manifest.json.redacted_fields`와 보고서 `redacted`에 남는다.
+  - **링크 미추적**: 모든 읽기는 `link_at()`(symlink_metadata)을 먼저 통과한다. `rollback.json`이 링크면 복사하지 않고 `skipped_links`에 **경로를 적는다**. 격리 폴더 순회는 **한 단계만** 하고 링크 디렉터리는 들어가지 않는다.
+  - **수리 금지**: `DoctorEnv.repair = false`로 고정한다. 번들을 뜨는 행위가 손상 파일을 옮기면 "지원"이 "변조"가 된다(쓰기 프로브가 데이터 폴더를 만들 수 있다는 사실은 문서에 적는다).
+  - **manifest 마지막**: 모든 파일의 SHA-256을 담은 `manifest.json`을 **맨 마지막에** 쓴다. 반쯤 만들어진 번들은 manifest가 없고, 그게 반쯤 만들어진 번들의 정직한 설명이다.
+- **재발 방지 주의사항**: 번들에 새 파일을 추가할 때 ① 사용자가 **몰래** 들고 나가면 안 되는 바이트가 있는가 ② 그 파일이 **링크일 수 있는가** ③ 읽기 위해 **다른 것을 실행/수리**하는가. 셋 다 "아니오"일 때만 넣으십시오.
+
+### [KH-093] `Start-Process`는 인자를 인용하지 않는다 — 한글·공백 경로는 따옴표와 인코딩 둘 다 필요하다
+
+- **작성일**: 2026-12-13
+- **관련 크레이트/파일**: `scripts/ci-smoke-windows.ps1`, `scripts/vm-test/run-e2e.ps1`, `scripts/vm-test/driver-verify.ps1`, `driver/build-driver.ps1`
+- **태그**: `#tooling` `#vm-test`
+- **상황 / 증상**: 이 사용자의 홈은 `C:\Users\이재헌`이고 문서 폴더에는 공백이 있다. PowerShell에서 `Start-Process -ArgumentList $array`는 배열을 **공백으로 이어 붙이고 인용하지 않는다** → `--watch-dir C:\Users\이재헌\내 문서`가 두 인자로 도착해 서비스가 `--watch-dir`만 받고 죽는다. CI 러너 경로에는 공백이 없어서 이 버그는 **사용자 PC에서만** 나타난다. `& $exe @args`(호출 연산자)와 `& $exe $a $b`는 PowerShell이 각 인자를 인용하므로 안전하다.
+- **검증된 해결책**:
+  - `ConvertTo-ArgumentLine` 하나로 통일: 공백/`"`가 있으면 인용하고, **끝 백슬래시를 먼저 두 배로** 만든 뒤(`"C:\Temp\"`의 `\"`는 이스케이프된 인용부호로 읽힌다) 내부 `"`를 `\"`로 바꾼다. 세 스크립트(스모크·E2E·드라이버 검증)에 같은 함수를 두고 모든 `-ArgumentList` 호출을 통과시킨다.
+  - `driver/build-driver.ps1`은 `cl`/`link` 명령줄을 **`build.cmd`에 써서** 실행한다. `Set-Content -Encoding ascii`는 저장소 경로의 한글을 `?`로 바꿔 빌드를 깨뜨리므로 `-Encoding Oem`(cmd.exe가 읽는 코드 페이지)으로 쓴다.
+  - Rust 쪽은 원래 안전하다(`PathBuf` + `Command::args(&[String])`, 쉘 없음). 확인해야 하는 것은 **스크립트와 MSI/드라이버 도구**뿐이다.
+  - CI 스모크는 `%TEMP%\한글 경로 테스트`(코드 포인트로 조립 — 이 파일은 BOM 없는 UTF-8이고 PS 5.1은 한글 리터럴을 ANSI로 읽는다, KH-004) 아래에서 `--recover`·`--allowlist-check`·`--support-bundle`을 실제로 돌리고, 문서가 한글 경로를 **그대로 되돌려 주는지** 단언한다.
+- **재발 방지 주의사항**: 새 스크립트에서 외부 exe를 띄울 때 `-ArgumentList`에 배열을 그대로 넘기지 마십시오. 경로가 들어가는 인자는 반드시 위 함수를 통과시키고, 경로가 들어간 **파일**(.cmd/.bat/.rsp)을 쓸 때는 인코딩을 명시하십시오.

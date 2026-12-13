@@ -9,6 +9,7 @@
 //! | `[전체 다시 점검]` | `--doctor --json --no-repair` | nothing |
 //! | `[손상 파일 자동 복구]` | `--doctor --json` | renames a *corrupt* file to `.corrupt-<stamp>` and recreates it |
 //! | `[진단 JSON 내보내기]` | — | one JSON file under `%LOCALAPPDATA%\BlackWall\exports` |
+//! | `[지원 번들 내보내기]` | `blackwall-svc --support-bundle <DIR> --json` | one folder under `%LOCALAPPDATA%\BlackWall\support` |
 //!
 //! A tab that never ran keeps the known slot names visible (`checks=0 loaded=false`) so the
 //! first paint is the mockup, not an empty box, and `--print-doctor` can be asserted before
@@ -109,6 +110,8 @@ pub struct DoctorView {
     pub raw_json: String,
     /// Where the last export went.
     pub last_export: Option<String>,
+    /// Where the last support bundle went (`[지원 번들 내보내기]`, hardening wave 8).
+    pub last_bundle: Option<String>,
 }
 
 impl Default for DoctorView {
@@ -138,6 +141,7 @@ impl DoctorView {
             repair_pending: false,
             raw_json: String::new(),
             last_export: None,
+            last_bundle: None,
         };
         view.rebuild_buttons();
         view
@@ -267,6 +271,13 @@ impl DoctorView {
             .map(|path| format!("진단 JSON: {path}"))
     }
 
+    /// Where the last support bundle went, for the action bar.
+    pub fn bundle_line(&self) -> Option<String> {
+        self.last_bundle
+            .as_ref()
+            .map(|path| format!("지원 번들: {path}"))
+    }
+
     /// Writes the last document next to the user's other BlackWall data.
     pub fn export(&mut self) -> Result<PathBuf, String> {
         if self.raw_json.is_empty() {
@@ -338,6 +349,9 @@ impl DoctorView {
         if let Some(fixed) = self.fixed_line() {
             out.push_str(&format!("fixed_line={}\n", super::one_line(&fixed)));
         }
+        if let Some(bundle) = self.bundle_line() {
+            out.push_str(&format!("bundle_line={}\n", super::one_line(&bundle)));
+        }
         for check in &self.checks {
             out.push_str(&format!(
                 "check id={} status={} badge={} tone={} title={}",
@@ -394,6 +408,13 @@ impl DoctorView {
                 "[진단 JSON 내보내기]",
                 self.loaded,
                 DashboardAction::DoctorExport,
+                Tone::Neutral,
+            ),
+            ActionButton::new(
+                "dashboard:doctor_support_bundle",
+                "[지원 번들 내보내기]",
+                self.loaded,
+                DashboardAction::DoctorSupportBundle,
                 Tone::Neutral,
             ),
             ActionButton::new(
@@ -455,6 +476,17 @@ pub fn export_to(dir: &Path, document: &str, now_ms: u64) -> Result<PathBuf, Str
     let path = dir.join(format!("{}.json", export_stem(now_ms)));
     std::fs::write(&path, document).map_err(|err| format!("{}: {err}", path.display()))?;
     Ok(path)
+}
+
+/// Folder support bundles are created in (`%LOCALAPPDATA%\BlackWall\support`).
+///
+/// The bundle command appends `blackwall-support-<stamp>` itself, so this is the parent.
+pub fn support_bundle_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("BlackWall")
+        .join("support")
 }
 
 /// `doctor-20261212-175834` for a Unix epoch millisecond stamp (UTC).
@@ -614,6 +646,9 @@ pub fn draw(ui: &mut eframe::egui::Ui, view: &DoctorView) {
             if let Some(export) = view.export_line() {
                 ui.label(RichText::new(export).size(11.0).color(rgb(theme::MUTED)));
             }
+            if let Some(bundle) = view.bundle_line() {
+                ui.label(RichText::new(bundle).size(11.0).color(rgb(theme::MUTED)));
+            }
         });
 }
 
@@ -748,7 +783,51 @@ mod tests {
             text.contains("button id=dashboard:doctor_export enabled=true"),
             "{text}"
         );
+        assert!(
+            text.contains("button id=dashboard:doctor_support_bundle enabled=true"),
+            "{text}"
+        );
         assert!(!text.contains("error="), "{text}");
+    }
+
+    #[test]
+    fn the_support_bundle_button_waits_for_a_report_and_reports_where_it_went() {
+        let mut view = DoctorView::new();
+        let button = view
+            .buttons
+            .iter()
+            .find(|button| button.id == "dashboard:doctor_support_bundle")
+            .expect("the bundle button exists before the first run");
+        assert!(
+            !button.enabled,
+            "nothing can be bundled before a report exists: {button:?}"
+        );
+        assert_eq!(view.bundle_line(), None);
+
+        let document = document();
+        view = DoctorView::from_document(&document, String::new());
+        let button = view
+            .buttons
+            .iter()
+            .find(|button| button.id == "dashboard:doctor_support_bundle")
+            .expect("the bundle button");
+        assert!(button.enabled);
+        assert!(matches!(
+            button.action,
+            DashboardAction::DoctorSupportBundle
+        ));
+
+        view.last_bundle = Some(
+            r"C:\Users\me\AppData\Local\BlackWall\support\blackwall-support-20261213-093000"
+                .to_string(),
+        );
+        assert_eq!(
+            view.bundle_line().as_deref(),
+            Some(
+                r"지원 번들: C:\Users\me\AppData\Local\BlackWall\support\blackwall-support-20261213-093000"
+            )
+        );
+        assert!(view.render_text().contains("bundle_line=지원 번들:"));
     }
 
     #[test]

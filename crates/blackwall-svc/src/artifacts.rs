@@ -137,6 +137,284 @@ impl AllowlistSection {
     }
 }
 
+/// One line of the score arithmetic (`카나리 변조 +100 ×1 = 100`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScoreLine {
+    /// Stable signal code (`canary_modify`, ...).
+    pub code: String,
+    /// Korean label for the person reading the incident.
+    pub label: String,
+    /// Weight of one occurrence.
+    pub weight: u32,
+    /// Occurrences inside the scoring window.
+    pub occurrences: u32,
+    /// `weight × occurrences` (saturating).
+    pub points: u32,
+}
+
+/// The measured facts the score was made of.
+///
+/// Signals are evidence, but a person asking "why did BlackWall freeze my program?" needs the
+/// measurements behind them: *which* canary, *how many* renames, whether the image carried a
+/// signature, and whether the never-freeze table or the user's allowlist had anything to say.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScoreFacts {
+    /// A decoy file was modified by this process.
+    pub canary_hit: bool,
+    /// Decoy file that was touched, when the trigger carried it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canary_path: Option<String>,
+    /// What started the response: `canary_file`, `signal`, `binary_scan` or `watchdog_kill`.
+    pub trigger: String,
+    /// Renames to non-container names this process made inside the scoring window.
+    pub rename_burst: u32,
+    /// The rename-burst signal was scored (`mass_modify_or_ext_change`).
+    pub mass_modify: bool,
+    /// A high-entropy write was scored (`entropy_spike`).
+    pub entropy_spike: bool,
+    /// The executable matched threat intelligence or a YARA rule.
+    pub intel_match: bool,
+    /// A decoy watchdog process was killed by this process.
+    pub watchdog_kill: bool,
+    /// The process tried to disable recovery (`vssadmin delete shadows`, ...).
+    pub recovery_disable: bool,
+    /// The process tried to reach a command-and-control address.
+    pub c2_attempt: bool,
+    /// Authenticode state of the image: `signed`, `unsigned` or `unknown`.
+    pub authenticode: String,
+    /// The never-freeze table was consulted and did **not** match (`not_excluded`), or the
+    /// reason it would have been excluded had this not been a real detection.
+    pub exclusion: String,
+    /// The allowlist verdict at freeze time (`verified`, `not_listed`, `hash_mismatch`, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowlist: Option<String>,
+}
+
+/// `incident.json` → `score_breakdown`: why this process was frozen, in arithmetic and facts.
+///
+/// A bare `"score": 100` plus a signal list answers "what" but not "why": 100 is also the
+/// sum of two unrelated weak signals, and the tray, the support bundle and a support
+/// engineer all need to tell a decisive signal from an accumulated one (KH-091).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScoreBreakdown {
+    /// Score recorded in the incident.
+    pub total: u32,
+    /// Score that justifies a response (`100`).
+    pub critical_threshold: u32,
+    /// The signal(s) that justified the freeze on their own.
+    pub decisive: Vec<String>,
+    /// Per-signal arithmetic, highest weight first.
+    pub lines: Vec<ScoreLine>,
+    /// Measurements behind the signals and the fast-path decisions.
+    pub facts: ScoreFacts,
+    /// Evidence that was deliberately **not** scored, with the reason.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suppressed: Vec<String>,
+    /// One Korean sentence for the banner and the support bundle.
+    pub note: String,
+}
+
+/// Everything the response learned about *why*, handed to the artifact writer.
+///
+/// Two optional parts because either can be absent: an incident without an allowlist reason
+/// is the normal case, and a caller that does not build a breakdown (older tests, the
+/// simulator) must still get a valid `incident.json`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct IncidentEvidence<'a> {
+    /// Why an allowlisted path was frozen anyway.
+    pub allowlist: Option<&'a AllowlistSection>,
+    /// The score arithmetic and its measured facts.
+    pub breakdown: Option<&'a ScoreBreakdown>,
+}
+
+/// Inputs the responder knows and the artifact writer does not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BreakdownInput {
+    /// What started the response (`canary_file`, `signal`, `binary_scan`, `watchdog_kill`).
+    pub trigger: String,
+    /// The file that started it, when the trigger was a file event.
+    pub trigger_path: Option<String>,
+    /// Renames to non-container names inside the scoring window.
+    pub rename_burst: u32,
+    /// Evidence the weak-signal guard refused to score, as `code: reason` strings.
+    pub suppressed: Vec<String>,
+    /// Authenticode state: `signed`, `unsigned` or `unknown`.
+    pub authenticode: String,
+    /// Never-freeze table verdict (`not_excluded`, ...).
+    pub exclusion: String,
+    /// The user's allowlist verdict, when one was read.
+    pub allowlist: Option<String>,
+    /// `true` when the severity was raised above what the weight alone justifies.
+    pub escalated: bool,
+}
+
+impl Default for BreakdownInput {
+    fn default() -> Self {
+        Self {
+            trigger: "signal".to_string(),
+            trigger_path: None,
+            rename_burst: 0,
+            suppressed: Vec::new(),
+            authenticode: "unknown".to_string(),
+            exclusion: "not_excluded".to_string(),
+            allowlist: None,
+            escalated: false,
+        }
+    }
+}
+
+/// Korean label of one signal code, for the incident and the support bundle.
+pub fn signal_label(code: &str) -> &'static str {
+    match code {
+        "canary_modify" => "카나리(미끼 문서) 변조",
+        "threat_intel_or_yara_match" => "위협 인텔/룰 일치",
+        "watchdog_kill_attempt" => "디코이 프로세스 종료 시도",
+        "recovery_disable_cmd" => "복구 기능 무력화 명령",
+        "c2_network_attempt" => "C2 네트워크 시도",
+        "mass_modify_or_ext_change" => "대량 변경/확장자 변조",
+        "entropy_spike" => "고엔트로피 쓰기",
+        _ => "알 수 없는 신호",
+    }
+}
+
+/// Signal codes that justify a freeze **on their own** (weight ≥ threshold, or escalated).
+fn is_decisive(code: &str) -> bool {
+    matches!(
+        code,
+        "canary_modify" | "threat_intel_or_yara_match" | "watchdog_kill_attempt"
+    )
+}
+
+/// Builds the breakdown from the alert and what the responder measured.
+pub fn score_breakdown(alert: &AlertEvent, input: &BreakdownInput) -> ScoreBreakdown {
+    let mut lines: Vec<ScoreLine> = alert
+        .signals
+        .iter()
+        .map(|signal| ScoreLine {
+            code: signal.code.clone(),
+            label: signal_label(&signal.code).to_string(),
+            weight: signal.weight,
+            occurrences: signal.occurrences,
+            points: signal.weight.saturating_mul(signal.occurrences),
+        })
+        .collect();
+    lines.sort_by(|a, b| b.weight.cmp(&a.weight).then_with(|| a.code.cmp(&b.code)));
+
+    let decisive: Vec<String> = alert
+        .signals
+        .iter()
+        .filter(|signal| is_decisive(&signal.code))
+        .map(|signal| signal.code.clone())
+        .collect();
+    let has = |code: &str| alert.signals.iter().any(|signal| signal.code == code);
+
+    let facts = ScoreFacts {
+        canary_hit: has("canary_modify"),
+        canary_path: input
+            .trigger_path
+            .clone()
+            .filter(|_| input.trigger == "canary_file"),
+        trigger: input.trigger.clone(),
+        rename_burst: input.rename_burst,
+        mass_modify: has("mass_modify_or_ext_change"),
+        entropy_spike: has("entropy_spike"),
+        intel_match: has("threat_intel_or_yara_match"),
+        watchdog_kill: has("watchdog_kill_attempt"),
+        recovery_disable: has("recovery_disable_cmd"),
+        c2_attempt: has("c2_network_attempt"),
+        authenticode: input.authenticode.clone(),
+        exclusion: input.exclusion.clone(),
+        allowlist: input.allowlist.clone(),
+    };
+
+    let note = breakdown_note(alert, &decisive, &facts, &input.suppressed, input.escalated);
+
+    ScoreBreakdown {
+        total: alert.score,
+        critical_threshold: blackwall_core::scorer::CRITICAL_THRESHOLD,
+        decisive,
+        lines,
+        facts,
+        suppressed: input.suppressed.clone(),
+        note,
+    }
+}
+
+/// One Korean sentence: what the score was made of and which evidence was refused.
+fn breakdown_note(
+    alert: &AlertEvent,
+    decisive: &[String],
+    facts: &ScoreFacts,
+    suppressed: &[String],
+    escalated: bool,
+) -> String {
+    let arithmetic = if alert.signals.is_empty() {
+        "기록된 신호 없음".to_string()
+    } else {
+        alert
+            .signals
+            .iter()
+            .map(|signal| {
+                if signal.occurrences > 1 {
+                    format!(
+                        "{} +{}×{}",
+                        signal_label(&signal.code),
+                        signal.weight,
+                        signal.occurrences
+                    )
+                } else {
+                    format!("{} +{}", signal_label(&signal.code), signal.weight)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" · ")
+    };
+
+    let mut note = format!(
+        "점수 {} (임계값 {}) — {arithmetic}",
+        alert.score,
+        blackwall_core::scorer::CRITICAL_THRESHOLD
+    );
+    if escalated && !decisive.is_empty() {
+        note.push_str(&format!(
+            "; {}은(는) 오탐이 될 수 없어 가중치({})보다 먼저 동결했습니다",
+            signal_label(&decisive[0]),
+            alert
+                .signals
+                .iter()
+                .find(|signal| signal.code == decisive[0])
+                .map(|signal| signal.weight)
+                .unwrap_or(0)
+        ));
+    } else if !decisive.is_empty() {
+        note.push_str(&format!("; 결정적 신호: {}", signal_label(&decisive[0])));
+    } else if facts.rename_burst > 0 || facts.entropy_spike {
+        note.push_str("; 약한 신호의 합산 — 단독으로는 동결하지 않습니다");
+    }
+
+    let signature = match facts.authenticode.as_str() {
+        "signed" => "서명됨",
+        "unsigned" => "인증서 없음",
+        _ => "서명 확인 불가",
+    };
+    note.push_str(&format!(" · {signature}"));
+    if facts.exclusion == "not_excluded" {
+        note.push_str(" · 제외 목록(OS/백신/동기화/자기 자신) 해당 없음");
+    } else {
+        note.push_str(&format!(" · 제외 판정: {}", facts.exclusion));
+    }
+    match facts.allowlist.as_deref() {
+        Some("hash_mismatch") => note.push_str(" · 허용 목록: 해시 불일치"),
+        Some("verified") => note.push_str(" · 허용 목록: 확인됨"),
+        Some(other) => note.push_str(&format!(" · 허용 목록: {other}")),
+        None => {}
+    }
+    if !suppressed.is_empty() {
+        note.push_str(" · 약한 신호 일부는 근거 부족으로 제외");
+    }
+    note
+}
+
 /// Contents of `incident.json`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IncidentDocument {
@@ -185,6 +463,13 @@ pub struct IncidentDocument {
     /// Why an allowlisted path was frozen anyway, when that is what happened.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowlist: Option<AllowlistSection>,
+    /// Why the score justified the freeze, with the measurements behind it.
+    ///
+    /// Added as an optional field: an older reader ignores it, and a newer reader no longer
+    /// has to reconstruct the arithmetic from `signals[]` and guess at the fast-path
+    /// decisions (hardening wave 8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score_breakdown: Option<ScoreBreakdown>,
     /// Ordered response steps (`suspend:4242:ok`, `isolate:4242:ok`, ...).
     pub response_steps: Vec<String>,
     /// Non-fatal errors collected during the response.
@@ -248,7 +533,14 @@ pub fn write_quarantine_artifacts(
     latency_ms: u64,
     now_ms: u64,
 ) -> io::Result<ArtifactReport> {
-    write_quarantine_artifacts_with(directory, alert, outcome, latency_ms, now_ms, None)
+    write_quarantine_artifacts_full(
+        directory,
+        alert,
+        outcome,
+        latency_ms,
+        now_ms,
+        IncidentEvidence::default(),
+    )
 }
 
 /// [`write_quarantine_artifacts`] plus the allowlist verdict that explains the freeze.
@@ -263,8 +555,34 @@ pub fn write_quarantine_artifacts_with(
     now_ms: u64,
     allowlist: Option<&AllowlistSection>,
 ) -> io::Result<ArtifactReport> {
-    std::fs::create_dir_all(directory)?;
+    write_quarantine_artifacts_full(
+        directory,
+        alert,
+        outcome,
+        latency_ms,
+        now_ms,
+        IncidentEvidence {
+            allowlist,
+            breakdown: None,
+        },
+    )
+}
 
+/// Writes `key_candidates.json` and `incident.json` with everything the response learned.
+///
+/// The dump is scanned with the core key scanner; a missing or unreadable dump does not
+/// abort the report — the incident is still written and the failure is recorded.
+pub fn write_quarantine_artifacts_full(
+    directory: &Path,
+    alert: &AlertEvent,
+    outcome: &ResponseOutcome,
+    latency_ms: u64,
+    now_ms: u64,
+    evidence: IncidentEvidence<'_>,
+) -> io::Result<ArtifactReport> {
+    let allowlist = evidence.allowlist;
+    let breakdown = evidence.breakdown;
+    std::fs::create_dir_all(directory)?;
     let dump_section = outcome.dump.as_ref().map(dump_section);
     let dump_path = outcome
         .dump
@@ -324,6 +642,7 @@ pub fn write_quarantine_artifacts_with(
         dump: dump_section,
         key_scan,
         allowlist: allowlist.cloned(),
+        score_breakdown: breakdown.cloned(),
         response_steps: outcome.steps.iter().map(describe_step).collect(),
         errors,
     };
@@ -606,5 +925,149 @@ mod tests {
         assert!(is_supported_variant("AES-256"));
         assert!(is_supported_variant("aes-128"));
         assert!(!is_supported_variant("DES"));
+    }
+
+    // ---------------------------------------------------------------- score breakdown
+
+    fn breakdown_alert(signals: Vec<SignalHit>, score: u32) -> AlertEvent {
+        let mut alert = alert(4242);
+        alert.signals = signals;
+        alert.score = score;
+        alert
+    }
+
+    #[test]
+    fn a_canary_freeze_says_exactly_which_signal_justified_it() {
+        let alert = breakdown_alert(vec![SignalHit::new(Signal::CanaryModify, 1, 1)], 100);
+        let input = BreakdownInput {
+            trigger: "canary_file".to_string(),
+            trigger_path: Some(r"C:\Docs\!00_bw_canary_01.docx".to_string()),
+            authenticode: "unsigned".to_string(),
+            ..BreakdownInput::default()
+        };
+        let breakdown = score_breakdown(&alert, &input);
+
+        assert_eq!(breakdown.total, 100);
+        assert_eq!(breakdown.critical_threshold, 100);
+        assert_eq!(breakdown.decisive, vec!["canary_modify"]);
+        assert_eq!(breakdown.lines.len(), 1);
+        assert_eq!(breakdown.lines[0].points, 100);
+        assert!(breakdown.lines[0].label.contains("카나리"));
+        assert!(breakdown.facts.canary_hit);
+        assert_eq!(
+            breakdown.facts.canary_path.as_deref(),
+            Some(r"C:\Docs\!00_bw_canary_01.docx")
+        );
+        assert_eq!(breakdown.facts.authenticode, "unsigned");
+        assert!(breakdown.note.contains("카나리(미끼 문서) 변조 +100"));
+        assert!(breakdown.note.contains("인증서 없음"));
+        assert!(breakdown.note.contains("제외 목록"));
+    }
+
+    #[test]
+    fn a_watchdog_kill_is_explained_as_an_escalated_weight() {
+        let alert = breakdown_alert(vec![SignalHit::new(Signal::WatchdogKillAttempt, 1, 1)], 90);
+        let input = BreakdownInput {
+            trigger: "watchdog_kill".to_string(),
+            escalated: true,
+            ..BreakdownInput::default()
+        };
+        let breakdown = score_breakdown(&alert, &input);
+
+        assert_eq!(breakdown.total, 90, "the weight stays honest");
+        assert_eq!(breakdown.decisive, vec!["watchdog_kill_attempt"]);
+        assert!(breakdown.facts.watchdog_kill);
+        assert!(!breakdown.facts.canary_hit);
+        assert!(
+            breakdown
+                .note
+                .contains("오탐이 될 수 없어 가중치(90)보다 먼저 동결"),
+            "{}",
+            breakdown.note
+        );
+    }
+
+    #[test]
+    fn an_accumulated_score_lists_every_line_and_the_measurements() {
+        let alert = breakdown_alert(
+            vec![
+                SignalHit::new(Signal::RecoveryDisableCmd, 1, 1),
+                SignalHit::new(Signal::EntropySpike, 1, 2),
+            ],
+            125,
+        );
+        let input = BreakdownInput {
+            trigger: "signal".to_string(),
+            rename_burst: 42,
+            suppressed: vec!["entropy_spike: benign_container".to_string()],
+            authenticode: "unsigned".to_string(),
+            allowlist: Some("not_listed".to_string()),
+            ..BreakdownInput::default()
+        };
+        let breakdown = score_breakdown(&alert, &input);
+
+        assert!(breakdown.decisive.is_empty(), "neither signal is decisive");
+        assert_eq!(breakdown.lines.len(), 2);
+        assert_eq!(breakdown.lines[0].code, "recovery_disable_cmd");
+        assert_eq!(breakdown.facts.rename_burst, 42);
+        assert_eq!(breakdown.facts.allowlist.as_deref(), Some("not_listed"));
+        assert_eq!(breakdown.suppressed.len(), 1);
+        assert!(breakdown
+            .note
+            .contains("약한 신호 일부는 근거 부족으로 제외"));
+        assert!(breakdown.note.contains("복구 기능 무력화 명령 +80"));
+    }
+
+    #[test]
+    fn the_breakdown_reaches_incident_json_and_is_optional() {
+        let dir = temp_dir("breakdown");
+        let alert = breakdown_alert(vec![SignalHit::new(Signal::CanaryModify, 2, 1)], 100);
+        let input = BreakdownInput {
+            trigger: "canary_file".to_string(),
+            trigger_path: Some(r"C:\Docs\zzz_bw_canary_03.pdf".to_string()),
+            ..BreakdownInput::default()
+        };
+        let breakdown = score_breakdown(&alert, &input);
+        let report = write_quarantine_artifacts_full(
+            &dir,
+            &alert,
+            &outcome(dir.join("fast_rw_dump.bin"), 0),
+            5,
+            10,
+            IncidentEvidence {
+                allowlist: None,
+                breakdown: Some(&breakdown),
+            },
+        )
+        .expect("artifacts");
+
+        let document: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&report.incident_path).expect("json"))
+                .expect("parse");
+        assert_eq!(document["score_breakdown"]["total"], 100);
+        assert_eq!(document["score_breakdown"]["decisive"][0], "canary_modify");
+        assert_eq!(
+            document["score_breakdown"]["facts"]["trigger"],
+            "canary_file"
+        );
+        assert_eq!(document["score_breakdown"]["lines"][0]["occurrences"], 2);
+
+        // The older entry point writes no breakdown at all (a reader must not assume one).
+        let plain = temp_dir("nobreakdown");
+        let plain_report = write_quarantine_artifacts(
+            &plain,
+            &alert,
+            &outcome(plain.join("fast_rw_dump.bin"), 0),
+            5,
+            10,
+        )
+        .expect("artifacts");
+        let document: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&plain_report.incident_path).expect("json"))
+                .expect("parse");
+        assert!(document.get("score_breakdown").is_none());
+
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&plain).ok();
     }
 }

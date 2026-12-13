@@ -99,6 +99,14 @@ pub struct CliOptions {
     /// prove that a swapped binary at an allowlisted path loses the user's bypass without
     /// needing a running service and a real canary attack (hardening wave 6).
     pub allowlist_check: Option<PathBuf>,
+    /// Build a diagnostic support bundle in this folder and exit
+    /// (`--support-bundle <DIR> [--json]`).
+    ///
+    /// One folder that a user can hand to a support engineer: the doctor report, the SCM
+    /// recovery state, the tail of the service log, the last rule rollback, summaries of the
+    /// newest incidents and the allowlist metadata. It never copies a memory dump or a
+    /// recovered AES key, and it never follows a link (hardening wave 8).
+    pub support_bundle: Option<PathBuf>,
     /// Remove one path's decision from the allowlist file and exit
     /// (`--allowlist-remove <PATH>`, with `--allowlist-file`).
     ///
@@ -195,6 +203,7 @@ impl Default for CliOptions {
             exclusion_check: None,
             allowlist_check: None,
             allowlist_remove: None,
+            support_bundle: None,
             service_hardening: false,
             service_hardening_verify: false,
             json: false,
@@ -223,6 +232,7 @@ USAGE:
     blackwall-svc --service
     blackwall-svc --recover <INCIDENT_DIR> [--dry-run] [OPTIONS]
     blackwall-svc --doctor [--json] [--no-repair]
+    blackwall-svc --support-bundle <DIR> [--json]
     blackwall-svc --decoy-heal-check <DIR> [--json]
     blackwall-svc --exclusion-check <IMAGE> [--json]
     blackwall-svc --service-hardening [--verify]
@@ -273,6 +283,9 @@ OPTIONS:
                              Load INTEL_DIR\rules like a start-up would, roll back to the
                              last known good bundle if it will not load, and report.
     --doctor                 Self-diagnostics: 12 checks with PASS/WARN/FAIL and a hint.
+    --support-bundle DIR     Write a diagnostic bundle (doctor, SCM, logs, incidents, allowlist
+                             metadata) into DIR\\blackwall-support-<stamp>. No dump, no AES key,
+                             no links followed, and nothing repaired.
     --no-repair              With --doctor: report corrupt files but repair nothing.
     --decoy-heal-check DIR   Re-create the decoys missing from DIR (as the service does every 5 s).
     --exclusion-check IMAGE  Would this process image be excluded from freezing? (OS/AV/sync/self)
@@ -421,6 +434,9 @@ where
             "--allowlist-remove" => {
                 options.allowlist_remove =
                     Some(PathBuf::from(take_value(&flag, inline, &mut iter)?));
+            }
+            "--support-bundle" => {
+                options.support_bundle = Some(PathBuf::from(take_value(&flag, inline, &mut iter)?));
             }
             "--service-hardening" => options.service_hardening = true,
             "--verify" => options.service_hardening_verify = true,

@@ -316,6 +316,8 @@ pub enum DashboardAction {
     DoctorRepair,
     /// Save the last `--doctor --json` document to a file.
     DoctorExport,
+    /// Build a support bundle (`--support-bundle`) the user can send to a support engineer.
+    DoctorSupportBundle,
     /// Close the window (the tray keeps protecting).
     Close,
 }
@@ -687,6 +689,7 @@ struct DashboardApp {
     incident: Option<incident::IncidentSummary>,
     incident_key: Option<(u32, u64)>,
     doctor_job: Option<Job>,
+    bundle_job: Option<Job>,
     recover_job: Option<Job>,
     status_job: Option<StatusJob>,
     last_refresh: std::time::Instant,
@@ -723,6 +726,7 @@ impl DashboardApp {
             incident,
             incident_key,
             doctor_job: None,
+            bundle_job: None,
             recover_job: None,
             status_job: None,
             last_refresh: std::time::Instant::now(),
@@ -803,6 +807,27 @@ impl DashboardApp {
         }));
     }
 
+    /// Builds a support bundle on a worker thread (`[지원 번들 내보내기]`).
+    ///
+    /// The bundle is a child process (`blackwall-svc --support-bundle`), so it runs like every
+    /// other one-shot command: off the UI thread, with the result folded in when it finishes.
+    fn start_support_bundle(&mut self) {
+        if self.bundle_job.is_some() {
+            return;
+        }
+        let program = run::svc_program();
+        let dir = doctor::support_bundle_dir();
+        self.footer = Some("지원 번들을 만드는 중…".to_string());
+        self.bundle_job = Some(Job::spawn(move || {
+            run::run_support_bundle(&run::ProcessRunner, &program, &dir).map(|outcome| {
+                serde_json::json!({
+                    "directory": outcome.directory,
+                    "redacted": outcome.redacted,
+                })
+            })
+        }));
+    }
+
     /// Runs the recovery wizard's dry run (or the apply pass) on a worker thread.
     fn start_recover(&mut self, apply: bool) {
         if self.recover_job.is_some() {
@@ -836,6 +861,29 @@ impl DashboardApp {
     }
 
     fn poll_jobs(&mut self) {
+        if let Some(job) = &self.bundle_job {
+            if let Some(result) = job.poll() {
+                self.bundle_job = None;
+                match result {
+                    Ok(document) => {
+                        let directory = document
+                            .get("directory")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        let redacted = document
+                            .get("redacted")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(0);
+                        self.doctor.last_bundle = Some(directory.clone());
+                        self.footer = Some(format!(
+                            "지원 번들을 만들었습니다: {directory} (비밀값 마스킹 {redacted}건)"
+                        ));
+                    }
+                    Err(err) => self.footer = Some(format!("지원 번들 생성 실패: {err}")),
+                }
+            }
+        }
         if let Some(job) = &self.doctor_job {
             if let Some(result) = job.poll() {
                 let elapsed = job.elapsed_label();
@@ -940,6 +988,7 @@ impl DashboardApp {
             }
             DashboardAction::DoctorRescan => self.start_doctor(false),
             DashboardAction::DoctorRepair => self.start_doctor(true),
+            DashboardAction::DoctorSupportBundle => self.start_support_bundle(),
             DashboardAction::DoctorExport => {
                 self.footer = Some(match self.doctor.export() {
                     Ok(path) => format!("진단 JSON을 저장했습니다: {}", path.display()),
