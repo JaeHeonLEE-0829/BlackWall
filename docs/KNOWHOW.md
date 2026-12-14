@@ -189,6 +189,8 @@
 | [KH-167](#kh-167-ed25519-공개키를-빌드에-넣는-방법과-자리표시자미설정-구분--수작업-최소화) | Ed25519 공개키를 빌드에 넣는 방법과 자리표시자(미설정) 구분 · 수작업 최소화 | `blackwall-intel`, `scripts/setup-app-update-key.ps1` | `#updater` `#tooling` | 2026-12-14 |
 | [KH-168](#kh-168-디코이의-죽음은-종료-코드가-지목한다--시작-실패와-외부-살해를-가르는-순서) | 디코이의 죽음은 종료 코드가 지목한다 — 시작 실패와 외부 살해를 가르는 순서 | `crates/blackwall-svc/src/watchdog.rs`, `main.rs`, `doctor.rs`, `crates/blackwall-core/src/decoy.rs` | `#watchdog` `#windows` `#false-positive` | 2026-12-14 |
 | [KH-169](#kh-169-powershell-51에서-start-process--passthru의-exitcode는-waitforexit-뒤에-빈다--살아-있을-때-handle을-열어라) | PowerShell 5.1에서 `Start-Process -PassThru`의 `ExitCode`는 `WaitForExit` 뒤에 빈다 — 살아 있을 때 `Handle`을 열어라 | `scripts/vm-test/run-e2e.ps1`(`Invoke-Tray`, `Invoke-Msi`, 서비스·시뮬레이터 시작) | `#tooling` `#powershell` `#vm-test` | 2026-12-14 |
+| [KH-170](#kh-170-판정이-로그를-보지-않고도-pass가-날-수-있다--따옴표-or-줄바꿈-이미-끝난-프로세스) | 판정이 로그를 보지 않고도 PASS가 날 수 있다 — 따옴표·`-or` 줄바꿈·이미 끝난 프로세스 | `scripts/vm-test/driver-verify.ps1`, `crates/blackwall-svc/src/logging.rs` | `#tooling` `#powershell` `#vm-test` `#kernel` | 2026-12-14 |
+| [KH-171](#kh-171-커널의-실패-이유를-유저모드로-가져오는-가장-싼-방법--ack-끝에-ntstatus를-싣고-앞으로만-늘린다) | 커널의 실패 이유를 유저모드로 가져오는 가장 싼 방법 — ACK 끝에 `NTSTATUS`를 싣고 앞으로만 늘린다 | `driver/blackwall_flt/blackwall_protocol.h`, `blackwall_policy.c`, `blackwall_comm.c`, `crates/blackwall-svc/src/flt_port.rs`, `main.rs` | `#kernel` `#windows-api` `#rust` `#vm-test` | 2026-12-14 |
 
 ---
 
@@ -2514,3 +2516,34 @@
   - 대상은 `WaitForExit`를 부르는 곳만이 아니다: `-Wait`로 기다리는 `msiexec`도, `HasExited`/`ExitCode`를 나중에 읽는 트레이·시뮬레이터·서비스도 같다. **`-PassThru`를 쓰는 모든 곳**을 `grep`해 점검하라.
   - 실패 문장에 코드를 넣어 두면 다음 실행에서 바로 드러난다(`"tray ... exit " + $code`, `"service exited with code " + $ExitCode`).
 - **재발 방지 주의사항**: ① 5.1 전용 결함은 CI(pwsh 7)가 **구조적으로 볼 수 없다** — `run-e2e.ps1`처럼 VM에서만 도는 스크립트는 결과 문장에 값을 찍어 VM 로그가 스스로 말하게 하라. ② `$LASTEXITCODE`(네이티브 명령)와 `Process.ExitCode`(Start-Process)를 섞지 마라 — 전자는 명령 실행 뒤에만 갱신된다(KH-162). ③ `-PassThru`를 쓰는 코드를 복사해 새로 만들 때 `Handle` 한 줄도 함께 복사하라: 이 버그는 **복사본마다** 다시 생긴다.
+
+### [KH-170] 판정이 로그를 보지 않고도 PASS가 날 수 있다 — 따옴표·`-or` 줄바꿈·이미 끝난 프로세스
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `scripts/vm-test/driver-verify.ps1`(`Test-LogContains` 호출부 전부, `Get-TestsigningState`, 스레드 프로브, 종료·카운터 판정), `crates/blackwall-svc/src/logging.rs`(`format_line`), `crates/blackwall-svc/src/main.rs`(`detection`·`suspended`·`shutdown`)
+- **상황 / 증상**: VM 실측(이슈 #9)에서 같은 실행이 **맞는 줄을 FAIL**로 판정하고(`flt_port_connected`, `flt_canary_blocked pid=`), **맞지 않는 줄을 PASS**로 판정했다(`service froze the attacking process`, `thread handle rights stripped`, `service stopped cleanly`, `flt_blocked=0`). 스크립트의 실패 4건 중 2건이 스크립트 쪽 이유였고, 통과 22건 중 3건은 근거가 없었다.
+- **원인 4가지 — 모두 "판정이 무엇을 읽었는지"를 확인하지 않은 같은 결함이다**:
+  1. **로그가 따옴표를 붙인다**: `logging.rs`가 `msg=\"{}\"`로 쓰므로 실제 줄은 `msg=\"flt_port_connected\"`다. 스크립트는 `msg=flt_port_connected`를 정규식으로 찾았다 — 있는 줄을 못 찾는다.
+  2. **`-or`는 줄 끝에서 식을 잇지 않는다**: 명령 호출(`Test-LogContains -Path ... -or` + 다음 줄 `(...)`)에서 첫 줄은 그 자리에서 끝나고 둘째 줄은 별개 문장이 된다. 스크립트 블록이 **값 두 개**를 내고 `[bool](& $Condition)`은 두 원소짜리 배열을 **항상 참**으로 읽는다 → 로그와 무관하게 PASS. `(...) -or (...)`로 묶으면 하나의 불리언이 된다.
+  3. **이미 끝난 프로세스를 검사했다**: `taskkill /F`가 성공하면 서비스는 없다. 그 뒤 `$svcProcess.Threads`는 빈 목록이고 `attempts=0` 경로가 SKIP이 아니라 다른 분기를 타 PASS가 됐으며, `WaitForExit`는 이미 끝난 프로세스에 즉시 `true`를 돌려주고, `flt_blocked`는 **서비스가 스스로 쓴 `shutdown` 요약 줄에만** 있으므로 강제 종료된 실행에서는 0으로 읽힌다. 셋 다 "살아 있는 서비스"를 전제한 판정이다.
+  4. **설치 실패를 다음 줄이 덮었다**: `sc create`가 실패해도 `New-Item`이 서비스 키를 만들기 때문에 "service key installed"가 PASS였다. 게다가 `type=`의 값 목록은 `own|share|kernel|filesys|rec|interact`뿐이라 `filesystem`은 그 자체로 실패다(0x800704db는 그 결과).
+- **검증된 해결책**:
+  - 패턴은 **로그에 실제로 찍히는 한 줄**을 그대로 옮겨 적는다(따옴표 포함). `-match`는 정규식이므로 `"`는 이스케이프가 필요 없다 — PowerShell 문자열에서 큰따옴표를 넣으려면 작은따옴표 문자열(`'msg="flt_port_connected"'`)을 쓰는 것이 가장 안전하다.
+  - 조건 블록은 **값 하나**를 내야 한다: `(...) -or (...)`. `Wait-For`처럼 `[bool]`로 강제하는 헬퍼는 배열을 참으로 읽으므로 이 실수를 숨긴다(`@()|?` 류의 출력도 같은 함정).
+  - 전제가 깨진 판정은 FAIL이 아니라 **SKIP + 이유**로 남긴다 — `taskkill`이 서비스를 끝냈으면 스레드·정상 종료·`flt_blocked`는 답할 수 없고, 그 사실을 detail에 적는다. 서비스가 남긴 `shutdown` 요약 줄의 유무로 카운터를 읽을지 정한다.
+  - 설치처럼 **다음 단계가 부작용으로 성공 조건을 만들어 주는** 경우, 그 단계의 종료 코드를 **독립된 판정**으로 세우고 실패하면 다음 단계로 가지 않는다(정리 함수를 먼저 호출한다).
+  - 정리 함수는 **멱등**하게(언로드 → `sc delete` → 키 → 파일) 만들고 실패 경로 셋이 같이 쓴다. `exit 1` 앞에서 정리하지 않으면 다음 실행이 앞 실험의 잔해 위에서 시작한다.
+- **재발 방지 주의사항**: ① 새 판정을 넣을 때 **일부러 틀린 로그**(패턴이 없는 로그)로 FAIL이 나는지 먼저 확인하라 — 이 스크립트의 PASS 세 건은 그 확인이 없어서 통과했다. ② 로그 형식을 바꾸면 스크립트 패턴을 같은 커밋에서 고쳐라(`logging.rs`의 `format_line`이 유일한 원본이다). ③ `-or`/`-and`로 여러 줄을 묶지 말고, 묶어야 하면 괄호로 감싼 뒤 결과 타입을 `[bool]`로 명시하라. ④ "프로세스가 살아 있다"를 전제한 판정 앞에는 생존 확인을 두고, 아니면 SKIP으로 내려라. ⑤ `bcdedit`의 `testsigning` 값은 빌드에 따라 `On`/`Off` 또는 `Yes`/`No`다 — 둘 다 접어서 비교하라(이슈 #9-8).
+
+### [KH-171] 커널의 실패 이유를 유저모드로 가져오는 가장 싼 방법 — ACK 끝에 `NTSTATUS`를 싣고 앞으로만 늘린다
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `driver/blackwall_flt/blackwall_protocol.h`(`BW_POLICY_ACK`, `BW_POLICY_ACK_LEGACY_BYTES`), `blackwall_policy.c`(`BwPolicyApply`), `blackwall_comm.c`(`BwMessageNotify`), `blackwall_selfprotect.c`(`BwSelfProtectStart`), `crates/blackwall-svc/src/flt_port.rs`(`PolicyAck::decode`), `crates/blackwall-svc/src/main.rs`(`flt_port_connected`)
+- **상황 / 증상**: VM 실측(이슈 #10)에서 `blackwall_flt.sys`는 로드·고도 370030 부착·쓰기 전 차단까지 동작했는데 ACK가 `self_protected=false thread_protected=false`였고, 관리자 권한 `taskkill /F`가 서비스를 그대로 종료했다. 원인은 `ObRegisterCallbacks` 실패로 읽혔지만 **그 `NTSTATUS`는 `BW_TRACE`(DbgPrint)로만** 나가 VM에 커널 디버거가 없으면 볼 수 없었다. `DebugView`를 켜지 않은 실행에서는 "왜 자기 보호가 꺼졌는가"에 답할 방법이 없었다.
+- **원인**: 실패값을 **진단 전용 채널**(커널 추적)에만 두면 실측 환경에서 사라진다. 유저모드가 이미 받고 있는 구조체(ACK)에 필드 하나를 더하는 비용은 4바이트인데, 그 4바이트가 없어서 재측정 한 번을 통째로 써야 했다.
+- **검증된 해결책**:
+  - `BW_POLICY_ACK` **끝에** `ULONG SelfProtectStatus`를 붙여 24 → 32바이트. 기존 필드의 오프셋은 그대로 두고 `C_ASSERT`로 `Flags`=20·`SelfProtectStatus`=24·크기 32를 고정한다. `BwPolicyApply`는 유효성 검사 **전에** 값을 채운다(정책이 거부되어도 이 계층은 설명해야 한다).
+  - **호환은 양방향으로 만든다**: `BwMessageNotify`는 `min(sizeof ack, OutputBufferLength)`만큼 복사하고 `reply.Size`를 **복사한 길이**로 다시 쓴다. 그러면 24바이트 버퍼를 가진 옛 서비스는 옛 레이아웃 그대로 받고(자기 보호 플래그는 유효, 상태는 없음), 새 서비스는 32바이트를 받는다. `sizeof(ack)`를 무조건 쓰면 짧은 버퍼가 오류가 되어 **강제 플래그까지 잃는다**.
+  - 서비스 쪽 디코더는 **정확히 두 크기(24/32)만** 받고 그 사이 값은 거부한다. `Option<u32>`로 두어 "모른다"(`None`, 옛 드라이버)와 "성공"(0)을 **구분**한다 — `None`을 0으로 접으면 옛 드라이버에서 "등록됨"으로 읽힌다.
+  - 로그는 한 줄에 `self_protect_status=0x%08X`로 남기고, 두 플래그 중 하나라도 false면 **레벨을 `warn`으로** 올린다. 운영자는 `info` 줄에서 어떤 필드를 봐야 하는지 알 필요가 없어야 한다. 스크립트(`driver-verify.ps1`)는 같은 값을 읽어 `STATUS_ACCESS_DENIED` 같은 말로 풀어 주고, `taskkill` 판정의 detail에도 함께 넣는다.
+- **재발 방지 주의사항**: ① 커널 실패값은 **커널 디버거 없이도 읽을 수 있게** 설계하라 — 실측 VM에는 디버거가 없다. ② 구조체 확장은 **꼬리에만**, 크기는 `Size` 필드로 말하고, 파서는 **아는 크기만** 받아라(추측 금지). ③ "모른다"와 "0(성공)"을 같은 값으로 표현하지 마라. ④ 진단 필드를 추가하면 **레벨도 함께** 설계하라: 정상은 `info`, 결함은 `warn`이어야 로그를 훑는 사람이 놓치지 않는다.
