@@ -127,6 +127,16 @@ fn decoy_heal_check(directory: &Path, json_output: bool) -> u8 {
             "directory": report.directory.display().to_string(),
             "healed": report.healed.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
             "withheld": report.withheld.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+            // Hardening wave 19: a decoy that was on disk but could not do its job.
+            "damaged": report
+                .damaged
+                .iter()
+                .map(|(path, problem)| serde_json::json!({
+                    "path": path.display().to_string(),
+                    "problem": problem,
+                }))
+                .collect::<Vec<_>>(),
+            "repaired": report.repaired.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
             "reason": report.reason,
             "errors": report.errors,
             "decoys_present_after": canary_deploy::canary_paths(directory)
@@ -149,6 +159,12 @@ fn decoy_heal_check(directory: &Path, json_output: bool) -> u8 {
         }
         for path in &report.withheld {
             println!("withheld={}", path.display());
+        }
+        for (path, problem) in &report.damaged {
+            println!("damaged={}:{problem}", path.display());
+        }
+        for path in &report.repaired {
+            println!("repaired={}", path.display());
         }
         for error in &report.errors {
             println!("error={}", error.replace(['\r', '\n'], " "));
@@ -1330,19 +1346,47 @@ pub(crate) fn run_service_loop(
             last_decoy_heal = Instant::now();
             let now = now_ms();
             for report in decoy_guard.inspect_all(&config.watch_dirs, now) {
-                if !report.healed.is_empty() {
+                let touched = report.written();
+                if !touched.is_empty() {
                     decoy_heals += report.healed.len() as u64;
-                    watcher.note_self_write(&report.healed, now);
+                    watcher.note_self_write(&touched, now);
                     logger.warn(
                         "decoy_healed",
                         &[
                             ("summary", report.summary()),
                             (
                                 "paths",
-                                report
-                                    .healed
+                                touched
                                     .iter()
                                     .map(|path| path.display().to_string())
+                                    .collect::<Vec<_>>()
+                                    .join("|"),
+                            ),
+                        ],
+                    );
+                }
+                if !report.repaired.is_empty() {
+                    // A decoy that exists but is read-only cannot produce the write it exists
+                    // for, so "it is there" was not the same as "it works" (wave 19).
+                    logger.warn(
+                        "decoy_repaired",
+                        &[
+                            ("summary", report.summary()),
+                            (
+                                "paths",
+                                report
+                                    .repaired
+                                    .iter()
+                                    .map(|path| path.display().to_string())
+                                    .collect::<Vec<_>>()
+                                    .join("|"),
+                            ),
+                            (
+                                "damaged",
+                                report
+                                    .damaged
+                                    .iter()
+                                    .map(|(path, problem)| format!("{}:{problem}", path.display()))
                                     .collect::<Vec<_>>()
                                     .join("|"),
                             ),
@@ -1530,6 +1574,25 @@ pub(crate) fn run_service_loop(
                             "the [오탐: 재개] decision was recorded for a different file at this \
                              path, so it is not applied. If the new program is legitimate, decide \
                              again in the tray; otherwise check what replaced it."
+                                .to_string(),
+                        ),
+                    ],
+                );
+            }
+            // Unauthorized edits of `allowlist.json` found on the detection fast path land in
+            // the store's queue; a status poll drains it, and so does this sweep when no tray
+            // is running to poll (hardening wave 19).
+            for event in state.take_allowlist_tamper() {
+                logger.warn(
+                    "allowlist_external_tamper",
+                    &[
+                        ("detail", event.summary()),
+                        ("at_ms", event.at_ms.to_string()),
+                        (
+                            "remediation",
+                            "this file is written by the service and by `--allowlist-remove` \
+                             only; review it with `--doctor` and drop an entry that is not yours \
+                             with `blackwall-svc --allowlist-remove`."
                                 .to_string(),
                         ),
                     ],

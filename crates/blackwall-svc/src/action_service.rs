@@ -136,6 +136,17 @@ impl<C: ProcessControl + Send, N: NetworkIsolator + Send> ServiceState<C, N> {
         }
     }
 
+    /// Takes the queued unauthorized edits of `allowlist.json` so each is logged exactly once.
+    ///
+    /// The store queues them from both paths that read the file — the detection fast path and
+    /// a status poll — so whichever runs first reports; the other finds an empty queue.
+    pub fn take_allowlist_tamper(&self) -> Vec<crate::allowlist::TamperEvent> {
+        match self.runtime.lock() {
+            Ok(runtime) => runtime.allowlist().take_tamper_notices(),
+            Err(_) => Vec::new(),
+        }
+    }
+
     /// Feeds one file event into the detector (detection loop side).
     pub fn on_file_event(&self, event: &FileEvent, now_ms: u64) -> EventVerdict {
         match self.runtime.lock() {
@@ -255,23 +266,61 @@ impl<C: ProcessControl + Send, N: NetworkIsolator + Send> ServiceState<C, N> {
             Ok(runtime) => runtime.allowlist().clone(),
             Err(_) => return,
         };
-        let Some(report) = allowlist.refresh_if_changed(now_ms) else {
-            return;
-        };
-        let fields = vec![
-            ("entries", report.entries.to_string()),
-            ("added", report.added.to_string()),
-            ("removed", report.removed.to_string()),
-            ("reloads", allowlist.reload_count().to_string()),
-        ];
-        match &report.error {
-            Some(error) => {
-                let mut fields = fields;
-                fields.push(("error", error.clone()));
-                self.logger.warn("allowlist_reload_failed", &fields);
+        if let Some(report) = allowlist.refresh_if_changed(now_ms) {
+            let fields = vec![
+                ("entries", report.entries.to_string()),
+                ("added", report.added.to_string()),
+                ("removed", report.removed.to_string()),
+                ("reloads", allowlist.reload_count().to_string()),
+            ];
+            match &report.error {
+                Some(error) => {
+                    let mut fields = fields;
+                    fields.push(("error", error.clone()));
+                    self.logger.warn("allowlist_reload_failed", &fields);
+                }
+                None if report.changed() => self.logger.info("allowlist_reloaded", &fields),
+                None => {}
             }
-            None if report.changed() => self.logger.info("allowlist_reloaded", &fields),
-            None => {}
+        }
+        // Drained even when the reload was throttled: the detection fast path reads the file
+        // too, and an event it queued between two polls must not wait for a change.
+        self.log_allowlist_tamper(&allowlist);
+    }
+
+    /// Logs the queued unauthorized edits of `allowlist.json`, once each.
+    ///
+    /// An edit this service did not make is a warning, not an audit line (wave 19): a changed
+    /// digest is how a replaced binary inherits a decision the user gave another one, and an
+    /// added entry without a digest skips the detector for whatever is at that path.
+    fn log_allowlist_tamper(&self, allowlist: &crate::allowlist::AllowlistStore) {
+        for event in allowlist.take_tamper_notices() {
+            let short = |digest: &Option<String>| -> String {
+                digest
+                    .as_deref()
+                    .map(|value| value.chars().take(16).collect::<String>())
+                    .unwrap_or_else(|| "absent".to_string())
+            };
+            self.logger.warn(
+                "allowlist_external_tamper",
+                &[
+                    ("kind", event.kind.code().to_string()),
+                    ("path", event.image_path.clone()),
+                    ("recorded", short(&event.recorded_sha256)),
+                    ("found", short(&event.found_sha256)),
+                    ("reverted", event.reverted.to_string()),
+                    ("entries", allowlist.len().to_string()),
+                    ("tampers", allowlist.tamper_count().to_string()),
+                    (
+                        "remediation",
+                        "this file is written by the service and by `--allowlist-remove` only. \
+                         A changed digest was put back, so the other binary stays blocked; an \
+                         added entry is in force but was not a decision made here — review it \
+                         with --doctor and drop it with `--allowlist-remove` if it is not yours."
+                            .to_string(),
+                    ),
+                ],
+            );
         }
     }
 }

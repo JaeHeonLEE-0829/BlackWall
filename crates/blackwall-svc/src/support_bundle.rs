@@ -7,7 +7,7 @@
 //! | file | what it holds | where it comes from |
 //! | :--- | :--- | :--- |
 //! | `manifest.json` | schema, when, host, every file with its SHA-256, what was refused and why | this run |
-//! | `doctor.json` | the fifteen checks, **with repair switched off** | [`crate::doctor::check_all`] |
+//! | `doctor.json` | the sixteen checks, **with repair switched off** | [`crate::doctor::check_all`] |
 //! | `service-recovery.json` | the SCM ladder BlackWall asks for, and what the SCM holds now | [`crate::scm_hardening`] |
 //! | `logs/<name>` | the last [`MAX_LOG_LINES`] lines of the service log(s) | the log file, tailed |
 //! | `logs/highlights.json` | **count and newest line** of every diagnostic marker in the *whole* log (wave 16) | the log file, scanned |
@@ -19,6 +19,7 @@
 //! | `recover-checkpoint.json` | a resume checkpoint that exists, when a folder was named (wave 16) | `--recover-checkpoint DIR` |
 //! | `incidents.json` | the newest incidents: who was frozen, the score breakdown, the key **count** | `<quarantine>\<epoch>_<pid>\incident.json` |
 //! | `allowlist.json` | the user's allowlist as metadata (path, digest, date) | `allowlist.json` |
+//! | `allowlist-tamper.json` | the edits of that file this service did not make (wave 19) | `allowlist_tamper.json` |
 //!
 //! Four rules make the folder safe to hand over:
 //!
@@ -78,6 +79,8 @@ pub const LOGS_SUBDIR: &str = "logs";
 pub const INCIDENTS_FILE: &str = "incidents.json";
 /// Copy of the allowlist metadata.
 pub const ALLOWLIST_FILE: &str = "allowlist.json";
+/// The unauthorized edits recorded beside the allowlist (`allowlist_tamper.json`).
+pub const ALLOWLIST_TAMPER_FILE: &str = "allowlist-tamper.json";
 /// Copy of the rule-bundle rollback record.
 pub const ROLLBACK_FILE: &str = "rules-rollback.json";
 /// Copy of the rule bundle that is actually running (`rules/applied.json`).
@@ -145,12 +148,28 @@ pub const DIAGNOSTIC_MARKERS: &[&str] = &[
     "steps=",
     "crash_loop",
     "decoy_healed",
+    // Hardening wave 19: a decoy that was on disk but could not do its job (read-only, empty)
+    // and was put right. `decoy_healed` says "a missing decoy is back"; this says "an existing
+    // decoy was not working", which is the quieter and more interesting of the two.
+    "decoy_repaired",
     "allowlist_hash_mismatch",
     // Hardening wave 17: the running service adopting an edit somebody else made to
     // `allowlist.json`. A bundle that cannot show this cannot explain why a program the user
     // removed kept bypassing (or stopped bypassing) without a restart.
     "allowlist_reloaded",
     "allowlist_reload_failed",
+    // Hardening wave 19: an edit of `allowlist.json` that this service did not make. A
+    // changed digest is how a replaced binary inherits a decision given to another one, and an
+    // added entry without a digest skips the detector — both are one line in the log and a
+    // record beside the allowlist.
+    "allowlist_external_tamper",
+    // Hardening wave 18: who holds the pipe names. A tray that "cannot reach the service" is
+    // answered by these three, and the 400-line tail is exactly what a flood of them pushes
+    // out — the index is where they survive.
+    "ipc_pipe_squatted",
+    "ipc_pipe_dual_service",
+    "ipc_pipe_holder_unknown",
+    "ipc_status_trimmed",
 ];
 /// Field names whose string values are never exported.
 ///
@@ -472,6 +491,17 @@ pub fn collect(sources: &SupportSources, now_ms: u64) -> Result<BundleReport, St
         }
         Err(err) => report.warnings.push(format!("incidents: {err}")),
     }
+
+    // 6b. Edits of `allowlist.json` which this service did not make (wave 19). A missing
+    //     record is listed under `missing` — "nothing was recorded" and "the record was not
+    //     there" are two answers (KH-128).
+    collect_json_copy(
+        &crate::allowlist::tamper_path(&sources.allowlist_file),
+        &directory,
+        ALLOWLIST_TAMPER_FILE,
+        "unauthorized allowlist edits",
+        &mut report,
+    );
 
     // 6. The allowlist as metadata.
     let allowlist = collect_allowlist(&sources.allowlist_file, &mut report);
@@ -1816,7 +1846,7 @@ mod tests {
 
         let doctor: serde_json::Value =
             serde_json::from_str(&read_bundle_text(&directory, DOCTOR_FILE)).expect("json");
-        assert_eq!(doctor["checks"].as_array().expect("checks").len(), 15);
+        assert_eq!(doctor["checks"].as_array().expect("checks").len(), 16);
         assert_eq!(doctor["fixed"], 0, "a bundle repairs nothing");
         for check in doctor["checks"].as_array().expect("checks") {
             assert!(check.get("action").is_none(), "{check}");

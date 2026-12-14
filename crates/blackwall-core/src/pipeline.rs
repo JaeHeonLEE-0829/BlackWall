@@ -182,6 +182,22 @@ impl<C: ProcessControl, N: NetworkIsolator> DefenderPipeline<C, N> {
             let dir = self
                 .quarantine_root
                 .join(format!("{}_{}", alert.detected_at_ms, alert.pid));
+            // The folder comes before the dump (hardening wave 19). A program that was frozen is a
+            // fact about the user's machine whether or not its memory could still be read — a
+            // protected process, one killed by another product while it sat suspended, a disk
+            // that filled — and the incident report (`incident.json`) lives in this folder.
+            // Creating it first is what keeps "frozen, dump failed, error=…" from being
+            // reported as nothing at all.
+            match std::fs::create_dir_all(&dir) {
+                Ok(()) => quarantine_dir = Some(dir.clone()),
+                Err(err) => {
+                    steps.push(ResponseStep::Failed {
+                        stage: "quarantine_dir",
+                        detail: format!("{}: {err}", dir.display()),
+                    });
+                    errors.push(format!("create {}: {err}", dir.display()));
+                }
+            }
             match self.control.dump_private_readwrite(root, &dir) {
                 Ok(report) => {
                     steps.push(ResponseStep::Dump {
@@ -291,6 +307,47 @@ mod tests {
             infos.push(info);
         }
         infos
+    }
+
+    #[test]
+    fn a_failed_dump_still_leaves_a_quarantine_folder_behind() {
+        // The program is frozen, so the freeze already happened on the user's machine; the dump
+        // can still fail (a protected process, one killed by another product while suspended, a
+        // disk that filled). Before wave 19 that turned the *whole* evidence trail into nothing:
+        // no folder, no `incident.json`, and a frozen process with no record of why.
+        let log = CallLog::new();
+        let control = MockProcessControl::with_log(log.clone());
+        control.fail_dump_for(4242);
+        let isolator = MockNetworkIsolator::with_log(log.clone());
+        let root = std::env::temp_dir().join(format!(
+            "bw_pipeline_dumpfail_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let pipeline = DefenderPipeline::new(control, isolator, root.clone());
+
+        let outcome = pipeline.respond(&alert(4242));
+
+        assert!(outcome.fully_frozen);
+        assert!(outcome.dump.is_none(), "nothing was written");
+        let directory = outcome
+            .quarantine_dir
+            .clone()
+            .expect("the evidence folder exists even when the dump does not");
+        assert!(directory.is_dir(), "{}", directory.display());
+        assert!(
+            outcome
+                .steps
+                .iter()
+                .any(|step| matches!(step, ResponseStep::Failed { stage: "dump", .. })),
+            "the failure is a step: {:?}",
+            outcome.steps
+        );
+        assert_eq!(outcome.errors.len(), 1, "{:?}", outcome.errors);
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]

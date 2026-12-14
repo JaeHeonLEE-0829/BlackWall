@@ -2988,4 +2988,70 @@ mod tests {
         );
         assert!(note.contains("제외 목록"), "{breakdown}");
     }
+    // ---------------------------------------------------------------- wave 19
+
+    #[test]
+    fn a_frozen_process_without_a_dump_still_gets_an_incident() {
+        // Wave 19: the freeze is the event that must be on the record. A dump can fail while
+        // the process really is suspended (a protected process, one killed by another product,
+        // a full disk), and before this wave that failure took `incident.json` with it — the
+        // dashboard listed nothing and the support bundle had no folder to show.
+        let (dir, image) = unique_image("dump_fail", b"MZ frozen without a dump");
+        let log = CallLog::new();
+        let control = MockProcessControl::with_log(log.clone());
+        control
+            .tree
+            .borrow_mut()
+            .push(ProcessInfo::root(4246, image.display().to_string(), 1));
+        control.fail_dump_for(4246);
+        let isolator = MockNetworkIsolator::with_log(log);
+        let allowlist = Arc::new(AllowlistStore::in_memory());
+        let filter = Box::new(crate::whitelist::ServiceFastPathFilter::new(
+            allowlist.clone(),
+        ));
+        let mut runtime = Runtime::new(
+            RuntimeConfig::new(quarantine_root("dump_fail_q")),
+            control,
+            isolator,
+            filter,
+        );
+        runtime.set_allowlist(allowlist);
+
+        let verdict = runtime.on_file_event(&canary_event(4246), 2_000);
+        let EventVerdict::Frozen(outcome) = verdict else {
+            panic!("expected a freeze, got {verdict:?}");
+        };
+        assert!(outcome.response.fully_frozen, "the process is suspended");
+        assert!(
+            outcome.response.dump.is_none(),
+            "and its memory was not read"
+        );
+
+        let artifacts = outcome
+            .artifacts
+            .expect("the freeze is recorded even when the dump failed");
+        let text = std::fs::read_to_string(&artifacts.incident_path).expect("incident");
+        let document: serde_json::Value = serde_json::from_str(&text).expect("json");
+        assert_eq!(document["frozen"], serde_json::json!(true));
+        assert!(
+            document["dump"].is_null(),
+            "no dump is claimed: {}",
+            document["dump"]
+        );
+        let errors = document["errors"].as_array().expect("errors");
+        assert!(
+            errors
+                .iter()
+                .any(|line| line.as_str().unwrap_or("").contains("no longer readable")),
+            "the reason travels with the incident: {errors:?}"
+        );
+        let steps = document["response_steps"].as_array().expect("steps");
+        assert!(
+            steps
+                .iter()
+                .any(|step| step.as_str().unwrap_or("").contains("failed:dump")),
+            "the step list names the failed dump: {steps:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

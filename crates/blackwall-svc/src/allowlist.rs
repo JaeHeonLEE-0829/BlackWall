@@ -181,6 +181,202 @@ fn abbreviate(digest: &str) -> String {
     digest.chars().take(16).collect()
 }
 
+// ---------------------------------------------------------------------------------------
+// External edits (hardening wave 19)
+// ---------------------------------------------------------------------------------------
+
+/// What kind of unauthorized edit the file showed.
+///
+/// The two are not equally dangerous, which is why they are named apart:
+///
+/// * [`TamperKind::Modified`] — an approval the service recorded had its body changed. An
+///   external writer who can edit `allowlist.json` can bind the user's decision to **another
+///   binary** by writing that binary's digest, so the service puts its own body back.
+/// * [`TamperKind::Added`] — a path the service never wrote. It is adopted (the user may have
+///   added it through a tool or by hand) but it is **not** a decision this product made, and an
+///   entry without a digest skips the detector for whatever is at that path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TamperKind {
+    /// A path appeared in the file that this service did not write.
+    Added,
+    /// An existing approval's body was changed by somebody else.
+    Modified,
+}
+
+impl TamperKind {
+    /// Stable code used in logs, the ledger and `--doctor` (`added`, `modified`).
+    pub const fn code(self) -> &'static str {
+        match self {
+            TamperKind::Added => "added",
+            TamperKind::Modified => "modified",
+        }
+    }
+}
+
+/// One unauthorized edit of `allowlist.json`, as the service found it.
+///
+/// Written to `allowlist_tamper.json` next to the allowlist, so `--doctor` (a different
+/// process, often run days later) can answer "was this file edited by something that is not
+/// the service?" without the log — the log rotates, this record does not (it is bounded and
+/// the newest [`MAX_TAMPER_RECORDS`] win).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TamperEvent {
+    /// What happened.
+    pub kind: TamperKind,
+    /// Path whose entry was added or changed.
+    pub image_path: String,
+    /// Digest the service had recorded (and kept), when it had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_sha256: Option<String>,
+    /// Digest the edited file carried instead, when it carried one.
+    ///
+    /// `None` on an addition is the important case: an allowlist entry **without** a digest
+    /// bypasses the detector for any binary at that path, so "someone added a path with no
+    /// digest" is a weaker decision than the ones the user makes in the tray.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub found_sha256: Option<String>,
+    /// `true` when the service put its recorded decision back on disk.
+    #[serde(default)]
+    pub reverted: bool,
+    /// When the edit was found, Unix epoch milliseconds.
+    pub at_ms: u64,
+}
+
+impl TamperEvent {
+    /// One-line, log-safe description (digests abbreviated).
+    pub fn summary(&self) -> String {
+        let recorded = self
+            .recorded_sha256
+            .as_deref()
+            .map(abbreviate)
+            .unwrap_or_else(|| "-".to_string());
+        let found = self
+            .found_sha256
+            .as_deref()
+            .map(abbreviate)
+            .unwrap_or_else(|| "absent".to_string());
+        format!(
+            "kind={} path={} recorded={} found={} reverted={}",
+            self.kind.code(),
+            self.image_path,
+            recorded,
+            found,
+            self.reverted
+        )
+    }
+
+    /// `true` when the edited entry would skip the detector without a digest.
+    pub fn is_digestless_addition(&self) -> bool {
+        self.kind == TamperKind::Added && self.found_sha256.is_none()
+    }
+}
+
+/// File name of the tamper ledger, beside `allowlist.json`.
+pub const TAMPER_FILE: &str = "allowlist_tamper.json";
+/// Newest records the ledger keeps (an attacker must not be able to grow it without bound).
+pub const MAX_TAMPER_RECORDS: usize = 16;
+/// How long `--doctor` keeps reporting a past edit as a warning.
+///
+/// A hand edit from last month is history; one from last week is the thing the user is asking
+/// about. The ledger keeps the record either way — only the `WARN` expires.
+pub const TAMPER_WARN_WINDOW_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+/// Unauthorized edits held in memory for the logger before the oldest are dropped.
+const MAX_PENDING_TAMPER: usize = 32;
+
+/// The ledger document.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TamperLedger {
+    /// Format version.
+    #[serde(default)]
+    pub version: u32,
+    /// Newest last.
+    #[serde(default)]
+    pub events: Vec<TamperEvent>,
+}
+
+impl TamperLedger {
+    /// When the newest edit was recorded.
+    pub fn last_seen_ms(&self) -> Option<u64> {
+        self.events.iter().map(|event| event.at_ms).max()
+    }
+
+    /// How many of the records are additions without a digest.
+    pub fn digestless_additions(&self) -> usize {
+        self.events
+            .iter()
+            .filter(|event| event.is_digestless_addition())
+            .count()
+    }
+}
+
+/// Where the tamper ledger for `allowlist_file` lives.
+pub fn tamper_path(allowlist_file: &Path) -> PathBuf {
+    allowlist_file.with_file_name(TAMPER_FILE)
+}
+
+/// Reads the ledger beside `allowlist_file`.
+///
+/// A missing ledger is an empty one (nothing was found yet); a damaged ledger is returned with
+/// a note instead of being silently treated as empty, because "I cannot read the record" and
+/// "there is no record" are different answers.
+pub fn load_tamper_ledger(allowlist_file: &Path) -> (TamperLedger, Vec<String>) {
+    let path = tamper_path(allowlist_file);
+    if !path.exists() {
+        return (TamperLedger::default(), Vec::new());
+    }
+    let artifact = match blackwall_core::robust::read_artifact_text(&path) {
+        Ok(artifact) => artifact,
+        Err(err) => {
+            return (
+                TamperLedger::default(),
+                vec![format!(
+                    "{}: {}",
+                    path.display(),
+                    blackwall_core::robust::describe_io_error(&err)
+                )],
+            )
+        }
+    };
+    let mut notes = artifact.notes;
+    match blackwall_core::robust::parse_json(&artifact.text)
+        .map_err(|problem| problem.describe())
+        .and_then(|value| {
+            serde_json::from_value::<TamperLedger>(value).map_err(|err| err.to_string())
+        }) {
+        Ok(ledger) => (ledger, notes),
+        Err(reason) => {
+            notes.push(format!("{}: {reason}", path.display()));
+            (TamperLedger::default(), notes)
+        }
+    }
+}
+
+/// Appends `events` to the ledger beside `allowlist_file`.
+///
+/// Read-modify-write under the same cross-process lock the allowlist uses, newest
+/// [`MAX_TAMPER_RECORDS`] kept, atomic replace. Failure is reported, never fatal: the service
+/// is in the middle of protecting the machine and the event is already in its log queue.
+pub fn record_tamper_events(allowlist_file: &Path, events: &[TamperEvent]) -> Result<(), String> {
+    if events.is_empty() {
+        return Ok(());
+    }
+    let path = tamper_path(allowlist_file);
+    let _lock = blackwall_core::atomic::DirLock::acquire(&path, LOCK_BUDGET, LOCK_STALE_AFTER)
+        .unwrap_or_default();
+    let mut ledger = load_tamper_ledger(allowlist_file).0;
+    ledger.version = 1;
+    ledger.events.extend(events.iter().cloned());
+    if ledger.events.len() > MAX_TAMPER_RECORDS {
+        let excess = ledger.events.len() - MAX_TAMPER_RECORDS;
+        ledger.events.drain(..excess);
+    }
+    let body = serde_json::to_vec_pretty(&ledger)
+        .map_err(|err| format!("serialise tamper ledger: {err}"))?;
+    blackwall_core::atomic::replace(&path, &body)
+        .map_err(|err| format!("write {}: {err}", path.display()))
+}
+
 /// What the service can truthfully say about a digest mismatch, and what the user can do.
 ///
 /// A hash mismatch has two equally plausible explanations — the program updated itself, or
@@ -375,6 +571,10 @@ pub struct AllowlistStore {
     unverified: AtomicU64,
     /// The last mismatch, taken by the service so it is logged once.
     last_mismatch: Mutex<Option<MismatchNotice>>,
+    /// Unauthorized edits waiting to be logged, bounded by [`MAX_PENDING_TAMPER`].
+    pending_tamper: Mutex<Vec<TamperEvent>>,
+    /// How many unauthorized edits this store has recorded.
+    tampers: AtomicU64,
 }
 
 impl AllowlistStore {
@@ -399,6 +599,8 @@ impl AllowlistStore {
             mismatches: AtomicU64::new(0),
             unverified: AtomicU64::new(0),
             last_mismatch: Mutex::new(None),
+            pending_tamper: Mutex::new(Vec::new()),
+            tampers: AtomicU64::new(0),
         }
     }
 
@@ -849,10 +1051,14 @@ impl AllowlistStore {
             Some(Vec::new())
         };
 
-        let merged = match disk {
-            Some(disk) => merge_entries(&base, &memory, &disk),
-            None => memory,
+        let (merged, changes) = match disk {
+            Some(disk) => reconcile_entries(&base, &memory, &disk),
+            None => (memory, Vec::new()),
         };
+        // An external edit found while writing is an event too (wave 19): a hand edit that
+        // lands just before a user press would otherwise be merged in silently and only
+        // surface at the next read.
+        self.note_tamper(path, &changes, now_ms());
         write_file(path, &merged)?;
         if let Ok(mut entries) = self.entries.write() {
             *entries = merged.clone();
@@ -919,12 +1125,35 @@ impl AllowlistStore {
                         removed: 0,
                         notes: Vec::new(),
                         error: Some(reason),
+                        tampered: 0,
+                        reverted: false,
                     });
                 }
             },
         };
 
-        let merged = merge_entries(&base, &previous, &disk);
+        let (merged, changes) = reconcile_entries(&base, &previous, &disk);
+        // The recorded decisions are ours, so a body somebody else changed is put back on
+        // disk before it can survive a restart: a hand-edited digest that the running
+        // service ignores for one session would be read as the user's decision next time.
+        // The repair re-reads under the cross-process lock, because another writer may have
+        // added an entry between our read and this write.
+        let mut reverted = false;
+        let mut found = changes.clone();
+        if !changes.is_empty() {
+            let (restored, extra) = self.restore_recorded_decisions(path, now_ms, &changes);
+            reverted = restored;
+            found.extend(extra);
+            self.note_tamper(path, &found, now_ms);
+        }
+        let merged = if reverted {
+            match read_file(path) {
+                Ok((entries, _)) => entries,
+                Err(_) => merged,
+            }
+        } else {
+            merged
+        };
         let mut added = 0;
         let mut removed = 0;
         for entry in &merged {
@@ -948,7 +1177,9 @@ impl AllowlistStore {
             *entries = merged.clone();
         }
         if let Ok(mut baseline) = self.baseline.write() {
-            *baseline = disk;
+            // `merged` is what the file holds now (a reverted body included), so it — not the
+            // content that was read — is the base of the next merge.
+            *baseline = merged.clone();
         }
         if let Ok(mut stamp) = self.stamp.lock() {
             *stamp = current;
@@ -963,7 +1194,93 @@ impl AllowlistStore {
             removed,
             notes,
             error: None,
+            tampered: found.len(),
+            reverted,
         })
+    }
+
+    /// Writes this store's recorded decisions back over an externally edited file.
+    ///
+    /// The write is the same three-way reconcile as [`AllowlistStore::persist`], run on a
+    /// **fresh** read inside the cross-process lock, so a legitimately added entry that
+    /// appeared in the meantime is kept. Returns whether the file is back to this store's
+    /// decisions, plus any edit that arrived between the two reads and is not in `already`
+    /// (the caller reports all of them as one finding, once).
+    fn restore_recorded_decisions(
+        &self,
+        path: &Path,
+        _now_ms: u64,
+        already: &[TamperChange],
+    ) -> (bool, Vec<TamperChange>) {
+        let _lock = blackwall_core::atomic::DirLock::acquire(path, LOCK_BUDGET, LOCK_STALE_AFTER)
+            .unwrap_or_default();
+        let Ok((latest, _)) = read_file(path) else {
+            // The file cannot be read at all: leave it exactly as it is (a damaged document is
+            // the doctor's job, not this path's), and keep the in-memory decisions.
+            return (false, Vec::new());
+        };
+        let Ok(memory) = self.entries.read().map(|entries| entries.clone()) else {
+            return (false, Vec::new());
+        };
+        let base = self
+            .baseline
+            .read()
+            .map(|entries| entries.clone())
+            .unwrap_or_default();
+        let (merged, more) = reconcile_entries(&base, &memory, &latest);
+        let extra: Vec<TamperChange> = more
+            .into_iter()
+            .filter(|change| {
+                !already.iter().any(|seen| {
+                    seen.kind == change.kind && seen.entry.image_path == change.entry.image_path
+                })
+            })
+            .collect();
+        if merged == latest {
+            return (false, extra);
+        }
+        match write_file(path, &merged) {
+            Ok(()) => {
+                if let Ok(mut stamp) = self.stamp.lock() {
+                    *stamp = read_stamp(path);
+                }
+                (true, extra)
+            }
+            Err(_) => (false, extra),
+        }
+    }
+
+    /// Queues tamper events for the logger and appends them to the tamper ledger.
+    fn note_tamper(&self, path: &Path, changes: &[TamperChange], now_ms: u64) {
+        if changes.is_empty() {
+            return;
+        }
+        let events: Vec<TamperEvent> = changes.iter().map(|change| change.event(now_ms)).collect();
+        self.tampers
+            .fetch_add(events.len() as u64, Ordering::Relaxed);
+        if let Ok(mut queue) = self.pending_tamper.lock() {
+            queue.extend(events.iter().cloned());
+            if queue.len() > MAX_PENDING_TAMPER {
+                let excess = queue.len() - MAX_PENDING_TAMPER;
+                queue.drain(..excess);
+            }
+        }
+        // The ledger is what `--doctor` reads in another process; a failure to write it must
+        // not stop the reload (the in-memory queue still carries the event).
+        let _ = record_tamper_events(path, &events);
+    }
+
+    /// Takes the queued tamper events so the service can log each one exactly once.
+    pub fn take_tamper_notices(&self) -> Vec<TamperEvent> {
+        self.pending_tamper
+            .lock()
+            .map(|mut queue| std::mem::take(&mut *queue))
+            .unwrap_or_default()
+    }
+
+    /// Number of external edits this store has recorded.
+    pub fn tamper_count(&self) -> u64 {
+        self.tampers.load(Ordering::Relaxed)
     }
 
     /// How many times an external edit to the file has been adopted.
@@ -990,6 +1307,10 @@ pub struct ReloadReport {
     pub notes: Vec<String>,
     /// Why the file could not be adopted, when it could not be read.
     pub error: Option<String>,
+    /// Unauthorized edits found in this pass (see [`TamperEvent`]).
+    pub tampered: usize,
+    /// `true` when this store put its recorded decisions back on disk.
+    pub reverted: bool,
 }
 
 impl ReloadReport {
@@ -1020,36 +1341,67 @@ fn read_stamp(path: &Path) -> Option<(u64, u64)> {
     Some((metadata.len(), modified_ms(&metadata)))
 }
 
-/// Three-way merge of an allowlist file.
+/// Three-way reconcile of an allowlist file.
 ///
 /// * `base`   — the file as this store last read or wrote it.
-/// * `memory` — what this store holds now (base plus *our* adds and removals).
-/// * `disk`   — the file as it is right now (base plus *somebody else's* adds and removals).
+/// * `memory` — what this store holds now (base plus *our* adds, body changes and removals).
+/// * `disk`   — the file as it is right now (base plus *somebody else's* edits).
 ///
-/// The result is `disk` with our changes replayed on top: our additions are appended, our
-/// removals are dropped, and everything else is exactly what is on disk, in disk order. A
-/// path both sides changed differently resolves in favour of the disk for the entry body and
-/// in favour of a removal for existence — a user who removed a decision is never overruled by
-/// a memory that still lists it, which is the case this function exists for.
-fn merge_entries(
+/// Existence follows "a removal wins": a user who removed a decision is never overruled by a
+/// memory that still lists it. A body follows **this service's recorded decision**, which is
+/// the part hardening wave 19 added:
+///
+/// * `disk` unchanged from `base`, `memory` changed → **our** change (a re-decision in the tray)
+///   is written. Before wave 19 the disk copy won, so re-approving a program that had updated
+///   itself put the *old* digest back and the program was frozen again on its next write.
+/// * `disk` changed from `base`, `memory` unchanged → an **external** edit. The body is kept
+///   as recorded and the change is returned as a [`TamperChange`]: a hand-edited digest must
+///   not re-bind the user's approval to another binary.
+/// * both changed → `memory` wins, reported the same way.
+/// * path not in `base` → somebody else's addition: adopted (a user may add an entry by hand
+///   or through a tool) and reported.
+fn reconcile_entries(
     base: &[AllowlistEntry],
     memory: &[AllowlistEntry],
     disk: &[AllowlistEntry],
-) -> Vec<AllowlistEntry> {
+) -> (Vec<AllowlistEntry>, Vec<TamperChange>) {
     let key = |entry: &AllowlistEntry| normalise_str(&entry.image_path);
     let base_keys: Vec<String> = base.iter().map(key).collect();
-    let memory_keys: Vec<String> = memory.iter().map(key).collect();
 
     let mut merged: Vec<AllowlistEntry> = Vec::with_capacity(disk.len() + 4);
+    let mut changes: Vec<TamperChange> = Vec::new();
+
     for entry in disk {
         let entry_key = key(entry);
-        // We dropped this decision: the disk copy does not resurrect it.
-        if base_keys.iter().any(|old| old == &entry_key)
-            && !memory_keys.iter().any(|now| now == &entry_key)
-        {
-            continue;
+        let ours = find_entry(memory, &entry_key);
+        let was = find_entry(base, &entry_key);
+
+        match (was, ours) {
+            // We removed this decision: the disk copy does not resurrect it. An edit that
+            // rode along is still a fact worth keeping.
+            (Some(recorded), None) => {
+                if *entry != *recorded {
+                    changes.push(TamperChange::modified(entry, Some(recorded)));
+                }
+            }
+            // Known path: our body (when we changed it) wins over the file's.
+            (Some(recorded), Some(ours)) => {
+                if *entry != *recorded && *ours != *entry {
+                    changes.push(TamperChange::modified(entry, Some(recorded)));
+                }
+                merged.push(ours.clone());
+            }
+            // A path this service never wrote: somebody else's addition.
+            (None, Some(ours)) if *ours == *entry => merged.push(entry.clone()),
+            (None, Some(ours)) => {
+                changes.push(TamperChange::modified(entry, None));
+                merged.push(ours.clone());
+            }
+            (None, None) => {
+                changes.push(TamperChange::added(entry));
+                merged.push(entry.clone());
+            }
         }
-        merged.push(entry.clone());
     }
     for entry in memory {
         let entry_key = key(entry);
@@ -1067,7 +1419,55 @@ fn merge_entries(
         let excess = merged.len() - MAX_ENTRIES;
         merged.drain(..excess);
     }
-    merged
+    (merged, changes)
+}
+
+/// The entry whose normalised path is `needle`.
+fn find_entry<'a>(entries: &'a [AllowlistEntry], needle: &str) -> Option<&'a AllowlistEntry> {
+    entries
+        .iter()
+        .find(|entry| normalise_str(&entry.image_path) == needle)
+}
+
+/// One unauthorized edit found by [`reconcile_entries`], before it becomes a [`TamperEvent`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TamperChange {
+    kind: TamperKind,
+    entry: AllowlistEntry,
+    /// The body this service had recorded for the same path, when it had one.
+    recorded: Option<AllowlistEntry>,
+}
+
+impl TamperChange {
+    fn added(entry: &AllowlistEntry) -> Self {
+        Self {
+            kind: TamperKind::Added,
+            entry: entry.clone(),
+            recorded: None,
+        }
+    }
+
+    fn modified(entry: &AllowlistEntry, recorded: Option<&AllowlistEntry>) -> Self {
+        Self {
+            kind: TamperKind::Modified,
+            entry: entry.clone(),
+            recorded: recorded.cloned(),
+        }
+    }
+
+    fn event(&self, now_ms: u64) -> TamperEvent {
+        TamperEvent {
+            kind: self.kind,
+            image_path: self.entry.image_path.clone(),
+            recorded_sha256: self
+                .recorded
+                .as_ref()
+                .and_then(|entry| entry.sha256.clone()),
+            found_sha256: self.entry.sha256.clone(),
+            reverted: self.kind == TamperKind::Modified,
+            at_ms: now_ms,
+        }
+    }
 }
 
 /// Serialises `entries` and replaces `path` atomically (`<name>.<pid>-<n>.tmp` then rename).
@@ -2245,6 +2645,239 @@ mod tests {
             assert!(!report.changed(), "{report:?}");
         }
         assert_eq!(store.len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ------------------------------------------------------------------------------------
+    // Hardening wave 19: an edit this service did not make
+    // ------------------------------------------------------------------------------------
+
+    fn digest_entry(path: &Path, bytes: &[u8], at_ms: u64) -> AllowlistEntry {
+        AllowlistEntry::new(
+            path.display().to_string(),
+            Some(digest_of(bytes)),
+            None,
+            at_ms,
+        )
+    }
+
+    #[test]
+    fn re_approving_the_same_path_replaces_the_recorded_digest() {
+        let dir = temp_dir("reapprove");
+        let list = dir.join("allowlist.json");
+        let app = image(&dir, "app.exe", b"version 1");
+        write_file(&list, &[digest_entry(&app, b"version 1", 1)]).expect("seed");
+        let store = AllowlistStore::load(Some(list.clone()));
+
+        // The program updates itself (wave 9's "if it was an update, approve it again"), so the
+        // user presses [오탐: 재개] a second time for the same path with the new bytes.
+        std::fs::write(&app, b"version 2").expect("update");
+        store
+            .add(AllowlistEntry::new(
+                app.display().to_string(),
+                Some(digest_of(b"version 2")),
+                Some("updated itself".to_string()),
+                2,
+            ))
+            .expect("re-approve");
+
+        // Before wave 19 the file's copy won the merge, so the *old* digest was written back,
+        // the re-approval vanished, and the program was frozen again on its next write.
+        let (entries, _notes) = read_file(&list).expect("read");
+        assert_eq!(entries.len(), 1, "one decision per path: {entries:?}");
+        assert_eq!(
+            entries[0].sha256.as_deref(),
+            Some(digest_of(b"version 2").as_str()),
+            "the new decision is on disk"
+        );
+        assert_eq!(
+            store.entry_for(&app).map(|entry| entry.sha256),
+            Some(Some(digest_of(b"version 2"))),
+            "and the session holds it too"
+        );
+        assert!(matches!(
+            store.check_at(&app, 10),
+            AllowlistMatch::Verified { .. }
+        ));
+        // A re-decision is the user's own change, not tampering.
+        assert!(store.take_tamper_notices().is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_external_digest_change_is_reported_and_put_back() {
+        let dir = temp_dir("tamper-digest");
+        let list = dir.join("allowlist.json");
+        let app = image(&dir, "agent.exe", b"the program the user cleared");
+        write_file(
+            &list,
+            &[digest_entry(&app, b"the program the user cleared", 1)],
+        )
+        .expect("seed");
+        let store = AllowlistStore::load(Some(list.clone()));
+
+        // A hand edit (or a tool) re-binds the approval to another binary by writing that
+        // binary's digest into the entry.
+        let pinned = digest_of(b"the dropper that replaced it");
+        let mut edited = digest_entry(&app, b"the program the user cleared", 1);
+        edited.sha256 = Some(pinned.clone());
+        edited.note = Some("written by hand, a longer body so the stamp changes".to_string());
+        write_file(&list, &[edited]).expect("tamper");
+
+        let report = store
+            .refresh_if_changed(10_000)
+            .expect("the edit is noticed");
+        assert_eq!(report.tampered, 1, "{report:?}");
+        assert!(report.reverted, "the recorded decision goes back on disk");
+        assert_eq!(
+            store.entry_for(&app).map(|entry| entry.sha256),
+            Some(Some(digest_of(b"the program the user cleared"))),
+            "the session keeps the digest the user's decision was bound to"
+        );
+        let (entries, _notes) = read_file(&list).expect("read back");
+        assert_eq!(
+            entries[0].sha256.as_deref(),
+            Some(digest_of(b"the program the user cleared").as_str()),
+            "and so does the file, or the edit would win at the next start"
+        );
+
+        let events = store.take_tamper_notices();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].kind, TamperKind::Modified);
+        assert_eq!(events[0].found_sha256.as_deref(), Some(pinned.as_str()));
+        assert!(events[0].reverted);
+        assert!(
+            store.take_tamper_notices().is_empty(),
+            "reported exactly once"
+        );
+
+        // A different process (the doctor, days later) reads the same fact.
+        let (ledger, notes) = load_tamper_ledger(&list);
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(ledger.events.len(), 1);
+        assert_eq!(ledger.last_seen_ms(), Some(10_000));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_addition_this_service_did_not_write_is_adopted_and_reported() {
+        let dir = temp_dir("tamper-added");
+        let list = dir.join("allowlist.json");
+        let owned = image(&dir, "backup.exe", b"backup");
+        let planted = image(&dir, "helper.exe", b"payload");
+        write_file(&list, &[plain_entry(&owned, 1)]).expect("seed");
+        let store = AllowlistStore::load(Some(list.clone()));
+
+        write_file(&list, &[plain_entry(&owned, 1), plain_entry(&planted, 9)])
+            .expect("planted entry");
+
+        let report = store
+            .refresh_if_changed(10_000)
+            .expect("the edit is noticed");
+        assert_eq!(report.tampered, 1, "{report:?}");
+        assert!(!report.reverted, "an addition is adopted, not undone");
+        assert!(
+            store.contains(&planted),
+            "a hand-written entry has always been honoured (as `allowed_no_digest`)"
+        );
+
+        let events = store.take_tamper_notices();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].kind, TamperKind::Added);
+        assert!(
+            events[0].is_digestless_addition(),
+            "the dangerous shape: a path with no digest skips the detector for anything there"
+        );
+        assert_eq!(store.tamper_count(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_removal_from_another_process_is_a_user_action_not_a_tamper() {
+        let dir = temp_dir("tamper-removal");
+        let list = dir.join("allowlist.json");
+        let kept = image(&dir, "backup.exe", b"backup");
+        let dropped = image(&dir, "compromised.exe", b"payload");
+        write_file(&list, &[plain_entry(&kept, 1), plain_entry(&dropped, 2)]).expect("seed");
+        let store = AllowlistStore::load(Some(list.clone()));
+
+        remove_from_file(&list, &dropped).expect("remove");
+        let report = store
+            .refresh_if_changed(10_000)
+            .expect("the edit is noticed");
+
+        assert_eq!(
+            report.tampered, 0,
+            "a removal is the documented user action"
+        );
+        assert!(store.take_tamper_notices().is_empty());
+        assert_eq!(store.tamper_count(), 0);
+        assert!(!tamper_path(&list).exists(), "nothing to report, no record");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_edit_that_lands_before_our_write_is_reported_too() {
+        let dir = temp_dir("tamper-on-write");
+        let list = dir.join("allowlist.json");
+        let owned = image(&dir, "backup.exe", b"backup");
+        let planted = image(&dir, "helper.exe", b"payload");
+        let mine = image(&dir, "editor.exe", b"editor");
+        write_file(&list, &[plain_entry(&owned, 1)]).expect("seed");
+        let store = AllowlistStore::load(Some(list.clone()));
+
+        // Somebody adds a path while this store holds the file in memory; the next approval
+        // writes the whole file and would merge the addition in silently.
+        write_file(&list, &[plain_entry(&owned, 1), plain_entry(&planted, 9)])
+            .expect("planted entry");
+        store.add(plain_entry(&mine, 10)).expect("add");
+
+        let events = store.take_tamper_notices();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].kind, TamperKind::Added);
+        assert_eq!(
+            events[0].image_path,
+            planted.display().to_string(),
+            "the added path is named"
+        );
+        let listed = listed_paths(&list);
+        assert_eq!(listed.len(), 3, "nothing was lost by the merge: {listed:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_tamper_ledger_keeps_the_newest_records() {
+        let dir = temp_dir("tamper-cap");
+        let list = dir.join("allowlist.json");
+        let events: Vec<TamperEvent> = (0..20u64)
+            .map(|index| TamperEvent {
+                kind: TamperKind::Added,
+                image_path: format!("C:\\Apps\\planted{index}.exe"),
+                recorded_sha256: None,
+                found_sha256: None,
+                reverted: false,
+                at_ms: index,
+            })
+            .collect();
+        record_tamper_events(&list, &events).expect("record");
+
+        let (ledger, notes) = load_tamper_ledger(&list);
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(ledger.events.len(), MAX_TAMPER_RECORDS);
+        assert_eq!(ledger.last_seen_ms(), Some(19), "the newest are kept");
+        assert_eq!(ledger.digestless_additions(), MAX_TAMPER_RECORDS);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_damaged_tamper_ledger_is_reported_not_read_as_no_tamper() {
+        let dir = temp_dir("tamper-damaged");
+        let list = dir.join("allowlist.json");
+        std::fs::write(tamper_path(&list), b"{ not json").expect("write");
+        let (ledger, notes) = load_tamper_ledger(&list);
+        assert!(ledger.events.is_empty());
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("allowlist_tamper.json"), "{notes:?}");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

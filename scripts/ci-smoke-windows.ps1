@@ -40,7 +40,7 @@
          a deleted output must be the only file redone, a truncated checkpoint must be a
          warning rather than a failed batch, and `--progress-jsonl` must stream one JSON
          line per finished file on stderr,
-     12. runs `--doctor --json` (fifteen checks, versioned document, no failure on a host
+     12. runs `--doctor --json` (sixteen checks, versioned document, no failure on a host
          without the driver) and `--sync-feed-only` against a closed port (the real TLS
          transport must report `status=offline` and exit 0); a stale isolation marker must be
          cleaned by the repairing run and left alone by `--no-repair`, and the intel database
@@ -2313,7 +2313,7 @@ Set-Content -LiteralPath $CountPath -Value ("done " + [string]$served) -Encoding
         }
     }
 
-    # 10c. Self-diagnostics: fifteen checks, a versioned JSON document, and a non-failing run
+    # 10c. Self-diagnostics: sixteen checks, a versioned JSON document, and a non-failing run
     #      on a host that has no driver loaded (warnings are not failures).
     $doctorDir = Join-Path $env:TEMP ("BlackWallDoctor_CI_" + $stamp)
     $doctorRun = Invoke-Svc -SvcArgs @(
@@ -2332,7 +2332,7 @@ Set-Content -LiteralPath $CountPath -Value ("done " + [string]$served) -Encoding
         $doctorOverall = Get-JsonField -Document $doctorDocument -Name "overall"
         Write-Summary ("[smoke] doctor: schema=" + $doctorSchema + " overall=" + $doctorOverall + " checks=" + $doctorChecks.Count)
         Assert-True -Condition ($doctorSchema -eq 1) -Message ("doctor JSON schema_version is 1 (got " + $doctorSchema + ")") | Out-Null
-        Assert-True -Condition ($doctorChecks.Count -eq 15) -Message ("doctor reported 15 checks (got " + $doctorChecks.Count + ")") | Out-Null
+        Assert-True -Condition ($doctorChecks.Count -eq 16) -Message ("doctor reported 16 checks (got " + $doctorChecks.Count + ")") | Out-Null
         $doctorIds = @()
         foreach ($check in $doctorChecks) {
             $checkId = Get-JsonField -Document $check -Name "id"
@@ -2341,7 +2341,7 @@ Set-Content -LiteralPath $CountPath -Value ("done " + [string]$served) -Encoding
             Write-Summary ("[smoke] doctor check: " + $checkId + " = " + $checkStatus)
             Assert-True -Condition (@("PASS", "WARN", "FAIL") -contains [string]$checkStatus) -Message ("doctor check " + $checkId + " has a valid status") | Out-Null
         }
-        foreach ($requiredId in @("kernel-port", "etw", "intel-db", "config-json", "font", "data-dir", "driver-staging", "isolation-state", "retention", "startup-lock", "intel-rules", "service-recovery", "firewall-engine", "crash-loop", "ipc-pipe")) {
+        foreach ($requiredId in @("kernel-port", "etw", "intel-db", "config-json", "font", "data-dir", "driver-staging", "isolation-state", "retention", "startup-lock", "intel-rules", "service-recovery", "firewall-engine", "crash-loop", "ipc-pipe", "allowlist-integrity")) {
             Assert-True -Condition ($doctorIds -contains $requiredId) -Message ("doctor reports the " + $requiredId + " check") | Out-Null
         }
         # No driver is loaded on a runner, so that check must never claim PASS.
@@ -3647,6 +3647,51 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
     $healThird = Invoke-Svc -SvcArgs @("--decoy-heal-check", $healDir) -Label "decoy-heal-third"
     Assert-True -Condition ($healThird.Output.Contains("healed=0")) -Message "a complete folder is left alone" | Out-Null
 
+    # 10d-quinquies-2. Hardening wave 19: a decoy that is *there* but cannot do its job.
+    #
+    #     A read-only decoy produces no write notification, which is the only thing a decoy is
+    #     for — an emptied one is a quarantine stub. Both used to look "present" to every check
+    #     (existence was the whole test), so a folder could lose its tripwires without anything
+    #     saying so. `--decoy-heal-check` is the same guard the service runs every five seconds,
+    #     applied to one folder, which makes the repair deterministic in CI.
+    $damageDir = Join-Path $env:TEMP ("BlackWallHealDamage_CI_" + $stamp)
+    New-Item -ItemType Directory -Path $damageDir -Force | Out-Null
+    $seedRun = Invoke-Svc -SvcArgs @("--decoy-heal-check", $damageDir, "--json") -Label "decoy-damage-seed"
+    Assert-True -Condition ($seedRun.ExitCode -eq 0) -Message ("the damage fixture seeded four decoys (exit " + $seedRun.ExitCode + ")") | Out-Null
+    $readOnlyDecoy = Join-Path $damageDir "zzz_bw_canary_04.txt"
+    $emptyDecoy = Join-Path $damageDir "!00_bw_canary_01.docx"
+    [System.IO.File]::SetAttributes($readOnlyDecoy, [System.IO.FileAttributes]::ReadOnly)
+    [System.IO.File]::WriteAllBytes($emptyDecoy, (New-Object byte[] 0))
+    $readOnlyFlag = ([System.IO.File]::GetAttributes($readOnlyDecoy) -band [System.IO.FileAttributes]::ReadOnly)
+    Assert-True -Condition ($readOnlyFlag -ne 0) -Message "the fixture decoy carries the read-only attribute" | Out-Null
+
+    $damageRun = Invoke-Svc -SvcArgs @("--decoy-heal-check", $damageDir, "--json") -Label "decoy-damage-heal"
+    $damageDocument = ConvertFrom-JsonDocument -Text $damageRun.Output
+    Assert-True -Condition ($damageRun.ExitCode -eq 0) -Message ("--decoy-heal-check exits 0 on a damaged folder (got " + $damageRun.ExitCode + ")") | Out-Null
+    if ($null -ne $damageDocument) {
+        $damagedList = @(Get-JsonField -Document $damageDocument -Name "damaged")
+        $repairedList = @(Get-JsonField -Document $damageDocument -Name "repaired")
+        $healedList = @(Get-JsonField -Document $damageDocument -Name "healed")
+        Write-Summary ("[smoke] decoy damage: damaged=" + $damagedList.Count + " repaired=" + $repairedList.Count + " healed=" + $healedList.Count)
+        Assert-True -Condition ($damagedList.Count -eq 2) -Message ("both damaged decoys are named (got " + $damagedList.Count + ")") | Out-Null
+        Assert-True -Condition ($repairedList.Count -eq 1) -Message ("the read-only decoy is repaired in place (got " + $repairedList.Count + ")") | Out-Null
+        Assert-True -Condition ($healedList.Count -eq 1) -Message ("the emptied decoy is written again (got " + $healedList.Count + ")") | Out-Null
+        $problems = @($damagedList | ForEach-Object { [string](Get-JsonField -Document $_ -Name "problem") })
+        Assert-True -Condition ($problems -contains "read_only") -Message ("the read-only decoy is reported as read_only (" + ($problems -join ",") + ")") | Out-Null
+        Assert-True -Condition ($problems -contains "empty") -Message ("the empty decoy is reported as empty (" + ($problems -join ",") + ")") | Out-Null
+    }
+    $readOnlyCleared = ([System.IO.File]::GetAttributes($readOnlyDecoy) -band [System.IO.FileAttributes]::ReadOnly)
+    Assert-True -Condition ($readOnlyCleared -eq 0) -Message "the read-only decoy is writable again" | Out-Null
+    Assert-True -Condition ((Get-Item -LiteralPath $emptyDecoy).Length -gt 0) -Message ("the empty decoy holds document bytes again (" + (Get-Item -LiteralPath $emptyDecoy).Length + " bytes)") | Out-Null
+    $damageAgain = Invoke-Svc -SvcArgs @("--decoy-heal-check", $damageDir, "--json") -Label "decoy-damage-again"
+    $damageAgainDocument = ConvertFrom-JsonDocument -Text $damageAgain.Output
+    if ($null -ne $damageAgainDocument) {
+        $repairedAgain = @(Get-JsonField -Document $damageAgainDocument -Name "repaired")
+        $healedAgain = @(Get-JsonField -Document $damageAgainDocument -Name "healed")
+        Assert-True -Condition ($repairedAgain.Count -eq 0 -and $healedAgain.Count -eq 0) -Message ("a repaired folder has nothing left to do (repaired " + $repairedAgain.Count + ", healed " + $healedAgain.Count + ")") | Out-Null
+    }
+    Remove-DirectoryWithRetry -Path $damageDir
+
     # 10d-sexies. Hardening wave 5: the never-freeze table, checked against real paths. The
     #              anti-virus and the sync client must be excluded; a copy of a system name in
     #              a user-writable folder must not be.
@@ -4024,7 +4069,7 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
             Assert-True -Condition ($null -ne $idleMarker -and [int]$idleMarker.count -ge 1) -Message ("the index counts the silent peers the flood above evicted (" + [int]$idleMarker.count + ")") | Out-Null
             Write-Summary ("[smoke] bundle log index: markers=" + @($bundleHighlights.markers).Count + " present=" + $bundleHighlights.markers_present + " evicted=" + [int]$idleMarker.count)
             $bundleDoctor = Get-Content -LiteralPath (Join-Path $bundleDir "doctor.json") -Raw -Encoding UTF8 | ConvertFrom-Json
-            Assert-True -Condition (@($bundleDoctor.checks).Count -eq 15) -Message ("the bundle's doctor report has all fifteen checks (got " + @($bundleDoctor.checks).Count + ")") | Out-Null
+            Assert-True -Condition (@($bundleDoctor.checks).Count -eq 16) -Message ("the bundle's doctor report has all sixteen checks (got " + @($bundleDoctor.checks).Count + ")") | Out-Null
             Assert-True -Condition ([int]$bundleDoctor.fixed -eq 0) -Message "exporting a bundle repaired nothing (fixed=0)" | Out-Null
             $bundleText = ""
             foreach ($bundleJson in @(Get-ChildItem -LiteralPath $bundleDir -Recurse -Filter *.json -File)) {
@@ -4452,7 +4497,7 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
         }
     }
     Assert-True -Condition ($doctorTabRun.Output.Contains("loaded=true")) -Message "the doctor tab loaded a report" | Out-Null
-    Assert-True -Condition ($doctorTabRun.Output.Contains("checks=15")) -Message "the doctor tab shows all fifteen checks" | Out-Null
+    Assert-True -Condition ($doctorTabRun.Output.Contains("checks=16")) -Message "the doctor tab shows all sixteen checks" | Out-Null
     Assert-True -Condition ($doctorTabRun.Output.Contains("fixed=0")) -Message "the doctor tab reports the auto-fixed count (nothing to fix here)" | Out-Null
     # Korean is built from code points: this file is UTF-8 without a BOM and PowerShell 5.1
     # would read a literal as ANSI mojibake (KH-004).
@@ -4589,6 +4634,151 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
             Assert-True -Condition ($svcTextAfterResume.Contains('msg="user_action"')) -Message "service logged the user_action audit line" | Out-Null
             Assert-True -Condition ($svcTextAfterResume.Contains("resume:" + $simPid + ":ok")) -Message "service log records the successful resume" | Out-Null
         }
+    }
+
+    # 13b. Hardening wave 19: an edit of `allowlist.json` that this service did not make.
+    #
+    #      Two writers own that file: the service (a `[오탐: 재개]` decision) and
+    #      `blackwall-svc --allowlist-remove` (a removal, which is a documented user action and
+    #      must NOT be reported as tampering). Anything else is a different matter: a changed
+    #      digest re-binds the user's approval to another binary, and an added path with no
+    #      digest skips the detector for whatever sits there. The running service has to notice
+    #      both without a restart, put its own recorded body back, say so in the log, and leave a
+    #      record that `--doctor` (another process, later) reads.
+    $tamperLedger = Join-Path $quarantineDir "allowlist_tamper.json"
+    $originalAllow = Get-Content -Path $allowlistPath -Raw | ConvertFrom-Json
+    $originalEntries = @(Get-JsonField -Document $originalAllow -Name "entries")
+    $simEntry = $null
+    foreach ($candidate in $originalEntries) {
+        if ([string](Get-JsonField -Document $candidate -Name "image_path") -like "*blackwall-sim*") {
+            $simEntry = $candidate
+        }
+    }
+    Assert-True -Condition ($null -ne $simEntry) -Message "the resumed simulator is on the allowlist, so there is a decision to protect" | Out-Null
+    if ($null -ne $simEntry) {
+        $simEntryPath = [string](Get-JsonField -Document $simEntry -Name "image_path")
+        $simEntryDigest = [string](Get-JsonField -Document $simEntry -Name "sha256")
+        $plantedPath = Join-Path $SandboxDir "externally-added.exe"
+        $plantedDigest = ("a" * 64)
+
+        # (a) Somebody adds a path the service never wrote.
+        $plantedEntry = @{ image_path = $plantedPath; sha256 = $plantedDigest; added_at_ms = 1 }
+        $editedDocument = @{ version = 1; entries = @($originalEntries + $plantedEntry) } | ConvertTo-Json -Depth 6
+        Set-Content -LiteralPath $allowlistPath -Value $editedDocument -Encoding UTF8
+
+        $addedSeen = $false
+        $addedDeadline = (Get-Date).AddSeconds(20)
+        while ((Get-Date) -lt $addedDeadline) {
+            Invoke-Tray -TrayArgs @("--status") | Out-Null
+            if (Test-Path $svcLog) {
+                $logText = Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue
+                if ($null -ne $logText -and $logText.Contains("allowlist_external_tamper") -and $logText.Contains("kind=added")) {
+                    $addedSeen = $true
+                    break
+                }
+            }
+            Start-Sleep -Milliseconds 400
+        }
+        Assert-True -Condition $addedSeen -Message "the service logs an externally added allowlist entry (allowlist_external_tamper kind=added)" | Out-Null
+        $adoptedDocument = Get-Content -Path $allowlistPath -Raw | ConvertFrom-Json
+        $adoptedPaths = @(@(Get-JsonField -Document $adoptedDocument -Name "entries") | ForEach-Object { [string](Get-JsonField -Document $_ -Name "image_path") })
+        Write-Summary ("[smoke] after the external addition: entries=" + $adoptedPaths.Count)
+        Assert-True -Condition ($adoptedPaths -contains $plantedPath) -Message "the added entry is adopted (a hand-written entry has always been honoured)" | Out-Null
+        Start-Sleep -Milliseconds 600
+        if (Test-Path $svcLog) {
+            $tamperText = Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue
+            Assert-True -Condition ($tamperText.Contains("found=absent")) -Message "the log says the added entry carries no digest (found=absent)" | Out-Null
+        }
+
+        # (b) Somebody re-binds the existing decision to a different binary.
+        $currentDocument = Get-Content -Path $allowlistPath -Raw | ConvertFrom-Json
+        $currentEntries = @(Get-JsonField -Document $currentDocument -Name "entries")
+        $rewritten = @()
+        foreach ($entry in $currentEntries) {
+            if ([string](Get-JsonField -Document $entry -Name "image_path") -eq $simEntryPath) {
+                $rewritten += @{ image_path = $simEntryPath; sha256 = ("b" * 64); added_at_ms = 2 }
+            } else {
+                $rewritten += $entry
+            }
+        }
+        $rewrittenDocument = @{ version = 1; entries = $rewritten } | ConvertTo-Json -Depth 6
+        Set-Content -LiteralPath $allowlistPath -Value $rewrittenDocument -Encoding UTF8
+
+        $modifiedSeen = $false
+        $modifiedDeadline = (Get-Date).AddSeconds(20)
+        while ((Get-Date) -lt $modifiedDeadline) {
+            Invoke-Tray -TrayArgs @("--status") | Out-Null
+            if (Test-Path $svcLog) {
+                $logText = Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue
+                if ($null -ne $logText -and $logText.Contains("kind=modified") -and $logText.Contains("reverted=true")) {
+                    $modifiedSeen = $true
+                    break
+                }
+            }
+            Start-Sleep -Milliseconds 400
+        }
+        Assert-True -Condition $modifiedSeen -Message "the service logs the re-bound digest and that it put its own back (kind=modified reverted=true)" | Out-Null
+        Start-Sleep -Milliseconds 600
+        $restoredDocument = Get-Content -Path $allowlistPath -Raw | ConvertFrom-Json
+        $restoredDigest = ""
+        foreach ($entry in @(Get-JsonField -Document $restoredDocument -Name "entries")) {
+            if ([string](Get-JsonField -Document $entry -Name "image_path") -eq $simEntryPath) {
+                $restoredDigest = [string](Get-JsonField -Document $entry -Name "sha256")
+            }
+        }
+        Write-Summary ("[smoke] allowlist digest after the edit: " + $restoredDigest.Substring(0, [Math]::Min(16, $restoredDigest.Length)) + " (recorded " + $simEntryDigest.Substring(0, [Math]::Min(16, $simEntryDigest.Length)) + ")")
+        Assert-True -Condition ($restoredDigest -eq $simEntryDigest) -Message "the file holds the digest the user's decision was bound to, so the edit cannot win at the next start" | Out-Null
+
+        # (c) The record another process reads: the ledger, and the doctor's sixteenth check.
+        Assert-True -Condition (Test-Path -LiteralPath $tamperLedger) -Message ("the tamper ledger was written beside the allowlist: " + $tamperLedger) | Out-Null
+        if (Test-Path -LiteralPath $tamperLedger) {
+            $ledgerDocument = Get-Content -Path $tamperLedger -Raw | ConvertFrom-Json
+            $ledgerEvents = @(Get-JsonField -Document $ledgerDocument -Name "events")
+            Write-Summary ("[smoke] tamper ledger: events=" + $ledgerEvents.Count)
+            Assert-True -Condition ($ledgerEvents.Count -ge 2) -Message ("both edits are on the record (got " + $ledgerEvents.Count + ")") | Out-Null
+            $kinds = @($ledgerEvents | ForEach-Object { [string](Get-JsonField -Document $_ -Name "kind") })
+            Assert-True -Condition ($kinds -contains "added") -Message ("the ledger names the addition (" + ($kinds -join ",") + ")") | Out-Null
+            Assert-True -Condition ($kinds -contains "modified") -Message ("the ledger names the changed entry (" + ($kinds -join ",") + ")") | Out-Null
+            $ledgerCopy = Join-Path $artifactsDir ("allowlist-tamper-" + $stamp + ".json")
+            Copy-Item -Path $tamperLedger -Destination $ledgerCopy -Force
+        }
+        $tamperDoctor = Invoke-Svc -SvcArgs @(
+            "--doctor", "--json", "--no-repair",
+            "--intel-dir", (Join-Path $quarantineDir "doctor-intel"),
+            "--quarantine-dir", $quarantineDir,
+            "--allowlist-file", $allowlistPath,
+            "--watch-dir", $SandboxDir
+        ) -Label "doctor-allowlist-tamper"
+        $tamperDoctorDocument = ConvertFrom-JsonDocument -Text $tamperDoctor.Output
+        Assert-True -Condition ($null -ne $tamperDoctorDocument) -Message "--doctor --json printed a document over the tampered allowlist" | Out-Null
+        if ($null -ne $tamperDoctorDocument) {
+            $integrityStatus = ""
+            $integrityDetail = ""
+            foreach ($check in @(Get-JsonField -Document $tamperDoctorDocument -Name "checks")) {
+                if ([string](Get-JsonField -Document $check -Name "id") -eq "allowlist-integrity") {
+                    $integrityStatus = [string](Get-JsonField -Document $check -Name "status")
+                    $integrityDetail = [string](Get-JsonField -Document $check -Name "detail")
+                }
+            }
+            Write-Summary ("[smoke] doctor allowlist-integrity: " + $integrityStatus + " " + $integrityDetail)
+            Assert-True -Condition ($integrityStatus -eq "WARN") -Message ("the doctor reports the external edit as a warning (got '" + $integrityStatus + "')") | Out-Null
+            Assert-True -Condition ($integrityDetail.Contains("did not come from this service")) -Message ("the doctor names who did not write the file: " + $integrityDetail) | Out-Null
+        }
+
+        # (d) A removal is the documented user action, so it must not be tampering.
+        $plantedRemove = Invoke-Svc -SvcArgs @("--allowlist-remove", $plantedPath, "--allowlist-file", $allowlistPath, "--json") -Label "allowlist-remove-planted"
+        Assert-True -Condition ($plantedRemove.ExitCode -eq 0) -Message ("the planted entry can be removed with --allowlist-remove (exit " + $plantedRemove.ExitCode + ")") | Out-Null
+        Invoke-Tray -TrayArgs @("--status") | Out-Null
+        Start-Sleep -Milliseconds 800
+        if (Test-Path -LiteralPath $tamperLedger) {
+            $ledgerAfterRemoval = Get-Content -Path $tamperLedger -Raw | ConvertFrom-Json
+            $eventsAfterRemoval = @(Get-JsonField -Document $ledgerAfterRemoval -Name "events")
+            Assert-True -Condition ($eventsAfterRemoval.Count -eq 2) -Message ("a removal adds no tamper record (still " + $eventsAfterRemoval.Count + ")") | Out-Null
+        }
+        $finalDocument = Get-Content -Path $allowlistPath -Raw | ConvertFrom-Json
+        $finalPaths = @(@(Get-JsonField -Document $finalDocument -Name "entries") | ForEach-Object { [string](Get-JsonField -Document $_ -Name "image_path") })
+        Assert-True -Condition (-not ($finalPaths -contains $plantedPath)) -Message "the removed entry is gone from the file" | Out-Null
+        Assert-True -Condition ($finalPaths -contains $simEntryPath) -Message "the user's own decision survived all of it" | Out-Null
     }
 
     # 14. Terminate: the only path that ever calls TerminateProcess, on the user's order.

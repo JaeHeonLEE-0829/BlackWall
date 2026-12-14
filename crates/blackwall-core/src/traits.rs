@@ -273,6 +273,8 @@ pub struct MockProcessControl {
     pub fail_suspend: RefCell<HashSet<u32>>,
     /// PIDs whose resume must fail (a process that already exited, for example).
     pub fail_resume: RefCell<HashSet<u32>>,
+    /// PIDs whose memory dump must fail (a protected process, one killed while suspended).
+    pub fail_dump: RefCell<HashSet<u32>>,
     /// Byte count reported by the dump.
     pub dump_bytes: u64,
     /// Currently suspended PIDs.
@@ -286,6 +288,7 @@ impl Default for MockProcessControl {
             tree: RefCell::new(Vec::new()),
             fail_suspend: RefCell::new(HashSet::new()),
             fail_resume: RefCell::new(HashSet::new()),
+            fail_dump: RefCell::new(HashSet::new()),
             dump_bytes: 64 * 1024,
             suspended: RefCell::new(HashSet::new()),
         }
@@ -314,6 +317,11 @@ impl MockProcessControl {
     /// Marks `pid` so that resume returns an error.
     pub fn fail_resume_for(&self, pid: u32) {
         self.fail_resume.borrow_mut().insert(pid);
+    }
+
+    /// Marks `pid` so that its memory dump returns an error.
+    pub fn fail_dump_for(&self, pid: u32) {
+        self.fail_dump.borrow_mut().insert(pid);
     }
 
     /// PIDs currently suspended.
@@ -367,6 +375,12 @@ impl ProcessControl for MockProcessControl {
         out_dir: &Path,
     ) -> Result<DumpReport, OsError> {
         self.log.record(PlatformCall::Dump(pid));
+        if self.fail_dump.borrow().contains(&pid.0) {
+            return Err(OsError::new(
+                "ReadProcessMemory",
+                format!("{pid} memory is no longer readable"),
+            ));
+        }
         Ok(DumpReport {
             pid,
             path: out_dir.join("fast_rw_dump.bin"),

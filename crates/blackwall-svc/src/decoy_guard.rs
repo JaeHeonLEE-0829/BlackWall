@@ -49,6 +49,10 @@ pub struct HealReport {
     pub healed: Vec<PathBuf>,
     /// Decoys that were missing and were *not* written again, with the reason.
     pub withheld: Vec<PathBuf>,
+    /// Decoys that exist but cannot do their job (`read_only`, `empty`), and what was wrong.
+    pub damaged: Vec<(PathBuf, &'static str)>,
+    /// Decoys whose attributes or contents this pass restored (subset of `damaged`).
+    pub repaired: Vec<PathBuf>,
     /// Why nothing was healed (`thrashing`, `too_soon`, `no_canary_rule`).
     pub reason: Option<&'static str>,
     /// Write errors (the pass continues with the other decoys).
@@ -58,19 +62,30 @@ pub struct HealReport {
 impl HealReport {
     /// `true` when this report is worth a log line.
     pub fn is_interesting(&self) -> bool {
-        !self.healed.is_empty() || !self.withheld.is_empty() || !self.errors.is_empty()
+        !self.healed.is_empty()
+            || !self.repaired.is_empty()
+            || !self.withheld.is_empty()
+            || !self.errors.is_empty()
     }
 
-    /// `dir=… healed=1 withheld=0 reason=- errors=0`.
+    /// `dir=… healed=1 repaired=0 withheld=0 reason=- errors=0`.
     pub fn summary(&self) -> String {
         format!(
-            "dir={} healed={} withheld={} reason={} errors={}",
+            "dir={} healed={} repaired={} withheld={} reason={} errors={}",
             self.directory.display(),
             self.healed.len(),
+            self.repaired.len(),
             self.withheld.len(),
             self.reason.unwrap_or("-"),
             self.errors.len()
         )
+    }
+
+    /// Every path this pass touched, for the watcher's self-write window.
+    pub fn written(&self) -> Vec<PathBuf> {
+        let mut paths = self.healed.clone();
+        paths.extend(self.repaired.iter().cloned());
+        paths
     }
 }
 
@@ -143,6 +158,8 @@ impl DecoyGuard {
             directory: directory.to_path_buf(),
             healed: Vec::new(),
             withheld: Vec::new(),
+            damaged: Vec::new(),
+            repaired: Vec::new(),
             reason: None,
             errors: Vec::new(),
         };
@@ -156,7 +173,10 @@ impl DecoyGuard {
 
         // A decoy path occupied by a link is not a missing decoy. Re-creating "through" the
         // link would write outside the folder the user asked us to protect, so the path is
-        // withheld and named instead (hardening wave 7).
+        // withheld and named instead (hardening wave 7). The same loop asks whether an
+        // existing decoy can still do its job (hardening wave 19): a read-only decoy that a
+        // tool or a script left behind never produces the write notification it exists for,
+        // and an empty one is a quarantine stub, not a document.
         let mut missing: Vec<PathBuf> = Vec::new();
         for path in canary_deploy::canary_paths(directory) {
             match std::fs::symlink_metadata(&path) {
@@ -167,6 +187,10 @@ impl DecoyGuard {
                             .push(blackwall_core::links::write_blocked_warning(&path, kind));
                         report.withheld.push(path);
                         report.reason.get_or_insert("decoy_path_is_link");
+                    } else if meta.permissions().readonly() {
+                        report.damaged.push((path, "read_only"));
+                    } else if meta.len() == 0 {
+                        report.damaged.push((path, "empty"));
                     }
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => missing.push(path),
@@ -175,7 +199,7 @@ impl DecoyGuard {
                 }
             }
         }
-        if missing.is_empty() {
+        if missing.is_empty() && report.damaged.is_empty() {
             return report;
         }
 
@@ -192,7 +216,40 @@ impl DecoyGuard {
         if let Err(reason) = budget.allow(now_ms) {
             report.reason = Some(reason);
             report.withheld = missing;
+            report
+                .withheld
+                .extend(report.damaged.iter().map(|(path, _)| path.clone()));
             return report;
+        }
+
+        // Repair what exists first: a read-only decoy only needs its attribute cleared, and an
+        // empty one is removed so the deployer writes it again (it skips files that exist, by
+        // design) — after which it is an ordinary heal.
+        let damaged = report.damaged.clone();
+        for (path, problem) in &damaged {
+            if *problem == "read_only" {
+                let outcome =
+                    restore_writable(path).map_err(|err| format!("{}: {err}", path.display()));
+                match outcome {
+                    Ok(()) => report.repaired.push(path.clone()),
+                    Err(err) => {
+                        report.errors.push(err);
+                        report.withheld.push(path.clone());
+                        report.reason.get_or_insert("decoy_damage_write_failed");
+                    }
+                }
+                continue;
+            }
+            match std::fs::remove_file(path) {
+                Ok(()) => missing.push(path.clone()),
+                Err(err) => {
+                    report
+                        .errors
+                        .push(format!("{}: {err} (an empty decoy)", path.display()));
+                    report.withheld.push(path.clone());
+                    report.reason.get_or_insert("decoy_damage_write_failed");
+                }
+            }
         }
 
         let deployed = deploy(directory);
@@ -224,7 +281,7 @@ impl DecoyGuard {
                 report.errors.push(error);
             }
         }
-        if !report.healed.is_empty() {
+        if !report.healed.is_empty() || !report.repaired.is_empty() {
             budget.record(now_ms);
         }
         report
@@ -308,6 +365,41 @@ impl SelfWriteWindow {
     pub fn len(&self) -> usize {
         self.entries.len()
     }
+}
+
+/// Clears the read-only state of `path`, keeping every other permission bit.
+///
+/// The two platforms mean different things by "read-only": on Windows it is one attribute
+/// bit on the file, on Unix `Permissions::set_readonly(false)` would make the file **world
+/// writable** (mode 666) — which is not what a decoy that the user's own account must be able
+/// to write needs, and clippy's `permissions_set_readonly_false` exists for exactly that
+/// mistake. So the owner's write bit is added on Unix and the attribute is cleared on Windows.
+#[cfg(unix)]
+fn restore_writable(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let metadata = std::fs::metadata(path)?;
+    let mode = metadata.permissions().mode();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode | 0o200))
+}
+
+/// Clears the read-only attribute (Windows).
+#[cfg(windows)]
+#[allow(clippy::permissions_set_readonly_false)] // the attribute is what read-only means here
+fn restore_writable(path: &Path) -> std::io::Result<()> {
+    let metadata = std::fs::metadata(path)?;
+    let mut permissions = metadata.permissions();
+    permissions.set_readonly(false);
+    std::fs::set_permissions(path, permissions)
+}
+
+/// Platforms where "read-only" is not modelled: nothing to repair.
+#[cfg(not(any(unix, windows)))]
+fn restore_writable(path: &Path) -> std::io::Result<()> {
+    let metadata = std::fs::metadata(path)?;
+    let mut permissions = metadata.permissions();
+    permissions.set_readonly(false);
+    std::fs::set_permissions(path, permissions)
 }
 
 /// The canonical decoy names, for a log line that says which file came back.
@@ -577,5 +669,83 @@ mod tests {
 
         std::fs::remove_dir_all(&dir).ok();
         std::fs::remove_dir_all(&outside).ok();
+    }
+    // -----------------------------------------------------------------------------------
+    // Hardening wave 19: a decoy that is there but cannot do its job
+    // -----------------------------------------------------------------------------------
+
+    #[test]
+    fn a_read_only_decoy_is_made_writable_again() {
+        let dir = temp_dir("read-only");
+        deploy(&dir);
+        let victim = dir.join("zzz_bw_canary_04.txt");
+        let mut permissions = std::fs::metadata(&victim).expect("meta").permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&victim, permissions).expect("make read only");
+
+        let mut guard = DecoyGuard::new();
+        let report = guard.inspect(&dir, 1_000, deploy);
+
+        assert_eq!(report.repaired, vec![victim.clone()], "{report:?}");
+        assert_eq!(report.damaged, vec![(victim.clone(), "read_only")]);
+        assert!(report.healed.is_empty(), "it was not missing: {report:?}");
+        assert!(report.is_interesting());
+        let metadata = std::fs::metadata(&victim).expect("meta");
+        assert!(
+            !metadata.permissions().readonly(),
+            "the decoy can be written to again, which is the only thing it is for"
+        );
+        // The bytes were not touched: this is an attribute repair, not a rewrite.
+        assert!(metadata.len() > 0);
+        assert_eq!(
+            guard.heals_for(&dir),
+            1,
+            "the repair spends the heal budget"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_empty_decoy_is_written_again_with_its_document_bytes() {
+        let dir = temp_dir("empty");
+        deploy(&dir);
+        let victim = dir.join("!00_bw_canary_01.docx");
+        let before = std::fs::read(&victim).expect("read");
+        std::fs::write(&victim, b"").expect("truncate");
+
+        let mut guard = DecoyGuard::new();
+        let report = guard.inspect(&dir, 1_000, deploy);
+
+        assert_eq!(report.healed, vec![victim.clone()], "{report:?}");
+        let after = std::fs::read(&victim).expect("read");
+        assert!(!after.is_empty(), "a zero-byte decoy is a quarantine stub");
+        assert_eq!(after, before, "the canonical bytes are back");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_folder_whose_decoys_keep_losing_their_attributes_is_left_alone() {
+        let dir = temp_dir("attribute-thrash");
+        deploy(&dir);
+        let victim = dir.join("zzz_bw_canary_03.pdf");
+
+        let mut guard = DecoyGuard::new();
+        let mut now = 0u64;
+        for _ in 0..HEALS_PER_HOUR {
+            let mut permissions = std::fs::metadata(&victim).expect("meta").permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(&victim, permissions).expect("read only");
+            let report = guard.inspect(&dir, now, deploy);
+            assert_eq!(report.repaired.len(), 1, "at {now}: {report:?}");
+            now += HEAL_MIN_INTERVAL_MS;
+        }
+        let mut permissions = std::fs::metadata(&victim).expect("meta").permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&victim, permissions).expect("read only");
+        let blocked = guard.inspect(&dir, now, deploy);
+        assert!(blocked.repaired.is_empty(), "{blocked:?}");
+        assert_eq!(blocked.reason, Some("thrashing"));
+        assert_eq!(blocked.withheld, vec![victim.clone()]);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -1,6 +1,6 @@
 //! `blackwall-svc --doctor` — preflight, self-diagnostics and the self-healing fallbacks.
 //!
-//! Fifteen checks, each answering one question the service needs a "yes" to before it can
+//! Sixteen checks, each answering one question the service needs a "yes" to before it can
 //! claim to protect anything:
 //!
 //! | id | question |
@@ -18,6 +18,7 @@
 //! | `intel-rules` | is the installed YARA rule bundle the one actually compiled, and can it self-heal? |
 //! | `service-recovery` | does the SCM still hold the five-step restart ladder, and can the doctor re-apply it? |
 //! | `ipc-pipe` | who holds `\\.\pipe\BlackWallIPC` and `\\.\pipe\BlackWallIPCControl` right now — this product, nobody, or somebody else? |
+//! | `allowlist-integrity` | was `allowlist.json` edited by something that is not this service? |
 //!
 //! Two design rules make this honest:
 //!
@@ -309,7 +310,7 @@ fn stamp() -> String {
     format!("{}", now_ms())
 }
 
-/// Runs all fifteen checks.
+/// Runs all sixteen checks.
 pub fn check_all(env: &DoctorEnv) -> DoctorReport {
     check_all_with(env, &PlatformRecovery)
 }
@@ -336,6 +337,7 @@ pub fn check_all_with(env: &DoctorEnv, recovery: &dyn RecoveryBackend) -> Doctor
         check_firewall_engine(env),
         check_crash_loop(env),
         check_ipc_pipe(env),
+        check_allowlist_integrity(env),
     ];
     let passed = checks
         .iter()
@@ -659,6 +661,117 @@ pub(crate) fn lane_verdict(
             Some(SQUAT_HINT),
         ),
     }
+}
+
+/// 16. Did something other than this service edit `allowlist.json`? (hardening wave 19)
+///
+/// The service records an external edit in two places: a `allowlist_external_tamper` warning in
+/// the log (which rotates) and `allowlist_tamper.json` beside the allowlist (which does not).
+/// `--doctor` often runs days later, in a different process, on a support bundle — the log is
+/// then a tail or gone, and this record is the answer to "was that file edited by something
+/// that is not BlackWall?".
+///
+/// `WARN`, never `FAIL`, and that is a decision, not an oversight: the two things an external
+/// edit can do are keep a program *out* of the allowlist (safe: it is scored normally) or put
+/// a path *in* (adopted, exactly as a hand-written entry has always been — with no digest it
+/// skips the detector, which is what the warning is for). Protection is working either way, so
+/// this is something for the user to look at, not a broken machine.
+fn check_allowlist_integrity(env: &DoctorEnv) -> CheckResult {
+    use crate::allowlist::{load_tamper_ledger, tamper_path, TamperKind, TAMPER_WARN_WINDOW_MS};
+
+    const ID: &str = "allowlist-integrity";
+    const TITLE: &str = "allowlist edits";
+    let ledger_path = tamper_path(&env.allowlist_file);
+    let (ledger, notes) = load_tamper_ledger(&env.allowlist_file);
+
+    if !notes.is_empty() {
+        return CheckResult::warn(
+            ID,
+            TITLE,
+            format!(
+                "the tamper record could not be read ({}); edits to allowlist.json are no longer \
+                 provable from here",
+                notes.join("; ")
+            ),
+        )
+        .with_remediation(
+            "move the damaged record aside so the next edit is recorded again; the allowlist \
+             itself is unaffected",
+        );
+    }
+
+    let Some(last) = ledger.last_seen_ms() else {
+        if !ledger_path.exists() {
+            return CheckResult::pass(
+                ID,
+                TITLE,
+                format!(
+                    "no external edit of {} has been recorded (nothing wrote it but the service \
+                     and `--allowlist-remove`) — the record is {}",
+                    env.allowlist_file.display(),
+                    ledger_path.display()
+                ),
+            );
+        }
+        return CheckResult::pass(
+            ID,
+            TITLE,
+            format!("{} records no unauthorized edit", ledger_path.display()),
+        );
+    };
+
+    let added = ledger
+        .events
+        .iter()
+        .filter(|event| event.kind == TamperKind::Added)
+        .count();
+    let modified = ledger.events.len().saturating_sub(added);
+    let digestless = ledger.digestless_additions();
+    let age_ms = now_ms().saturating_sub(last);
+    let age = describe_age(age_ms);
+    let newest = ledger
+        .events
+        .iter()
+        .max_by_key(|event| event.at_ms)
+        .map(|event| event.summary())
+        .unwrap_or_default();
+
+    let detail = format!(
+        "{added} addition(s) and {modified} changed entr(y/ies) in {} did not come from this \
+         service ({digestless} addition(s) without a digest, which skip the detector for whatever \
+         is at that path); newest edit {age}: {newest}",
+        env.allowlist_file.display()
+    );
+
+    if age_ms > TAMPER_WARN_WINDOW_MS {
+        return CheckResult::pass(
+            ID,
+            TITLE,
+            format!("{detail} — older than the warning window"),
+        );
+    }
+
+    CheckResult::warn(ID, TITLE, detail).with_remediation(
+        "review the entries with `blackwall-svc --allowlist-remove <path>` for anything you did \
+         not approve; a changed digest was already put back by the running service, so the other \
+         binary stays blocked",
+    )
+}
+
+/// "3 days" / "2 hours" / "just now", for the checks that report an age.
+fn describe_age(age_ms: u64) -> String {
+    let minutes = age_ms / 60_000;
+    if minutes == 0 {
+        return "just now".to_string();
+    }
+    if minutes < 60 {
+        return format!("{minutes} minute(s) ago");
+    }
+    let hours = minutes / 60;
+    if hours < 48 {
+        return format!("{hours} hour(s) ago");
+    }
+    format!("{} day(s) ago", hours / 24)
 }
 
 /// 1. Kernel minifilter port.
@@ -2247,13 +2360,101 @@ mod tests {
             .unwrap_or_else(|| panic!("no check {id}"))
     }
 
+    // ------------------------------------------------------------------------------------
+    // Hardening wave 19: who edited the allowlist
+    // ------------------------------------------------------------------------------------
+
+    #[test]
+    fn an_external_allowlist_edit_is_a_warning_not_a_failure() {
+        let env = healthy_env("allowlist-tamper");
+        let now = now_ms();
+        crate::allowlist::record_tamper_events(
+            &env.allowlist_file,
+            &[crate::allowlist::TamperEvent {
+                kind: crate::allowlist::TamperKind::Added,
+                image_path: r"C:\Users\me\AppData\Local\Temp\helper.exe".to_string(),
+                recorded_sha256: None,
+                found_sha256: None,
+                reverted: false,
+                at_ms: now,
+            }],
+        )
+        .expect("record");
+
+        let report = check_all(&env);
+        let check = find(&report, "allowlist-integrity");
+        assert_eq!(check.status, CheckStatus::Warn, "{check:?}");
+        assert!(check.detail.contains("1 addition"), "{}", check.detail);
+        assert!(
+            check.detail.contains("without a digest"),
+            "the dangerous shape is named: {}",
+            check.detail
+        );
+        assert!(check.remediation.is_some());
+        assert!(
+            !report.has_failures(),
+            "protection is working; this is something to review"
+        );
+    }
+
+    #[test]
+    fn an_old_external_edit_stops_being_a_warning_but_stays_on_the_record() {
+        let env = healthy_env("allowlist-old-tamper");
+        let old = now_ms()
+            .saturating_sub(crate::allowlist::TAMPER_WARN_WINDOW_MS)
+            .saturating_sub(60_000);
+        crate::allowlist::record_tamper_events(
+            &env.allowlist_file,
+            &[crate::allowlist::TamperEvent {
+                kind: crate::allowlist::TamperKind::Modified,
+                image_path: r"C:\Apps\agent.exe".to_string(),
+                recorded_sha256: Some("a".repeat(64)),
+                found_sha256: Some("b".repeat(64)),
+                reverted: true,
+                at_ms: old,
+            }],
+        )
+        .expect("record");
+
+        let report = check_all(&env);
+        let check = find(&report, "allowlist-integrity");
+        assert_eq!(check.status, CheckStatus::Pass, "{check:?}");
+        assert!(check.detail.contains("older than the warning window"));
+        assert_eq!(
+            crate::allowlist::load_tamper_ledger(&env.allowlist_file)
+                .0
+                .events
+                .len(),
+            1,
+            "the record itself is not dropped"
+        );
+    }
+
+    #[test]
+    fn a_damaged_tamper_record_is_a_warning_not_a_silent_pass() {
+        let env = healthy_env("allowlist-tamper-damaged");
+        std::fs::write(
+            crate::allowlist::tamper_path(&env.allowlist_file),
+            b"{ not json",
+        )
+        .expect("damage");
+        let report = check_all(&env);
+        let check = find(&report, "allowlist-integrity");
+        assert_eq!(check.status, CheckStatus::Warn, "{check:?}");
+        assert!(
+            check.detail.contains("could not be read"),
+            "{}",
+            check.detail
+        );
+    }
+
     #[test]
     fn a_healthy_linux_host_reports_only_warnings() {
         let env = healthy_env("healthy");
         let report = check_all(&env);
 
         assert_eq!(report.schema_version, DOCTOR_SCHEMA_VERSION);
-        assert_eq!(report.checks.len(), 15);
+        assert_eq!(report.checks.len(), 16);
         assert!(!report.has_failures(), "{:?}", report.checks);
         assert_eq!(find(&report, "font").status, CheckStatus::Pass);
         assert_eq!(find(&report, "data-dir").status, CheckStatus::Pass);
@@ -2679,7 +2880,7 @@ mod tests {
         let json = serde_json::to_value(&report).expect("json");
         assert_eq!(json["schema_version"], DOCTOR_SCHEMA_VERSION);
         assert_eq!(json["overall"], "WARN");
-        assert_eq!(json["checks"].as_array().map(Vec::len), Some(15));
+        assert_eq!(json["checks"].as_array().map(Vec::len), Some(16));
         let ids: Vec<&str> = json["checks"]
             .as_array()
             .expect("array")
@@ -2703,7 +2904,8 @@ mod tests {
                 "service-recovery",
                 "firewall-engine",
                 "crash-loop",
-                "ipc-pipe"
+                "ipc-pipe",
+                "allowlist-integrity"
             ]
         );
         assert_eq!(json["checks"][0]["status"], "WARN");
@@ -3541,7 +3743,7 @@ mod tests {
 
         let report = check_all_with(&env, &backend);
 
-        assert_eq!(report.checks.len(), 15);
+        assert_eq!(report.checks.len(), 16);
         let check = find(&report, "service-recovery");
         assert!(check.fixed);
         assert_eq!(report.fixed, 1, "only the recovery check repaired anything");
