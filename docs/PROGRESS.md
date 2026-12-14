@@ -251,7 +251,7 @@ Tier 1(Linux) · Tier 2(`windows-latest`)는 컴파일·단위 테스트·스모
 
 ## 3. 누적 커밋 및 UI·실검증 보고 아카이브
 
-### [2026-12-14 21:04 KST] `8428f71` (+`b144cec`·`d20af4e`) — 협업 에이전트 **이슈 #7 대응**: 디코이 자멸·시작 실패를 살해와 구분(종료 코드 + 3초 문턱) · 재시작 백오프·서킷 브레이커·`health.json` · PowerShell 5.1 `ExitCode` 빈 값 · 디코이 복사본 정적 링크 확인
+### [2026-12-14 21:04 KST] `8428f71` (+`3d3472e`·`d20af4e`) — 협업 에이전트 **이슈 #7 대응**: 디코이 자멸·시작 실패를 살해와 구분(종료 코드 + 3초 문턱) · 재시작 백오프·서킷 브레이커·`health.json` · PowerShell 5.1 `ExitCode` 빈 값 · 디코이 복사본 정적 링크 확인
 
 - **Phase / 마일스톤**: Phase 3 후속 — 협업 에이전트(Claude Code)가 VM에서 Microsoft VC++ 런타임 DLL을 `target\release` 옆에만 두고 `run-e2e.ps1`을 돌려 올린 이슈 #7(39건 중 5건 실패)의 네 항목을 코드로 재확인·수정하고 Tier 1·Tier 2를 통과시켜 답변·클로즈했다.
 - **#7-1 디코이가 스스로 죽은 것은 공격이 아니다** (`watchdog.rs`·`main.rs`·`doctor.rs`): VM에서 디코이 복사본(`<quarantine>\watchdogs\blackwall-wd-1.exe`)이 `VCRUNTIME140.dll`을 찾지 못해 **10 ms 만에 `0xC0000135`로 끝났고**, 서비스는 그것을 살해로 읽어 최근 30초에 시작한 무관한 프로세스를 지목·동결(점수 90 = `watchdog_kill_attempt`)한 뒤 디코이를 **간격 없이 250 ms마다** 다시 띄웠다. 이제 `DecoyExit::classify(code, uptime)`가 **나이 먼저, 코드 나중**으로 판정한다 — `STARTUP_GRACE_MS`(3 s) 이내 사망은 코드가 무엇이든 `start_failed`, 그 뒤 `0`=`self_exit`·`≥0xC0000000`=`crashed`·`0xFFFFFFFF`/그 외=`terminated`. **`terminated`만** 귀속·점수·동결 대상이고 나머지는 `WatchdogEvent::Ended` → `watchdog_decoy_ended`(kind·exit_code·uptime_ms·detail)로 남기고 **아무도 동결하지 않는다**. 대가는 의도된 트레이드오프다: 종료 코드 `0`으로 죽이는 살해자는 동결되지 않는다(죽음은 증거로 남고 디코이는 교체된다, KH-023의 연장).
