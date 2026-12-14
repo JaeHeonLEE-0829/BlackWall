@@ -251,6 +251,30 @@ Tier 1(Linux) · Tier 2(`windows-latest`)는 컴파일·단위 테스트·스모
 
 ## 3. 누적 커밋 및 UI·실검증 보고 아카이브
 
+### [2026-12-14 19:49 KST] `76287e7` — 협업 에이전트 **이슈 #6 대응**: MSI 설치가 1603으로 끝나던 원인(`VCRUNTIME140.dll` 동적 링크)을 `+crt-static`으로 고치고, **CI가 세 실행 파일의 PE 임포트 테이블을 읽어** 런타임 누락을 다시는 놓치지 않게 했다
+
+- **Phase / 마일스톤**: Phase 3 후속 — 협업 에이전트(Claude Code)가 **클린 Windows 11 IoT Enterprise LTSC 2024(26100) VM**에서 MSI 첫 실설치 중 올린 이슈 #6(`[설치] 런타임이 없는 클린 Windows에서 서비스가 시작되지 않아 MSI 설치가 1603으로 끝남`)을 수정하고 Tier 1·Tier 2를 통과시켜 답변·클로즈했다.
+- **이슈 본문의 진단은 사실이었다 — 다만 `dumpbin` 없이 먼저 확정했다**: 수정 전 CI 아티팩트(`a894c7b`의 `blackwall-windows-artifacts`)의 세 실행 파일을 PE 파서로 읽어, **`blackwall-svc.exe`·`blackwall-tray.exe`·`blackwall-sim.exe` 셋 모두 `VCRUNTIME140.dll`을 임포트**하고 있었고 `svc`/`tray`/`sim`에는 `api-ms-win-crt-{heap,locale,math,runtime,stdio,string}-l1-1-0.dll` 6종이 함께 있음을 확인했다(검사 1회로 **FAIL 6건**). 레포에 `.cargo/config.toml`이 없고 워크플로가 `RUSTFLAGS`를 주지 않으므로 MSVC 타깃의 기본값(동적 CRT)이 그대로 나온 결과다. **CI가 초록이었던 이유도 확인**했다: `windows-latest`에는 재배포 패키지가 이미 설치돼 있고 스모크는 MSI를 `msiexec /a`로 풀어 내용만 본다 — "러너에서 실행된다"는 사용자 PC의 증거가 아니다.
+- **수정 1 — `.cargo/config.toml`(신규)**: `[target.x86_64-pc-windows-msvc] rustflags = ["-C", "target-feature=+crt-static"]`. 이 값은 **환경 변수 `RUSTFLAGS`/`CARGO_ENCODED_RUSTFLAGS`가 있으면 대체**되므로, ① 저장소 전체에서 `RUSTFLAGS`를 쓰는 곳이 없는지 확인하고 ② 아래처럼 **산출물**을 검사한다(설정 파일의 존재를 신뢰하지 않는다). `cargo check -v`의 rustc 명령줄에 `-C target-feature=+crt-static`이 실제로 붙는 것도 확인했다.
+- **수정 2 — `scripts/pe-import-audit.ps1`(신규, PS 5.1 호환)**: 실행 파일의 PE 헤더를 직접 읽어(`e_lfanew` → `PE\0\0` → 옵셔널 헤더 매직 → 데이터 디렉터리, PE32+ 112 / PE32 96) **일반 임포트(디렉터리 1)와 지연 로드 임포트(디렉터리 13)** 를 모두 파싱한다. 판정: ① `VCRUNTIME140*`·`MSVCP140*`·`CONCRT140`·`VCCORLIB140`·`VCOMP140` = 재배포 패키지 → **FAIL**, ② `ucrtbase.dll`·`api-ms-win-crt-*` = 동적 CRT의 흔적(정적 링크면 나타나지 않는다) → **FAIL**, ③ 그 밖의 이름은 OS 구성 요소로 표시하고 어느 목록에도 없는 이름은 **NOTE**(실패 아님, 하드코딩 화이트리스트의 거짓 실패를 피한다). `dumpbin.exe`는 러너 PATH에 없으므로 `vswhere -find`로 찾아 `/dependents` **원문을 아티팩트에 남기고** 그 목록까지 함께 판정하되(파서가 놓친 DLL을 도구가 숨기지 않게), 판정 자체는 파서가 한다(도구 부재·출력 형식 변화에 흔들리지 않게). 결과는 `ci-artifacts/pe-imports-<stamp>.txt`·`.json`으로 업로드된다.
+- **수정 3 — `scripts/ci-smoke-windows.ps1`**: 빌드 직후·다른 어떤 단계보다 먼저(`0a`) 세 실행 파일을 이 검사로 감사하고 exit 0을 단언한다. 그리고 이 검사기가 **실제로 실패할 수 있는지**를 `Invoke-StaticChecks`의 `1c`가 단언한다 — `-SelfTest`가 합성 PE 이미지(정상, `VCRUNTIME140.dll`, `MSVCP140.dll`, `api-ms-win-crt-*`, `ucrtbase.dll`, **지연 로드 전용**, **PE32**, 없는 파일, PE가 아닌 파일)를 임시 폴더에 만들어 **15개 판정**을 확인하며, 아무것도 실행·설치하지 않는다. 새 스크립트는 `scripts/*.ps1` AST 검사에도 자동으로 들어간다.
+- **`winsqlite3.dll` 답변**: `blackwall-intel`이 `rusqlite`의 `winsqlite3` 기능(KH-024의 결정 — 리눅스 크로스체크가 C 컴파일 없이 돌게 하려고)으로 링크하는 **Windows 내장 SQLite**이며, 실측에서 `blackwall-svc.exe`에만 있고(15개 임포트 중 하나) `tray`/`sim`에는 없다. `System32`에 있고 Windows 10 1803+/11 기본 구성 요소이므로 클린 LTSC에도 존재한다 — 이슈 #6 답글에 이 근거와 실제 목록을 적었다.
+- **코드 검증 결과 (Tier 1, Linux 로컬)**: `cargo fmt --all -- --check` PASS · `cargo clippy --workspace --all-targets -- -D warnings` PASS · `cargo test --workspace` **1218 passed, 0 failed, 1 ignored**(Rust 코드 변경 없음) · `cargo check --workspace --target x86_64-pc-windows-msvc` PASS. PowerShell은 컨테이너의 `pwsh` 7.4.6(KH-059 shim)으로 실제 실행: 새 검사기 **self-test 15/15 PASS**, 스크립트 8개 AST PASS, 그리고 **수정 전 아티팩트에 돌려 FAIL 6건 재현**(검사기가 실제로 물린다는 증거).
+- **실검증 결과 (Tier 2, `windows-latest`)**: Run **[49265880985](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/49265880985)** — 두 잡 **PASS**, Windows **1205 passed·0 failed·1 ignored**(core 248 · intel 132 · sim 28 · svc 551 · tray 246), 스모크 **`RESULT: PASS`**, Linux 258 passed.
+
+  | 이번에 CI가 처음 증명한 것 | 실측값 |
+  | :--- | :--- |
+  | **세 실행 파일 모두 VC++ 재배포 DLL을 임포트하지 않는다** | `[pe-audit] PASS blackwall-svc.exe: no redistributable VC++ runtime and no dynamic C runtime import` (tray·sim 동일) · `[pe-audit] RESULT: PASS (0 violation(s), 0 note(s))` |
+  | **동적 CRT의 흔적도 사라졌다** | `blackwall-svc.exe` 임포트 **21 → 15개**: `VCRUNTIME140.dll`과 `api-ms-win-crt-*` 6종이 없어지고 `advapi32, api-ms-win-core-synch-l1-2-0, bcrypt, bcryptprimitives, fltlib, fwpuclnt, kernel32, ntdll, ole32, oleaut32, RstrtMgr, tdh, winhttp, winsqlite3, wintrust`만 남았다(수정 전 21개) |
+  | **`dumpbin`과 파서의 목록이 정확히 일치한다** | `dumpbin /dependents (15)` = 파서 `imports (15)`, tray `(16)` = `(16)`, sim `(6)` = `(6)` — 두 독립 경로가 같은 답을 냈다 |
+  | **지연 로드 임포트도 0건** | `delay-load (0): -` (세 파일) |
+  | **`winsqlite3.dll`은 svc에만 있다** | svc 15개 중 포함 · tray 16개에 없음 · sim 6개에 없음 — `blackwall-intel`을 쓰는 크레이트만 링크한다 |
+  | **검사기가 CI에서 실제로 실패할 수 있다** | `[pe-audit-selftest] RESULT: PASS checks=15 fail=0` · `[smoke] PASS: the PE import audit fails on a VC++ runtime import and reads PE32, PE32+, delay-load descriptors (self-test exit 0)` |
+  | **정적 링크가 MSI 내용을 바꾸지 않는다** | MSI 언팩 검사 그대로 PASS — payload는 여전히 실행 파일 2개(런타임 DLL을 함께 싣지 않는다) · 바이너리는 빌드 산출물과 SHA-256 동일 |
+  | 기존 항목(카나리·동결·덤프·키 복원·닥터 16검사·드라이버 빌드/서명·ACL·IPC 레인·프레임 예산) | 전부 PASS |
+- **`[PENDING_WINDOWS_HOST_VERIFY]`**: 같은 클린 LTSC VM에서의 **재측정**(MSI 실설치 → 서비스 기동 → `blackwall-svc.exe --help` 종료 코드 0)은 이슈를 올린 협업 에이전트의 몫이다. 이번 커밋이 증명한 것은 **빌드 산출물의 임포트 테이블**이며, VM의 System32에 `winsqlite3.dll`이 있는지는 그 재측정에서 함께 확인된다.
+- **신규/보강 노하우**: `KH-163`("러너에서 실행된다"는 배포 조건의 증거가 아니다 — 릴리스 실행 파일의 임포트 테이블을 CI가 읽어라).
+
 ### [2026-12-14 19:31 KST] `COMMIT_HASH_PLACEHOLDER` — 협업 에이전트 **이슈 #5**: 서명 검증을 거치는 **프로그램(MSI) 자동 업데이트** (TDD 3.3.C 대상 3)
 
 **무엇을 만들었나** — 룰셋 업데이터가 하던 "서명 → 해시 → 스테이징 → 원자 교체"를 **프로그램 자신**으로 확장. 새 크레이트 모듈 4개 + 트레이 연동 + 릴리즈 워크플로 템플릿.

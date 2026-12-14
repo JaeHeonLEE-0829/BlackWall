@@ -299,6 +299,24 @@ function Get-DumpbinDependents {
     #>
     param([string]$Path)
 
+    # Windows PowerShell 5.1 turns a native command's stderr into an error record, and this
+    # script runs with $ErrorActionPreference = "Stop": a dumpbin that cannot start must not
+    # end the audit, because it is only corroboration (the parser's verdict stands alone).
+    try {
+        $dumpbin = Find-DumpbinPath
+    } catch {
+        return ""
+    }
+    if ([string]::IsNullOrWhiteSpace($dumpbin)) { return "" }
+    try {
+        $output = (& $dumpbin /dependents $Path 2>&1 | Out-String)
+    } catch {
+        return ""
+    }
+    return $output
+}
+
+function Find-DumpbinPath {
     $dumpbin = ""
     $command = Get-Command "dumpbin.exe" -ErrorAction SilentlyContinue
     if ($null -ne $command) {
@@ -320,8 +338,7 @@ function Get-DumpbinDependents {
     }
     if ([string]::IsNullOrWhiteSpace($dumpbin)) { return "" }
     if (-not (Test-Path $dumpbin)) { return "" }
-    $output = (& $dumpbin /dependents $Path 2>&1 | Out-String)
-    return $output
+    return $dumpbin
 }
 
 function Get-DependentsFromDumpbinText {
@@ -439,6 +456,13 @@ function Invoke-Audit {
         [void]$lines.Add("[pe-audit]   delay-load (" + @($table.DelayImports).Count + "): " + $delayText)
         if ($dumpbinNames.Count -gt 0) {
             [void]$lines.Add("[pe-audit]   dumpbin /dependents (" + $dumpbinNames.Count + "): " + (($dumpbinNames | Sort-Object -Unique) -join ", "))
+            # The raw output is kept in the artifact (not only the parsed names): the issue that
+            # started this check asked for `dumpbin /dependents` itself, and a reader should be
+            # able to see the tool's own words without re-running the build (issue #6).
+            [void]$lines.Add("[pe-audit]   dumpbin /dependents raw:")
+            foreach ($rawLine in ($dumpbinText -split "`r?`n")) {
+                if (-not [string]::IsNullOrWhiteSpace($rawLine)) { [void]$lines.Add("[pe-audit]     " + $rawLine.TrimEnd()) }
+            }
         } else {
             [void]$lines.Add("[pe-audit]   dumpbin /dependents: not available on this machine (the parsed import table above is the evidence)")
         }
@@ -473,6 +497,7 @@ function Invoke-Audit {
             Imports      = @($table.Imports | Sort-Object -Unique)
             DelayImports = @($table.DelayImports | Sort-Object -Unique)
             Dumpbin      = @($dumpbinNames | Sort-Object -Unique)
+            DumpbinRaw   = $dumpbinText
             VcRuntime    = @($verdict.VcRuntime | Sort-Object -Unique)
             DynamicCrt   = @($verdict.DynamicCrt | Sort-Object -Unique)
             Winsqlite3   = $verdict.Sqlite
