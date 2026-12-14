@@ -182,6 +182,7 @@
 | [KH-160](#kh-160-powershell-배열-스플래팅은-위치-인자다--명명-인자는-해시테이블로-넘겨라) | PowerShell 배열 스플래팅(`@array`)은 위치 인자다 — 명명 인자는 해시테이블로 넘겨라 | `scripts/ci-smoke-windows.ps1`(`$signParams`), 모든 PS 스크립트의 조건부 인자 | `#tooling` `#powershell` | 2026-12-14 |
 | [KH-161](#kh-161-게이트가-세-스크립트에-있으면-게이트도-셋이다--복제냐-공용-파일이냐는-호출-경로가-정하고-복제면-같은-텍스트를-테스트로-고정하라) | 게이트가 세 스크립트에 있으면 게이트도 셋이다 — 복제냐 공용 파일이냐는 호출 경로가 정하고, 복제면 "같은 텍스트"를 테스트로 고정하라 | `scripts/vm-test/run-e2e.ps1`, `scripts/vm-test/driver-verify.ps1`, `driver/sign-driver.ps1`, `scripts/vm-test/Test-VmGuestGate.ps1` | `#tooling` `#vm-test` `#security` | 2026-12-14 |
 | [KH-162](#kh-162-powershell-7의-iswindows는-자동-변수다--대입은-즉시-오류-그리고-lastexitcode는-정상-종료한-스크립트가-갱신하지-않는다) | PowerShell 7의 `$IsWindows`는 자동 변수다 — 대입은 즉시 오류, 그리고 `$LASTEXITCODE`는 정상 종료한 스크립트가 갱신하지 않는다 | `scripts/vm-test/run-e2e.ps1`, `scripts/vm-test/Test-VmGuestGate.ps1` | `#tooling` `#powershell` | 2026-12-14 |
+| [KH-163](#kh-163-러너에서-실행된다는-배포-조건의-증거가-아니다--릴리스-실행-파일의-임포트-테이블을-ci가-읽어라) | "러너에서 실행된다"는 배포 조건의 증거가 아니다 — 릴리스 실행 파일의 임포트 테이블을 CI가 읽어라 | `.cargo/config.toml`, `scripts/pe-import-audit.ps1`, `scripts/ci-smoke-windows.ps1` | `#tooling` `#rust` `#windows-api` | 2026-12-14 |
 
 ---
 
@@ -2400,3 +2401,22 @@
   - 테스트 하네스는 호출 직전에 `$global:LASTEXITCODE = 0`으로 초기화하고, 생성한 스크립트는 마지막에 `exit 0`을 스스로 호출한다. 두 가지를 함께 두면 "정상 종료"와 "exit 0"이 같은 값이 된다.
   - PowerShell 스크립트를 검증할 때는 **5.1과 7 양쪽**을 의식한다: 5.1에 없는 자동 변수(`$IsWindows`), 7에 없는 `Get-WmiObject`(그래서 `Get-CimInstance`가 먼저), `Set-Content -Encoding utf8`의 BOM 차이.
 - **재발 방지 주의사항**: ① Windows 전용 스크립트라도 `pwsh` 7로 **한 번은 실행**해 본다 — `$IsWindows` 같은 7의 자동 변수 충돌과 문자열 인코딩 문제가 5.1에서는 보이지 않는다. ② 테스트가 스크립트를 연속 실행해 `$LASTEXITCODE`를 읽는다면 반드시 먼저 초기화하라. ③ 자동 변수(`$args`, `$input`, `$PSItem`, `$IsWindows`)와 같은 이름의 지역 변수를 쓰지 마라.
+
+### [KH-163] "러너에서 실행된다"는 배포 조건의 증거가 아니다 — 릴리스 실행 파일의 임포트 테이블을 CI가 읽어라
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `.cargo/config.toml`, `scripts/pe-import-audit.ps1`, `scripts/ci-smoke-windows.ps1`(`0a`·`1c`), `installer/BlackWall.wxs`, `.github/workflows/windows-ci.yml`
+- **상황 / 증상**: 이슈 #6 — 클린 Windows 11 IoT Enterprise LTSC 2024(26100) VM에 MSI를 처음 설치하자 `blackwall-svc.exe --help`가 `0xC0000135`(STATUS_DLL_NOT_FOUND)로 죽었고, SCM이 7009(30000ms 안에 연결 없음)를 남기고, MSI가 `Error 1920` → `InstallFinalize` `Return value 3` → **1603 롤백**으로 끝났다. 같은 레포의 `windows-latest` CI는 스모크까지 전부 초록이었다.
+- **원인**:
+  - Rust의 `x86_64-pc-windows-msvc` 타깃은 기본이 **C 런타임 동적 링크**다. 레포에 `.cargo/config.toml`이 없었고 `RUSTFLAGS`도 없었으므로 `cargo build --release`는 `VCRUNTIME140.dll`을 임포트하는 실행 파일을 만들었다. 이 DLL은 Windows 기본 구성 요소가 아니라 Visual C++ 재배포 패키지의 것이다.
+  - **CI가 이것을 볼 수 없는 구조**였다: `windows-latest` 이미지에는 재배포 패키지가 이미 설치돼 있고, 스모크는 MSI를 `msiexec /a`로 **풀어서 내용만** 확인한다. 즉 "러너에서 잘 실행된다"는 사실은 "사용자 PC에서 실행된다"의 증거가 아니다.
+  - 릴리스 아티팩트도 검사하지 않았다.
+- **검증된 해결책**:
+  - **`+crt-static`을 레포 설정으로 고정**: `.cargo/config.toml`의 `[target.x86_64-pc-windows-msvc]`에 `rustflags = ["-C", "target-feature=+crt-static"]`. `cargo check -v`의 rustc 명령줄에 `-C target-feature=+crt-static`이 실제로 붙는 것을 확인했다(설정이 조용히 무시되는 경우를 배제).
+  - **환경 변수가 설정을 이긴다**: `RUSTFLAGS`/`CARGO_ENCODED_RUSTFLAGS`가 있으면 이 값은 **대체**된다. 그래서 ① 워크플로·스크립트 어디에도 `RUSTFLAGS`를 두지 않았는지 `grep`으로 확인하고 ② 아래의 임포트 검사로 **결과물**을 검사한다. 설정 파일의 존재를 신뢰하지 않고 산출물을 믿는 쪽이 맞다.
+  - **판정은 `dumpbin` 없이도 되게**: `scripts/pe-import-audit.ps1`이 PE 헤더를 직접 읽는다(`e_lfanew` 0x3C → `PE\0\0` → 옵셔널 헤더 매직 → 데이터 디렉터리). PE32+는 디렉터리 오프셋 112, PE32는 96이며, **일반 임포트(디렉터리 1)** 와 **지연 로드 임포트(디렉터리 13)** 를 모두 읽는다. `dumpbin /dependents`는 지연 로드를 보여 주지 않으므로 이 차이가 의미 있다. `dumpbin.exe`는 러너에 PATH로 없고 `vswhere -find`로 찾아야 하므로 **보조 증거**로만 쓰고(찾으면 `/dependents` 원문을 아티팩트에 남기고 두 목록을 합쳐 판정), 판정 자체는 파서가 한다.
+  - **무엇을 실패로 볼지**: ① `VCRUNTIME140*`, `MSVCP140*`, `CONCRT140`, `VCCORLIB140`, `VCOMP140` = 재배포 패키지 → FAIL. ② `ucrtbase.dll`·`api-ms-win-crt-*` = **동적 CRT의 흔적**(정적 링크면 나타나지 않는다) → FAIL. `ucrtbase.dll`이 클린 Win11에 있다는 사실만으로 통과시키지 않는 이유는, 그것이 보인다는 것 자체가 `+crt-static`이 적용되지 않았다는 신호이기 때문이다. ③ 그 밖의 이름은 "OS 구성 요소"로 표시하고, 어느 목록에도 없는 이름은 **NOTE**(실패 아님)로 남긴다 — 하드코딩 화이트리스트는 다음 의존성에서 거짓 실패를 만든다.
+  - **`winsqlite3.dll`은 위험이 아니다**: `blackwall-intel`이 `rusqlite`의 `winsqlite3` 기능으로 링크하는 **Windows 내장 SQLite**(System32, Windows 10 1803+/11)이며, KH-024의 결정(리눅스 크로스체크가 C 컴파일 없이 돌게 하려고)에 따른 것이다. 실측에서 `blackwall-svc.exe`의 임포트에 있고 `tray`/`sim`에는 없다(그 크레이트가 `intel`을 쓰지 않는다).
+  - **검사가 실제로 실패하는지 증명**: `-SelfTest`가 **합성 PE 이미지**(정상, `VCRUNTIME140.dll`, `MSVCP140.dll`, `api-ms-win-crt-*`, `ucrtbase.dll`, 지연 로드 전용, PE32, 없는 파일, PE가 아닌 파일)를 임시 폴더에 만들고 15개 판정을 단언한다. 아무것도 실행·설치하지 않는다. 스모크 `Invoke-StaticChecks`의 `1c`가 이 self-test의 exit 0을 단언하므로, 파서가 조용히 "항상 통과"로 퇴화하면 CI가 빨간불이 된다.
+  - **실측 대조**: 수정 전 CI 아티팩트(`a894c7b`의 `blackwall-windows-artifacts`)의 세 실행 파일에 이 검사를 돌려 **FAIL 6건**(각 파일의 `VCRUNTIME140.dll` + 6종 `api-ms-win-crt-*`)을 재현했다 — 이슈의 진단이 맞다는 것을 코드가 스스로 말한다. 수정 뒤에는 같은 검사가 PASS여야 한다.
+- **재발 방지 주의사항**: ① "러너에서 실행/설치된다"를 배포 조건의 증거로 쓰지 마라. 러너 이미지는 사용자 PC보다 **더 많은 것이 설치된** 환경이다. ② 배포물의 성질(의존 DLL, 서명, 아키텍처, 매니페스트)은 **산출물을 읽어서** 검사하라 — 빌드 설정 파일은 무시될 수 있다(`RUSTFLAGS`). ③ 검사기에는 **자기 자신을 실패시켜 보는 테스트**를 함께 넣어라. ④ 예외 목록은 "허용 목록"보다 "거부 목록 + NOTE"가 안전하다. ⑤ `dumpbin` 같은 외부 도구는 보조로만 쓰고, 판정을 그것에 의존시키지 마라(PATH에 없거나 버전에 따라 출력 형식이 다르다).

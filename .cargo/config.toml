@@ -1,0 +1,20 @@
+# BlackWall ships standalone `.exe` files in an MSI, so every Windows binary must start on a
+# machine that never had the Visual C++ redistributable installed. Issue #6 measured what
+# happens without this file: on a clean Windows 11 IoT Enterprise LTSC 2024 (26100) guest,
+# `blackwall-svc.exe --help` died with 0xC0000135 (STATUS_DLL_NOT_FOUND), the service could
+# not start, and `msiexec` rolled the whole install back (Error 1920 -> 1603).
+#
+# `+crt-static` selects the static C runtime (/MT): VCRUNTIME140.dll, MSVCP140.dll, the
+# `api-ms-win-crt-*` API set and ucrtbase.dll are linked into each executable instead of
+# being imported, so the import table names only DLLs that Windows itself ships.
+#
+# Two things this file cannot do on its own:
+#   * `RUSTFLAGS` / `CARGO_ENCODED_RUSTFLAGS` in the environment **replace** these flags, so
+#     no workflow or script may set them. `.github/workflows/windows-ci.yml` does not (checked
+#     when this file was added), and `scripts/pe-import-audit.ps1` reads the import tables of
+#     the built binaries in CI, which turns a silent override into a red build (KH-163).
+#   * a proc-macro or build script is also built for this target on a Windows host; a static
+#     CRT in a host tool is harmless, and the Linux `linux-cross-check` job only `cargo check`s
+#     this target (no linking), so nothing there depends on the MSVC runtime either.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -485,6 +485,10 @@ function Invoke-StaticChecks {
     $scriptFiles = @()
     $selfPath = Join-Path $scriptRoot "ci-smoke-windows.ps1"
     if (Test-Path $selfPath) { $scriptFiles += $selfPath }
+    # Every other top-level script under `scripts/` ships with the product and runs on the
+    # user's machine, so it is parsed here too (the PE import audit, issue #6, lives there).
+    $scriptFiles += @(Get-ChildItem -Path $scriptRoot -Filter "*.ps1" -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -ne "ci-smoke-windows.ps1" } | ForEach-Object { $_.FullName })
     $vmTestDir = Join-Path $scriptRoot "vm-test"
     if (Test-Path $vmTestDir) {
         $scriptFiles += @(Get-ChildItem -Path $vmTestDir -Filter "*.ps1" -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
@@ -526,6 +530,22 @@ function Invoke-StaticChecks {
             if (-not [string]::IsNullOrWhiteSpace($gateLine)) { Write-Summary ("[smoke] | " + $gateLine) }
         }
         Assert-True -Condition ($LASTEXITCODE -eq 0) -Message ("the VM guest gate refuses, asserts and forwards as designed, and is one text in three scripts (gate test exit " + $LASTEXITCODE + ")") | Out-Null
+    }
+
+    # 1c. The PE import audit must itself be able to fail (BlackWall issue #6). A verifier that
+    #     cannot fail is not a verifier: the self-test writes small synthetic PE images (a clean
+    #     one, VCRUNTIME140.dll, MSVCP140.dll, api-ms-win-crt-*, ucrtbase.dll, a delay-load-only
+    #     runtime, a 32-bit image, a missing file and a non-PE file) and asserts the verdict for
+    #     each. Nothing real is executed and nothing is installed.
+    $peAuditScript = Join-Path $scriptRoot "pe-import-audit.ps1"
+    if (-not (Test-Path $peAuditScript)) {
+        Write-Failure "scripts/pe-import-audit.ps1 is missing: the check that the shipped executables need no VC++ runtime would be unverified"
+    } else {
+        $peSelfTestOutput = (& $peAuditScript -SelfTest 2>&1 | Out-String)
+        foreach ($peLine in ($peSelfTestOutput -split "`r?`n")) {
+            if (-not [string]::IsNullOrWhiteSpace($peLine)) { Write-Summary ("[smoke] | " + $peLine) }
+        }
+        Assert-True -Condition ($LASTEXITCODE -eq 0) -Message ("the PE import audit fails on a VC++ runtime import and reads PE32, PE32+ and delay-load descriptors (self-test exit " + $LASTEXITCODE + ")") | Out-Null
     }
 
     # 2. The WiX source must at least be well-formed XML (the toolchain may be absent).
@@ -1220,6 +1240,22 @@ try {
     Assert-True -Condition (Test-Path $trayExe) -Message ("blackwall-tray.exe built (" + $trayExe + ")") | Out-Null
     if (-not (Test-Path $trayExe)) {
         throw ("tray binary not found: " + $trayExe + " (run 'cargo build --workspace --release' first)")
+    }
+
+    # 0a. Issue #6: the three executables the MSI ships must start on a Windows installation
+    #     that never had the Visual C++ redistributable. Running them here proves nothing - the
+    #     runner image has the redistributable installed - so their PE import tables are read
+    #     instead: VCRUNTIME140/MSVCP140/..., ucrtbase and the api-ms-win-crt-* API set fail the
+    #     smoke, which is what makes a silent `RUSTFLAGS` override of `.cargo/config.toml` visible.
+    $peAudit = Join-Path $scriptRoot "pe-import-audit.ps1"
+    if (-not (Test-Path $peAudit)) {
+        Write-Failure "scripts/pe-import-audit.ps1 is missing: the release binaries' runtime imports are unaudited"
+    } else {
+        $peAuditOutput = (& $peAudit -BinDir $binDir -Names @("blackwall-svc.exe", "blackwall-tray.exe", "blackwall-sim.exe") -ArtifactsDir $artifactsDir 2>&1 | Out-String)
+        foreach ($peLine in ($peAuditOutput -split "`r?`n")) {
+            if (-not [string]::IsNullOrWhiteSpace($peLine)) { Write-Summary ("[smoke] " + $peLine) }
+        }
+        Assert-True -Condition ($LASTEXITCODE -eq 0) -Message ("all three release executables import only libraries Windows itself ships - no VC++ redistributable, no dynamic C runtime (pe import audit exit " + $LASTEXITCODE + ")") | Out-Null
     }
 
     # 0. Static validation of the automation and the installer source (fast, no service).
