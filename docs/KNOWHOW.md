@@ -187,6 +187,8 @@
 | [KH-165](#kh-165-검증과-설치-사이의-틈을-배타-핸들로-닫는다) | 검증과 설치 사이의 틈을 배타 핸들로 닫는다 | `blackwall-intel`, `blackwall-svc` | `#updater` `#windows-api` | 2026-12-14 |
 | [KH-166](#kh-166-서비스가-자기-자신을-교체할-때-scm워치독자가보호와-싸우지-않게-하는-hand-off) | 서비스가 자기 자신을 교체할 때 SCM·워치독·자가보호와 싸우지 않게 하는 hand-off | `blackwall-core`, `blackwall-svc` | `#updater` `#windows-api` `#security` | 2026-12-14 |
 | [KH-167](#kh-167-ed25519-공개키를-빌드에-넣는-방법과-자리표시자미설정-구분--수작업-최소화) | Ed25519 공개키를 빌드에 넣는 방법과 자리표시자(미설정) 구분 · 수작업 최소화 | `blackwall-intel`, `scripts/setup-app-update-key.ps1` | `#updater` `#tooling` | 2026-12-14 |
+| [KH-168](#kh-168-디코이의-죽음은-종료-코드가-지목한다--시작-실패와-외부-살해를-가르는-순서) | 디코이의 죽음은 종료 코드가 지목한다 — 시작 실패와 외부 살해를 가르는 순서 | `crates/blackwall-svc/src/watchdog.rs`, `main.rs`, `doctor.rs`, `crates/blackwall-core/src/decoy.rs` | `#watchdog` `#windows` `#false-positive` | 2026-12-14 |
+| [KH-169](#kh-169-powershell-51에서-start-process--passthru의-exitcode는-waitforexit-뒤에-빈다--살아-있을-때-handle을-열어라) | PowerShell 5.1에서 `Start-Process -PassThru`의 `ExitCode`는 `WaitForExit` 뒤에 빈다 — 살아 있을 때 `Handle`을 열어라 | `scripts/vm-test/run-e2e.ps1`(`Invoke-Tray`, `Invoke-Msi`, 서비스·시뮬레이터 시작) | `#tooling` `#powershell` `#vm-test` | 2026-12-14 |
 
 ---
 
@@ -2479,3 +2481,29 @@
   - 릴리즈 워크플로는 **Environment의 필수 검토자**가 붙은 secret으로만 서명하고, 서명 뒤 `--app-update-verify`로 **그 빌드의 공개키**로 검증해 실패하면 릴리즈를 만들지 않는다(공개키 커밋을 잊은 상태로 배포되는 것을 막는 마지막 문).
   - 서비스 쪽에는 `--app-update-public-key`(신뢰 키 주입)를 두어 **VM E2E가 일회용 키 쌍으로 전 과정**을 돌 수 있게 했다(제품 키는 그대로 자리표시자).
 - **재발 방지 주의사항**: ① 신뢰 뿌리를 파일 하나로 두면 교체가 "1줄 커밋"이 된다 — 대신 **자리표시자를 명시적으로 거부**하라. ② 개인키는 `RUNNER_TEMP`에 쓰고 `finally`에서 지운다(로그·아티팩트·저장소 어디에도 남기지 않는다). ③ PowerShell 스크립트는 ASCII로 쓴다(PowerShell 5.1이 BOM 없는 파일을 ANSI로 읽는다 — KH-004).
+
+### [KH-168] 디코이의 죽음은 종료 코드가 지목한다 — 시작 실패와 외부 살해를 가르는 순서
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/watchdog.rs`(`DecoyExit`, `RestartPolicy`, `Health`), `crates/blackwall-svc/src/main.rs`(`handle_watchdog_events`), `crates/blackwall-svc/src/doctor.rs`(`describe_decoy_watchdog`), `crates/blackwall-core/src/decoy.rs`(`DecoyExitRecord`, `DecoyHealthFile`)
+- **상황 / 증상**: 이슈 #7의 VM 실측에서 런타임 DLL을 `target\release`에만 둔 채 `run-e2e.ps1`을 돌리자 `decoy watchdog process alive`가 실패하고, 이어진 시나리오 점수가 `90`(`WatchdogKillAttempt` 가중치)으로 나왔다. 디코이 복사본(`%ProgramData%\BlackWall\Quarantine\watchdogs\blackwall-wd-1.exe`)이 `VCRUNTIME140.dll`을 찾지 못해 **10 ms 만에 스스로 끝났고**, 서비스는 그것을 "살해"로 읽어 최근 30초 안에 시작한 무관한 프로세스를 지목·동결한 뒤 디코이를 **250 ms 간격 없이** 다시 띄웠다.
+- **원인**: Windows는 `TerminateProcess`를 호출한 PID를 알려주지 않는다. 그래서 `is_alive()`가 "죽었나"만 보고, 귀속(attribution)은 "죽기 직전에 시작한 프로세스 하나"라는 간접 증거에 기댄다 — **죽음의 종류를 읽지 않으면 자멸도 살해로 보인다**. 종료 코드(`GetExitCodeProcess`)는 그 종류를 말해 주는데 아무도 읽지 않았다.
+- **검증된 해결책**:
+  - **판정 순서가 중요하다: 나이 먼저, 코드 나중.** `uptime_ms < STARTUP_GRACE_MS(3 s)`이면 코드가 무엇이든 `start_failed`다. DLL 없음은 `0xC0000135`, 잘못된 이미지는 `0xC000007B`, DLL 초기화 실패는 `0xC0000142`, 진입점 없음은 `0xC0000139`로 끝나지만, **`0`이나 `1`로 끝나는 시작 실패도 실제로 있다**(러너가 실행을 거부하거나 정책이 막는 경우). 코드만 보면 그런 자멸을 `self_exit`/`terminated`로 잘못 읽는다.
+  - 나이를 통과한 뒤의 표: `0` → `self_exit`(서비스가 사라져 스스로 끝난 경우), `>= 0xC0000000` → `crashed`(아무도 고르지 않는 코드 = 크래시), `0xFFFFFFFF` → `terminated`(`TerminateProcess(h, (UINT)-1)`), 그 외 → `terminated`(살해). **외부 살해로 인정하는 것은 `terminated` 하나뿐**이다.
+  - **확실하지 않으면 동결하지 않는다.** `unknown`(코드를 못 읽음)·`self_exit`·`start_failed`·`crashed`는 `WatchdogEvent::Ended`로 보고하고 귀속·점수·동결을 **하지 않는다**. 로그에는 `watchdog_decoy_ended`와 함께 `kind=`·`exit_code=0x%08X`·`uptime_ms=`·`detail=`이 남는다. 대가는 문서화된 트레이드오프다: **종료 코드 `0`으로 죽이는 살해자는 동결되지 않는다**(죽음 자체는 증거로 남고 디코이는 교체된다). 오탐 동결이 더 나쁘다는 이 제품의 판단(KH-023)과 같은 방향이다.
+  - **재시작은 시계를 두고 한다**(`RestartPolicy`): 자멸/시작 실패는 500 ms부터 두 배씩(최대 60 s), 5회 연속이면 서킷 브레이커가 걸려 10분 간격의 탐색 재시도로 접힌다(`watchdog_restart_deferred`·`watchdog_suspended`). 살해는 500 ms 뒤 바로 교체하고 실패 횟수에 세지 않는다(공격으로 패턴을 비우면 안 된다). 60초를 살아남은 디코이는 `watchdog_recovered`로 연속 실패·대기·차단을 모두 초기화한다.
+  - **상태는 파일로 남긴다**: `watchdogs\health.json`(`target`·살아 있는 디코이·연속 실패·`suspended`·다음 재시작 시각·교체/살해/자멸 횟수·마지막 종료 기록). `--doctor`의 `data-dir` 항목이 이 파일을 읽어 `decoy watchdog: 0/1 alive …; last decoy ended on its own (could not start: STATUS_DLL_NOT_FOUND (exit code 0xC0000135 after 12 ms)), next replacement in 4.0 s`처럼 **이유와 다음 시각**을 말하고, 서킷 브레이커가 걸렸으면 WARN이다. 파일은 **변화가 있을 때만 + 30초마다** 다시 쓴다(250 ms 폴마다 쓰면 그 자체가 부하).
+- **재발 방지 주의사항**: ① "죽었다"와 "죽였다"를 같은 사건으로 다루지 마라 — 종료 코드와 나이를 **먼저** 읽고, 애매하면 아무도 지목하지 않는다. ② 종료 코드를 `i32`로 다루면 `0xC0000135`이 음수로 보인다: `ExitStatus::code()`를 `as u32`로 되돌려 `0x%08X`로 찍어라(로그만 보고도 원인이 보인다). ③ 디코이를 만드는 쪽(정적 링크·런타임 동봉)과 감시하는 쪽(이 판정)은 **같은 커밋에서** 점검하라 — 한쪽만 고치면 다른 쪽이 조용히 오탐을 낸다. ④ 재시작 루프에는 반드시 상한을 두라: 없으면 실패 1건이 초당 4회의 프로세스 생성이 된다.
+
+### [KH-169] PowerShell 5.1에서 `Start-Process -PassThru`의 `ExitCode`는 `WaitForExit` 뒤에 빈다 — 살아 있을 때 `Handle`을 열어라
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `scripts/vm-test/run-e2e.ps1`(`Invoke-Tray`·`Invoke-Msi`·`Invoke-ServiceSection`·`Invoke-WatchdogScenario`·`Measure-IdleBudget`·`Invoke-UninstallSection`)
+- **상황 / 증상**: 이슈 #7의 VM 실행에서 트레이 검사 세 개가 모두 `exit `(빈 값)으로 찍혔고, `tray --status reaches the service`만 `ExitCode -eq 0`을 요구해 실패했다. 서비스·시뮬레이터의 `service exited with code ` 문장도 코드 없이 나왔다. 같은 스크립트를 `ci-smoke-windows.ps1`(pwsh 7)에서는 문제가 없어, CI가 이 결함을 한 번도 보지 못했다.
+- **원인**: Windows PowerShell 5.1의 `Start-Process -PassThru`는 `System.Diagnostics.Process`를 돌려주지만, **프로세스 핸들은 처음 `Handle`(또는 `ExitCode` 외 다른 핸들 의존 속성)을 읽을 때 열린다**. `Start-Process -Wait`/`WaitForExit()`가 먼저 끝나면 그 사이 자식이 종료·회수되어 핸들을 열 수 없고, `ExitCode`는 `$null`로 남는다. .NET의 `Process.ExitCode`는 캐시된 종료 상태에서 오므로, **살아 있을 때 한 번 여는 것**이 전부다.
+- **검증된 해결책**:
+  - `Start-Process -PassThru` 직후, `$null -eq $child` 검사 **바로 다음 줄**에 `try { $null = $child.Handle } catch { }`를 둔다. `try/catch`는 이유가 있다 — 이미 종료된 자식이면 `Handle`이 예외를 던지고, 그 예외가 스크립트를 죽이면 안 된다.
+  - 대상은 `WaitForExit`를 부르는 곳만이 아니다: `-Wait`로 기다리는 `msiexec`도, `HasExited`/`ExitCode`를 나중에 읽는 트레이·시뮬레이터·서비스도 같다. **`-PassThru`를 쓰는 모든 곳**을 `grep`해 점검하라.
+  - 실패 문장에 코드를 넣어 두면 다음 실행에서 바로 드러난다(`"tray ... exit " + $code`, `"service exited with code " + $ExitCode`).
+- **재발 방지 주의사항**: ① 5.1 전용 결함은 CI(pwsh 7)가 **구조적으로 볼 수 없다** — `run-e2e.ps1`처럼 VM에서만 도는 스크립트는 결과 문장에 값을 찍어 VM 로그가 스스로 말하게 하라. ② `$LASTEXITCODE`(네이티브 명령)와 `Process.ExitCode`(Start-Process)를 섞지 마라 — 전자는 명령 실행 뒤에만 갱신된다(KH-162). ③ `-PassThru`를 쓰는 코드를 복사해 새로 만들 때 `Handle` 한 줄도 함께 복사하라: 이 버그는 **복사본마다** 다시 생긴다.
