@@ -66,9 +66,9 @@ pub const POLICY_BYTES: usize =
 pub const POLICY_HEADER_BYTES: usize = 24;
 /// Size of the `BW_POLICY_ACK` reply, in bytes.
 ///
-/// Grown from 24 to 32 by issue #10, which appended `SelfProtectStatus`; the first 24 bytes
+/// Grown from 24 to 28 by issue #10, which appended `SelfProtectStatus`; the first 24 bytes
 /// are unchanged, so [`POLICY_ACK_LEGACY_BYTES`] is still a readable answer.
-pub const POLICY_ACK_BYTES: usize = 32;
+pub const POLICY_ACK_BYTES: usize = 28;
 /// Size of the pre-#10 `BW_POLICY_ACK` (no `SelfProtectStatus`), still accepted.
 pub const POLICY_ACK_LEGACY_BYTES: usize = 24;
 /// Size of `FILTER_MESSAGE_HEADER` / `FILTER_REPLY_HEADER` on x64, in bytes.
@@ -305,7 +305,7 @@ pub struct PolicyAck {
 impl PolicyAck {
     /// Decodes the driver's `BW_POLICY_ACK`.
     ///
-    /// Two sizes are accepted and nothing else: the current 32-byte layout and the pre-#10
+    /// Two sizes are accepted and nothing else: the current 28-byte layout and the pre-#10
     /// 24-byte one, which is the same fields without `SelfProtectStatus`. Any other `Size`
     /// is a layout this build does not know, so it is rejected rather than guessed at.
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
@@ -1222,7 +1222,7 @@ mod tests {
         assert_eq!(VERDICT_BYTES, 16);
         assert_eq!(POLICY_HEADER_BYTES, 24);
         assert_eq!(POLICY_BYTES, 24 + 4 * 32 * 2 + 16 * 4);
-        assert_eq!(POLICY_ACK_BYTES, 32);
+        assert_eq!(POLICY_ACK_BYTES, 28);
         assert_eq!(POLICY_ACK_LEGACY_BYTES, 24);
         assert_eq!(FLT_HEADER_BYTES, 16);
         assert_eq!(REPLY_BYTES, 32);
@@ -1542,9 +1542,9 @@ mod tests {
 
         // A size that is neither layout is not guessed at.
         let mut between = [0u8; POLICY_ACK_BYTES];
-        between[0..4].copy_from_slice(&28u32.to_le_bytes());
+        between[0..4].copy_from_slice(&30u32.to_le_bytes());
         between[4..8].copy_from_slice(&PROTOCOL_VERSION.to_le_bytes());
-        assert_eq!(PolicyAck::decode(&between), Err(DecodeError::BadSize(28)));
+        assert_eq!(PolicyAck::decode(&between), Err(DecodeError::BadSize(30)));
 
         // Size says 32 but only 24 bytes arrived: the message was truncated in transit.
         let mut truncated = [0u8; POLICY_ACK_BYTES];

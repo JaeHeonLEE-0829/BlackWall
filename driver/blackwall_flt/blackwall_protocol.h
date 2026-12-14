@@ -163,14 +163,14 @@ typedef struct _BW_POLICY {
   BW_POLICY_ACK - the driver's answer to BW_POLICY (FilterSendMessage output).
 
     offset  size  field
-    0       4     Size            sizeof(BW_POLICY_ACK) = 32
+    0       4     Size            sizeof(BW_POLICY_ACK) = 28
     4       4     ProtocolVersion
     8       4     Status          BW_STATUS_*
     12      4     ActivePatterns
     16      4     ActivePids
     20      4     Flags           BW_ACK_FLAG_*
     24      4     SelfProtectStatus  NTSTATUS of ObRegisterCallbacks
-  -- total 32 bytes
+  -- total 28 bytes
 
   `SelfProtectStatus` is the value the layer that the flags summarise was built from:
   STATUS_SUCCESS (0) means the process/thread callbacks are live, anything else is the
@@ -182,7 +182,7 @@ typedef struct _BW_POLICY {
   Layout compatibility: the first 24 bytes are the pre-#10 acknowledgement, unchanged and
   at the same offsets, so a service can still read an older driver's answer (it then has no
   SelfProtectStatus and says so) and an older service reading this one sees the same fields
-  it knew. `Size` is what tells the two apart; the service accepts exactly 24 or 32.
+  it knew. `Size` is what tells the two apart; the service accepts exactly 24 or 28.
 --------------------------------------------------------------------------------*/
 typedef struct _BW_POLICY_ACK {
     ULONG Size;
@@ -222,7 +222,7 @@ C_ASSERT(sizeof(BW_POLICY) == BW_POLICY_BYTES);
 C_ASSERT(FIELD_OFFSET(BW_POLICY, Patterns) == BW_POLICY_HEADER_BYTES);
 C_ASSERT(FIELD_OFFSET(BW_POLICY, ProtectedPids) == (BW_POLICY_HEADER_BYTES + BW_POLICY_PATTERN_BYTES));
 
-C_ASSERT(sizeof(BW_POLICY_ACK) == 32);
+C_ASSERT(sizeof(BW_POLICY_ACK) == 28);
 C_ASSERT(FIELD_OFFSET(BW_POLICY_ACK, Flags) == 20);
 C_ASSERT(FIELD_OFFSET(BW_POLICY_ACK, SelfProtectStatus) == 24);
 C_ASSERT(FIELD_OFFSET(BW_REPLY_PACKET, Verdict) == sizeof(FILTER_REPLY_HEADER));
