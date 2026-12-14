@@ -1171,7 +1171,7 @@ function Invoke-AppUpdateCheck {
     New-Item -ItemType Directory -Force -Path $tamperedData | Out-Null
     $tampered = Invoke-Svc -SvcArgs @("--app-update-check", "--app-update-url", $tamperedRelease, "--app-update-public-key", $publicKey, "--app-update-data-dir", $tamperedData) -Label "app-update-tampered"
     Assert-True -Condition ($tampered.ExitCode -ne 0) -Message ("a tampered MSI is refused (exit " + $tampered.ExitCode + ")") | Out-Null
-    Assert-True -Condition ($tampered.Output.Contains("hash")) -Message ("the refusal names the digest: " + $tampered.Output.Trim()) | Out-Null
+    Assert-True -Condition ($tampered.Output.Contains("sha256 mismatch")) -Message ("the refusal names the digest: " + $tampered.Output.Trim()) | Out-Null
     Assert-True -Condition (-not (Test-Path (Join-Path $tamperedData "Staging\app\9.9.9"))) -Message "nothing from the refused release is left staged" | Out-Null
     Assert-True -Condition (-not (Test-Path (Join-Path $tamperedData "app-upgrade.json"))) -Message "a refusal writes no upgrade hand-off" | Out-Null
 
