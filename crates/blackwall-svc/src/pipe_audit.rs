@@ -765,31 +765,11 @@ fn note_squat(
 /// Renames the audit record aside as `ipc-lanes.json.corrupt-<stamp>` (best effort).
 ///
 /// The record is the only place a sighting survives the log tail, so an unreadable one is kept
-/// rather than replaced silently — the same rule the tamper ledger follows (KH-143).
+/// rather than replaced silently — the same rule the tamper ledger follows (KH-143). Hardening
+/// wave 22: the naming and the retry loop live in [`blackwall_core::robust::preserve_aside`],
+/// the one implementation every state file now uses.
 fn preserve_unreadable(path: &Path) -> Option<PathBuf> {
-    if !path.exists() {
-        return None;
-    }
-    let suffix = now_ms();
-    for attempt in 0..8u32 {
-        let name = format!(
-            "{FILE}.corrupt-{suffix}{}",
-            if attempt == 0 {
-                String::new()
-            } else {
-                format!("-{attempt}")
-            }
-        );
-        let target = path.with_file_name(name);
-        if target.exists() {
-            continue;
-        }
-        if std::fs::rename(path, &target).is_ok() {
-            return Some(target);
-        }
-        break;
-    }
-    None
+    blackwall_core::robust::preserve_aside(path, "corrupt")
 }
 
 /// Samples one lane the way the service does: [`SAMPLES`] connections with a reply budget.

@@ -212,10 +212,79 @@ pub fn degraded_marker_path(intel_dir: &Path) -> PathBuf {
     intel_dir.join(DEGRADED_MARKER)
 }
 
+/// Largest `intel_degraded.json` a reader will load (64 KiB).
+///
+/// The document is six short fields — a few hundred bytes. Sixty-four kibibytes is two orders
+/// of magnitude of headroom, and it means a marker replaced by something huge cannot be read
+/// into `--doctor` or the Overview (hardening wave 22: the ceiling belongs to the reader, not
+/// to the caller's memory — see `blackwall_core::robust::MAX_ARTIFACT_BYTES` for the general
+/// rule).
+pub const MAX_DEGRADED_MARKER_BYTES: u64 = 64 * 1024;
+
+/// What the marker file a previous (or running) service left behind says.
+///
+/// Three answers, not two, because "there is no marker" and "there is a marker I cannot read"
+/// are different facts about protection. Wave 15's marker is how the doctor learns that a
+/// service is protecting *without* its IOC store; a reader that folds an unreadable marker
+/// into `None` reports a green intel check over exactly the state the marker exists to
+/// announce (KH-139, KH-147: the green light that lies is the worst kind).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DegradedMarker {
+    /// No marker: the service's last start was healthy, or it never ran.
+    Missing,
+    /// The running service is protecting without its persistent IOC store.
+    Degraded(Degraded),
+    /// A file is there and cannot be trusted: too large, not JSON, or a schema this build does
+    /// not know. The text is a sentence a doctor can show.
+    Unreadable(String),
+}
+
+impl DegradedMarker {
+    /// The degraded state, when the marker names one.
+    pub fn degraded(&self) -> Option<&Degraded> {
+        match self {
+            DegradedMarker::Degraded(state) => Some(state),
+            _ => None,
+        }
+    }
+}
+
+/// Reads the marker a running service left behind, and says which of the three it is.
+pub fn inspect_degraded_marker(intel_dir: &Path) -> DegradedMarker {
+    let path = degraded_marker_path(intel_dir);
+    let metadata = match std::fs::metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return DegradedMarker::Missing,
+        Err(err) => {
+            return DegradedMarker::Unreadable(blackwall_core::robust::describe_io_error(&err))
+        }
+    };
+    if metadata.len() > MAX_DEGRADED_MARKER_BYTES {
+        return DegradedMarker::Unreadable(format!(
+            "the marker is {} bytes, larger than the {MAX_DEGRADED_MARKER_BYTES} byte ceiling",
+            metadata.len()
+        ));
+    }
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) => {
+            return DegradedMarker::Unreadable(blackwall_core::robust::describe_io_error(&err))
+        }
+    };
+    match Degraded::from_json(&text) {
+        Some(degraded) => DegradedMarker::Degraded(degraded),
+        None => DegradedMarker::Unreadable(
+            "the file is not an intel_degraded.json this build understands".to_string(),
+        ),
+    }
+}
+
 /// Reads the marker a running service left behind, if any.
+///
+/// Kept for callers that only care about the degraded state; [`inspect_degraded_marker`] is the
+/// answer the doctor uses, because it can also say "there is a file here I could not read".
 pub fn read_degraded_marker(intel_dir: &Path) -> Option<Degraded> {
-    let text = std::fs::read_to_string(degraded_marker_path(intel_dir)).ok()?;
-    Degraded::from_json(&text)
+    inspect_degraded_marker(intel_dir).degraded().cloned()
 }
 
 /// Current wall-clock milliseconds (the marker's clock).
@@ -1223,6 +1292,74 @@ mod tests {
             "a stale marker would keep telling the user about a degradation that ended"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_marker_that_cannot_be_read_is_not_the_same_answer_as_no_marker() {
+        // Hardening wave 22. The doctor read this file with `read_to_string(..).ok()?`, so all
+        // four of these looked identical: no marker at all. A green `intel-db` check over a
+        // degraded service (or over a marker replaced by four gigabytes) is the green light
+        // that lies (KH-139, KH-147).
+        let dir = temp_dir("marker-tri-state");
+        assert_eq!(inspect_degraded_marker(&dir), DegradedMarker::Missing);
+
+        // A marker this build understands.
+        let degraded = Degraded {
+            reason: DegradeReason::Busy,
+            detail: "database is locked".to_string(),
+            since_ms: 7,
+            source: "runtime".to_string(),
+        };
+        std::fs::write(degraded_marker_path(&dir), degraded.to_json()).expect("marker");
+        match inspect_degraded_marker(&dir) {
+            DegradedMarker::Degraded(state) => assert_eq!(state, degraded),
+            other => panic!("expected the degraded state, got {other:?}"),
+        }
+
+        // Too large to read: named by size, and not one byte of it read.
+        let file = std::fs::File::create(degraded_marker_path(&dir)).expect("create");
+        file.set_len(MAX_DEGRADED_MARKER_BYTES + 1).expect("grow");
+        drop(file);
+        match inspect_degraded_marker(&dir) {
+            DegradedMarker::Unreadable(detail) => {
+                assert!(detail.contains("larger than"), "{detail}");
+                assert!(
+                    detail.contains(&MAX_DEGRADED_MARKER_BYTES.to_string()),
+                    "{detail}"
+                );
+            }
+            other => panic!("expected an unreadable marker, got {other:?}"),
+        }
+
+        // A document from some other program (or a newer schema): unreadable, said so.
+        std::fs::write(degraded_marker_path(&dir), b"{\"version\":99}").expect("marker");
+        assert!(matches!(
+            inspect_degraded_marker(&dir),
+            DegradedMarker::Unreadable(_)
+        ));
+        std::fs::write(degraded_marker_path(&dir), b"not json at all").expect("marker");
+        assert!(matches!(
+            inspect_degraded_marker(&dir),
+            DegradedMarker::Unreadable(_)
+        ));
+        // The old accessor still answers "no usable marker" for the callers that only want
+        // the state, without pretending the file is absent.
+        assert!(read_degraded_marker(&dir).is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The ceiling is a real number, not an accident: a marker is six short fields.
+    #[test]
+    fn the_marker_ceiling_is_far_above_what_the_service_writes() {
+        const { assert!(MAX_DEGRADED_MARKER_BYTES >= 16 * 1024) };
+        const { assert!(MAX_DEGRADED_MARKER_BYTES < blackwall_core::robust::MAX_ARTIFACT_BYTES) };
+        let degraded = Degraded {
+            reason: DegradeReason::Corrupt,
+            detail: "x".repeat(512),
+            since_ms: u64::MAX,
+            source: "open".to_string(),
+        };
+        assert!(degraded.to_json().len() < 1024);
     }
 
     #[test]

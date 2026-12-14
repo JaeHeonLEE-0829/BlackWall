@@ -1346,6 +1346,23 @@ pub(crate) fn run_service_loop(
             ],
         ),
     }
+    // Hardening wave 22: the ledger we could not read is beside its old name, not gone. The
+    // load already said why (a `crash_state_unreadable` warning above); this says where the
+    // bytes went, so the support bundle and the user can point at them.
+    if let Some(preserved) = crash_ledger.preserved() {
+        logger.warn(
+            "crash_state_preserved",
+            &[
+                ("path", preserved.display().to_string()),
+                (
+                    "detail",
+                    "the crash ledger this start could not use was kept beside the new one \
+                     before it was rewritten"
+                        .to_string(),
+                ),
+            ],
+        );
+    }
 
     // 0c. Did a previous run die while the host was isolated? The marker is the only trace it
     //     can leave, and any BlackWall filter that exists *before* this process installs one

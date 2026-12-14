@@ -441,31 +441,13 @@ pub fn record_tamper_events(allowlist_file: &Path, events: &[TamperEvent]) -> Re
 /// protecting because a rename failed. The name is derived from the file's own name, so a
 /// folder holding `allowlist.json` ends up with `allowlist.json.oversize-<stamp>` beside it and
 /// nothing else is touched.
+///
+/// Hardening wave 22 moved the implementation to [`blackwall_core::robust::preserve_aside`],
+/// so the three writers that needed this rule (`allowlist.json`, the tamper ledger and — new in
+/// this wave — the crash ledger and the isolation marker) share one naming scheme and one set of
+/// failure modes instead of three copies that could drift.
 fn preserve_aside(path: &Path, kind: &str) -> Option<PathBuf> {
-    if !path.exists() {
-        return None;
-    }
-    let suffix = now_ms();
-    for attempt in 0..8u32 {
-        let name = format!(
-            "{}.{kind}-{suffix}{}",
-            path.file_name()?.to_string_lossy(),
-            if attempt == 0 {
-                String::new()
-            } else {
-                format!("-{attempt}")
-            }
-        );
-        let target = path.with_file_name(name);
-        if target.exists() {
-            continue;
-        }
-        if std::fs::rename(path, &target).is_ok() {
-            return Some(target);
-        }
-        break;
-    }
-    None
+    blackwall_core::robust::preserve_aside(path, kind)
 }
 
 /// Renames an unreadable tamper ledger aside (`allowlist_tamper.json.corrupt-<stamp>`).

@@ -51,6 +51,131 @@ pub const WATCH_QUEUE_CAPACITY: usize = 4_096;
 /// on the next iteration (the loop ticks every few milliseconds).
 pub const MAX_EVENTS_PER_POLL: usize = 1_024;
 
+/// What one `ReadDirectoryChangesW` call gave us.
+///
+/// Three answers, and the product used to know only two of them. A synchronous call returns
+/// **success with zero bytes when its buffer overflows** — the documented behaviour is that the
+/// whole buffer is discarded — and it returns an error when the handle stops working (the folder
+/// was deleted or its volume went away). The watcher treated both as "nothing happened": a
+/// 50 ms sleep, no log, no counter, and the loop went straight back to waiting on a handle that
+/// may be dead. On a machine where something renames files faster than the 64 KiB buffer drains
+/// (an archive extraction, a compiler, an encryptor sweeping a folder) that is a *silent* loss of
+/// exactly the notifications the canary detection is built on — and if the folder itself
+/// disappears, canary watching is over for the life of the process with nothing in any log to
+/// say so (hardening wave 22).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchCompletion {
+    /// `n` bytes of notifications to parse.
+    Notified(usize),
+    /// The call succeeded and the buffer was discarded: changes were **lost**.
+    Overflow,
+    /// The call failed: the handle is no longer usable and the folder has to be opened again.
+    Lost,
+}
+
+/// Classifies one completion. Pure, so every branch is a unit test rather than a hope.
+pub fn classify_completion(result_ok: bool, bytes: u32) -> WatchCompletion {
+    match (result_ok, bytes) {
+        (false, _) => WatchCompletion::Lost,
+        (true, 0) => WatchCompletion::Overflow,
+        (true, length) => WatchCompletion::Notified(length as usize),
+    }
+}
+
+/// First wait before the folder is opened again after it was lost.
+pub const REARM_FIRST_DELAY_MS: u64 = 250;
+/// Longest wait between two attempts (a share that has not come back yet is not a busy loop).
+pub const REARM_MAX_DELAY_MS: u64 = 5_000;
+
+/// How long to wait before the next attempt: 250 ms, doubling, capped at 5 s.
+///
+/// A folder that is gone stays gone (a deleted folder, a removed USB stick, a disconnected
+/// network share), so retrying faster only burns CPU — and the idle budget is `< 0.5%`. Waiting
+/// longer than five seconds is what would make the product look slow to notice the folder is
+/// back, which someone is going to do by hand.
+pub fn rearm_delay_ms(attempt: u32) -> u64 {
+    let delay = REARM_FIRST_DELAY_MS.saturating_mul(1u64 << attempt.min(5));
+    delay.min(REARM_MAX_DELAY_MS)
+}
+
+/// What the watcher has already said about the folder it reads.
+///
+/// Two things are worth a log line and nothing more: a folder that cannot be read (once per
+/// episode — the retry loop runs for as long as the folder is away) and a discarded buffer
+/// (once a minute — an encryptor can overflow it continuously, and 20 lines a second would
+/// erase every other diagnostic from an 8 MiB rotating log).
+#[derive(Debug, Default)]
+pub struct WatchHealth {
+    lost_since_ms: Option<u64>,
+    last_overflow_ms: Option<u64>,
+    overflows: u64,
+}
+
+impl WatchHealth {
+    /// Shortest gap between two `watch_overflow` lines (one minute).
+    pub const OVERFLOW_REPORT_GAP_MS: u64 = 60_000;
+
+    /// Records that the folder was just lost; `true` when this is the first line of the episode.
+    ///
+    /// The timestamp is the *first* loss of the episode, because that is what `watch_rearmed`
+    /// reports as the time the folder was away — an attempt that failed an hour into the outage
+    /// does not restart the clock.
+    pub fn note_lost(&mut self, now_ms: u64) -> bool {
+        if self.lost_since_ms.is_some() {
+            return false;
+        }
+        self.lost_since_ms = Some(now_ms);
+        true
+    }
+
+    /// Records that the folder is readable again; `Some(away_ms)` when it had been lost.
+    pub fn note_rearmed(&mut self, now_ms: u64) -> Option<u64> {
+        self.lost_since_ms
+            .take()
+            .map(|since| now_ms.saturating_sub(since))
+    }
+
+    /// `true` while the folder is unreadable.
+    pub fn is_lost(&self) -> bool {
+        self.lost_since_ms.is_some()
+    }
+
+    /// Records a discarded buffer; `true` when this one is worth a log line.
+    pub fn note_overflow(&mut self, now_ms: u64) -> bool {
+        self.overflows = self.overflows.saturating_add(1);
+        let due = self
+            .last_overflow_ms
+            .is_none_or(|last| now_ms.saturating_sub(last) >= Self::OVERFLOW_REPORT_GAP_MS);
+        if due {
+            self.last_overflow_ms = Some(now_ms);
+        }
+        due
+    }
+
+    /// How many buffers were discarded since start-up (reported with each line).
+    pub fn overflows(&self) -> u64 {
+        self.overflows
+    }
+}
+
+/// Sleeps up to `delay_ms`, waking every 50 ms to look at `stop`.
+///
+/// `false` means a stop was requested and the caller should leave: a watcher waiting five
+/// seconds for a folder that is not coming back must still be able to answer `sc stop` inside
+/// its shutdown budget (KH-080).
+pub fn sleep_interruptible(stop: &std::sync::atomic::AtomicBool, delay_ms: u64) -> bool {
+    use std::sync::atomic::Ordering;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(delay_ms);
+    while std::time::Instant::now() < deadline {
+        if stop.load(Ordering::SeqCst) {
+            return false;
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        std::thread::sleep(remaining.min(std::time::Duration::from_millis(50)));
+    }
+    !stop.load(Ordering::SeqCst)
+}
+
 /// Decides when weak PID evidence is strong enough to freeze a process.
 ///
 /// `restart_manager` (the process holds a handle on the decoy right now) is accepted
@@ -629,6 +754,29 @@ mod imp {
         "systemsettings.exe",
     ];
 
+    /// Opens a directory for change notifications.
+    ///
+    /// Used twice: once before the thread starts (so the caller sees a folder it cannot watch)
+    /// and again by the thread every time the folder comes back (hardening wave 22).
+    fn open_directory(directory: &Path) -> Result<OwnedHandle, OsError> {
+        let mut wide: Vec<u16> = directory.to_string_lossy().encode_utf16().collect();
+        wide.push(0);
+        // SAFETY: NUL-terminated path, no security attributes, no template handle.
+        let handle = unsafe {
+            CreateFileW(
+                PCWSTR(wide.as_ptr()),
+                FILE_LIST_DIRECTORY.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                None,
+            )
+        }
+        .map_err(|err| OsError::new("CreateFileW", format!("{}: {err}", directory.display())))?;
+        Ok(OwnedHandle(handle))
+    }
+
     struct OwnedHandle(HANDLE);
 
     // Ownership of a kernel handle is transferred into the watch thread; the handle is
@@ -1178,29 +1326,16 @@ mod imp {
         let logger = watcher.logger.clone();
         let stop = watcher.stop.clone();
 
-        let mut wide: Vec<u16> = directory.to_string_lossy().encode_utf16().collect();
-        wide.push(0);
-
-        // SAFETY: NUL-terminated path, no security attributes, no template handle.
-        let handle = unsafe {
-            CreateFileW(
-                PCWSTR(wide.as_ptr()),
-                FILE_LIST_DIRECTORY.0,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                None,
-                OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS,
-                None,
-            )
-        }
-        .map_err(|err| OsError::new("CreateFileW", format!("{}: {err}", directory.display())))?;
-        let handle = OwnedHandle(handle);
+        // The first open happens here, on the caller's thread: a folder that cannot be watched
+        // at all is an error the caller decides about (it is what makes the service start with
+        // canary watching or without it). Every *later* open is the watch thread's own business.
+        let handle = open_directory(directory)?;
 
         let watch_dir = directory.to_path_buf();
         std::thread::Builder::new()
             .name("bw-canary-watch".to_string())
             .spawn(move || {
-                let _handle = handle;
+                let mut slot: Option<OwnedHandle> = Some(handle);
                 let mut buffer = vec![0u8; WATCH_BUFFER_BYTES];
                 let filter = FILE_NOTIFY_CHANGE_FILE_NAME
                     | FILE_NOTIFY_CHANGE_DIR_NAME
@@ -1208,6 +1343,8 @@ mod imp {
                     | FILE_NOTIFY_CHANGE_LAST_WRITE
                     | FILE_NOTIFY_CHANGE_CREATION
                     | FILE_NOTIFY_CHANGE_ATTRIBUTES;
+                let mut health = super::WatchHealth::default();
+                let mut attempt = 0u32;
 
                 if let Some(logger) = &logger {
                     logger.info(
@@ -1217,12 +1354,73 @@ mod imp {
                 }
 
                 while !stop.load(Ordering::SeqCst) {
+                    // Hardening wave 22: a lost folder is re-opened, with a backoff and one log
+                    // line per episode. Before this the thread kept waiting on a dead handle
+                    // for the rest of the process's life.
+                    if slot.is_none() {
+                        if attempt > 0
+                            && !super::sleep_interruptible(
+                                &stop,
+                                super::rearm_delay_ms(attempt - 1),
+                            )
+                        {
+                            break;
+                        }
+                        match open_directory(&watch_dir) {
+                            Ok(fresh) => {
+                                slot = Some(fresh);
+                                attempt = 0;
+                                if let Some(away_ms) = health.note_rearmed(now_ms()) {
+                                    if let Some(logger) = &logger {
+                                        logger.warn(
+                                            "watch_rearmed",
+                                            &[
+                                                ("directory", watch_dir.display().to_string()),
+                                                ("away_ms", away_ms.to_string()),
+                                            ],
+                                        );
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                // Why the folder will not come back is a different fact from
+                                // why the read failed ("the file does not exist" vs "access is
+                                // denied" are two different answers for the user), and it is
+                                // said once per episode: the retry loop below runs for as long
+                                // as the folder is away.
+                                attempt = attempt.saturating_add(1);
+                                if attempt == 1 {
+                                    if let Some(logger) = &logger {
+                                        logger.warn(
+                                            "watch_rearm_failed",
+                                            &[
+                                                ("directory", watch_dir.display().to_string()),
+                                                ("detail", err.message.clone()),
+                                                (
+                                                    "detail2",
+                                                    "the watcher keeps trying to open it again; \
+                                                     nothing else needs to be done"
+                                                        .to_string(),
+                                                ),
+                                            ],
+                                        );
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    let current = match slot.take() {
+                        Some(current) => current,
+                        None => continue,
+                    };
+
                     let mut bytes: u32 = 0;
                     // SAFETY: buffer is valid for its full length and the handle is a
                     // directory opened with FILE_LIST_DIRECTORY.
                     let result = unsafe {
                         ReadDirectoryChangesW(
-                            _handle.0,
+                            current.0,
                             buffer.as_mut_ptr() as *mut c_void,
                             buffer.len() as u32,
                             true,
@@ -1233,12 +1431,64 @@ mod imp {
                         )
                     };
 
-                    if result.is_err() || bytes == 0 {
-                        std::thread::sleep(Duration::from_millis(50));
-                        continue;
-                    }
+                    let completion = super::classify_completion(result.is_ok(), bytes);
+                    let bytes = match completion {
+                        super::WatchCompletion::Notified(length) => {
+                            slot = Some(current);
+                            length
+                        }
+                        super::WatchCompletion::Overflow => {
+                            // The buffer was discarded: those changes are gone. The integrity
+                            // poll still compares every decoy on its own schedule, so detection
+                            // does not stop — the *attribution* for this window is what is lost,
+                            // and that is exactly what the log line has to say.
+                            slot = Some(current);
+                            if health.note_overflow(now_ms()) {
+                                if let Some(logger) = &logger {
+                                    logger.warn(
+                                        "watch_overflow",
+                                        &[
+                                            ("directory", watch_dir.display().to_string()),
+                                            ("overflows", health.overflows().to_string()),
+                                            (
+                                                "detail",
+                                                "the notification buffer overflowed and the \
+                                                 system discarded it, so the changes in it \
+                                                 were not seen; the canary integrity poll \
+                                                 still compares every decoy"
+                                                    .to_string(),
+                                            ),
+                                        ],
+                                    );
+                                }
+                            }
+                            continue;
+                        }
+                        super::WatchCompletion::Lost => {
+                            // `current` is dropped here: the handle is unusable.
+                            if health.note_lost(now_ms()) {
+                                if let Some(logger) = &logger {
+                                    logger.warn(
+                                        "watch_lost",
+                                        &[
+                                            ("directory", watch_dir.display().to_string()),
+                                            (
+                                                "detail",
+                                                "Reading this folder failed, so changes in it \
+                                                 are no longer seen; the integrity poll still \
+                                                 compares every decoy. The watcher re-opens \
+                                                 the folder by itself when it is readable again"
+                                                    .to_string(),
+                                            ),
+                                        ],
+                                    );
+                                }
+                            }
+                            continue;
+                        }
+                    };
 
-                    let events = parse_notifications(&buffer[..bytes as usize], &watch_dir);
+                    let events = parse_notifications(&buffer[..bytes], &watch_dir);
 
                     for mut event in events {
                         if canary::is_canary_path(&event.path)
@@ -1526,5 +1776,93 @@ mod tests {
         // rather than whatever the allocator happens to give.
         assert_eq!(WATCH_QUEUE_CAPACITY, 4_096);
         const { assert!(MAX_EVENTS_PER_POLL < WATCH_QUEUE_CAPACITY) };
+    }
+
+    // ------------------------------------------------------- hardening wave 22
+
+    #[test]
+    fn a_successful_call_with_no_bytes_is_a_lost_buffer_not_an_empty_folder() {
+        // Documented behaviour of a synchronous `ReadDirectoryChangesW`: when the change buffer
+        // overflows, the whole buffer is discarded and the call returns success with zero
+        // bytes. The watcher used to `continue` on that — a silent loss of exactly the
+        // notifications canary detection is built on.
+        assert_eq!(
+            classify_completion(true, 0),
+            WatchCompletion::Overflow,
+            "a discarded buffer is its own answer"
+        );
+        assert_eq!(classify_completion(true, 1), WatchCompletion::Notified(1));
+        assert_eq!(
+            classify_completion(true, WATCH_BUFFER_BYTES as u32),
+            WatchCompletion::Notified(WATCH_BUFFER_BYTES)
+        );
+        // An error is the handle, not the folder: it has to be opened again.
+        assert_eq!(classify_completion(false, 0), WatchCompletion::Lost);
+        assert_eq!(classify_completion(false, 512), WatchCompletion::Lost);
+    }
+
+    #[test]
+    fn a_lost_folder_is_one_log_line_per_episode_and_the_rearm_says_how_long() {
+        let mut health = WatchHealth::default();
+        assert!(!health.is_lost());
+        assert!(health.note_lost(1_000), "first line of the episode");
+        assert!(health.is_lost());
+        // The retry loop runs for as long as the folder is away: it must not log each attempt.
+        assert!(!health.note_lost(2_000));
+        assert!(!health.note_lost(3_000));
+        // Back: how long it was away, and the next loss is a new episode.
+        assert_eq!(health.note_rearmed(9_500), Some(8_500));
+        assert!(!health.is_lost());
+        assert_eq!(health.note_rearmed(10_000), None, "nothing to rearm");
+        assert!(health.note_lost(11_000));
+    }
+
+    #[test]
+    fn a_buffer_that_keeps_overflowing_does_not_erase_the_log() {
+        let mut health = WatchHealth::default();
+        assert!(health.note_overflow(5_000), "the first one is news");
+        assert!(!health.note_overflow(5_001));
+        assert!(!health.note_overflow(60_000), "still inside the minute");
+        assert_eq!(health.overflows(), 3, "every one is counted");
+        assert!(
+            health.note_overflow(65_000),
+            "a minute later it is worth another line"
+        );
+        assert_eq!(health.overflows(), 4);
+        // An encryptor sweeping a folder can overflow continuously: 20 lines a second would push
+        // every other diagnostic out of an 8 MiB rotating log.
+        for ms in 65_001..65_500u64 {
+            assert!(!health.note_overflow(ms));
+        }
+    }
+
+    #[test]
+    fn the_rearm_wait_doubles_and_stops_at_five_seconds() {
+        assert_eq!(rearm_delay_ms(0), 250);
+        assert_eq!(rearm_delay_ms(1), 500);
+        assert_eq!(rearm_delay_ms(2), 1_000);
+        assert_eq!(rearm_delay_ms(3), 2_000);
+        assert_eq!(rearm_delay_ms(4), 4_000);
+        assert_eq!(rearm_delay_ms(5), 5_000);
+        assert_eq!(rearm_delay_ms(99), 5_000, "no overflow, no surprise");
+    }
+
+    #[test]
+    fn a_stop_request_interrupts_the_rearm_wait() {
+        use std::sync::atomic::AtomicBool;
+
+        // A folder that is not coming back must not make `sc stop` wait five seconds.
+        let stop = AtomicBool::new(true);
+        let started = std::time::Instant::now();
+        assert!(!sleep_interruptible(&stop, 5_000));
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "a stop is answered at once, not after the wait: {:?}",
+            started.elapsed()
+        );
+
+        let running = AtomicBool::new(false);
+        assert!(sleep_interruptible(&running, 0));
+        assert!(sleep_interruptible(&running, 120));
     }
 }

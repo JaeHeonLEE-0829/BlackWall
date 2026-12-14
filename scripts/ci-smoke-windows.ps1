@@ -5473,6 +5473,270 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
         foreach ($errorLine in $readOnlyErrors) { Write-Summary ("[smoke] prune read-only error: " + $errorLine) }
     }
 
+    # 20. Hardening wave 22: one read ceiling for every state file, the files that are kept
+    #     instead of overwritten, and the watcher that used to give up in silence.
+    #
+    #     Waves 18 and 21 gave the dashboard, `allowlist.json` and the tamper ledger a ceiling.
+    #     The files below were still read whole by a process that promises to idle under 25 MB:
+    #     `crash_state.json`, the isolation marker, the decoy registry, `key_candidates.json`,
+    #     `recover_checkpoint.json` and `intel_degraded.json`. The rule that came out of it is
+    #     the one this block proves: the ceiling belongs to the *reader*, so a caller cannot
+    #     forget it — and the bytes of a file we could not use are moved aside, never deleted,
+    #     because the moment before it is rewritten is when they are worth the most.
+    $wave22Dir = Join-Path $env:TEMP ("BlackWallWave22_" + $stamp)
+    New-Item -ItemType Directory -Path $wave22Dir -Force | Out-Null
+    $wave22Watch = Join-Path $wave22Dir "Protected"
+    New-Item -ItemType Directory -Path $wave22Watch -Force | Out-Null
+    $wave22Quarantine = Join-Path $wave22Dir "Quarantine"
+    $wave22Intel = Join-Path $wave22Dir "intel"
+    New-Item -ItemType Directory -Path $wave22Intel -Force | Out-Null
+    $wave22State = Join-Path $wave22Dir "crash_state.json"
+    $wave22Log = Join-Path $wave22Dir "svc-wave22.log"
+    $wave22Ceiling = 4 * 1024 * 1024
+    $wave22Service = $null
+    try {
+        # (a) A `crash_state.json` past the ceiling is refused by the *reader*, and the doctor
+        #     says which number was too big instead of loading four gibibytes into memory.
+        $wave22Stream = [System.IO.File]::Create($wave22State)
+        $wave22Stream.SetLength($wave22Ceiling + 1)
+        $wave22Stream.Close()
+        $wave22Doctor = Invoke-Svc -SvcArgs @(
+            "--doctor", "--json", "--no-repair",
+            "--intel-dir", $wave22Intel,
+            "--quarantine-dir", $wave22Quarantine,
+            "--allowlist-file", (Join-Path $wave22Dir "allowlist.json"),
+            "--watch-dir", $wave22Watch
+        ) -Label "doctor-wave22-oversize"
+        $wave22Document = ConvertFrom-JsonDocument -Text $wave22Doctor.Output
+        Assert-True -Condition ($null -ne $wave22Document) -Message "the doctor still prints a document beside an oversized crash ledger" | Out-Null
+        if ($null -ne $wave22Document) {
+            $wave22CrashStatus = ""
+            $wave22CrashDetail = ""
+            foreach ($wave22Check in @(Get-JsonField -Document $wave22Document -Name "checks")) {
+                if ([string](Get-JsonField -Document $wave22Check -Name "id") -eq "crash-loop") {
+                    $wave22CrashStatus = [string](Get-JsonField -Document $wave22Check -Name "status")
+                    $wave22CrashDetail = [string](Get-JsonField -Document $wave22Check -Name "detail")
+                }
+            }
+            Write-Summary ("[smoke] doctor crash-loop (oversized ledger): " + $wave22CrashStatus + " " + $wave22CrashDetail)
+            Assert-True -Condition ($wave22CrashStatus -eq "WARN") -Message ("an unreadable crash ledger is a warning, not a failure (got '" + $wave22CrashStatus + "')") | Out-Null
+            Assert-True -Condition ($wave22CrashDetail.Contains("larger than")) -Message ("the doctor names the read ceiling that refused it: " + $wave22CrashDetail) | Out-Null
+        }
+
+        # (b) A marker the doctor cannot read is no longer silent: `intel_degraded.json` used to
+        #     be read with `read_to_string(..).ok()?`, so a marker replaced by something huge
+        #     produced a green intel check over a state it could not see.
+        $wave22Marker = Join-Path $wave22Intel "intel_degraded.json"
+        $wave22MarkerStream = [System.IO.File]::Create($wave22Marker)
+        $wave22MarkerStream.SetLength((1024 * 1024) + 1)
+        $wave22MarkerStream.Close()
+        $wave22MarkerDoctor = Invoke-Svc -SvcArgs @(
+            "--doctor", "--json", "--no-repair",
+            "--intel-dir", $wave22Intel,
+            "--quarantine-dir", $wave22Quarantine,
+            "--allowlist-file", (Join-Path $wave22Dir "allowlist.json"),
+            "--watch-dir", $wave22Watch
+        ) -Label "doctor-wave22-marker"
+        $wave22MarkerDocument = ConvertFrom-JsonDocument -Text $wave22MarkerDoctor.Output
+        if ($null -ne $wave22MarkerDocument) {
+            $wave22IntelStatus = ""
+            $wave22IntelDetail = ""
+            foreach ($wave22Check in @(Get-JsonField -Document $wave22MarkerDocument -Name "checks")) {
+                if ([string](Get-JsonField -Document $wave22Check -Name "id") -eq "intel-db") {
+                    $wave22IntelStatus = [string](Get-JsonField -Document $wave22Check -Name "status")
+                    $wave22IntelDetail = [string](Get-JsonField -Document $wave22Check -Name "detail")
+                }
+            }
+            Write-Summary ("[smoke] doctor intel-db (unreadable marker): " + $wave22IntelStatus + " " + $wave22IntelDetail)
+            Assert-True -Condition ($wave22IntelStatus -eq "WARN") -Message ("an unreadable degradation marker is a warning, not a silent pass (got '" + $wave22IntelStatus + "')") | Out-Null
+            Assert-True -Condition ($wave22IntelDetail.Contains("cannot be read")) -Message ("the doctor says the marker cannot be read: " + $wave22IntelDetail) | Out-Null
+        }
+        Remove-Item -LiteralPath $wave22Marker -Force -ErrorAction SilentlyContinue
+
+        # (c) The service that meets the oversized ledger keeps it, says so, and protects. The
+        #     save that rewrites the ledger on every start is the moment its bytes matter.
+        $wave22Protect = @("--protect-pid", [string]$PID)
+        foreach ($wave22Worker in @(Get-Process -Name "Runner.Worker" -ErrorAction SilentlyContinue)) {
+            $wave22Protect += @("--protect-pid", [string]$wave22Worker.Id)
+        }
+        $wave22Args = @(
+            "--console",
+            "--watch-dir", $wave22Watch,
+            "--quarantine-dir", $wave22Quarantine,
+            "--allowlist-file", (Join-Path $wave22Dir "allowlist.json"),
+            "--log-file", $wave22Log,
+            "--no-canary",
+            "--no-watchdog",
+            "--no-etw",
+            "--no-flt",
+            "--max-seconds", "180"
+        ) + $wave22Protect
+        Write-Summary "[smoke] starting a console service beside an oversized crash ledger"
+        $wave22Service = Start-Process -FilePath $svcExe -ArgumentList (ConvertTo-ArgumentLine $wave22Args) -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $wave22Dir "svc-out.log") -RedirectStandardError (Join-Path $wave22Dir "svc-err.log")
+        $wave22Text = ""
+        $wave22Deadline = (Get-Date).AddSeconds(30)
+        while ((Get-Date) -lt $wave22Deadline) {
+            if (Test-Path $wave22Log) {
+                $wave22Text = Get-Content -LiteralPath $wave22Log -Raw -ErrorAction SilentlyContinue
+                if ($null -ne $wave22Text -and $wave22Text.Contains('msg="crash_state_preserved"') -and $wave22Text.Contains('msg="watch_started"')) { break }
+            }
+            Start-Sleep -Milliseconds 250
+        }
+        if ($null -eq $wave22Text) { $wave22Text = "" }
+        $wave22Kept = @(Get-ChildItem -LiteralPath $wave22Dir -Filter "crash_state.json.oversize-*" -ErrorAction SilentlyContinue)
+        Write-Summary ("[smoke] crash ledger beside the new one: kept=" + $wave22Kept.Count)
+        Assert-True -Condition ($wave22Text.Contains('msg="crash_state_unreadable"')) -Message "the service logs why the ledger was not used (crash_state_unreadable)" | Out-Null
+        Assert-True -Condition ($wave22Text.Contains("larger than")) -Message "the log line carries the ceiling that refused it" | Out-Null
+        Assert-True -Condition ($wave22Text.Contains('msg="crash_state_preserved"')) -Message "the service says where the bytes went (crash_state_preserved)" | Out-Null
+        Assert-True -Condition ($wave22Kept.Count -eq 1) -Message ("the oversized ledger is beside its old name, not deleted (found " + $wave22Kept.Count + ")") | Out-Null
+        if ($wave22Kept.Count -eq 1) {
+            Assert-True -Condition ($wave22Kept[0].Length -eq ($wave22Ceiling + 1)) -Message ("not one byte of it was lost (" + $wave22Kept[0].Length + ")") | Out-Null
+        }
+        Assert-True -Condition (Test-Path -LiteralPath $wave22State) -Message "a fresh ledger was written after the unreadable one was kept" | Out-Null
+        Assert-True -Condition ($wave22Text.Contains('msg="protection_ready"') -or $wave22Text.Contains('msg="watch_started"')) -Message "the service is protecting despite the ledger it could not read" | Out-Null
+
+        # (d) The watcher's folder disappears and comes back. Before this wave both answers from
+        #     `ReadDirectoryChangesW` that are not "here are your events" were a silent 50 ms
+        #     sleep: an overflow (documented: success with zero bytes, buffer discarded) lost
+        #     notifications without a word, and a lost handle ended canary watching for the life
+        #     of the process. The service must name both events and re-arm by itself.
+        Remove-Item -LiteralPath $wave22Watch -Recurse -Force -ErrorAction SilentlyContinue
+        $wave22LostDeadline = (Get-Date).AddSeconds(20)
+        $wave22Lost = ""
+        while ((Get-Date) -lt $wave22LostDeadline) {
+            $wave22Lost = Get-Content -LiteralPath $wave22Log -Raw -ErrorAction SilentlyContinue
+            if ($null -ne $wave22Lost -and $wave22Lost.Contains('msg="watch_lost"')) { break }
+            Start-Sleep -Milliseconds 250
+        }
+        if ($null -eq $wave22Lost) { $wave22Lost = "" }
+        Write-Summary ("[smoke] watcher: lost_logged=" + $wave22Lost.Contains('msg="watch_lost"') + " rearm_failed_logged=" + $wave22Lost.Contains('msg="watch_rearm_failed"'))
+        Assert-True -Condition ($wave22Lost.Contains('msg="watch_lost"')) -Message "a folder that stops being readable is named in the log (watch_lost)" | Out-Null
+        Assert-True -Condition ($wave22Lost.Contains('msg="watch_rearm_failed"')) -Message "the reason it cannot be opened again is named (watch_rearm_failed)" | Out-Null
+        New-Item -ItemType Directory -Path $wave22Watch -Force | Out-Null
+        $wave22RearmDeadline = (Get-Date).AddSeconds(25)
+        $wave22Rearmed = ""
+        while ((Get-Date) -lt $wave22RearmDeadline) {
+            $wave22Rearmed = Get-Content -LiteralPath $wave22Log -Raw -ErrorAction SilentlyContinue
+            if ($null -ne $wave22Rearmed -and $wave22Rearmed.Contains('msg="watch_rearmed"')) { break }
+            Start-Sleep -Milliseconds 250
+        }
+        if ($null -eq $wave22Rearmed) { $wave22Rearmed = "" }
+        Write-Summary ("[smoke] watcher: rearmed_logged=" + $wave22Rearmed.Contains('msg="watch_rearmed"'))
+        Assert-True -Condition ($wave22Rearmed.Contains('msg="watch_rearmed"')) -Message "the watcher opens the folder again by itself (watch_rearmed)" | Out-Null
+        Assert-True -Condition ($wave22Service -eq $null -or -not $wave22Service.HasExited) -Message "the service survived a folder that went away" | Out-Null
+
+        # The rest is asked of the files directly, with no live service holding the folder.
+        if ($null -ne $wave22Service -and -not $wave22Service.HasExited) {
+            Stop-Process -Id $wave22Service.Id -Force -ErrorAction SilentlyContinue
+            $wave22ExitDeadline = (Get-Date).AddSeconds(20)
+            while ((Get-Date) -lt $wave22ExitDeadline -and -not $wave22Service.HasExited) { Start-Sleep -Milliseconds 250 }
+            Write-Summary "[smoke] stopped the wave-22 console service"
+        }
+        $wave22Service = $null
+
+        # (e) A ledger that cannot be trusted about *time* or *counts*. `now - at` saturates, so a
+        #     stamp in the future reads as "0 ms ago" forever; `+= 1` on a counter at `u64::MAX`
+        #     panics a debug build. Both are a file a state folder must survive.
+        $wave22Crafted = @'
+{
+  "schema_version": 1,
+  "events": [
+    {"at_ms": 1700000000000, "kind": "start"},
+    {"at_ms": 1750000000000, "kind": "unclean_exit"}
+  ],
+  "starts_total": 18446744073709551615,
+  "unclean_total": 18446744073709551615,
+  "clean_total": 18446744073709551615,
+  "crash_loop_at_ms": 1850000000000
+}
+'@
+        Set-Content -LiteralPath $wave22State -Value $wave22Crafted -Encoding ASCII
+        $wave22FutureDoctor = Invoke-Svc -SvcArgs @(
+            "--doctor", "--json", "--no-repair",
+            "--intel-dir", $wave22Intel,
+            "--quarantine-dir", $wave22Quarantine,
+            "--allowlist-file", (Join-Path $wave22Dir "allowlist.json"),
+            "--watch-dir", $wave22Watch
+        ) -Label "doctor-wave22-future"
+        $wave22FutureDocument = ConvertFrom-JsonDocument -Text $wave22FutureDoctor.Output
+        if ($null -ne $wave22FutureDocument) {
+            $wave22FutureStatus = ""
+            $wave22FutureDetail = ""
+            foreach ($wave22Check in @(Get-JsonField -Document $wave22FutureDocument -Name "checks")) {
+                if ([string](Get-JsonField -Document $wave22Check -Name "id") -eq "crash-loop") {
+                    $wave22FutureStatus = [string](Get-JsonField -Document $wave22Check -Name "status")
+                    $wave22FutureDetail = [string](Get-JsonField -Document $wave22Check -Name "detail")
+                }
+            }
+            Write-Summary ("[smoke] doctor crash-loop (future stamps): " + $wave22FutureStatus + " " + $wave22FutureDetail)
+            Assert-True -Condition ($wave22FutureStatus -eq "WARN") -Message ("a ledger from a clock that moved is repaired, not a failure (got '" + $wave22FutureStatus + "')") | Out-Null
+            Assert-True -Condition ($wave22FutureDetail.Contains("future")) -Message ("the dropped stamp is named: " + $wave22FutureDetail) | Out-Null
+            Assert-True -Condition ($wave22FutureDetail.Contains("1000000000")) -Message ("a counter past the ceiling is clamped, not carried: " + $wave22FutureDetail) | Out-Null
+        }
+
+        # (f) `key_candidates.json` is what decides how long the recovery wizard works: every key
+        #     is tried against every scanned file. The service writes at most 32; a document of
+        #     tens of thousands (still inside the read ceiling) would turn the wizard opened
+        #     during an incident into a progress bar that never moves.
+        $wave22Incident = Join-Path $wave22Dir "incident-wave22"
+        New-Item -ItemType Directory -Path $wave22Incident -Force | Out-Null
+        $wave22Entries = @()
+        for ($wave22Index = 0; $wave22Index -lt 300; $wave22Index++) {
+            $wave22Hex = ("{0:x2}" -f ($wave22Index % 256)) * 32
+            $wave22Entries += ('{"key_hex":"' + $wave22Hex + '","variant":"aes-256","source":"dump"}')
+        }
+        $wave22Keys = '{"schema_version":1,"candidate_count":300,"candidates":[' + ($wave22Entries -join ",") + ']}'
+        Set-Content -LiteralPath (Join-Path $wave22Incident "key_candidates.json") -Value $wave22Keys -Encoding ASCII
+        $wave22Scan = Invoke-Svc -SvcArgs @("--recover", $wave22Incident, "--recover-scan", $wave22Watch, "--dry-run", "--json") -Label "recover-wave22-keys"
+        $wave22ScanDocument = ConvertFrom-JsonDocument -Text $wave22Scan.Output
+        Assert-True -Condition ($null -ne $wave22ScanDocument) -Message "the recovery wizard still answers with a document of 300 candidate keys" | Out-Null
+        if ($null -ne $wave22ScanDocument) {
+            $wave22Loaded = Get-JsonField -Document $wave22ScanDocument -Name "key_candidates"
+            $wave22Warnings = @(Get-JsonField -Document $wave22ScanDocument -Name "warnings")
+            Write-Summary ("[smoke] recover scan with 300 keys: keys=" + $wave22Loaded + " warnings=" + $wave22Warnings.Count)
+            Assert-True -Condition ($wave22Loaded -eq 256) -Message ("the wizard tries 256 keys, not 300 in a file it can read (got " + $wave22Loaded + ")") | Out-Null
+            $wave22WarningText = ($wave22Warnings -join " ")
+            Assert-True -Condition ($wave22WarningText.Contains("more than this wizard will try")) -Message "and it says so instead of truncating quietly" | Out-Null
+        }
+
+        # (g) The decoy registry and the isolation marker go through the same reader. The marker's
+        #     corrupted bytes are named by the doctor, and `--doctor` (repair) moves them aside
+        #     before the cleanup that used to delete a file nobody had read.
+        $wave22StateDir = Join-Path $wave22Quarantine "state"
+        New-Item -ItemType Directory -Path $wave22StateDir -Force | Out-Null
+        $wave22MarkerFile = Join-Path $wave22StateDir "host_isolation.json"
+        $wave22IsolationStream = [System.IO.File]::Create($wave22MarkerFile)
+        $wave22IsolationStream.SetLength($wave22Ceiling + 1)
+        $wave22IsolationStream.Close()
+        $wave22IsoDoctor = Invoke-Svc -SvcArgs @(
+            "--doctor", "--json", "--no-repair",
+            "--intel-dir", $wave22Intel,
+            "--quarantine-dir", $wave22Quarantine,
+            "--allowlist-file", (Join-Path $wave22Dir "allowlist.json"),
+            "--watch-dir", $wave22Watch
+        ) -Label "doctor-wave22-isolation"
+        $wave22IsoDocument = ConvertFrom-JsonDocument -Text $wave22IsoDoctor.Output
+        if ($null -ne $wave22IsoDocument) {
+            $wave22IsoStatus = ""
+            $wave22IsoDetail = ""
+            foreach ($wave22Check in @(Get-JsonField -Document $wave22IsoDocument -Name "checks")) {
+                if ([string](Get-JsonField -Document $wave22Check -Name "id") -eq "isolation-state") {
+                    $wave22IsoStatus = [string](Get-JsonField -Document $wave22Check -Name "status")
+                    $wave22IsoDetail = [string](Get-JsonField -Document $wave22Check -Name "detail")
+                }
+            }
+            Write-Summary ("[smoke] doctor isolation-state (oversized marker): " + $wave22IsoStatus + " " + $wave22IsoDetail)
+            Assert-True -Condition ($wave22IsoStatus -eq "WARN") -Message ("an unreadable isolation marker is a warning (got '" + $wave22IsoStatus + "')") | Out-Null
+            Assert-True -Condition ($wave22IsoDetail.Contains("larger than")) -Message ("the marker's size is what the doctor reports: " + $wave22IsoDetail) | Out-Null
+        }
+    } finally {
+        if ($null -ne $wave22Service) {
+            try { if (-not $wave22Service.HasExited) { Stop-Process -Id $wave22Service.Id -Force -ErrorAction SilentlyContinue } } catch { }
+            Start-Sleep -Milliseconds 400
+        }
+        if (Test-Path -LiteralPath $wave22Dir) { Remove-DirectoryWithRetry -Path $wave22Dir }
+    }
+
     # 18. A second service on the same data folder must not fight the first one: it reports a
     #     duplicate and exits successfully (a failure exit would make the SCM restart it).
     if ($null -ne $script:svcProcess -and -not $script:svcProcess.HasExited) {

@@ -867,6 +867,18 @@ mod tests {
 
     #[test]
     fn artifacts_recover_the_planted_key() {
+        // Hardening wave 22: the recovery wizard's reader keeps at most
+        // `recover::MAX_LOADED_CANDIDATES` candidates, and its comment promises the two numbers
+        // still line up with what this writer produces. A writer that started reporting more
+        // than the reader keeps would turn every incident file into a truncation warning.
+        assert_eq!(
+            MAX_KEY_CANDIDATES,
+            blackwall_core::recover::KEY_CANDIDATES_WRITTEN_MAX
+        );
+        // The reading ceiling must leave room for a hand-edited file; a compile-time check so
+        // shrinking one constant without the other fails the build.
+        const { assert!(blackwall_core::recover::MAX_LOADED_CANDIDATES >= 8 * MAX_KEY_CANDIDATES) };
+
         let dir = temp_dir("recover");
         let dump = dir.join("fast_rw_dump.bin");
         let bytes = write_dump(&dump, &key());

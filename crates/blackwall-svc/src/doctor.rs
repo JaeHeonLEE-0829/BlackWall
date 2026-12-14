@@ -1046,10 +1046,42 @@ fn check_intel_db(env: &DoctorEnv) -> CheckResult {
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_default();
-    match crate::intel::read_degraded_marker(&intel_dir) {
-        Some(degraded) => with_degraded_note(base, &degraded),
-        None => base,
+    match crate::intel::inspect_degraded_marker(&intel_dir) {
+        crate::intel::DegradedMarker::Degraded(degraded) => with_degraded_note(base, &degraded),
+        crate::intel::DegradedMarker::Missing => base,
+        crate::intel::DegradedMarker::Unreadable(detail) => {
+            with_unreadable_marker_note(base, &intel_dir, &detail)
+        }
     }
+}
+
+/// Adds "a marker is there and I cannot read it" to whatever the file check answered.
+///
+/// Hardening wave 22: this file used to be read with `read_to_string(..).ok()?`, so an
+/// unreadable marker was indistinguishable from no marker at all — the doctor could print a
+/// green intel check while a service was running in degraded mode with a marker standing
+/// beside the database saying so (or while the marker itself had been replaced by four
+/// gigabytes of something else). The status never goes *down* from a FAIL, and a sound file
+/// becomes a WARN: an unreadable marker is a fact the user has to be told.
+fn with_unreadable_marker_note(base: CheckResult, intel_dir: &Path, detail: &str) -> CheckResult {
+    let mut annotated = base;
+    if annotated.status == CheckStatus::Pass {
+        annotated.status = CheckStatus::Warn;
+    }
+    annotated.detail = format!(
+        "{} — the degradation marker at {} cannot be read ({detail}), so this check cannot say \
+         whether the running service is protecting with or without its IOC store",
+        annotated.detail,
+        crate::intel::degraded_marker_path(intel_dir).display()
+    );
+    if annotated.remediation.is_none() {
+        annotated.remediation = Some(
+            "restart the service (`sc stop BlackWall` and `sc start BlackWall`): a healthy start \
+             removes the marker; if it comes back, the database is failing again"
+                .to_string(),
+        );
+    }
+    annotated
 }
 
 /// Adds what the running service cannot do to whatever the file check answered.
@@ -1773,6 +1805,30 @@ pub(crate) fn check_isolation_state_with(
                     );
             }
 
+            // Hardening wave 22: an unreadable marker is *moved aside* before the escape that
+            // deletes it. This is the only path in the product that removes a file it could not
+            // read, and the bytes we could not parse (four gigabytes of them, a document from
+            // another program, a marker cut off mid-write) may be the only trace of what wrote
+            // them (KH-143). Moving it first is what makes that true for a file so large the
+            // escape could not have copied it: the rename costs nothing.
+            //
+            // The cleanup itself is unchanged — stale filters are still removed, and if this
+            // process is not elevated the escape says so and the marker is already waiting
+            // beside its old name for `--unisolate`.
+            let preserved = if matches!(&read, MarkerRead::Damaged { .. }) {
+                blackwall_core::robust::preserve_aside(marker.path(), "corrupt")
+            } else {
+                None
+            };
+            let preserved_name = preserved.as_ref().map(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_default()
+            });
+            let preserved_note = match &preserved_name {
+                Some(name) => format!(" (unreadable marker kept aside as {name})"),
+                None => String::new(),
+            };
             let report = crate::isolation::run_escape_with(
                 marker,
                 purger,
@@ -1781,33 +1837,30 @@ pub(crate) fn check_isolation_state_with(
                 now_ms(),
                 &crate::firewall::query(),
             );
+            let marker_words = match (&preserved_name, report.marker_cleared) {
+                (Some(name), _) => format!("moved aside as {name}"),
+                (None, true) => "cleared".to_string(),
+                (None, false) => "kept".to_string(),
+            };
             match report.status.as_str() {
                 "clean" => CheckResult::warn(
                     ID,
                     TITLE,
                     format!(
-                        "{description}: FIXED — removed {} filter(s), {} the marker",
-                        report.filters_removed,
-                        if report.marker_cleared {
-                            "cleared"
-                        } else {
-                            "kept"
-                        }
+                        "{description}: FIXED — removed {} filter(s); the marker was {marker_words}",
+                        report.filters_removed
                     ),
                 )
                 .with_fix(format!(
-                    "FIXED: removed {} stale BlackWall filter(s){}",
-                    report.filters_removed,
-                    if report.marker_cleared {
-                        " and the isolation marker"
-                    } else {
-                        ""
-                    }
+                    "FIXED: removed {} stale BlackWall filter(s); the isolation marker was {marker_words}",
+                    report.filters_removed
                 )),
                 "not_elevated" => CheckResult::warn(
                     ID,
                     TITLE,
-                    format!("{description}: not cleaned because this process is not elevated"),
+                    format!(
+                        "{description}: not cleaned because this process is not elevated{preserved_note}"
+                    ),
                 )
                 .with_remediation(
                     "run from an elevated prompt (Start-Process blackwall-svc -Verb RunAs -ArgumentList '--doctor'), or run `blackwall-svc --unisolate` elevated — that is the same cleanup and it never needs the service",
@@ -1816,7 +1869,7 @@ pub(crate) fn check_isolation_state_with(
                     ID,
                     TITLE,
                     format!(
-                        "{description}: the cleanup did not finish ({}): {}",
+                        "{description}: the cleanup did not finish ({}): {}{preserved_note}",
                         report.status,
                         report.errors.join("; ")
                     ),
@@ -2846,7 +2899,12 @@ mod tests {
     }
 
     #[test]
-    fn an_unreadable_degraded_marker_changes_nothing_about_a_sound_database() {
+    fn an_unreadable_degraded_marker_is_a_warning_not_a_silent_pass() {
+        // Hardening wave 22 changed this answer on purpose. Wave 15's rule was "a marker nobody
+        // can read is not evidence of a state", and that is still true — but the check must not
+        // answer *Pass* either: the same file, in the shape the doctor cannot read, is what a
+        // service writes when it degrades, so silence here is a green light over an unknown
+        // (KH-139, KH-147). WARN and a sentence: the database is sound, the marker is not.
         let env = healthy_env("intel-marker-garbage");
         let intel_dir = env.intel_db.parent().expect("parent").to_path_buf();
         std::fs::create_dir_all(&intel_dir).expect("intel dir");
@@ -2860,10 +2918,25 @@ mod tests {
 
         let report = check_all(&env);
         let check = find(&report, "intel-db");
-        assert_eq!(
-            check.status,
-            CheckStatus::Pass,
-            "a marker nobody can read is not evidence of a state: {check:?}"
+        assert_eq!(check.status, CheckStatus::Warn, "{check:?}");
+        assert!(
+            check.detail.contains("cannot be read"),
+            "the unreadable marker is named: {}",
+            check.detail
+        );
+        assert!(
+            check.detail.contains("intel_degraded.json"),
+            "and so is the file: {}",
+            check.detail
+        );
+        assert!(
+            !check.detail.contains("degraded intel mode (reason"),
+            "it never invents a degradation the marker does not name: {}",
+            check.detail
+        );
+        assert!(
+            !check.fixed,
+            "nothing is repaired without the service restarting"
         );
         std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
     }
@@ -3410,7 +3483,7 @@ mod tests {
     fn a_damaged_marker_is_cleaned_too() {
         let (env, marker) = marker_env("iso-damaged");
         std::fs::create_dir_all(marker.path().parent().expect("state dir")).expect("state dir");
-        std::fs::write(marker.path(), b"").expect("empty marker");
+        std::fs::write(marker.path(), b"{\"schema_version\":1,").expect("half a marker");
 
         let purger = RecordingPurger::new(3);
         let result = check_isolation_state_with(
@@ -3426,6 +3499,75 @@ mod tests {
         assert_eq!(result.status, CheckStatus::Warn);
         assert!(result.detail.contains("FIXED"), "{}", result.detail);
         assert!(!marker.exists());
+        // Hardening wave 22: the bytes are beside the name, not deleted with it.
+        assert!(
+            result
+                .detail
+                .contains("moved aside as host_isolation.json.corrupt-"),
+            "{}",
+            result.detail
+        );
+        let kept: Vec<String> = std::fs::read_dir(marker.path().parent().expect("state dir"))
+            .expect("dir")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(
+            kept.iter()
+                .any(|name| name.starts_with("host_isolation.json.corrupt-")),
+            "{kept:?}"
+        );
+    }
+
+    #[test]
+    fn an_oversized_marker_is_named_by_its_size_and_kept_when_it_is_cleaned() {
+        // A four gibibyte `host_isolation.json` used to be read whole by every start and every
+        // doctor run (`read_artifact_text` had no ceiling). Now the read refuses it before a
+        // byte is read, the check says which number was too big, and the cleanup keeps the file
+        // instead of deleting something it never read.
+        let (env, marker) = marker_env("iso-oversize");
+        std::fs::create_dir_all(marker.path().parent().expect("state dir")).expect("state dir");
+        let file = std::fs::File::create(marker.path()).expect("create");
+        file.set_len(blackwall_core::robust::MAX_ARTIFACT_BYTES + 1)
+            .expect("grow");
+        drop(file);
+
+        let purger = RecordingPurger::new(1);
+        let result = check_isolation_state_with(
+            &env,
+            &marker,
+            marker.read(),
+            &IsolationOwner {
+                marker_service_pid: None,
+                lock_service_pid: None,
+            },
+            &purger,
+        );
+        assert_eq!(result.status, CheckStatus::Warn, "{result:?}");
+        assert!(
+            result.detail.contains("larger than"),
+            "the size is named: {}",
+            result.detail
+        );
+        assert!(result.detail.contains("FIXED"), "{}", result.detail);
+        assert!(!marker.exists());
+        let kept: Vec<std::path::PathBuf> =
+            std::fs::read_dir(marker.path().parent().expect("state"))
+                .expect("dir")
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.file_name()
+                        .map(|name| name.to_string_lossy().contains(".corrupt-"))
+                        .unwrap_or(false)
+                })
+                .collect();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(
+            std::fs::metadata(&kept[0]).expect("metadata").len(),
+            blackwall_core::robust::MAX_ARTIFACT_BYTES + 1,
+            "not one byte of it is lost"
+        );
     }
 
     #[test]

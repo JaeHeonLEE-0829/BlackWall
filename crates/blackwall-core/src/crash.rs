@@ -31,7 +31,6 @@
 //! * **One writer.** The instance lock is what makes that true: a duplicate start exits
 //!   before touching the ledger (see `main.rs`), so two services never interleave writes.
 
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -53,6 +52,25 @@ pub const CRASH_LOOP_THRESHOLD: usize = 2;
 pub const MAX_EVENTS: usize = 32;
 /// Events older than this are dropped (24 hours).
 pub const HISTORY_WINDOW_MS: u64 = 24 * 60 * 60 * 1_000;
+/// Largest value a lifetime counter may hold.
+///
+/// The counters are plain `u64`s in a file anything running as SYSTEM can rewrite. A start
+/// does `unclean_total += 1`, so a file carrying `u64::MAX` used to make the service **panic
+/// on start** in a debug build ("attempt to add with overflow") and silently wrap to zero in a
+/// release build — the first is an outage caused by a bookkeeping file, the second a lie about
+/// how many times the service died. One billion is three orders of magnitude past any real
+/// life of the product, and clamping here keeps the arithmetic total.
+pub const MAX_COUNTER: u64 = 1_000_000_000;
+/// How far ahead of this machine's clock an event may be stamped (2 s).
+///
+/// Hardening wave 22, the same lesson wave 21 taught the scorer (KH-146): `now.saturating_sub(at)`
+/// turns a timestamp in the *future* into "just now", so an event stamped a year ahead counts
+/// as an unclean exit inside the 10-minute window **every time it is read**, forever. A clock
+/// that jumped forward once (a wrong CMOS battery, a VM resumed with a stale RTC, an NTP
+/// correction) then leaves the doctor reporting a crash loop that cannot end. Two seconds of
+/// slack is enough for a legitimate write between two clock reads and small enough that a
+/// real rewind is caught.
+pub const LEDGER_CLOCK_TOLERANCE_MS: u64 = 2_000;
 
 /// One thing that happened to the service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,6 +142,36 @@ fn default_schema() -> u32 {
     CRASH_SCHEMA_VERSION
 }
 
+/// Clears a single timestamp that stands in the future, noting it.
+fn clamp_future(slot: &mut Option<u64>, horizon: u64, label: &str, notes: &mut Vec<String>) {
+    if let Some(value) = *slot {
+        if value > horizon {
+            notes.push(format!(
+                "{label}={value} is ahead of the clock by more than {} ms; it was cleared so it \
+                 cannot read as \"now\"",
+                LEDGER_CLOCK_TOLERANCE_MS
+            ));
+            *slot = None;
+        }
+    }
+}
+
+/// Clamps a lifetime counter to [`MAX_COUNTER`], noting it.
+fn clamp_counter(counter: &mut u64, label: &str, notes: &mut Vec<String>) {
+    if *counter > MAX_COUNTER {
+        notes.push(format!(
+            "{label}={} is past the {MAX_COUNTER} ceiling; it was clamped",
+            *counter
+        ));
+        *counter = MAX_COUNTER;
+    }
+}
+
+/// Adds one to a lifetime counter and keeps it under [`MAX_COUNTER`].
+fn bump(counter: &mut u64) {
+    *counter = counter.saturating_add(1).min(MAX_COUNTER);
+}
+
 impl Default for CrashState {
     fn default() -> Self {
         Self {
@@ -182,6 +230,67 @@ impl CrashState {
         }
     }
 
+    /// Repairs what a damaged or hand-edited ledger can say about *time* and *counts*, and
+    /// says what it repaired.
+    ///
+    /// Called once, right after the document is read, before anything asks a question of it.
+    /// Three facts cannot be trusted from a file:
+    ///
+    /// * **An event in the future.** `unclean_within` measures with `saturating_sub`, so a
+    ///   future stamp reads as "0 ms ago" — an unclean exit stamped a year ahead is inside the
+    ///   10-minute window on every single read, and the doctor would report a crash loop that
+    ///   never clears. Future events beyond the tolerance are dropped (beyond 2 s is a clock
+    ///   that moved, not a write that raced the clock).
+    /// * **A loop detected in the future.** Same reason, for the three single timestamps.
+    /// * **A counter past [`MAX_COUNTER`].** `+= 1` on `u64::MAX` panics in a debug build and
+    ///   wraps in a release build; a counter is clamped instead.
+    ///
+    /// Ordering is normalised too (oldest first, stable), because `last_event()` is how
+    /// `ends_without_clean_shutdown` reads "the run before this one", and a clock that jumped
+    /// back can leave the list out of order. Nothing here can make the ledger stop the
+    /// service: it is a repair, reported in the returned notes.
+    pub fn sanitize(&mut self, now_ms: u64) -> Vec<String> {
+        let mut notes = Vec::new();
+        let horizon = now_ms.saturating_add(LEDGER_CLOCK_TOLERANCE_MS);
+
+        let before = self.events.len();
+        self.events.retain(|event| event.at_ms <= horizon);
+        let dropped = before - self.events.len();
+        if dropped > 0 {
+            notes.push(format!(
+                "{dropped} event(s) were stamped in the future (the clock moved back); they were \
+                 dropped, because a timestamp ahead of the clock reads as \"just now\" and would \
+                 keep a crash loop alive forever"
+            ));
+        }
+        self.events.sort_by_key(|event| event.at_ms);
+
+        clamp_future(
+            &mut self.crash_loop_at_ms,
+            horizon,
+            "crash_loop_at_ms",
+            &mut notes,
+        );
+        clamp_future(
+            &mut self.last_unclean_start_ms,
+            horizon,
+            "last_unclean_start_ms",
+            &mut notes,
+        );
+        clamp_future(
+            &mut self.last_clean_shutdown_ms,
+            horizon,
+            "last_clean_shutdown_ms",
+            &mut notes,
+        );
+
+        clamp_counter(&mut self.starts_total, "starts_total", &mut notes);
+        clamp_counter(&mut self.clean_total, "clean_total", &mut notes);
+        clamp_counter(&mut self.unclean_total, "unclean_total", &mut notes);
+
+        notes
+    }
+
     /// One sentence for the doctor and the support bundle.
     pub fn describe(&self) -> String {
         let last = match self.last_event() {
@@ -203,16 +312,11 @@ impl CrashState {
 ///
 /// A ledger is a small JSON file a user *may* open in Notepad to see what happened, and
 /// Notepad saves UTF-8 with a BOM by default. `serde_json` refuses a BOM at the start of a
-/// document, so without this the file the user just looked at would be reported as corrupt.
+/// document, so the file the user just looked at would be reported as corrupt without a reader
+/// that strips it — since hardening wave 22 that reader is
+/// [`crate::robust::read_artifact_text`], and this constant is what the test writes to prove it.
+#[cfg(test)]
 const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
-
-/// The bytes without a leading UTF-8 BOM.
-fn strip_bom(bytes: &[u8]) -> &[u8] {
-    match bytes.strip_prefix(&UTF8_BOM) {
-        Some(rest) => rest,
-        None => bytes,
-    }
-}
 
 /// What a start or a clean shutdown learned, so the caller can log it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -231,63 +335,121 @@ pub struct CrashReport {
 pub struct CrashLedger {
     path: PathBuf,
     state: CrashState,
+    /// What to call the file if it has to be moved aside before the next write.
+    preserve: Option<&'static str>,
+    /// Where it went (set by the first [`CrashLedger::save`] after the load that decided to).
+    preserved: Option<PathBuf>,
 }
 
 impl CrashLedger {
-    /// Loads the ledger, **never failing**: a missing, empty, corrupt or unreadable file
-    /// yields a fresh state and a note explaining what happened.
+    /// Loads the ledger, **never failing**: a missing, empty, corrupt, oversized or unreadable
+    /// file yields a fresh state and a note explaining what happened.
     pub fn load(path: impl Into<PathBuf>) -> (Self, Vec<String>) {
+        Self::load_at(path, now_ms())
+    }
+
+    /// [`CrashLedger::load`] with the clock passed in, so a test can say what "now" is.
+    ///
+    /// Hardening wave 22 gave this file three things the product's own writers had: a **read
+    /// ceiling** (the read goes through [`crate::robust`], so a 4 GiB `crash_state.json` is
+    /// refused instead of being loaded into the service's memory), a **repair of what a file
+    /// cannot be trusted to say** (see [`CrashState::sanitize`]) and a **promise to keep the
+    /// bytes** we could not use: the ledger is rewritten on every start, and the moment it is
+    /// about to be replaced is the moment its bytes are worth the most.
+    pub fn load_at(path: impl Into<PathBuf>, now_ms: u64) -> (Self, Vec<String>) {
         let path = path.into();
         let mut notes = Vec::new();
-        let state = match fs::read(&path) {
+        // What to call the file if we have to move it aside before rewriting it, and why.
+        let mut preserve: Option<&'static str> = None;
+        let state = match crate::robust::read_artifact_text(&path) {
             Err(err) if err.kind() == io::ErrorKind::NotFound => CrashState::default(),
             Err(err) => {
-                notes.push(format!(
-                    "{} could not be read ({}): crash history starts over, protection continues",
-                    path.display(),
-                    err.kind()
-                ));
-                CrashState::default()
-            }
-            Ok(bytes) if bytes.is_empty() => {
-                notes.push(format!(
-                    "{} was empty: crash history starts over",
-                    path.display()
-                ));
-                CrashState::default()
-            }
-            Ok(bytes) => match serde_json::from_slice::<CrashState>(strip_bom(&bytes)) {
-                Ok(mut state) => {
-                    if state.schema_version > CRASH_SCHEMA_VERSION {
-                        notes.push(format!(
-                            "{} was written by a newer BlackWall (schema {}): it was read as far as \
-                             this build understands",
-                            path.display(),
-                            state.schema_version
-                        ));
-                    }
-                    state.schema_version = CRASH_SCHEMA_VERSION;
-                    state
-                }
-                Err(err) => {
-                    // A damaged ledger is a fact, not a blocker. The old bytes are left in
-                    // place until the next save replaces them atomically.
+                // `InvalidData` from this reader means one thing: the file is larger than the
+                // ceiling and not a byte of it was read.
+                if err.kind() == io::ErrorKind::InvalidData {
+                    preserve = Some("oversize");
                     notes.push(format!(
-                        "{} could not be parsed ({}): crash history starts over, protection \
+                        "{}: {err}; crash history starts over and the file is kept aside, \
+                         protection continues",
+                        path.display()
+                    ));
+                } else {
+                    notes.push(format!(
+                        "{} could not be read ({}): crash history starts over, protection \
                          continues",
                         path.display(),
-                        err
+                        err.kind()
+                    ));
+                }
+                CrashState::default()
+            }
+            Ok(text) => {
+                if text.is_blank() {
+                    notes.push(format!(
+                        "{} was empty: crash history starts over",
+                        path.display()
                     ));
                     CrashState::default()
+                } else {
+                    // A BOM from Notepad is not damage — the user is allowed to look at this
+                    // file — so that one repair stays quiet; every other repair (invalid
+                    // UTF-8 replaced, UTF-16 decoded) is worth saying out loud.
+                    notes.extend(
+                        text.notes
+                            .iter()
+                            .filter(|note| !note.starts_with("UTF-8 BOM"))
+                            .cloned(),
+                    );
+                    match serde_json::from_str::<CrashState>(&text.text) {
+                        Ok(mut state) => {
+                            if state.schema_version > CRASH_SCHEMA_VERSION {
+                                notes.push(format!(
+                                    "{} was written by a newer BlackWall (schema {}): it was read \
+                                     as far as this build understands",
+                                    path.display(),
+                                    state.schema_version
+                                ));
+                            }
+                            state.schema_version = CRASH_SCHEMA_VERSION;
+                            notes.extend(state.sanitize(now_ms));
+                            state
+                        }
+                        Err(err) => {
+                            // A damaged ledger is a fact, not a blocker. Its bytes are moved
+                            // aside before the next save replaces them: a ledger that cannot be
+                            // parsed may itself be the only trace of what happened.
+                            preserve = Some("corrupt");
+                            notes.push(format!(
+                                "{} could not be parsed ({}): crash history starts over and the \
+                                 file is kept aside, protection continues",
+                                path.display(),
+                                err
+                            ));
+                            CrashState::default()
+                        }
+                    }
                 }
-            },
+            }
         };
-        (Self { path, state }, notes)
+        (
+            Self {
+                path,
+                state,
+                preserve,
+                preserved: None,
+            },
+            notes,
+        )
     }
 
     /// Where this ledger is stored.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Where the unreadable ledger was moved on the first save, if it was.
+    pub fn preserved(&self) -> Option<&Path> {
+        self.preserved.as_deref()
     }
 
     /// The state as it stands.
@@ -315,7 +477,7 @@ impl CrashLedger {
                     at_ms: died_at,
                     kind: CrashEventKind::UncleanExit,
                 });
-                self.state.unclean_total += 1;
+                bump(&mut self.state.unclean_total);
                 report.previous_unclean_start_ms = Some(died_at);
             }
         }
@@ -324,7 +486,7 @@ impl CrashLedger {
             at_ms: now_ms,
             kind: CrashEventKind::Start,
         });
-        self.state.starts_total += 1;
+        bump(&mut self.state.starts_total);
         report.unclean_in_window = self.state.unclean_within(now_ms, CRASH_LOOP_WINDOW_MS);
         if report.unclean_in_window >= CRASH_LOOP_THRESHOLD {
             report.crash_loop = true;
@@ -341,7 +503,7 @@ impl CrashLedger {
             at_ms: now_ms,
             kind: CrashEventKind::CleanExit,
         });
-        self.state.clean_total += 1;
+        bump(&mut self.state.clean_total);
         self.state.last_clean_shutdown_ms = Some(now_ms);
         // The loop alarm belongs to the run that detected it; a run that then stopped
         // cleanly has proven the service can live, so the alarm is history.
@@ -362,7 +524,15 @@ impl CrashLedger {
     /// ([`blackwall_core::atomic::replace_durable`]) and the body is flushed before the
     /// rename, because this file's whole purpose is to survive the crash that produces it —
     /// and because `--doctor` writes the same ledger when it clears a resolved loop.
-    pub fn save(&self) -> io::Result<()> {
+    ///
+    /// Hardening wave 22: when the load could not use the file that was there, the first save
+    /// moves it aside (`crash_state.json.oversize-<stamp>` / `.corrupt-<stamp>`) before writing
+    /// — once, best effort. The fresh document is written either way: a rename that fails must
+    /// not stop the bookkeeping that turns "not running" into "died on its own".
+    pub fn save(&mut self) -> io::Result<()> {
+        if let Some(kind) = self.preserve.take() {
+            self.preserved = crate::robust::preserve_aside(&self.path, kind);
+        }
         let text = serde_json::to_vec_pretty(&self.state)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
         crate::atomic::replace_durable(&self.path, &text)
@@ -385,9 +555,18 @@ pub fn path_in(data_dir: &Path) -> PathBuf {
     data_dir.join(CRASH_STATE_FILE)
 }
 
+/// Wall-clock milliseconds (the ledger's clock).
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn temp_path(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -621,5 +800,185 @@ mod tests {
         let path = path_in(Path::new("/data"));
         assert!(path.ends_with(CRASH_STATE_FILE));
         assert_eq!(path, Path::new("/data").join(CRASH_STATE_FILE));
+    }
+
+    // ---------------------------------------------------------- hardening wave 22
+
+    #[test]
+    fn a_counter_past_the_ceiling_is_clamped_and_cannot_panic_a_start() {
+        // A ledger anything running as SYSTEM can rewrite. Before wave 22 `unclean_total += 1`
+        // on this file panicked the service in a debug build and wrapped to 0 in a release
+        // build — one is an outage caused by bookkeeping, the other a lie about how often the
+        // service died (KH-060: bookkeeping never stops protection).
+        let path = temp_path("counter_ceiling");
+        let body = format!(
+            r#"{{"schema_version":1,"starts_total":{max},"clean_total":{max},"unclean_total":{max},"events":[{{"at_ms":1000,"kind":"start"}}]}}"#,
+            max = u64::MAX
+        );
+        fs::write(&path, body).expect("write");
+
+        let (mut ledger, notes) = CrashLedger::load_at(&path, 5_000);
+        assert!(
+            notes.iter().any(|note| note.contains("clamped")),
+            "the repair is said out loud: {notes:?}"
+        );
+        assert_eq!(ledger.state().starts_total, MAX_COUNTER);
+        assert_eq!(ledger.state().clean_total, MAX_COUNTER);
+        assert_eq!(ledger.state().unclean_total, MAX_COUNTER);
+
+        // The start that used to overflow panics nothing and stays at the ceiling.
+        ledger.begin_start(6_000);
+        assert_eq!(ledger.state().starts_total, MAX_COUNTER);
+        ledger.mark_clean(7_000);
+        assert_eq!(ledger.state().clean_total, MAX_COUNTER);
+        fs::remove_dir_all(path.parent().expect("parent")).ok();
+    }
+
+    #[test]
+    fn an_event_stamped_in_the_future_cannot_keep_a_loop_alive() {
+        // `unclean_within` measures with `saturating_sub`, so a future stamp reads as "0 ms
+        // ago": one unclean exit written a year ahead sat inside every 10-minute window
+        // forever and the doctor's crash-loop check could never clear (KH-146's lesson, in the
+        // second file that measures time).
+        let now = 1_700_000_000_000u64;
+        let year = 365 * 24 * 60 * 60 * 1_000u64;
+        let path = temp_path("future_event");
+        let body = format!(
+            r#"{{"schema_version":1,"starts_total":3,"unclean_total":2,"events":[
+                 {{"at_ms":{past},"kind":"start"}},
+                 {{"at_ms":{future},"kind":"unclean_exit"}}]}}"#,
+            past = now - 2 * 60 * 60 * 1_000,
+            future = now + year
+        );
+        fs::write(&path, body).expect("write");
+
+        let (mut ledger, notes) = CrashLedger::load_at(&path, now);
+        assert!(
+            notes.iter().any(|note| note.contains("future")),
+            "the dropped stamp is named: {notes:?}"
+        );
+        assert_eq!(
+            ledger.state().events.len(),
+            1,
+            "only the event from the future is gone"
+        );
+        assert_eq!(
+            ledger.state().unclean_within(now, CRASH_LOOP_WINDOW_MS),
+            0,
+            "a death stamped a year ahead is not a death that just happened"
+        );
+
+        // The next start therefore sees the run from two hours ago (outside the window), not a
+        // death at this instant: no phantom loop. Left unsanitised the same file made this
+        // start a crash loop — the future stamp counted as "0 ms ago" and the start chained a
+        // second death on top of it.
+        let report = ledger.begin_start(now + 5_000);
+        assert_eq!(report.unclean_in_window, 0);
+        assert!(!report.crash_loop);
+        fs::remove_dir_all(path.parent().expect("parent")).ok();
+    }
+
+    #[test]
+    fn a_loop_detected_in_the_future_is_cleared_not_carried() {
+        let now = 1_700_000_000_000u64;
+        let path = temp_path("future_loop");
+        let body = format!(
+            r#"{{"schema_version":1,"crash_loop_at_ms":{},"last_clean_shutdown_ms":{}}}"#,
+            now + 10 * 365 * 24 * 60 * 60 * 1_000u64,
+            now
+        );
+        fs::write(&path, body).expect("write");
+
+        let (ledger, notes) = CrashLedger::load_at(&path, now);
+        assert!(!ledger.crash_loop_active(), "the alarm was cleared");
+        assert_eq!(ledger.state().crash_loop_at_ms, None);
+        assert!(
+            notes.iter().any(|note| note.contains("crash_loop_at_ms")),
+            "and the reason is in the notes: {notes:?}"
+        );
+        // A stamp inside the tolerance is a write that raced the clock, not a rewind.
+        fs::write(
+            &path,
+            format!(
+                r#"{{"schema_version":1,"crash_loop_at_ms":{}}}"#,
+                now + LEDGER_CLOCK_TOLERANCE_MS - 1
+            ),
+        )
+        .expect("write");
+        let (ledger, notes) = CrashLedger::load_at(&path, now);
+        assert!(ledger.crash_loop_active(), "the last second is normal");
+        assert!(notes.is_empty(), "{notes:?}");
+        fs::remove_dir_all(path.parent().expect("parent")).ok();
+    }
+
+    #[test]
+    fn an_oversized_ledger_is_refused_and_kept_beside_the_new_one() {
+        // Before wave 22 this read was `fs::read`, whole. A four gibibyte `crash_state.json`
+        // would have been loaded into the service at start-up — the one process that is
+        // supposed to stay under 25 MB while it protects the machine.
+        let path = temp_path("oversize");
+        let file = fs::File::create(&path).expect("create");
+        file.set_len(crate::robust::MAX_ARTIFACT_BYTES + 1)
+            .expect("grow");
+        drop(file);
+
+        let (mut ledger, notes) = CrashLedger::load_at(&path, 5_000);
+        assert!(
+            notes.iter().any(|note| note.contains("larger than")),
+            "the size is named: {notes:?}"
+        );
+        assert!(*ledger.state() == CrashState::default());
+        assert_eq!(ledger.preserved(), None, "nothing moved until we rewrite");
+
+        ledger.begin_start(5_000);
+        ledger.save().expect("save");
+        let kept = ledger.preserved().expect("kept aside").to_path_buf();
+        assert!(
+            kept.file_name()
+                .expect("name")
+                .to_string_lossy()
+                .starts_with("crash_state.json.oversize-"),
+            "{}",
+            kept.display()
+        );
+        assert_eq!(
+            fs::metadata(&kept).expect("metadata").len(),
+            crate::robust::MAX_ARTIFACT_BYTES + 1,
+            "not one byte of it is lost"
+        );
+        // And the service has a real ledger again.
+        assert!(path.is_file());
+        assert_eq!(ledger.state().starts_total, 1);
+
+        // The second save does not move anything else.
+        ledger.mark_clean(9_000);
+        ledger.save().expect("save");
+        assert_eq!(ledger.preserved(), Some(kept.as_path()));
+        fs::remove_dir_all(path.parent().expect("parent")).ok();
+    }
+
+    #[test]
+    fn a_corrupt_ledger_is_kept_beside_the_new_one() {
+        let path = temp_path("corrupt_kept");
+        fs::write(&path, b"{ this was a ledger once").expect("write");
+        let (mut ledger, notes) = CrashLedger::load_at(&path, 5_000);
+        assert!(notes
+            .iter()
+            .any(|note| note.contains("could not be parsed")));
+        assert!(notes.iter().any(|note| note.contains("kept aside")));
+
+        ledger.begin_start(5_000);
+        ledger.save().expect("save");
+        let kept = ledger.preserved().expect("kept aside").to_path_buf();
+        assert!(
+            kept.file_name()
+                .expect("name")
+                .to_string_lossy()
+                .starts_with("crash_state.json.corrupt-"),
+            "{}",
+            kept.display()
+        );
+        assert_eq!(fs::read(&kept).expect("read"), b"{ this was a ledger once");
+        fs::remove_dir_all(path.parent().expect("parent")).ok();
     }
 }

@@ -199,6 +199,19 @@ pub const DIAGNOSTIC_MARKERS: &[&str] = &[
     // next cycle wrote a fresh one. Without this line the only evidence that a record ever
     // held a sighting would be the `.corrupt-*` file nobody looks for.
     "ipc_lanes_record_preserved",
+    // Hardening wave 22: the crash ledger this start could not use (too large, or not a ledger)
+    // was kept beside the new one. `crash_state_unreadable` says the history started over;
+    // this says the bytes that survived, and where.
+    "crash_state_preserved",
+    // Hardening wave 22: the watcher lost the folder it was reading. `ReadDirectoryChangesW`
+    // ends a call **successfully** with zero bytes when its buffer overflows, and fails when
+    // the folder is gone; both used to be a silent 50 ms sleep, so canary watching could stop
+    // for the life of the process with nothing in any log to say it had. These three lines are
+    // the only trace: changed-events lost, the folder lost, and the folder back.
+    "watch_overflow",
+    "watch_lost",
+    "watch_rearm_failed",
+    "watch_rearmed",
 ];
 /// Field names whose string values are never exported.
 ///

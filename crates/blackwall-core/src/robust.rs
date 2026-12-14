@@ -21,7 +21,7 @@
 //! assistant, which the Linux tests exercise in full).
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
@@ -79,15 +79,6 @@ impl JsonProblem {
     }
 }
 
-/// Reads `path` as text, repairing byte-order marks and invalid UTF-8 instead of failing.
-///
-/// Only a real I/O problem (missing file, access denied, a directory in the way) is an
-/// error; a damaged *content* is reported through [`ArtifactText::notes`].
-pub fn read_artifact_text(path: &Path) -> io::Result<ArtifactText> {
-    let bytes = std::fs::read(path)?;
-    Ok(decode_artifact(&bytes))
-}
-
 /// Largest artifact a reader will load into memory (4 MiB).
 ///
 /// Every document BlackWall writes as an artifact is measured in kilobytes: `incident.json`
@@ -95,7 +86,27 @@ pub fn read_artifact_text(path: &Path) -> io::Result<ArtifactText> {
 /// `recover_checkpoint.json`. Four mebibytes is three orders of magnitude of headroom, and it
 /// is small enough that a reader can hold the file and its decoded copy at once without
 /// touching the 25 MB idle budget the product promises (hardening wave 18).
+///
+/// Since hardening wave 22 this ceiling is **not optional**: [`read_artifact_text`] applies it
+/// itself, so a new reader cannot forget it. Wave 18 gave the dashboard a bounded read and
+/// wave 21 gave `allowlist.json` and the tamper ledger one, but the same unbounded call was
+/// still behind `crash_state.json`, `host-isolation.json`, the decoy registry, `key_candidates.json`
+/// and `recover_checkpoint.json` — five files in the service's own data folder that anything
+/// running as SYSTEM (an installer, a half-dead writer, a tool somebody left behind) can
+/// replace with four gigabytes. The rule that came out of it: **a ceiling that each caller
+/// has to remember is a ceiling some caller will not have.**
 pub const MAX_ARTIFACT_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Reads `path` as text, repairing byte-order marks and invalid UTF-8 instead of failing.
+///
+/// Only a real I/O problem (missing file, access denied, a directory in the way) or a file over
+/// [`MAX_ARTIFACT_BYTES`] is an error; a damaged *content* is reported through
+/// [`ArtifactText::notes`]. A file over the ceiling comes back as
+/// [`io::ErrorKind::InvalidData`] naming both numbers, which is the kind a caller matches on to
+/// say "too large to read" instead of "missing" or "denied".
+pub fn read_artifact_text(path: &Path) -> io::Result<ArtifactText> {
+    read_artifact_text_limited(path, MAX_ARTIFACT_BYTES)
+}
 
 /// [`read_artifact_text`] with a size ceiling, checked **before** the file is read.
 ///
@@ -133,6 +144,52 @@ pub fn read_artifact_text_limited(path: &Path, max_bytes: u64) -> io::Result<Art
         ));
     }
     Ok(decode_artifact(&bytes))
+}
+
+/// Renames `path` aside as `<file name>.<kind>-<stamp>`, returning where it went.
+///
+/// The counterpart of the read ceiling for callers that **rewrite** a file: a state file we
+/// could not read (too large, cut off, filled with something else) is about to be replaced by
+/// a fresh one, and that moment is when its bytes are worth the most — it is the only record
+/// of what happened (KH-143, KH-144). Nothing is ever deleted, and nothing but `path` is
+/// touched: the new name is derived from the file's own, so a folder holding
+/// `crash_state.json` ends up with `crash_state.json.oversize-<stamp>` beside it.
+///
+/// Best effort on purpose: the caller is about to write a fresh document and must not stop
+/// protecting because a rename failed (a read-only folder, a file somebody else holds open).
+pub fn preserve_aside(path: &Path, kind: &str) -> Option<PathBuf> {
+    if !path.exists() {
+        return None;
+    }
+    let suffix = stamp_ms();
+    for attempt in 0..8u32 {
+        let name = format!(
+            "{}.{kind}-{suffix}{}",
+            path.file_name()?.to_string_lossy(),
+            if attempt == 0 {
+                String::new()
+            } else {
+                format!("-{attempt}")
+            }
+        );
+        let target = path.with_file_name(name);
+        if target.exists() {
+            continue;
+        }
+        if std::fs::rename(path, &target).is_ok() {
+            return Some(target);
+        }
+        break;
+    }
+    None
+}
+
+/// Wall-clock milliseconds, used only to name a preserved file.
+fn stamp_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0)
 }
 
 /// Same as [`read_artifact_text`] for bytes already in memory (used by tests and callers
@@ -708,6 +765,71 @@ mod tests {
         let absent =
             read_artifact_text_limited(&dir.join("absent.json"), 1024).expect_err("missing");
         assert_eq!(absent.kind(), std::io::ErrorKind::NotFound);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_plain_reader_has_the_ceiling_built_in() {
+        // Hardening wave 22: the unbounded variant is gone. Every state file the service reads
+        // (`crash_state.json`, `host-isolation.json`, the decoy registry, `key_candidates.json`,
+        // `recover_checkpoint.json`) goes through this one function, so none of them can read a
+        // four gigabyte file into memory because a caller forgot a limit.
+        let dir = temp_dir("plain_ceiling");
+        let huge = dir.join("crash_state.json");
+        let file = std::fs::File::create(&huge).expect("create");
+        file.set_len(MAX_ARTIFACT_BYTES + 1).expect("grow");
+        drop(file);
+
+        let error = read_artifact_text(&huge).expect_err("too large");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            error.to_string().contains(&MAX_ARTIFACT_BYTES.to_string()),
+            "{error}"
+        );
+
+        // Exactly at the ceiling is still readable: the limit is a ceiling, not a margin.
+        let at_limit = dir.join("at_limit.json");
+        let file = std::fs::File::create(&at_limit).expect("create");
+        file.set_len(MAX_ARTIFACT_BYTES).expect("grow");
+        drop(file);
+        let text = read_artifact_text(&at_limit).expect("read");
+        assert_eq!(text.bytes, MAX_ARTIFACT_BYTES);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_file_we_cannot_use_is_kept_beside_the_new_one() {
+        // The rule from KH-143/KH-144, now in one place for every state file: the bytes of a
+        // file we failed to read are moved aside, never deleted, before the fresh document is
+        // written. The name says *why* and when.
+        let dir = temp_dir("preserve");
+        let path = dir.join("crash_state.json");
+        std::fs::write(&path, b"not a ledger").expect("write");
+
+        let kept = preserve_aside(&path, "corrupt").expect("kept");
+        assert!(!path.exists(), "the original is gone from its name");
+        assert!(
+            kept.file_name()
+                .expect("name")
+                .to_string_lossy()
+                .starts_with("crash_state.json.corrupt-"),
+            "{}",
+            kept.display()
+        );
+        assert_eq!(std::fs::read(&kept).expect("read"), b"not a ledger");
+        // The folder is the file's own: nothing wanders off.
+        assert_eq!(kept.parent(), Some(dir.as_path()));
+
+        // A second preservation in the same millisecond gets its own name instead of
+        // overwriting the first one.
+        std::fs::write(&path, b"second").expect("write");
+        let kept_again = preserve_aside(&path, "corrupt").expect("kept");
+        assert_ne!(kept_again, kept);
+        assert_eq!(std::fs::read(&kept).expect("read"), b"not a ledger");
+        assert_eq!(std::fs::read(&kept_again).expect("read"), b"second");
+
+        // A file that is not there is nothing to keep.
+        assert!(preserve_aside(&dir.join("absent.json"), "corrupt").is_none());
         std::fs::remove_dir_all(&dir).ok();
     }
 }

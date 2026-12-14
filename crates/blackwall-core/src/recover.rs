@@ -826,8 +826,27 @@ pub fn load_candidates(incident_dir: &Path) -> io::Result<LoadedKeys> {
         }
     };
 
+    // Hardening wave 22: the file is written by this product with at most 32 candidates
+    // (`artifacts::MAX_KEY_CANDIDATES`), and every candidate is tried against every scanned
+    // file — 4,096 files by default. A `key_candidates.json` carrying sixty thousand keys (a
+    // 4 MiB file, still inside the read ceiling) would turn the recovery wizard, which a user
+    // opens *during an incident*, into a progress bar that never moves. Eight times what the
+    // service writes is generous for a hand-edited file and keeps the work bounded; the count
+    // that was dropped is said out loud, never silently.
+    if entries.len() > MAX_LOADED_CANDIDATES {
+        loaded.warnings.push(format!(
+            "{}: {} candidates is more than this wizard will try ({}), so the first {} were kept \
+             — a file this product wrote holds at most {}",
+            file_name(&path),
+            entries.len(),
+            MAX_LOADED_CANDIDATES,
+            MAX_LOADED_CANDIDATES,
+            KEY_CANDIDATES_WRITTEN_MAX
+        ));
+    }
+
     let mut seen: BTreeMap<String, ()> = BTreeMap::new();
-    for (position, entry) in entries.iter().enumerate() {
+    for (position, entry) in entries.iter().take(MAX_LOADED_CANDIDATES).enumerate() {
         let key_hex = entry
             .get("key_hex")
             .and_then(|value| value.as_str())
@@ -861,6 +880,18 @@ pub fn load_candidates(incident_dir: &Path) -> io::Result<LoadedKeys> {
 
 /// Version of `key_candidates.json` this reader understands.
 pub const KEY_CANDIDATES_SCHEMA: u64 = 1;
+
+/// Most candidates one `key_candidates.json` may contribute to a recovery run.
+///
+/// Every candidate is tried against every scanned file, so this number is the length of the
+/// wizard's worst case (see [`crate::recover::load_candidates`]).
+pub const MAX_LOADED_CANDIDATES: usize = 256;
+
+/// Most candidates the service writes into one incident (`artifacts::MAX_KEY_CANDIDATES`).
+///
+/// Repeated rather than imported because this crate is the reading half and must not depend on
+/// the service; a test in the service asserts the two numbers agree.
+pub const KEY_CANDIDATES_WRITTEN_MAX: usize = 32;
 
 /// File name of a path for a one-line warning (separator agnostic, KH-030).
 fn file_name(path: &Path) -> String {
@@ -3382,6 +3413,52 @@ mod tests {
             .warnings
             .iter()
             .any(|warning| warning.contains("duplicate")));
+    }
+
+    #[test]
+    fn a_candidate_file_full_of_keys_is_read_up_to_the_cap_and_says_so() {
+        // Hardening wave 22: every candidate is tried against every scanned file, so this file
+        // decides how long the wizard takes. The service writes at most 32; a 4 MiB document can
+        // hold tens of thousands, still inside the read ceiling.
+        let dir = temp_dir("manykeys");
+        let mut entries = Vec::new();
+        for index in 0..(MAX_LOADED_CANDIDATES + 40) {
+            // Distinct, valid AES-256 schedules (32 bytes of hex, one nibble apart).
+            let hex = format!("{:02x}", index % 256).repeat(32);
+            entries.push(format!(
+                r#"{{"key_hex":"{hex}","variant":"aes-256","source":"dump"}}"#
+            ));
+        }
+        let document = format!(
+            r#"{{"schema_version":1,"candidate_count":{},"candidates":[{}]}}"#,
+            entries.len(),
+            entries.join(",")
+        );
+        fs::write(dir.join("key_candidates.json"), document).expect("write");
+
+        let loaded = load_candidates(&dir).expect("load");
+        assert_eq!(loaded.candidates.len(), MAX_LOADED_CANDIDATES);
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("more than this wizard will try")),
+            "{:?}",
+            loaded.warnings
+        );
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|warning| warning
+                    .contains(&format!("{} candidates", MAX_LOADED_CANDIDATES + 40))),
+            "the real count is named: {:?}",
+            loaded.warnings
+        );
+        // The ceiling is a ceiling, not a target: eight times what the service writes, and well
+        // inside the number that would make a 4 MiB document of keys.
+        const { assert!(MAX_LOADED_CANDIDATES >= 8 * KEY_CANDIDATES_WRITTEN_MAX) };
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
