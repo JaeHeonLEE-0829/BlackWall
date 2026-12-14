@@ -1293,7 +1293,7 @@ Set-Content -LiteralPath $CountPath -Value ("done " + [string]$served) -Encoding
         #     the impostor is still up:
         #       (a) `--pipe-selfcheck` — the same claim as a one-shot — names the impostor, its
         #           pid and the free lane, and exits 3,
-        #       (b) the doctor's fifteenth check reports the lane as a failure with the pid,
+        #       (b) the doctor's `ipc-pipe` check reports the lane as a failure with the pid,
         #       (c) a real console service started against a throwaway data folder logs
         #           `ipc_pipe_squatted` for the held lane, claims the free one, and **still
         #           answers on the free lane**: a stranger must not be able to take BlackWall's
@@ -1334,7 +1334,7 @@ Set-Content -LiteralPath $CountPath -Value ("done " + [string]$served) -Encoding
             }
         }
 
-        # (b) The doctor reports the same fact as its fifteenth check.
+        # (b) The doctor reports the same fact as its `ipc-pipe` check.
         $squatDoctorRun = Invoke-Svc -SvcArgs @(
             "--doctor", "--json", "--no-repair",
             "--intel-dir", (Join-Path $squatDir "intel"),
@@ -2410,7 +2410,7 @@ Set-Content -LiteralPath $CountPath -Value ("done " + [string]$served) -Encoding
         $elevSchema = Get-JsonField -Document $elevDocument -Name "schema_version"
         Write-Summary ("[smoke] doctor --out document: schema=" + $elevSchema + " checks=" + $elevChecks.Count)
         Assert-True -Condition ($elevSchema -eq 1) -Message ("the --out document keeps schema 1 (got " + $elevSchema + ")") | Out-Null
-        Assert-True -Condition ($elevChecks.Count -eq 15) -Message ("the --out document carries 15 checks (got " + $elevChecks.Count + ")") | Out-Null
+        Assert-True -Condition ($elevChecks.Count -eq 16) -Message ("the --out document carries 16 checks (got " + $elevChecks.Count + ")") | Out-Null
     }
 
     # (b) The tray reads it back exactly as the elevated worker would, and deletes it.
@@ -2418,7 +2418,7 @@ Set-Content -LiteralPath $CountPath -Value ("done " + [string]$served) -Encoding
     Write-Summary ("[smoke] tray --doctor-from-out: exit=" + $fromOut.ExitCode)
     Assert-True -Condition ($fromOut.ExitCode -eq 0) -Message ("--doctor-from-out reads an elevated report (got " + $fromOut.ExitCode + ")") | Out-Null
     Assert-True -Condition ($fromOut.Output.Contains("doctor overall=")) -Message ("the read-back became the doctor view model") | Out-Null
-    Assert-True -Condition ($fromOut.Output.Contains("checks=15")) -Message ("the read-back carries all 15 checks") | Out-Null
+    Assert-True -Condition ($fromOut.Output.Contains("checks=16")) -Message ("the read-back carries all 16 checks") | Out-Null
     Assert-True -Condition ($fromOut.Output.Contains("elevated=")) -Message "the read-back carries the run's own elevation field" | Out-Null
     Assert-True -Condition (Test-Path -LiteralPath $elevOut) -Message "reading a named report does not delete it (only the live repair discards its own temp file)" | Out-Null
 
@@ -4659,10 +4659,11 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
         $simEntryPath = [string](Get-JsonField -Document $simEntry -Name "image_path")
         $simEntryDigest = [string](Get-JsonField -Document $simEntry -Name "sha256")
         $plantedPath = Join-Path $SandboxDir "externally-added.exe"
-        $plantedDigest = ("a" * 64)
 
-        # (a) Somebody adds a path the service never wrote.
-        $plantedEntry = @{ image_path = $plantedPath; sha256 = $plantedDigest; added_at_ms = 1 }
+        # (a) Somebody adds a path the service never wrote — with **no digest**, which is the
+        #     shape that matters: a digest-less entry skips the detector for whatever is at that
+        #     path, so it must be counted as such and not as an ordinary decision.
+        $plantedEntry = @{ image_path = $plantedPath; added_at_ms = 1 }
         $editedDocument = @{ version = 1; entries = @($originalEntries + $plantedEntry) } | ConvertTo-Json -Depth 6
         Set-Content -LiteralPath $allowlistPath -Value $editedDocument -Encoding UTF8
 
@@ -4763,6 +4764,7 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
             Write-Summary ("[smoke] doctor allowlist-integrity: " + $integrityStatus + " " + $integrityDetail)
             Assert-True -Condition ($integrityStatus -eq "WARN") -Message ("the doctor reports the external edit as a warning (got '" + $integrityStatus + "')") | Out-Null
             Assert-True -Condition ($integrityDetail.Contains("did not come from this service")) -Message ("the doctor names who did not write the file: " + $integrityDetail) | Out-Null
+            Assert-True -Condition ($integrityDetail.Contains("1 addition(s) without a digest")) -Message ("the doctor counts the digest-less addition, which is the dangerous shape: " + $integrityDetail) | Out-Null
         }
 
         # (d) A removal is the documented user action, so it must not be tampering.
@@ -5026,6 +5028,17 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
 
             # The service notices on its next event or status read. Poll for the log line rather
             # than sleeping a fixed time: what is asserted is that it happens, not how fast.
+            #
+            # Count the reload lines already in the log first: this step runs after other
+            # removals in the same log (13b, wave 19), and the *first* `removed=1` line belongs
+            # to one of those — the answer is the newest line after this removal, not the oldest.
+            $reloadsBefore = 0
+            if (Test-Path $svcLog) {
+                $textBefore = Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue
+                if ($null -ne $textBefore) {
+                    $reloadsBefore = ([regex]::Matches($textBefore, 'msg="allowlist_reloaded"')).Count
+                }
+            }
             $reloadDeadline = (Get-Date).AddSeconds(20)
             $reloaded = $false
             $reloadLine = ""
@@ -5035,11 +5048,13 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
                 if (Test-Path $svcLog) {
                     $liveText = Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue
                     if ($null -ne $liveText) {
-                        $reloadMatch = [regex]::Match($liveText, 'msg="allowlist_reloaded"[^\r\n]*')
-                        if ($reloadMatch.Success -and $reloadMatch.Value.Contains("removed=1")) {
-                            $reloaded = $true
-                            $reloadLine = $reloadMatch.Value
-                            break
+                        $reloadMatches = [regex]::Matches($liveText, 'msg="allowlist_reloaded"[^\r\n]*')
+                        if ($reloadMatches.Count -gt $reloadsBefore) {
+                            $reloadLine = $reloadMatches[$reloadMatches.Count - 1].Value
+                            if ($reloadLine.Contains("removed=1")) {
+                                $reloaded = $true
+                                break
+                            }
                         }
                     }
                 }
@@ -5246,7 +5261,7 @@ finally {
 
     if ($script:failures -eq 0) {
         Write-Summary ("[smoke] packaging: driver staged in the MSI=" + $script:msiDriverStaged + " msi_bytes=" + $script:msiBytes + " driver_dir=" + $script:driverStagingDir)
-        Write-Summary "[smoke] RESULT: PASS - canary detection, suspension, dump, key recovery, the AES recovery assistant (dry run + byte-identical files), the extreme-condition recovery resilience (BOM, 0-byte and truncated key files, a file held open by another program, Korean/spaced names), the fifteen doctor checks (the IPC pipe-ownership check included), the offline feed-sync fallback, the WFP emergency escape (--unisolate deleting another process's filters and the live service reconciling), the retention/disk guard (--prune-only) including 0-byte and read-only quarantine artifacts, the single-instance guards for service and tray, the installer upgrade/uninstall audit, the ProgramData ACL (18 PermissionEx rows in the source and in the built MSI), kernel ETW attribution, the decoy watchdog freeze, the three-tab dashboard view model (protection cards, threat banner, timeline, recovery wizard, doctor tab), the recovery selection (--recover-only), the resumable recovery batch (--resume twice, a deleted output redone, a truncated checkpoint survived, JSONL progress on stderr), the free-space gate (a real GetDiskFreeSpaceExW plan and a rehearsed full disk refusing with exit 5 before writing a byte), the shell-restart recovery of both tray icons (TaskbarCreated re-add, folded broadcast, storm, balloon repair), the firewall-engine check and the escape hatch reporting BFE state, the doctor cleaning a stale isolation and leaving a locked database alone, the MSI unpacked content (both binaries byte-identical to the release build, the driver staged, no user data), the installer close handshake (WM_CLOSE stops the tray loop), the three --on-conflict policies (numbered neighbour, skip, no third copy on a rerun), the wizard's on-conflict choice reaching the service, the crash-history ledger and its FAIL/WARN/PASS doctor check, and the tray IPC actions (resume/terminate/host isolation) verified"
+        Write-Summary "[smoke] RESULT: PASS - canary detection, suspension, dump, key recovery, the AES recovery assistant (dry run + byte-identical files), the extreme-condition recovery resilience (BOM, 0-byte and truncated key files, a file held open by another program, Korean/spaced names), the sixteen doctor checks (the IPC pipe-ownership and allowlist-integrity checks included), the offline feed-sync fallback, the WFP emergency escape (--unisolate deleting another process's filters and the live service reconciling), the retention/disk guard (--prune-only) including 0-byte and read-only quarantine artifacts, the single-instance guards for service and tray, the installer upgrade/uninstall audit, the ProgramData ACL (18 PermissionEx rows in the source and in the built MSI), kernel ETW attribution, the decoy watchdog freeze, the three-tab dashboard view model (protection cards, threat banner, timeline, recovery wizard, doctor tab), the recovery selection (--recover-only), the resumable recovery batch (--resume twice, a deleted output redone, a truncated checkpoint survived, JSONL progress on stderr), the free-space gate (a real GetDiskFreeSpaceExW plan and a rehearsed full disk refusing with exit 5 before writing a byte), the shell-restart recovery of both tray icons (TaskbarCreated re-add, folded broadcast, storm, balloon repair), the firewall-engine check and the escape hatch reporting BFE state, the doctor cleaning a stale isolation and leaving a locked database alone, the MSI unpacked content (both binaries byte-identical to the release build, the driver staged, no user data), the installer close handshake (WM_CLOSE stops the tray loop), the three --on-conflict policies (numbered neighbour, skip, no third copy on a rerun), the wizard's on-conflict choice reaching the service, the crash-history ledger and its FAIL/WARN/PASS doctor check, the allowlist edited by something other than the service (an added entry reported, a re-bound digest put back, a removal not mistaken for tampering, the tamper record and the doctor's sixteenth check), the read-only and empty decoys repaired in place, and the tray IPC actions (resume/terminate/host isolation) verified"
     } else {
         Write-Summary ("[smoke] RESULT: FAIL - " + $script:failures + " assertion(s) failed")
     }

@@ -156,6 +156,10 @@
 | [KH-134](#kh-134-답이-프레임에-안-들어가면-정보를-버려라--보호-상태는-버리지-마라) | 답이 프레임에 안 들어가면 정보를 버려라 — 보호 상태는 버리지 마라 | `crates/blackwall-core/src/ipc.rs`(`fit_status_frame`), `crates/blackwall-svc/src/pipe_server.rs`, `crates/blackwall-tray/src/dashboard/overview.rs` | `#ipc` `#ui` `#hardening` | 2026-12-14 |
 | [KH-135](#kh-135-상한-없는-읽기는-언젠가-2-gib짜리-파일을-읽는다--증거를-읽는-코드에-천장을-두어라) | 상한 없는 읽기는 언젠가 2 GiB짜리 파일을 읽는다 — 증거를 읽는 코드에 천장을 두어라 | `crates/blackwall-core/src/robust.rs`(`read_artifact_text_limited`), `crates/blackwall-tray/src/dashboard/incident.rs` | `#rust` `#hardening` `#ui` | 2026-12-14 |
 | [KH-136](#kh-136-창-없이는-누를-수-없는-버튼은-ci가-증명할-수-없다--덤프를-같은-경로로-만들어라) | 창 없이는 누를 수 없는 버튼은 CI가 증명할 수 없다 — 덤프를 같은 경로로 만들어라 | `crates/blackwall-tray/src/main.rs`(`--print-support-bundle`), `dashboard/doctor.rs`(`record_bundle`), `scripts/ci-smoke-windows.ps1`(12e) | `#ui` `#tooling` `#hardening` | 2026-12-14 |
+| [KH-137](#kh-137-사용자의-결정을-담은-파일에서는-우리가-기록한-본문이-이겨야-한다--아니면-재승인이-되돌아간다) | 사용자의 결정을 담은 파일에서는 우리가 기록한 본문이 이겨야 한다 — 아니면 재승인이 되돌아간다 | `crates/blackwall-svc/src/allowlist.rs`(`reconcile_entries`) | `#security` `#rust` `#hardening` | 2026-12-14 |
+| [KH-138](#kh-138-동결은-사실이고-덤프는-운이다--증거-폴더를-덤프보다-먼저-만들어라) | 동결은 사실이고 덤프는 운이다 — 증거 폴더를 덤프보다 먼저 만들어라 | `crates/blackwall-core/src/pipeline.rs`, `crates/blackwall-svc/src/runtime.rs` | `#rust` `#hardening` | 2026-12-14 |
+| [KH-139](#kh-139-디코이가-있다는-것과-작동한다는-것은-다르다--읽기-전용과-0바이트를-고쳐라) | 디코이가 "있다"는 것과 "작동한다"는 것은 다르다 — 읽기 전용과 0바이트를 고쳐라 | `crates/blackwall-svc/src/decoy_guard.rs` | `#security` `#hardening` | 2026-12-14 |
+| [KH-140](#kh-140-로그-꼬리에만-남는-상태는-번들이-설명할-수-없다--마커를-상태와-같이-등록하라) | 로그 꼬리에만 남는 상태는 번들이 설명할 수 없다 — 마커를 상태와 같이 등록하라 | `crates/blackwall-svc/src/support_bundle.rs`(`DIAGNOSTIC_MARKERS`) | `#tooling` `#hardening` | 2026-12-14 |
 
 ---
 
@@ -2020,3 +2024,56 @@
   - **덤프는 창과 같은 순서**: `--print-support-bundle`은 ① `--doctor --no-repair`(창이 탭을 열 때 하는 일) ② `--support-bundle <DIR> --json` ③ 접기 ④ 탭 전체 출력 + `bundle directory=… redacted=… exists=true|false`. 실패는 `bundle_error=` + exit 3(창의 footer 문장과 같은 내용).
   - **CI는 폴더를 실제로 확인한다**: exit 0 · 버튼 `enabled=true` · `bundle directory=`의 경로가 `%LOCALAPPDATA%`(러너에서는 임시 폴더로 바꿔 둠) 아래에 **실재** · `manifest.json`이 유효 JSON이고 파일 목록이 비어 있지 않으며 `key_hex`를 담지 않음 · 화면 문장(`bundle_line=`)이 같은 폴더를 이름으로 부른다.
 - **재발 방지 주의사항**: 대시보드 버튼을 만들 때 ① 그 버튼이 실행하는 **명령·인자**를 창 없이 확인할 수 있는가 ② 결과 문장을 **한 곳**에서 만드는가(창과 덤프가 갈라지지 않게) ③ 덤프가 `--out`으로도 쓸 수 있는가(스크립트가 stdout 파이프를 소유하지 않게) ④ CI가 **산출물의 실체**(폴더·manifest)까지 확인하는가 ⑤ 실패도 **보고서에** 남는가를 확인하십시오.
+
+### [KH-137] 사용자의 결정을 담은 파일에서는 우리가 기록한 본문이 이겨야 한다 — 아니면 재승인이 되돌아간다
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/allowlist.rs`(`reconcile_entries`, `restore_recorded_decisions`, `note_tamper`, `TamperEvent`, `TamperLedger`), `crates/blackwall-svc/src/action_service.rs`(`log_allowlist_tamper`), `crates/blackwall-svc/src/main.rs`(30초 스윕)
+- **태그**: `#security` `#rust` `#hardening`
+- **상황 / 증상**: `allowlist.json`은 **두 프로세스**가 쓴다 — 서비스(`[오탐: 재개]` 결정)와 `--allowlist-remove`(삭제). Wave 17이 그 경합(고유 임시 이름·3방향 병합·실행 중 반영)을 닫았지만, 병합 규칙 자체에 두 구멍이 남아 있었다.
+  1. **재승인이 되돌아갔다**: 경로가 이미 목록에 있는데 본문이 다르면 **파일 쪽이 이겼다**. 자동 업데이트된 프로그램을 Wave 9의 안내대로 `[오탐: 재개]`로 다시 승인하면, 메모리에 새 해시를 넣고 `persist`가 파일의 **옛 해시를 다시 써서** 기억까지 되돌렸다 → 그 프로그램은 다음 쓰기에서 또 동결되고, 사용자는 같은 질문을 영원히 받는다. (실제 사용 경로다: 앱이 스스로 업데이트하면 해시 불일치 → 동결 → 재승인.)
+  2. **손으로 고친 해시가 조용히 채택됐다**: 누군가 파일에서 기존 승인의 `sha256`만 바꿔 두면, 그 승인은 **다른 바이너리**에 묶인다. 실행 중에는 로그 한 줄도, 사후에는 근거도 없었다.
+- **검증된 해결책**:
+  - 병합의 축을 "존재는 삭제가 이긴다 / **본문은 우리가 기록한 결정이 이긴다**"로 다시 정의했다(`reconcile_entries`). 디스크가 `base`와 같고 메모리가 다르면 **우리 변경**(재승인)을 쓰고, 디스크만 다르면 **외부 편집**이라 기록된 본문을 유지한다.
+  - 외부 편집은 **디스크에도 되돌린다**(`restore_recorded_decisions`): 실행 중 메모리만 지키면 재시작 때 파일이 이겨서 같은 구멍이 다시 열린다. 되돌리기는 **락 안에서 다시 읽고** 재조정하므로, 그 사이 다른 프로세스가 **추가**한 항목은 살아남는다.
+  - 남기는 것은 세 곳이다: ① `allowlist_external_tamper kind=added|modified path=… recorded=… found=… reverted=…` **경고 로그** ② `allowlist_tamper.json`(allowlist 옆, 최신 16건, `--allowlist-remove`로만 지운 삭제는 변조가 아니다) ③ `--doctor` **16번째 `allowlist-integrity`**(7일 안의 편집은 WARN, 지나면 PASS — 기록은 남는다).
+  - **추가는 그대로 채택한다**(손으로 쓴 항목은 예전부터 `allowed_no_digest`로 honored). 대신 `digestless`(다이제스트 없는 추가 = 그 경로의 **무엇이든** 탐지를 건너뛴다)를 따로 세서 문장에 넣는다. 채택을 막으면 사용자가 도구로 추가한 정당한 항목이 사라지는 쪽으로 틀린다 — 틀릴 방향은 **기록하고 알리는** 쪽이어야 한다.
+- **재발 방지 주의사항**: 사용자의 결정을 담은 파일의 병합을 설계할 때 ① **존재**와 **본문**을 따로 정했는가 ② 본문 충돌의 승자가 "지금 파일"이면 **사용자가 같은 결정을 다시 내릴 수 있는가**(재승인이 되돌아가지 않는가) ③ 외부 편집을 **디스크에도** 되돌리는가(메모리만 지키면 재시작이 진다) ④ 되돌리기가 **다시 읽고 병합**하는가(그 사이의 정당한 쓰기를 지우지 않게) ⑤ 무엇을 **변조로 보지 않을지**(문서화된 사용자 조치)를 정했는가를 확인하십시오.
+
+### [KH-138] 동결은 사실이고 덤프는 운이다 — 증거 폴더를 덤프보다 먼저 만들어라
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `crates/blackwall-core/src/pipeline.rs`(`DefenderPipeline::respond`, `ResponseStep::Failed`), `crates/blackwall-core/src/traits.rs`(`MockProcessControl::fail_dump_for`), `crates/blackwall-svc/src/runtime.rs`(`respond_critical`)
+- **태그**: `#rust` `#hardening`
+- **상황 / 증상**: 응답 파이프라인은 `root_suspended`일 때만 덤프하고, **덤프가 성공했을 때만** `quarantine_dir`을 채웠다. 그런데 사건 기록(`incident.json`·`key_candidates.json`)은 `quarantine_dir`이 있을 때만 쓰인다. 그래서 덤프가 실패하면 — 보호 프로세스, 동결된 사이 다른 제품이 종료, 디스크 참 — **프로세스는 실제로 동결됐는데 증거가 하나도 남지 않았다**: 대시보드 사건 목록에 없고, 지원 번들에 폴더가 없고, 사용자는 "왜 멈췄는지"를 물을 곳이 없다. 동결은 사용자 기계에서 **이미 일어난 일**이고, 덤프는 그 뒤에 오는 **운에 가까운 단계**다.
+- **검증된 해결책**:
+  - 격리 폴더를 **덤프 전에** 만든다(`create_dir_all`). 폴더 생성 실패도 `ResponseStep::Failed{stage:"quarantine_dir"}` + `errors`로 남기고 계속한다.
+  - 그러면 `quarantine_dir = Some`, `dump = None`인 조합이 정상 상태가 되고, `incident.json`이 `dump: null`·`errors: ["…no longer readable"]`·`response_steps: [… "failed:dump:…"]`로 쓰인다. `key_candidates.json`은 `scan_error: "dump not found"`로 **왜 후보가 없는지**를 말한다(빈 후보 목록은 "키가 없었다"로 읽힌다).
+  - 테스트는 mock에 `fail_dump_for(pid)`를 넣어 **Linux에서** 두 층을 고정한다: 코어(폴더가 생기고 `Failed{stage:"dump"}` 단계가 남는다) + 서비스(`incident.json`의 `frozen=true`·`dump=null`·오류 문장·실패 단계).
+- **재발 방지 주의사항**: "동결 → 격리 → 덤프"처럼 **성공이 보장되지 않는 단계 뒤에 증거 쓰기**를 두었을 때 ① 증거의 조건이 그 단계의 성공인가 ② 실패하면 사용자는 **무엇을 보고** 상황을 아는가 ③ 실패 자체가 **문서에 단계로** 남는가 ④ 빈 결과(후보 0건)와 **못 읽음**을 구분하는 문장이 있는가를 확인하십시오. 동결처럼 **되돌릴 수 없는 조치**의 증거는 그 조치에 붙여야 한다.
+
+### [KH-139] 디코이가 "있다"는 것과 "작동한다"는 것은 다르다 — 읽기 전용과 0바이트를 고쳐라
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/decoy_guard.rs`(`inspect`, `HealReport::damaged/repaired/written`, `restore_writable`), `crates/blackwall-svc/src/main.rs`(`decoy_repaired`), `scripts/ci-smoke-windows.ps1`(10d-quinquies-2)
+- **태그**: `#security` `#hardening`
+- **상황 / 증상**: 자가치유는 **없어진** 디코이만 되살렸다(`symlink_metadata` → `NotFound`). 그런데 디코이의 일은 **쓰이면 알리는 것**이다. ① 어떤 도구가 디코이를 **읽기 전용**으로 만들어 두면 랜섬웨어의 쓰기가 실패해 **알림이 생기지 않는다**(트립와이어가 조용히 꺼진다) ② Defender 격리·중단된 쓰기가 남긴 **0바이트 스텁**은 "존재"하므로 영원히 그대로 남고, `--doctor data-dir`도 "있다"고만 셌다 ③ 읽기 전용 디코이는 "있으니 괜찮다"는 답을 만든다 — 가장 나쁜 종류의 초록불이다.
+- **검증된 해결책**:
+  - 존재 검사 루프에서 한 단계 더 묻는다: `metadata.permissions().readonly()` → `read_only`, `metadata.len() == 0` → `empty`. 둘 다 `HealReport.damaged`로 **이름과 이유**를 남긴다.
+  - **읽기 전용**은 속성만 되돌리고(내용은 건드리지 않는다) `repaired`에 넣는다. 크로스 플랫폼 함정: Rust의 `Permissions::set_readonly(false)`는 Unix에서 **world-writable(666)**이 된다(clippy `permissions_set_readonly_false`) → Unix는 `mode | 0o200`(소유자 쓰기 비트)만, Windows는 읽기 전용 **속성 비트**를 지운다.
+  - **0바이트**는 파일을 지우고 `deploy_canaries`가 정규 문서 바이트로 다시 쓰게 한다(`deploy`는 존재하는 파일을 건너뛰므로 지우지 않으면 영원히 빈 파일이다). 결과는 `healed`로 센다(없어진 것을 되살린 것과 같은 사건).
+  - 예산·스래싱 규칙(시간당 12회, 30초 간격)을 **그대로** 적용한다 — 속성을 계속 되돌리는 폴더도 "계속 지우는 폴더"와 같은 종류의 싸움이다. 로그는 `decoy_repaired`(`summary` + `paths` + `damaged`), 번들 마커 인덱스에도 등록.
+  - CI: `--decoy-heal-check <DIR> --json`이 이제 `damaged`/`repaired`를 낸다. 깨끗한 폴더 → 한 디코이 `ReadOnly` 속성, 한 디코이 0바이트 → `damaged=2 repaired=1 healed=1`, 두 파일이 실제로 고쳐졌는지(속성 비트 0, 크기 > 0) → 세 번째 실행은 `repaired=0 healed=0`.
+- **재발 방지 주의사항**: "있으면 된다"로 검사하던 자원(디코이·카나리·센티넬)을 다시 볼 때 ① 그 자원이 **무엇을 하면 일이 되는지**(쓰기·읽기·실행) ② 그 동작이 **속성·크기·권한** 때문에 불가능해질 수 있는가 ③ 불가능한 상태를 "존재한다"고 세는 검사가 있는가 ④ 고칠 때 **내용**을 건드리는가 **속성**만 건드리는가 ⑤ 되돌리기가 **다시 싸우는 루프**가 되지 않게 예산을 공유하는가를 확인하십시오.
+
+### [KH-140] 로그 꼬리에만 남는 상태는 번들이 설명할 수 없다 — 마커를 상태와 같이 등록하라
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/support_bundle.rs`(`DIAGNOSTIC_MARKERS`, `collect_json_copy`)
+- **태그**: `#tooling` `#hardening`
+- **상황 / 증상**: `logs/highlights.json`은 `DIAGNOSTIC_MARKERS`에 **등록된** 이름만 전 로그에서 센다(400줄 꼬리가 스크롤로 잃는 한 줄짜리 상태를 살리려고 Wave 16이 만든 장치). 그런데 Wave 18이 만든 `ipc_pipe_squatted`·`ipc_pipe_dual_service`·`ipc_pipe_holder_unknown`·`ipc_status_trimmed`는 **로그에는 있는데 목록에는 없었다** — 폭주 중에 한 번 쓰이고 밀려나면 번들은 그 사실을 영원히 모른 채 도착한다. 목록을 만든 규칙("상태가 생길 때 등록한다")이 다음 웨이브에서 지켜지지 않은 것이다.
+- **검증된 해결책**:
+  - 네 마커 + Wave 19의 `allowlist_external_tamper`·`decoy_repaired`를 등록했다. 목록은 **데이터**이므로(동작 변화 없음) 0건인 마커도 `count=0` 행으로 남는다 — "이 로그에 `ipc_pipe_squatted`가 없다"가 답이다.
+  - 상태 파일이 있으면 번들에 **문서로** 복사한다: `allowlist-tamper.json`(없으면 `missing`에 이름이 남는다 — "기록이 없다"와 "담지 않았다"를 구분).
+  - 새 상태를 만드는 웨이브는 **같은 커밋에서** 마커를 등록하는 것이 규칙이다(체크리스트: 새 `logger.warn/info` 이름이 한 줄짜리 상태인가? 그렇다면 마커 목록에 넣는다).
+- **재발 방지 주의사항**: 진단 번들이 "로그 꼬리 + 마커 색인" 구조라면 ① 새 상태 이름을 **누가 언제** 등록하는가 ② 등록되지 않은 이름을 잡아내는 검사가 있는가(예: 소스의 `logger.*("...")` 목록과 마커 목록의 차집합) ③ 마커가 0건일 때도 행이 남는가 ④ 새 **상태 파일**이 생겼을 때 번들·닥터·대시보드 세 곳이 같은 사실을 말하는가를 확인하십시오.
