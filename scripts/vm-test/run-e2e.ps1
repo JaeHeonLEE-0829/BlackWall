@@ -534,10 +534,15 @@ function Test-MsiSuccess {
 function Get-BlackWallProducts {
     # ARP entries. Read from the registry directly: Get-Package can be slow and needs the
     # MSI provider cache, and WMI is avoided on purpose (KH-021).
-    $roots = @(
+    #
+    # `-Roots` exists so the helper can be tested without touching HKLM: the test
+    # (scripts/vm-test/Test-RunE2eHelpers.ps1) seeds a throwaway key under HKCU and reads it
+    # back. The default is the two real ARP roots.
+    param([string[]]$Roots = @(
         "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
         "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"
-    )
+    ))
+    $roots = @($Roots)
     $found = @()
     foreach ($root in $roots) {
         if (-not (Test-Path $root)) { continue }
@@ -557,7 +562,103 @@ function Get-BlackWallProducts {
             }
         }
     }
-    return $found
+    # Issue #8: Windows PowerShell 5.1 unrolls a one-element array on the way out of a function,
+    # so `$products = Get-BlackWallProducts` handed back a bare psobject and `.Count` was `$null`
+    # on the VM (measured there: one ARP entry, `$null` count, so "Programs and Features entry
+    # present" failed although the entry was there). The unary comma returns the array itself —
+    # `@(...)` at every call site says the same thing from the other side, and both are kept so a
+    # future edit that drops one still holds.
+    return ,$found
+}
+
+function Describe-AclRule {
+    # One access-control entry as a line the VM log can be read from (issue #8): the permission
+    # *value*, whether it is inherited, the inheritance/propagation flags and the SID — everything
+    # the diagnosis needs, so the next run does not have to guess which entry failed.
+    #
+    # It takes both the numeric mask and the parsed rule because `FileSystemRights` prints as a
+    # localized, comma-joined flag list whose meaning depends on the display language, while the
+    # number is what the write mask is compared against.
+    param([string]$Sid, [int64]$Rights, $Rule)
+    $inheritance = "not-readable"
+    $propagation = "not-readable"
+    $isInherited = "not-readable"
+    $rightsText = "not-readable"
+    try { $inheritance = [string]$Rule.InheritanceFlags } catch { }
+    try { $propagation = [string]$Rule.PropagationFlags } catch { }
+    try { $isInherited = [string]([bool]$Rule.IsInherited) } catch { }
+    try { $rightsText = [string]$Rule.FileSystemRights } catch { }
+    return ("SID=" + $Sid + " rights=0x" + $Rights.ToString("X8") + " (" + $rightsText + ") isInherited=" + $isInherited + " inheritance=" + $inheritance + " propagation=" + $propagation)
+}
+
+function Get-DataFolderAclReport {
+    # Reads one data folder's DACL and answers what the product promises about it, with the entries
+    # that break a promise already named (issue #8).
+    #
+    # `icacls` output is localized (KH-063-adjacent trap), so the rules are read with .NET and the
+    # built-in groups are compared by SID: BUILTIN\Users = S-1-5-32-545, everyone = S-1-1-0,
+    # authenticated users = S-1-5-11, CREATOR OWNER = S-1-3-0.
+    #
+    # Four questions, because three of them passed while the fourth failed on the VM:
+    #   Protected     - `AreAccessRulesProtected`: the parent's ACEs stop arriving (the one the
+    #                   installer could not set before `--harden-data-acl` existed),
+    #   UsersRead     - the unelevated tray can still open incident.json,
+    #   UsersCanWrite - a standard user cannot change the allowlist or plant a rule bundle,
+    #   SystemFull    - the service can work in its own folder.
+    param([string]$Path)
+    $usersSid = "S-1-5-32-545"
+    $systemSid = "S-1-5-18"
+    $creatorOwnerSid = "S-1-3-0"
+    $writeMask = 0x10000000 -bor 0x40000000 -bor 0x00080000 -bor 0x00040000 -bor 0x00010000 -bor 0x00000010 -bor 0x00000004 -bor 0x00000002
+    $report = New-Object psobject -Property @{
+        Path = $Path
+        Protected = $false
+        Owner = ""
+        UsersRead = $false
+        UsersCanWrite = $false
+        SystemFull = $false
+        InheritedRules = 0
+        RuleCount = 0
+        Findings = @()
+        Error = ""
+        Summary = ""
+    }
+    try {
+        $acl = Get-Acl -LiteralPath $Path
+        $report.Protected = [bool]$acl.AreAccessRulesProtected
+        if ($null -ne $acl.Owner) { $report.Owner = [string]$acl.Owner }
+        $findings = @()
+        $usersMask = [int64]0
+        foreach ($rule in @($acl.Access)) {
+            $report.RuleCount = $report.RuleCount + 1
+            if ($rule.AccessControlType -ne "Allow") { continue }
+            $sid = ""
+            try { $sid = $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch { $sid = [string]$rule.IdentityReference }
+            $rights = [int64]0
+            try { $rights = [int64]$rule.FileSystemRights } catch { $rights = [int64]0 }
+            $inherited = $false
+            try { $inherited = [bool]$rule.IsInherited } catch { $inherited = $false }
+            if ($inherited) { $report.InheritedRules = $report.InheritedRules + 1 }
+            if ($sid -eq $systemSid -and ($rights -band 0x1F01FF) -eq 0x1F01FF) { $report.SystemFull = $true }
+            if ($sid -eq $usersSid) {
+                if ($rights -ne 0) { $usersMask = $usersMask -bor $rights }
+                if (($rights -band 0x00020089) -ne 0 -and -not $inherited) { $report.UsersRead = $true }
+            }
+            $mayWrite = (($rights -band $writeMask) -ne 0)
+            if ($mayWrite -and ($sid -eq $usersSid -or $sid -eq "S-1-1-0" -or $sid -eq "S-1-5-11" -or $sid -eq $creatorOwnerSid)) {
+                $report.UsersCanWrite = $true
+            }
+            if ($inherited -or ($mayWrite -and ($sid -eq $usersSid -or $sid -eq "S-1-1-0" -or $sid -eq "S-1-5-11" -or $sid -eq $creatorOwnerSid))) {
+                $findings += (Describe-AclRule -Sid $sid -Rights $rights -Rule $rule)
+            }
+        }
+        $report.Findings = @($findings)
+        $report.Summary = ("protected=" + $report.Protected + " owner=" + $report.Owner + " rules=" + $report.RuleCount + " inherited=" + $report.InheritedRules + " usersMask=0x" + $usersMask.ToString("X8"))
+    } catch {
+        $report.Error = $_.Exception.Message
+        $report.Summary = "unreadable: " + $_.Exception.Message
+    }
+    return $report
 }
 
 function Assert-SandboxPath {
@@ -804,7 +905,7 @@ function Invoke-InstallSection {
     $section = "install"
     $service = Resolve-ServiceName
 
-    $previousProducts = Get-BlackWallProducts
+    $previousProducts = @(Get-BlackWallProducts)
     if ($previousProducts.Count -gt 0) {
         Add-Info ("existing BlackWall product(s): " + (($previousProducts | ForEach-Object { $_.DisplayName + " " + $_.DisplayVersion }) -join "; "))
     }
@@ -813,7 +914,7 @@ function Invoke-InstallSection {
         $previousExit = Invoke-Msi -PackagePath (Resolve-Path -LiteralPath $PreviousMsiPath).Path -LogPath (Join-Path $workDir "previous-install.log")
         Add-Check -Section $section -Name "previous version installs" -Condition (Test-MsiSuccess -ExitCode $previousExit) -Detail ("msiexec exit " + $previousExit) | Out-Null
         $previousVersion = ""
-        $previousEntries = Get-BlackWallProducts
+        $previousEntries = @(Get-BlackWallProducts)
         if ($previousEntries.Count -gt 0) { $previousVersion = $previousEntries[0].DisplayVersion }
         Add-Info ("installed previous version: " + $previousVersion)
         Start-Sleep -Seconds 3
@@ -894,43 +995,34 @@ function Invoke-InstallSection {
     }
     Add-Check -Section $section -Name "HKLM\SOFTWARE\BlackWall records the data folders" -Condition $dataRegistryOk -Detail "DataDir/QuarantineDir/IntelDir/ProtectedDir" | Out-Null
 
-    # Data folder ACL (hardening wave 12). The allowlist and the rule bundles live in
-    # %ProgramData%\BlackWall, so a standard user who could write there could decide what
-    # BlackWall protects. The MSI authors an explicit ACL (SYSTEM/Administrators full,
-    # Users read-only); this reads the installed DACL back instead of trusting the source.
+    # Data folder ACL (hardening wave 12, made real in issue #8). The allowlist and the rule
+    # bundles live in %ProgramData%\BlackWall, so a standard user who could write there could
+    # decide what BlackWall protects.
     #
-    # `icacls` output is localized (KH-063-adjacent trap), so the rules are read with .NET
-    # and the built-in groups are compared by SID: BUILTIN\Users = S-1-5-32-545.
-    $usersSid = "S-1-5-32-545"
-    $systemSid = "S-1-5-18"
-    $writeMask = 0x10000000 -bor 0x40000000 -bor 0x00080000 -bor 0x00040000 -bor 0x00010000 -bor 0x00000010 -bor 0x00000004 -bor 0x00000002
+    # The package writes the explicit entries and then runs `blackwall-svc --harden-data-acl`,
+    # which **protects** the DACL — without that the entries sit beside the ones inherited from
+    # `C:\ProgramData` (`(A;CIID;DCLCRPCR;;;BU)` and `(A;OICIIOID;GA;;;CO)`), which is exactly what
+    # the VM measured. So the protection flag is a check of its own now, and a failure prints the
+    # entries that broke a promise instead of a bare boolean.
     $aclRoots = @($programDataBlackWall) + @($folders | ForEach-Object { Join-Path $programDataBlackWall $_ })
     foreach ($aclRoot in $aclRoots) {
         if (-not (Test-Path -LiteralPath $aclRoot)) { continue }
         $label = Split-Path -Leaf $aclRoot
-        $usersExplicitRead = $false
-        $usersCanWrite = $false
-        $systemFull = $false
-        $aclError = ""
-        try {
-            $acl = Get-Acl -LiteralPath $aclRoot
-            $rules = @($acl.Access) | Where-Object { $_.AccessControlType -eq "Allow" }
-            foreach ($rule in $rules) {
-                $sid = ""
-                try { $sid = $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch { $sid = [string]$rule.IdentityReference }
-                if ($sid -eq $systemSid -and ($rule.FileSystemRights -band 0x1F01FF) -eq 0x1F01FF) { $systemFull = $true }
-                if ($sid -ne $usersSid) { continue }
-                if (($rule.FileSystemRights -band $writeMask) -ne 0) { $usersCanWrite = $true }
-                if (($rule.FileSystemRights -band 0x00020089) -ne 0 -and -not $rule.IsInherited) { $usersExplicitRead = $true }
-            }
-        } catch {
-            $aclError = $_.Exception.Message
+        $report = Get-DataFolderAclReport -Path $aclRoot
+        $detail = $report.Summary
+        if (@($report.Findings).Count -gt 0) {
+            $detail = $detail + " | " + ((@($report.Findings)) -join " ; ")
         }
-        Add-Check -Section $section -Name ("data ACL: Users can read " + $label) -Condition ($usersExplicitRead -and [string]::IsNullOrEmpty($aclError)) -Detail ($usersSid + " " + $aclError) | Out-Null
-        Add-Check -Section $section -Name ("data ACL: Users cannot write " + $label) -Condition (-not $usersCanWrite -and [string]::IsNullOrEmpty($aclError)) -Detail "no Write/Modify/FullControl/Delete/CreateFile right for BUILTIN\Users" | Out-Null
-        Add-Check -Section $section -Name ("data ACL: SYSTEM owns " + $label) -Condition ($systemFull -and [string]::IsNullOrEmpty($aclError)) -Detail $systemSid | Out-Null
+        Add-Check -Section $section -Name ("data ACL: DACL protected (no inherited rules) " + $label) -Condition ($report.Protected -and [string]::IsNullOrEmpty($report.Error)) -Detail $detail | Out-Null
+        Add-Check -Section $section -Name ("data ACL: Users can read " + $label) -Condition ($report.UsersRead -and [string]::IsNullOrEmpty($report.Error)) -Detail $detail | Out-Null
+        Add-Check -Section $section -Name ("data ACL: Users cannot write " + $label) -Condition ((-not $report.UsersCanWrite) -and [string]::IsNullOrEmpty($report.Error)) -Detail $detail | Out-Null
+        Add-Check -Section $section -Name ("data ACL: SYSTEM owns " + $label) -Condition ($report.SystemFull -and [string]::IsNullOrEmpty($report.Error)) -Detail $detail | Out-Null
+        if (@($report.Findings).Count -gt 0) {
+            Add-Info ("data ACL detail " + $label + ": " + ((@($report.Findings)) -join " ; "))
+        }
     }
     Add-Info "a standard user writing to %ProgramData%\BlackWall must fail with ACCESS_DENIED; one-line manual check (not elevated): cmd /c echo x > \"%ProgramData%\BlackWall\probe.txt\""
+    Add-Info "the descriptor the install must end on: blackwall-svc --harden-data-acl / install_layout::DATA_FOLDER_SDDL = O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)"
 
     # Phase 3: the MSI stages the minifilter when it was built with -d DriverDir. Its
     # presence is not a requirement for every MSI (a driver-less build is valid), so the
@@ -972,7 +1064,7 @@ function Invoke-InstallSection {
     Add-Check -Section $section -Name "tray logon auto-start registered (HKLM Run)" -Condition $runOk -Detail $runValue | Out-Null
 
     # ARP entry / version.
-    $products = Get-BlackWallProducts
+    $products = @(Get-BlackWallProducts)
     Add-Check -Section $section -Name "Add/Remove Programs entry present" -Condition ($products.Count -ge 1) -Detail (($products | ForEach-Object { $_.DisplayName + " " + $_.DisplayVersion }) -join "; ") | Out-Null
     if (-not [string]::IsNullOrWhiteSpace($PreviousMsiPath)) {
         Add-Check -Section $section -Name "major upgrade leaves exactly one product entry" -Condition ($products.Count -eq 1) -Detail ("entries=" + $products.Count) | Out-Null
@@ -1498,7 +1590,7 @@ function Invoke-UninstallSection {
         Add-Info ("ProgramData\BlackWall holds " + $leftoverCount + " runtime item(s) before uninstall (decoy copies, quarantine data)")
     }
 
-    $products = Get-BlackWallProducts
+    $products = @(Get-BlackWallProducts)
     if ($products.Count -eq 0) {
         Add-Check -Section $section -Name "product is registered before uninstall" -Condition $false -Detail "no ARP entry found" | Out-Null
         return
