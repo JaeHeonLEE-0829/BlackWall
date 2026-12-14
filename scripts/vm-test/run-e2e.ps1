@@ -6,7 +6,8 @@
     One script that proves a BlackWall build does what Phase 1 and Phase 2 promise, on a
     throwaway Windows VM (Hyper-V / VirtualBox snapshot), without any malicious code:
 
-      A. prerequisites   - Windows, elevation, PS version, safe sandbox path, binaries/MSI,
+      A. prerequisites   - VM guest identity first (see below), then Windows, elevation,
+                           PS version, safe sandbox path, binaries/MSI,
       B. one-click MSI   - installs `BlackWall-Setup-x64.msi`, then verifies the Session 0
                            service (`BlackWall`, LocalSystem, auto-start, running), the
                            crash-recovery actions authored through `util:ServiceConfig`,
@@ -42,6 +43,19 @@
                             uninstall. Needs an elevated prompt.
       * no `-MsiPath`     : runtime pipeline with the built binaries (`target\<config>`).
 
+    VM guest gate (issue #4): the first thing section A does is read the firmware identity
+    (Win32_ComputerSystem manufacturer/model, Win32_ComputerSystemProduct
+    vendor/name/version, Win32_BIOS manufacturer - never the BIOS serial number or BIOS
+    version, and every token on a word boundary; issue #3-1). On anything that is not a VM
+    guest the script stops with **exit 4 before the MSI is installed or a service runs**: an
+    MSI install registers a LocalSystem service and a Run entry, and the runtime pipeline
+    freezes processes and installs WFP filters - all of it on the machine it was started on.
+    `-ConfirmVmGuest` is the one way past an unreadable identity, and it is handed on to
+    `driver-verify.ps1` only when it was given here (KH-159, KH-160).
+
+    Exit codes: 0 = PASS, 1 = FAIL, 4 = REFUSED (not a VM guest; nothing was installed or
+    started).
+
     Known split (documented, not a bug): the installed service has no arguments, so it
     protects `%ProgramData%\BlackWall\Protected` (its Session 0 watch folder). The
     simulator refuses ProgramData by design, so the freeze/key-recovery assertions run
@@ -55,6 +69,11 @@
 
 .PARAMETER SandboxDir
     Throwaway directory the simulator may touch. Its name must contain 'BlackWallSandbox'.
+
+.PARAMETER ConfirmVmGuest
+    Assert that this computer is a throwaway VM guest. Needed only when a VM's firmware
+    identity cannot be read (the gate then says "unknown" instead of guessing). It never
+    makes a physical PC a VM: the caller states the fact, and the log records who stated it.
 
 .PARAMETER Configuration
     Cargo profile of the binaries used for the runtime pipeline.
@@ -101,6 +120,10 @@ param(
     # Phase 3: when set, the kernel minifilter section runs first through
     # scripts/vm-test/driver-verify.ps1 (needs testsigning + a built driver).
     [string]$DriverDir = "",
+
+    # Issue #4: this computer is a throwaway VM guest, stated by the caller. Only forward it
+    # to driver-verify.ps1 when it was given here - never unconditionally (KH-159, KH-160).
+    [switch]$ConfirmVmGuest,
 
     [switch]$SkipInstallCheck,
     [switch]$SkipConsolePipeline,
@@ -156,6 +179,7 @@ $script:trayProcess = $null
 $script:installed = $false
 $script:serviceWasStopped = $false
 $script:prereqOk = $true
+$script:refused = $false
 $script:traySeq = 0
 
 # ---------------------------------------------------------------- reporting helpers
@@ -209,6 +233,21 @@ function Add-Skip {
 function Add-Failure {
     param([string]$Section, [string]$Message)
     Add-Check -Section $Section -Name "unexpected error" -Condition $false -Detail $Message | Out-Null
+}
+
+function Add-Refused {
+    # A refusal is neither PASS nor FAIL: nothing was attempted, and reporting "PASS" for a
+    # run that stopped at the gate would be a lie in the artifact (issue #4). The exit code
+    # is 4 and the summary says REFUSED.
+    param([string]$Section, [string]$Name, [string]$Detail = "")
+    $script:refused = $true
+    $entry = New-Object psobject
+    $entry | Add-Member -MemberType NoteProperty -Name Section -Value $Section
+    $entry | Add-Member -MemberType NoteProperty -Name Name -Value $Name
+    $entry | Add-Member -MemberType NoteProperty -Name Status -Value "REFUSED"
+    $entry | Add-Member -MemberType NoteProperty -Name Detail -Value $Detail
+    $script:checks += $entry
+    Write-ReportLine ("[e2e] REFUSED [" + $Section + "] " + $Name + " - " + $Detail)
 }
 
 function Show-LogTail {
@@ -493,6 +532,144 @@ function Assert-SandboxPath {
     return ""
 }
 
+# ---------------------------------------------------------------- vm guest gate
+# Issue #4: the same firmware-identity gate as driver/sign-driver.ps1 and
+# scripts/vm-test/driver-verify.ps1, kept character-identical and enforced by an
+# assertion in scripts/ci-smoke-windows.ps1. Section A runs it before the MSI is
+# installed or a service is started, because both of those land on the machine this
+# script was started on.
+
+function Get-CimInstanceSafe {
+    # Get-CimInstance is the supported way and exists in PowerShell 5.1 and 7. Get-WmiObject
+    # is the fallback for a session whose CimCmdlets module did not load (it is absent from
+    # PowerShell 7, which is why it comes second). `wmic` is not used: Windows 11 24H2
+    # removed it.
+    param([string]$ClassName)
+    $instance = $null
+    try {
+        $instance = Get-CimInstance -ClassName $ClassName -ErrorAction Stop
+    } catch {
+        $instance = $null
+    }
+    if ($null -eq $instance) {
+        try {
+            $instance = Get-WmiObject -Class $ClassName -ErrorAction Stop
+        } catch {
+            $instance = $null
+        }
+    }
+    return $instance
+}
+
+function Get-VirtualMachineEvidence {
+    # Issue #2-1: "a hypervisor exists" is NOT evidence of a VM guest - Virtualization Based
+    # Security and Hyper-V report that on a physical PC too, and a hypervisor *host* is a
+    # real machine. Only the guest identity the firmware reports is used: the
+    # manufacturer/model of the computer system, the SMBIOS product vendor/name/version and
+    # the BIOS manufacturer. An unreadable identity is reported as such (the caller then
+    # needs -ConfirmVmGuest), never turned into a guess.
+    #
+    # Issue #3-1: the BIOS **serial number** and the BIOS **version** are deliberately not
+    # read any more. Those two fields hold asset tags, service tags and firmware build
+    # strings ("...VBOX...", "KVM", a vendor's "Xen" codename), and a physical PC whose
+    # serial or BIOS version happens to contain a token would have been judged a VM guest -
+    # which *opens* the gate on the machine the gate exists to protect. Only fields that
+    # name the machine's identity are compared, and every token is matched on a **word
+    # boundary** so "KVM" matches a field that says KVM, not "KVMX1234567" or a serial with
+    # the letters inside a longer word (issue #3-1).
+    $evidence = New-Object psobject
+    $evidence | Add-Member -MemberType NoteProperty -Name IsGuest -Value $false
+    $evidence | Add-Member -MemberType NoteProperty -Name Vendor -Value ""
+    $evidence | Add-Member -MemberType NoteProperty -Name Model -Value ""
+    $evidence | Add-Member -MemberType NoteProperty -Name Product -Value ""
+    $evidence | Add-Member -MemberType NoteProperty -Name Bios -Value ""
+    $evidence | Add-Member -MemberType NoteProperty -Name Detection -Value ""
+
+    $system = Get-CimInstanceSafe -ClassName "Win32_ComputerSystem"
+    $product = Get-CimInstanceSafe -ClassName "Win32_ComputerSystemProduct"
+    $bios = Get-CimInstanceSafe -ClassName "Win32_BIOS"
+
+    $vendor = ""
+    $model = ""
+    if ($null -ne $system) {
+        if ($null -ne $system.Manufacturer) { $vendor = [string]$system.Manufacturer }
+        if ($null -ne $system.Model) { $model = [string]$system.Model }
+    }
+    $productText = ""
+    if ($null -ne $product) {
+        $productText = ((([string]$product.Vendor) + " " + ([string]$product.Name) + " " + ([string]$product.Version))).Trim()
+    }
+    # Issue #3-1: BIOS manufacturer only - `SerialNumber` and `SMBIOSBIOSVersion` are not
+    # read at all (see the comment above the function).
+    $biosText = ""
+    if ($null -ne $bios) {
+        if ($null -ne $bios.Manufacturer) { $biosText = ([string]$bios.Manufacturer).Trim() }
+    }
+    $evidence.Vendor = $vendor
+    $evidence.Model = $model
+    $evidence.Product = $productText
+    $evidence.Bios = $biosText
+
+    # Each field is kept apart (label + text) so the log can say *which* field named the
+    # guest, and so a word-boundary match is made against one field rather than against a
+    # concatenation where a token could straddle two adjacent values (issue #3-1).
+    $fields = @(
+        @{ Label = "system manufacturer"; Text = $vendor },
+        @{ Label = "system model"; Text = $model },
+        @{ Label = "product vendor/name/version"; Text = $productText },
+        @{ Label = "BIOS manufacturer"; Text = $biosText }
+    )
+    $readable = 0
+    foreach ($field in $fields) {
+        if (-not [string]::IsNullOrWhiteSpace([string]$field.Text)) { $readable = $readable + 1 }
+    }
+    if ($readable -eq 0) {
+        $evidence.Detection = "unknown: the machine identity could not be read"
+        return $evidence
+    }
+
+    $tokens = @(
+        "VMware",
+        "VirtualBox",
+        "VBOX",
+        "innotek",
+        "QEMU",
+        "KVM",
+        "Xen",
+        "Parallels",
+        "Virtual Machine",
+        "Hyper-V",
+        "Bochs",
+        "bhyve",
+        "OpenStack",
+        "Google Compute Engine",
+        "Amazon EC2",
+        "Droplet",
+        "HVM domU"
+    )
+    $matched = @()
+    foreach ($token in $tokens) {
+        # \b on both ends: the token must stand alone in the field. `-match` is
+        # case-insensitive by default, so `VBOX` also matches `VBox`.
+        $pattern = "\b" + [regex]::Escape($token) + "\b"
+        foreach ($field in $fields) {
+            $text = [string]$field.Text
+            if ([string]::IsNullOrWhiteSpace($text)) { continue }
+            if ($text -match $pattern) {
+                $hit = $token + " (" + [string]$field.Label + ")"
+                if ($matched -notcontains $hit) { $matched += $hit }
+            }
+        }
+    }
+    if ($matched.Count -gt 0) {
+        $evidence.IsGuest = $true
+        $evidence.Detection = "guest identity matched: " + ($matched -join ", ")
+        return $evidence
+    }
+    $evidence.Detection = "no guest identity found (manufacturer/model read as physical hardware)"
+    return $evidence
+}
+
 # ---------------------------------------------------------------- section A
 
 function Invoke-Prerequisites {
@@ -505,8 +682,37 @@ function Invoke-Prerequisites {
     Add-Info ("OS            : " + [System.Environment]::OSVersion.VersionString + " (" + [System.Environment]::MachineName + ")")
     Add-Info ("PowerShell    : " + $PSVersionTable.PSVersion.ToString())
 
-    $isWindows = ($env:OS -eq "Windows_NT")
-    if (-not (Add-Check -Section $section -Name "running on Windows" -Condition $isWindows -Detail ([System.Environment]::OSVersion.VersionString))) {
+    # ---- vm guest gate (issue #4)
+    # Section B installs an MSI (LocalSystem auto-start service, ProgramData folder, logon Run
+    # entry) and section C freezes processes and installs WFP filters. Both land on whatever
+    # machine this script was started on, and section D's uninstall is the only way back - one
+    # that -SkipUninstall or a failed removal skips. So the firmware identity is read before
+    # anything is attempted, exactly as driver\sign-driver.ps1 and driver-verify.ps1 do it,
+    # and a non-guest stops the run with exit 4 (nothing installed, nothing started).
+    $vm = Get-VirtualMachineEvidence
+    Add-Info ("vm guest      : " + $vm.IsGuest + " (" + $vm.Detection + ")")
+    Add-Info ("vm identity   : manufacturer='" + $vm.Vendor + "' model='" + $vm.Model + "' product='" + $vm.Product + "' bios='" + $vm.Bios + "'")
+    Add-Info "vm identity fields: system manufacturer, system model, product vendor/name/version, BIOS manufacturer (BIOS serial number and BIOS version are not compared; tokens match on word boundaries - issue #3-1)"
+    if ($ConfirmVmGuest) {
+        Add-Info "vm guest asserted by -ConfirmVmGuest: the caller states this computer is a throwaway VM guest"
+    }
+    if (-not $vm.IsGuest -and -not $ConfirmVmGuest) {
+        Add-Refused -Section $section -Name "VM guest identity" -Detail $vm.Detection
+        Add-Info "REFUSED: this computer did not identify itself as a virtual machine guest."
+        Add-Info "REFUSED: run it inside the disposable Windows 11 VM, or pass -ConfirmVmGuest when a VM's firmware identity cannot be read."
+        Add-Info "REFUSED: nothing was installed, registered or started; this report is all this run did."
+        Add-Info "RESULT: REFUSED (not a VM guest)"
+        exit 4
+    }
+    $vmDetail = $vm.Detection
+    if ($ConfirmVmGuest -and -not $vm.IsGuest) { $vmDetail = "asserted by -ConfirmVmGuest (" + $vm.Detection + ")" }
+    Add-Check -Section $section -Name "VM guest identity" -Condition $true -Detail $vmDetail | Out-Null
+
+    # Not `$isWindows`: that is an automatic variable in PowerShell 6+ (read-only), so a run
+    # under pwsh 7 died here with "Cannot overwrite variable IsWindows" before any check could
+    # report it (found while testing the issue #4 gate under pwsh 7).
+    $onWindows = ($env:OS -eq "Windows_NT")
+    if (-not (Add-Check -Section $section -Name "running on Windows" -Condition $onWindows -Detail ([System.Environment]::OSVersion.VersionString))) {
         throw "run-e2e.ps1 must run on Windows"
     }
 
@@ -1326,6 +1532,7 @@ function Write-SummaryReport {
 
     $result = "PASS"
     if ($script:failures -gt 0) { $result = "FAIL" }
+    if ($script:refused -and $script:failures -eq 0) { $result = "REFUSED" }
     Write-ReportLine ("RESULT: " + $result)
     Write-ReportLine ("report: " + $ReportPath)
     Write-ReportLine ("json  : " + $ReportJson)
@@ -1369,7 +1576,23 @@ function Invoke-DriverSection {
     $driverSandbox = $SandboxDir + "_flt"
     Add-Info ("running driver verification: " + $driverSandbox)
     $driverLog = Join-Path $artifactsDir ("driver-verify-" + $stamp + ".log")
-    & $scriptPath -DriverDir $DriverDir -SandboxDir $driverSandbox -Configuration $Configuration -ReportPath $driverLog
+    # Named splatting needs a hashtable (KH-160): an array would splat its elements as
+    # positional arguments, so the parameter names would arrive as values. `-ConfirmVmGuest`
+    # goes in **only when the caller gave it to this script** - forwarding it unconditionally
+    # would turn driver-verify.ps1's own gate off for every run (KH-159).
+    $driverParams = @{
+        DriverDir = $DriverDir
+        SandboxDir = $driverSandbox
+        Configuration = $Configuration
+        ReportPath = $driverLog
+    }
+    if ($ConfirmVmGuest) {
+        $driverParams["ConfirmVmGuest"] = $true
+        Add-Info "driver verification: -ConfirmVmGuest forwarded (it was given to run-e2e.ps1)"
+    } else {
+        Add-Info "driver verification: no -ConfirmVmGuest forwarded (driver-verify.ps1's own detection decides)"
+    }
+    & $scriptPath @driverParams
     $code = $LASTEXITCODE
     Add-Check -Section $section -Name "kernel minifilter verification" -Condition ($code -eq 0) `
         -Detail ("driver-verify.ps1 exit=" + $code + " report=" + $driverLog) | Out-Null

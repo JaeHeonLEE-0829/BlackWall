@@ -180,6 +180,8 @@
 | [KH-158](#kh-158-지우는-경로-인자는-정규화화이트리스트기존-내용-검사-뒤에만-쓴다--그리고-만든-신뢰는-되돌리는-명령을-함께-준다) | 지우는 경로 인자는 정규화·화이트리스트·기존 내용 검사 뒤에만 쓴다 — 그리고 만든 신뢰는 되돌리는 명령을 함께 준다 | `scripts/vm-test/driver-verify.ps1`(`Resolve-SafeSandboxPath`), `driver/sign-driver.ps1`(`-CleanupCert`) | `#vm-test` `#security` `#tooling` | 2026-12-14 |
 | [KH-159](#kh-159-안전-스위치를-호출자가-조건-없이-넘기면-게이트는-없는-것과-같다--호출-조건은-환경-신호로-좁혀라) | 안전 스위치를 호출자가 조건 없이 넘기면 게이트는 없는 것과 같다 — 호출 조건은 환경 신호로 좁혀라 | `scripts/ci-smoke-windows.ps1`(운전자 서명 블록), `driver/sign-driver.ps1`(`-ConfirmVmGuest`) | `#tooling` `#security` `#vm-test` | 2026-12-14 |
 | [KH-160](#kh-160-powershell-배열-스플래팅은-위치-인자다--명명-인자는-해시테이블로-넘겨라) | PowerShell 배열 스플래팅(`@array`)은 위치 인자다 — 명명 인자는 해시테이블로 넘겨라 | `scripts/ci-smoke-windows.ps1`(`$signParams`), 모든 PS 스크립트의 조건부 인자 | `#tooling` `#powershell` | 2026-12-14 |
+| [KH-161](#kh-161-게이트가-세-스크립트에-있으면-게이트도-셋이다--복제냐-공용-파일이냐는-호출-경로가-정하고-복제면-같은-텍스트를-테스트로-고정하라) | 게이트가 세 스크립트에 있으면 게이트도 셋이다 — 복제냐 공용 파일이냐는 호출 경로가 정하고, 복제면 "같은 텍스트"를 테스트로 고정하라 | `scripts/vm-test/run-e2e.ps1`, `scripts/vm-test/driver-verify.ps1`, `driver/sign-driver.ps1`, `scripts/vm-test/Test-VmGuestGate.ps1` | `#tooling` `#vm-test` `#security` | 2026-12-14 |
+| [KH-162](#kh-162-powershell-7의-iswindows는-자동-변수다--대입은-즉시-오류-그리고-lastexitcode는-정상-종료한-스크립트가-갱신하지-않는다) | PowerShell 7의 `$IsWindows`는 자동 변수다 — 대입은 즉시 오류, 그리고 `$LASTEXITCODE`는 정상 종료한 스크립트가 갱신하지 않는다 | `scripts/vm-test/run-e2e.ps1`, `scripts/vm-test/Test-VmGuestGate.ps1` | `#tooling` `#powershell` | 2026-12-14 |
 
 ---
 
@@ -1014,6 +1016,11 @@
 - **태그**: `#tooling` `#vm-test`
 - **상황 / 증상**: `.toolchain/pwsh`(7.4.6)가 들어 있는데도 `pwsh -NoProfile -Command "…"`가 `No such file or directory`를 여러 번 찍고 `The shell cannot be started. A failure occurred during initialization:`로 종료 코드 70을 낸다. `pwsh --version`만 정상이다. 원인은 이 샌드박스에 **`/etc/passwd`가 없고**(`getpwuid` 실패) `/etc`가 쓰기 불가라 만들 수도 없다는 것 — .NET 호스트가 사용자 정보를 못 읽어 초기화에 실패한다.
 - **검증된 해결책**: 로컬에서는 ① 문자열/주석을 제외한 **괄호 균형 검사**(Python)로 구조를 확인하고 ② PowerShell 문법의 최종 판정은 CI의 `Test-PowerShellSyntax`(AST 파서)에 맡긴다. 즉 KH-033의 "CI 첫 스텝 AST 검증"이 이 환경에서 유일한 문법 게이트다. 새 스크립트는 CI에서 먼저 문법을 통과시키고 나서 스모크 로직을 신뢰한다.
+- **2026-12-14 보강 — 이 컨테이너에서도 `pwsh`를 실제로 돌리는 방법을 찾았다**(이슈 #4 검증에 사용, 리포지토리 밖 `/workspace/tools`에만 둔다):
+  1. `/etc/passwd` 부재로 `getpwuid`가 실패하는 문제 → `getpwuid`/`getpwuid_r`/`getpwnam`/`getgrgid`/`getgrgid_r`를 정적 항목으로 답하는 C shim(`nsspasswd.so`, `zig cc -shared -fPIC`)을 `LD_PRELOAD`.
+  2. 그 다음에는 `.NET`이 `OutOfMemoryException at Thread.StartCore`로 죽는다 — 이 샌드박스(gVisor)는 **스택 크기를 지정한 `pthread_create`를 EINVAL로 거절**하고(256KB 스택을 쓰는 .NET 스레드풀 게이트 스레드가 전부 실패), glibc는 `clone3`이 `ENOSYS`일 때만 `clone`으로 폴백하지만 여기서는 `EINVAL`이 온다. → `pthread_create`를 감싸 **EINVAL이면 기본 8MB 스택으로 한 번 재시도**하는 shim(`thrshim.so`).
+  3. 실행: `LD_PRELOAD="/workspace/tools/nsspasswd.so /workspace/tools/thrshim.so" /workspace/.toolchain/pwsh75/pwsh -NoProfile -File <script>` → 7.5.4가 정상 동작(AST 파싱·스크립트 실제 실행·테스트 하네스 모두). `pwsh --version`만 보던 시절과 달리 **"실행해 봤다"고 말할 수 있는 근거**가 생겼다.
+  4. 주의: 이 shim은 **로컬 검증 전용**이며 리포지토리에 넣지 않는다(러너에는 멀쩡한 libc·`/etc/passwd`가 있다). 그리고 여기서 통과한 것은 **pwsh 7.5의 판정**이지 Windows PowerShell 5.1의 판정이 아니다 — 5.1 전용 동작은 여전히 Tier 2/VM이 답한다(KH-162).
 - **재발 방지 주의사항**: 이 컨테이너에서 PowerShell 스크립트를 "실행해 봤다"고 말하지 말 것. 검증 계층을 정확히 말한다(Tier 1은 Rust만, PowerShell은 Tier 2).
 
 ### [KH-060] 로그 파일을 못 여는 것은 서비스가 죽을 이유가 아니다 — 콘솔 폴백·스테일 락·중복 기동
@@ -2366,3 +2373,30 @@
   - 명명 인자는 해시테이블로 만든다: `$signParams = @{ DriverDir = $driverOut }` → 조건이 맞으면 `$signParams["ConfirmVmGuest"] = $true` → `& $signScript @signParams`. PowerShell 5.1에서도 동작하고, 스위치에는 `$true`를 넣으면 된다.
   - 호출 블록을 **가짜 실행 파일로 실제 실행하는 테스트**를 붙여 확인했다: `scripts/ci-smoke-windows.ps1`의 서명 블록을 AST(`IfStatementAst`)로 잘라 내고, 인자를 `$args`/`param`으로 찍는 가짜 `sign-driver.ps1`을 임시 `repoRoot`에 두고 네 경우(CI/비CI × exit 0/4)를 돌려 ① `-ConfirmVmGuest` 전달 여부 ② exit 4 → SKIP ③ CI에서 exit 4 → FAIL ④ 요약 문장을 고정했다.
 - **재발 방지 주의사항**: 인자를 **조건부로 조립해 외부 스크립트에 넘기는** 코드는 ① 해시테이블 스플래팅만 쓰고 ② 그 블록을 **가짜 대상으로 실제 실행**해 본다. "파싱이 통과했다"는 호출이 맞았다는 증거가 아니고, Windows 전용 스크립트는 CI에서 그 단계가 돌기 전까지 이 종류의 오류가 조용히 남는다.
+
+### [KH-161] 게이트가 세 스크립트에 있으면 게이트도 셋이다 — 복제냐 공용 파일이냐는 호출 경로가 정하고, 복제면 "같은 텍스트"를 테스트로 고정하라
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `scripts/vm-test/run-e2e.ps1`, `scripts/vm-test/driver-verify.ps1`, `driver/sign-driver.ps1`(`Get-CimInstanceSafe`, `Get-VirtualMachineEvidence`), `scripts/vm-test/Test-VmGuestGate.ps1`, `scripts/ci-smoke-windows.ps1`(`Invoke-StaticChecks`)
+- **상황 / 증상**: 이슈 #2에서 `sign-driver.ps1`·`driver-verify.ps1`에 VM 게스트 게이트를 넣었지만 `run-e2e.ps1`에는 없었다(이슈 #4). 그 스크립트는 `-MsiPath`가 있으면 MSI를 설치해 LocalSystem 자동 시작 서비스·ProgramData 폴더·로그온 Run 항목을 만들고, 없어도 빌드된 바이너리로 서비스를 띄워 **실제 프로세스를 동결하고 WFP 필터를 설치**한다. 즉 게이트가 없는 쪽이 오히려 손대는 범위가 가장 넓었다.
+- **원인**: 같은 판별 함수를 스크립트마다 복사해 넣는 방식이었고(`#2`), 세 번째 호출 지점(설치·런타임 파이프라인)을 세지 않았다. 복사본은 서로 어긋나도 **아무도 실패하지 않는다** — 한 곳만 고치면 나머지 두 곳은 조용히 옛 판별로 돌아간다.
+- **검증된 해결책**:
+  - **공용 파일로 빼지 않은 이유**: `driver/README.md`는 `driver/` 디렉터리를 그 자체로 실행하는 경로(`.\driver\sign-driver.ps1`)를 문서화하고 있고 `ci-smoke-windows.ps1`도 `driver\sign-driver.ps1`을 직접 부른다. `driver/`가 `scripts/`를 상대 경로로 참조하면 **배포·단독 실행이 깨진다**. 반면 `run-e2e.ps1`과 `driver-verify.ps1`은 같은 폴더에서 항상 함께 배포되고 `run-e2e`가 이미 `driver-verify.ps1`을 경로로 부른다. 결론: **배포 단위가 다르면 복제 + 동일성 테스트**, 같은 단위면 공용 파일. 여기서는 세 스크립트의 두 함수를 **문자 단위로 동일**하게(주석까지 같은 텍스트) 만들고, 동일성을 테스트가 강제한다.
+  - **동일성 검사**: `Test-VmGuestGate.ps1`이 각 파일을 AST로 파싱해 `FunctionDefinitionAst.Extent.Text`를 꺼내 줄바꿈·줄 끝 공백만 정규화한 뒤 비교한다(주석 한 줄만 달라도 FAIL — 그것이 "동기화 유지"의 뜻이다). 파일이 3개뿐이라 비교는 6회, 실패 시 `reference 108 lines, this copy 109 lines`처럼 **어느 복사본이 몇 줄 다른지** 말한다.
+  - **동작 검사(게이트 자체)**: 9가지 신원(GitHub 러너·VMware·VirtualBox·QEMU/KVM·Xen → 게스트 / **BIOS 일련번호에 `KVM`·BIOS 버전에 `VBOX`가 든 물리 Dell**·`KVMX1234` 커스텀 PC·ASUS 노트북 → 실제 PC / 판별 불가 → unknown)을 가짜 `Get-CimInstanceSafe`로 넣어 `IsGuest`와 `Detection`을 확인한다.
+  - **동작 검사(호출부)**: `run-e2e.ps1`의 거부 `if` 블록을 AST로 잘라 내(stub `Add-Info`/`Add-Refused`/`Add-Check` + `param($IsGuest,[switch]$ConfirmVmGuest)`) 세 경우를 실제로 실행한다 — 비게스트 → **exit 4**·`REFUSED` 기록·이후 문장 미실행, 비게스트+`-ConfirmVmGuest` → 계속, 게스트 → 계속. `Invoke-DriverSection`도 잘라 내 **가짜 `driver-verify.ps1`**에 인자를 찍게 해 `ConfirmVmGuest=off/on`과 `DriverDir` 값이 밀리지 않았는지(KH-160) 확인한다.
+  - **CI 배선**: `ci-smoke-windows.ps1`의 `Invoke-StaticChecks`가 이 테스트를 실행하고 **exit 0을 단언**한다. 스모크 본문에 로직을 인라인하지 않은 이유는 ① 같은 파일을 로컬 `pwsh`에서도 그대로 돌려 볼 수 있고 ② `scripts/vm-test/*.ps1`라서 AST 검사 대상에 자동으로 들어가기 때문이다. 테스트는 임시 폴더의 stub만 상대하므로 **어떤 러너에서 돌려도 설치·기동·로드가 없다**.
+  - **거부 기록**: 게이트에서 멈춘 실행의 리포트가 `RESULT: PASS`로 남으면 아티팩트가 거짓말을 한다. `Add-Refused`(Status `REFUSED`)를 따로 두고 요약/JSON 결과를 `REFUSED`로 쓴다(exit 4는 그대로).
+- **재발 방지 주의사항**: ① 위험한 스크립트를 세는 일은 `grep`으로 **호출 지점이 아니라 부작용**(`Invoke-Msi`, 서비스 등록, `fltmf load`, 인증서 저장소)을 기준으로 하라 — `run-e2e.ps1`은 "VM E2E"라는 이름 때문에 안전해 보였지만 실질 위험이 가장 컸다. ② 복제를 허용했다면 **동일성 검사를 같은 커밋에** 넣어라(사람이 지키는 규칙은 다음 커밋에서 깨진다). ③ 복제본 비교는 주석까지 포함해 **문자 단위**로 하라. 정규화를 많이 할수록 "동기화"의 의미가 흐려진다.
+
+### [KH-162] PowerShell 7의 `$IsWindows`는 자동 변수다 — 대입은 즉시 오류, 그리고 `$LASTEXITCODE`는 정상 종료한 스크립트가 갱신하지 않는다
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `scripts/vm-test/run-e2e.ps1`(`Invoke-Prerequisites`), `scripts/vm-test/Test-VmGuestGate.ps1`(`Invoke-Harness`)
+- **상황 / 증상**: `run-e2e.ps1`이 `$isWindows = ($env:OS -eq "Windows_NT")`로 시작했고, 이슈 #4 게이트를 `pwsh` 7.5.4로 검증하려고 실행하자 `Cannot overwrite variable IsWindows because it is read-only or constant`로 **게이트를 지나자마자 죽었다**. Windows PowerShell 5.1에는 `$IsWindows`가 없어 지금까지 드러나지 않았다(이 스크립트는 VM의 5.1에서만 돌아 CI가 볼 수 없다). 테스트 하네스 쪽에서는 `& script.ps1` 뒤에 읽은 `$LASTEXITCODE`가 **직전 실행의 4**를 그대로 들고 있어, 게이트를 통과한 경우까지 "exit 4"로 읽혔다.
+- **원인**: ① PowerShell 6+는 `$IsWindows`/`$IsLinux`/`$IsMacOS`를 읽기 전용 자동 변수로 제공하고 변수 이름 비교는 대소문자를 구분하지 않는다 — `$isWindows`도 같은 변수다. ② `$LASTEXITCODE`는 **네이티브 명령이나 `exit`를 호출한 실행**만 갱신한다. 정상 종료한 스크립트는 값을 남겨 두므로, 하네스가 연속 실행하면 이전 값이 그대로 보인다.
+- **검증된 해결책**:
+  - 지역 변수 이름을 `$onWindows`로 바꾸고, 왜 그런지 한 줄 주석을 붙인다(다음 사람이 `$isWindows`로 "정리"하지 않도록).
+  - 테스트 하네스는 호출 직전에 `$global:LASTEXITCODE = 0`으로 초기화하고, 생성한 스크립트는 마지막에 `exit 0`을 스스로 호출한다. 두 가지를 함께 두면 "정상 종료"와 "exit 0"이 같은 값이 된다.
+  - PowerShell 스크립트를 검증할 때는 **5.1과 7 양쪽**을 의식한다: 5.1에 없는 자동 변수(`$IsWindows`), 7에 없는 `Get-WmiObject`(그래서 `Get-CimInstance`가 먼저), `Set-Content -Encoding utf8`의 BOM 차이.
+- **재발 방지 주의사항**: ① Windows 전용 스크립트라도 `pwsh` 7로 **한 번은 실행**해 본다 — `$IsWindows` 같은 7의 자동 변수 충돌과 문자열 인코딩 문제가 5.1에서는 보이지 않는다. ② 테스트가 스크립트를 연속 실행해 `$LASTEXITCODE`를 읽는다면 반드시 먼저 초기화하라. ③ 자동 변수(`$args`, `$input`, `$PSItem`, `$IsWindows`)와 같은 이름의 지역 변수를 쓰지 마라.

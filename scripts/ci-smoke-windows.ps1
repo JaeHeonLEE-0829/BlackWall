@@ -509,6 +509,25 @@ function Invoke-StaticChecks {
         Assert-True -Condition ($parseErrors.Count -eq 0) -Message ("PowerShell AST parses cleanly: " + $detail) | Out-Null
     }
 
+    # 1b. The VM guest gate (BlackWall issue #4). Three scripts share one text that decides
+    #     whether this computer is a throwaway VM guest before an MSI is installed, a driver is
+    #     loaded or a certificate is trusted machine-wide. `Test-VmGuestGate.ps1` proves the
+    #     copies are identical, the detection answers guest/physical/unknown, `run-e2e.ps1`
+    #     stops with exit 4 on a non-guest, and `-ConfirmVmGuest` is forwarded to
+    #     `driver-verify.ps1` only when it was given (KH-159, KH-160). It runs the gate blocks
+    #     against stubs in a temporary folder - nothing is installed, started or loaded - and
+    #     exits 0 only when every check passed, so running it here is safe on any runner.
+    $gateTest = Join-Path $vmTestDir "Test-VmGuestGate.ps1"
+    if (-not (Test-Path $gateTest)) {
+        Write-Failure "scripts/vm-test/Test-VmGuestGate.ps1 is missing: the gate that an MSI install, a driver load and a certificate trust depend on would be unverified"
+    } else {
+        $gateOutput = (& $gateTest -RepoRoot $repoRoot 2>&1 | Out-String)
+        foreach ($gateLine in ($gateOutput -split "`r?`n")) {
+            if (-not [string]::IsNullOrWhiteSpace($gateLine)) { Write-Summary ("[smoke] | " + $gateLine) }
+        }
+        Assert-True -Condition ($LASTEXITCODE -eq 0) -Message ("the VM guest gate refuses, asserts and forwards as designed, and is one text in three scripts (gate test exit " + $LASTEXITCODE + ")") | Out-Null
+    }
+
     # 2. The WiX source must at least be well-formed XML (the toolchain may be absent).
     $wxsFiles = @()
     if (Test-Path $installerDir) {

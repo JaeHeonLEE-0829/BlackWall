@@ -331,8 +331,10 @@ function Get-FileSha256 {
 }
 
 function Get-CimInstanceSafe {
-    # Get-CimInstance exists in PowerShell 5.1 and 7; Get-WmiObject is the fallback for a
-    # session whose CimCmdlets module did not load (and is absent from PowerShell 7).
+    # Get-CimInstance is the supported way and exists in PowerShell 5.1 and 7. Get-WmiObject
+    # is the fallback for a session whose CimCmdlets module did not load (it is absent from
+    # PowerShell 7, which is why it comes second). `wmic` is not used: Windows 11 24H2
+    # removed it.
     param([string]$ClassName)
     $instance = $null
     try {
@@ -351,14 +353,21 @@ function Get-CimInstanceSafe {
 }
 
 function Get-VirtualMachineEvidence {
-    # Issue #2-1: a hypervisor merely existing is not evidence - VBS/Hyper-V report that on a
-    # physical PC and a hypervisor host is a real machine. Only the guest identity the
-    # firmware reports is used, and "cannot read it" is reported as such, never guessed.
+    # Issue #2-1: "a hypervisor exists" is NOT evidence of a VM guest - Virtualization Based
+    # Security and Hyper-V report that on a physical PC too, and a hypervisor *host* is a
+    # real machine. Only the guest identity the firmware reports is used: the
+    # manufacturer/model of the computer system, the SMBIOS product vendor/name/version and
+    # the BIOS manufacturer. An unreadable identity is reported as such (the caller then
+    # needs -ConfirmVmGuest), never turned into a guess.
     #
-    # Issue #3-1: the BIOS serial number and the BIOS version are deliberately not read (they
-    # hold asset tags and firmware build strings, and a physical PC whose serial happens to
-    # contain a token would be judged a guest - which *opens* the gate), and every token is
-    # matched on a word boundary so a short token cannot match part of a longer word.
+    # Issue #3-1: the BIOS **serial number** and the BIOS **version** are deliberately not
+    # read any more. Those two fields hold asset tags, service tags and firmware build
+    # strings ("...VBOX...", "KVM", a vendor's "Xen" codename), and a physical PC whose
+    # serial or BIOS version happens to contain a token would have been judged a VM guest -
+    # which *opens* the gate on the machine the gate exists to protect. Only fields that
+    # name the machine's identity are compared, and every token is matched on a **word
+    # boundary** so "KVM" matches a field that says KVM, not "KVMX1234567" or a serial with
+    # the letters inside a longer word (issue #3-1).
     $evidence = New-Object psobject
     $evidence | Add-Member -MemberType NoteProperty -Name IsGuest -Value $false
     $evidence | Add-Member -MemberType NoteProperty -Name Vendor -Value ""
