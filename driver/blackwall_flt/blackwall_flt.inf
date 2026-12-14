@@ -16,9 +16,16 @@
       create` + the two `Instances` registry values + `fltmc load`, which works
       with a test-signed driver in a VM that has `bcdedit /set testsigning on`.
 
-  Both register the same service name, binary path, altitude and start type, so a
-  machine configured by the script behaves exactly like a machine configured by
-  the INF.
+  Both register the same service name and binary path, and both create the
+  `Instances` values with altitude 370030 - but they deliberately differ in start
+  type. This INF registers a *boot-start* service (`StartType = 0`, boot) with a
+  `FltMgr` dependency, because the packaged product has to filter from boot. The
+  script registers the same driver on demand (`sc create ... start= demand`, no
+  `depend=`) and then calls `fltmc load`, because a test-signed image is only
+  accepted after the `testsigning` flag has been honoured and the VM run wants the
+  load under its own control. A machine configured by the script therefore has a
+  filter that was loaded by hand, not a boot-start one (issue #9-8: the comment
+  here used to claim the two paths agreed on the start type).
 --*/
 
 [Version]

@@ -24,7 +24,11 @@
          the service log shows `flt_canary_blocked` with the simulator's exact PID,
          and the simulator is frozen, not terminated,
       4. `taskkill /F` against the service fails (ObRegisterCallbacks strips
-         PROCESS_TERMINATE) while `sc stop` still works (the SCM is exempt),
+         PROCESS_TERMINATE) while `sc stop` still works (the SCM is exempt). When the kernel
+         acknowledged the policy without self-protection, the connection line names the
+         NTSTATUS (`self_protect_status=0x...`, issue #10) and the assertions that need a
+         living service - the thread probe and the clean shutdown with its `flt_blocked`
+         counter - are SKIPped instead of passed (issue #9-6, #9-7),
       4b. a thread handle opened on the service cannot suspend it (the same registration
          strips THREAD_SUSPEND_RESUME/TERMINATE/SET_CONTEXT/SET_THREAD_TOKEN, Phase 3
          Milestone 2), and the driver under test carries an Authenticode signature,
@@ -150,6 +154,10 @@ $script:skips = 0
 $script:svcProcess = $null
 $script:simProcess = $null
 $script:loaded = $false
+# Set when `taskkill /F` actually ended the service (self-protection off). A killed service
+# proves nothing about clean shutdown, the shutdown counters or its thread handles, so those
+# assertions are skipped instead of passed (issue #9-6, #9-7).
+$script:serviceKilled = $false
 
 # ---------------------------------------------------------------- reporting
 
@@ -226,10 +234,17 @@ function Test-Elevated {
 
 function Get-TestsigningState {
     # Returns the BCD testsigning value as text ('On'/'Off'), or '' when unknown.
+    # Issue #9-8: Windows 11 IoT Enterprise LTSC 2024 prints `Yes`/`No` where other builds
+    # print `On`/`Off`, so both spellings are folded here and the caller keeps comparing
+    # against 'On' only. An unfamiliar spelling is returned as written, so the run log shows
+    # it instead of the script quietly calling testsigning off.
     $output = (& bcdedit /enum "{current}" 2>&1 | Out-String)
     $match = [regex]::Match($output, "testsigning\s+(\w+)")
-    if ($match.Success) { return $match.Groups[1].Value }
-    return ""
+    if (-not $match.Success) { return "" }
+    $value = $match.Groups[1].Value
+    if ($value -eq "Yes" -or $value -eq "On") { return "On" }
+    if ($value -eq "No" -or $value -eq "Off") { return "Off" }
+    return $value
 }
 
 function Remove-ServiceKey {
@@ -244,6 +259,67 @@ function Unload-Filter {
     $code = $LASTEXITCODE
     Write-Line ("[driver-verify] fltmc unload exit=" + $code + " " + $output.Trim())
     $script:loaded = $false
+}
+
+function Remove-DriverInstall {
+    # Removes what an install attempt left behind, in the one order that always works:
+    # unload first (a loaded filter owns its service key), then the service, then the key,
+    # then the driver file. Every step tolerates a missing artefact, so the failure paths and
+    # the normal cleanup can both call it (issue #9-3: the load-failure path used to `exit 1`
+    # and leave System32\drivers\blackwall_flt.sys and the Services key on the machine).
+    Unload-Filter
+    $deleteOutput = (& sc.exe delete $serviceName 2>&1 | Out-String)
+    Write-Line ("[driver-verify] sc delete: " + $deleteOutput.Trim())
+    Remove-ServiceKey
+    if (Test-Path $systemDriver) {
+        Remove-Item -Path $systemDriver -Force -ErrorAction SilentlyContinue
+    }
+    Write-Line ("[driver-verify] install cleanup: service key present=" + (Test-Path $serviceKey) + " driver file present=" + (Test-Path $systemDriver))
+}
+
+function Get-LogFieldValue {
+    # One `key=value` field out of a service log line, or '' when the line does not carry it.
+    # The logger writes a value with spaces or '=' in quotes, so quoted values are returned
+    # without their quotes; every field this script reads (self_protected, thread_protected,
+    # self_protect_status) is a single token.
+    param([string]$Line, [string]$Field)
+    if ([string]::IsNullOrWhiteSpace($Line)) { return "" }
+    $match = [regex]::Match($Line, '(^|\s)' + [regex]::Escape($Field) + '=([^\s\x22]+)')
+    if ($match.Success) { return $match.Groups[2].Value }
+    return ""
+}
+
+function Get-LogFieldLine {
+    # The first log line that matches `Pattern`, so the fields of one event can be read
+    # together (issue #10-1: the connection line carries the NTSTATUS of the driver's
+    # ObRegisterCallbacks, and it is read here instead of asking for a kernel debugger).
+    param([string]$Path, [string]$Pattern)
+    if (-not (Test-Path $Path)) { return "" }
+    foreach ($line in (Get-Content -Path $Path -ErrorAction SilentlyContinue)) {
+        if ([string]$line -match $Pattern) { return [string]$line }
+    }
+    return ""
+}
+
+function Describe-NtStatus {
+    # The NTSTATUS values a failed ObRegisterCallbacks is known to return, in the words an
+    # operator needs. Everything else is reported as unmapped - this table is a convenience,
+    # not an authority on what happened in a particular load.
+    param([string]$Value)
+    if ([string]::IsNullOrWhiteSpace($Value)) {
+        return "the driver did not report a status"
+    }
+    if ($Value -eq "unknown") {
+        return "the driver does not report a status (built before issue #10)"
+    }
+    switch ($Value.ToUpperInvariant()) {
+        "0X00000000" { return "STATUS_SUCCESS - process and thread callbacks are registered" }
+        "0XC0000022" { return "STATUS_ACCESS_DENIED - the registration was refused; /INTEGRITYCHECK in the image and the driver's signature/testing state are the first things to check" }
+        "0XC0000023" { return "STATUS_BUFFER_TOO_SMALL - the OB_CALLBACK_REGISTRATION layout did not fit, so this is a driver/build mismatch" }
+        "0XC00000BB" { return "STATUS_NOT_SUPPORTED - the registration never ran (self-protection was not attempted)" }
+        "0XC000000D" { return "STATUS_INVALID_PARAMETER - the registration was refused as malformed" }
+        default { return "not a value this script maps - look it up in the NTSTATUS table" }
+    }
 }
 
 function Get-FilterAltitude {
@@ -622,8 +698,12 @@ try {
             $signStatus = "unreadable: " + $_.Exception.Message
         }
     }
+    # Issue #9-8: Get-AuthenticodeSignature reports `UnknownError` when it cannot build the
+    # certificate chain (a self-signed test certificate, or an offline VM with no revocation
+    # endpoint). This assertion proves an embedded signature is present - `NotSigned` is the
+    # only failing state - and says so, so PASS is never read as "the chain was verified".
     Add-Check -Name "driver carries a signature" -Condition ($signStatus -ne "NotSigned") `
-        -Detail ("status=" + $signStatus + " signer=" + $signSubject + " (run driver\sign-driver.ps1 when this is NotSigned)") | Out-Null
+        -Detail ("status=" + $signStatus + " signer=" + $signSubject + " - an embedded signature is present; the trust chain is NOT verified here (UnknownError is accepted) and testsigning decides whether the kernel accepts it (run driver\sign-driver.ps1 when this is NotSigned)") | Out-Null
     Add-Check -Name "service binary present" -Condition (Test-Path $ServiceExe) -Detail $ServiceExe | Out-Null
     Add-Check -Name "simulator present" -Condition (Test-Path $simExe) -Detail $simExe | Out-Null
 
@@ -676,9 +756,26 @@ try {
     if (Test-Path $serviceKey) {
         Remove-Item -Path $serviceKey -Recurse -Force -ErrorAction SilentlyContinue
     }
-    $createOutput = (& sc.exe create $serviceName "type=" "filesystem" "start=" "demand" "error=" "normal" `
+    # Issue #9-1: `sc create` accepts own|share|kernel|filesys|rec|interact for `type=`; the
+    # word `filesystem` made it fail with "Invalid type= field" and no service was created, so
+    # `fltmc load` ended in 0x800704db ("The specified service does not exist").
+    # Issue #9-2: the exit code was not checked, and the `New-Item` calls below create the
+    # service key as a side effect - so the next line reported "service key installed" PASS on
+    # a machine where nothing had been installed. The create is now an assertion of its own,
+    # and the Instances values are only written once it succeeded.
+    $createOutput = (& sc.exe create $serviceName "type=" "filesys" "start=" "demand" "error=" "normal" `
         "binPath=" "\SystemRoot\System32\drivers\blackwall_flt.sys" "DisplayName=" "BlackWall File Filter" 2>&1 | Out-String)
-    Write-Line ("[driver-verify] sc create: " + $createOutput.Trim())
+    $createCode = $LASTEXITCODE
+    Write-Line ("[driver-verify] sc create: exit=" + $createCode + " " + $createOutput.Trim())
+    $serviceCreated = Add-Check -Name "sc create (type= filesys start= demand)" -Condition ($createCode -eq 0) `
+        -Detail ("exit=" + $createCode + " " + $createOutput.Trim())
+
+    if (-not $serviceCreated) {
+        Write-Line "[driver-verify] the service could not be created; removing the driver file this run copied"
+        Remove-DriverInstall
+        Write-Line "[driver-verify] RESULT: FAIL (service install)"
+        exit 1
+    }
 
     New-Item -Path (Join-Path $serviceKey "Instances") -Force | Out-Null
     New-Item -Path (Join-Path $serviceKey "Instances\BlackWallFlt Instance") -Force | Out-Null
@@ -702,6 +799,11 @@ try {
     Add-Check -Name "filter attached at altitude" -Condition $altitudeOk -Detail ("altitude=" + $reportedAltitude) | Out-Null
 
     if (-not $script:loaded) {
+        # Issue #9-3: this used to `exit 1` with the driver copied into System32\drivers and
+        # the service key still registered, so the next run started from a machine another
+        # experiment had already touched. Clean up first, then fail with the same message.
+        Write-Line "[driver-verify] the filter did not load; removing the service key and driver file this run installed"
+        Remove-DriverInstall
         Write-Line "[driver-verify] RESULT: FAIL (filter did not load: run 'fltmc load BlackWallFlt' by hand and check the System event log)"
         exit 1
     }
@@ -710,9 +812,22 @@ try {
     # service starts, so this is measured after startup below.
     # ---- console service + port connection
     Start-ConsoleService
-    $connected = Wait-For -Condition { Test-LogContains -Path $svcLog -Pattern "msg=flt_port_connected" } -TimeoutSec $StartupTimeoutSec
+    # Issue #9-4: the logger quotes the message name (`msg=\"flt_port_connected\"`), so the
+    # unquoted pattern could not match a real line. The single-quoted strings below keep the
+    # double quotes literal, and `-match` reads the pattern as a regular expression in which a
+    # double quote is just itself.
+    $connected = Wait-For -Condition { Test-LogContains -Path $svcLog -Pattern 'msg="flt_port_connected"' } -TimeoutSec $StartupTimeoutSec
     Add-Check -Name "service connected to \BlackWallFltPort" -Condition $connected -Detail "service log line flt_port_connected" | Out-Null
     if (-not $connected) { Show-Tail -Path $svcLog -Lines 40 }
+
+    # Issue #10-1: the acknowledgement now carries the NTSTATUS of the driver's
+    # ObRegisterCallbacks, so the reason self-protection is missing is in the log instead of
+    # only in a kernel debugger. This line is what the next VM run is read for.
+    $connectLine = Get-LogFieldLine -Path $svcLog -Pattern 'msg="flt_port_connected"'
+    if (-not [string]::IsNullOrWhiteSpace($connectLine)) {
+        $selfStatus = Get-LogFieldValue -Line $connectLine -Field "self_protect_status"
+        Add-Info ("kernel self-protection: self_protected=" + (Get-LogFieldValue -Line $connectLine -Field "self_protected") + " thread_protected=" + (Get-LogFieldValue -Line $connectLine -Field "thread_protected") + " self_protect_status=" + $selfStatus + " (" + (Describe-NtStatus -Value $selfStatus) + ")")
+    }
 
     $canary = Join-Path $SandboxDir "!00_bw_canary_01.docx"
     $canaryReady = Wait-For -Condition { Test-Path $canary } -TimeoutSec $StartupTimeoutSec
@@ -726,14 +841,20 @@ try {
     Write-Line ("[driver-verify] started simulator pid=" + $script:simProcess.Id)
 
     $blocked = Wait-For -Condition {
-        Test-LogContains -Path $svcLog -Pattern ("msg=flt_canary_blocked pid=" + $script:simProcess.Id + "\b")
+        Test-LogContains -Path $svcLog -Pattern ('msg="flt_canary_blocked" pid=' + $script:simProcess.Id + '\b')
     } -TimeoutSec 30
     Add-Check -Name "filter reported the blocked write with the exact PID" -Condition $blocked -Detail ("pid=" + $script:simProcess.Id) | Out-Null
     if (-not $blocked) { Show-Tail -Path $svcLog -Lines 40 }
 
+    # Issue #9-5: `-or` at the end of a line does not continue an expression inside a command
+    # call - the next line became a separate statement, the script block emitted two values and
+    # `[bool]` reads a two-element array as true, so this assertion passed without looking at
+    # the log. Each test is parenthesised (one boolean is returned) and the patterns carry the
+    # log's quotes and the real field names: `msg="detection" pid=<PID>` and
+    # `msg="suspended" pids=<PID>[,<PID>...]`.
     $frozen = Wait-For -Condition {
-        Test-LogContains -Path $svcLog -Pattern ("msg=suspended .*" + $script:simProcess.Id) -or
-        (Test-LogContains -Path $svcLog -Pattern ("msg=detection pid=" + $script:simProcess.Id))
+        (Test-LogContains -Path $svcLog -Pattern ('msg="detection" pid=' + $script:simProcess.Id + '\b')) -or
+        (Test-LogContains -Path $svcLog -Pattern ('msg="suspended" pids=[0-9,]*\b' + $script:simProcess.Id + '\b'))
     } -TimeoutSec 30
     Add-Check -Name "service froze the attacking process" -Condition $frozen -Detail "detection/suspended log line" | Out-Null
 
@@ -762,7 +883,10 @@ try {
         Start-Sleep -Milliseconds 700
         $stillAlive = $null -ne (Get-Process -Id $script:svcProcess.Id -ErrorAction SilentlyContinue)
         Add-Check -Name "taskkill /F blocked by ObRegisterCallbacks" -Condition (($killCode -ne 0) -and $stillAlive) `
-            -Detail ("exit=" + $killCode + " alive=" + $stillAlive + " " + $killOutput.Trim()) | Out-Null
+            -Detail ("exit=" + $killCode + " alive=" + $stillAlive + " " + $killOutput.Trim() + " self_protected=" + (Get-LogFieldValue -Line $connectLine -Field "self_protected") + " self_protect_status=" + (Get-LogFieldValue -Line $connectLine -Field "self_protect_status")) | Out-Null
+        if (-not $stillAlive) {
+            $script:serviceKilled = $true
+        }
 
         # Phase 3 Milestone 2: the thread callback. ObRegisterCallbacks does not refuse the
         # open, it hands back a handle with fewer rights, so the observable effect of
@@ -791,7 +915,13 @@ public static class BwThreadProbe {
         } catch {
             Add-Skip -Name "thread handle rights stripped (THREAD_SUSPEND_RESUME)" -Detail ("Add-Type failed: " + $_.Exception.Message)
         }
-        if ($null -ne $probeType) {
+        # Issue #9-6: when `taskkill /F` succeeded the service is gone, and the probe below
+        # enumerated a process that no longer exists, then reported PASS from an empty sample
+        # (the same run's acknowledgement said thread_protected=false). This assertion needs a
+        # living service; without one it is not answerable, so it is skipped with the reason.
+        if (-not $stillAlive) {
+            Add-Skip -Name "thread handle rights stripped (THREAD_SUSPEND_RESUME)" -Detail ("the service is already gone (taskkill exit=" + $killCode + " alive=False), so there is no thread of it to open - this needs a running service, and thread_protected=" + (Get-LogFieldValue -Line $connectLine -Field "thread_protected") + " in the connection line")
+        } elseif ($null -ne $probeType) {
             $attempts = 0
             $suspendDenied = 0
             $suspendAllowed = 0
@@ -853,16 +983,42 @@ public static class BwThreadProbe {
         Stop-Process -Id $script:svcProcess.Id -Force -ErrorAction SilentlyContinue
         $exited = $script:svcProcess.WaitForExit(10000)
     }
-    Add-Check -Name "service stopped cleanly" -Condition $exited -Detail ("exited=" + $exited) | Out-Null
+    # Issue #9-7: a service that `taskkill /F` ended has stopped, but not "cleanly", and it
+    # never wrote the `shutdown` summary line that carries `flt_blocked`. Reading that counter
+    # as 0 then called a working pre-write block "0 blocked verdicts". The counter is asserted
+    # only when the summary exists; what proves the driver's block is the `flt_canary_blocked`
+    # line and the unchanged canary hash, which are asserted above.
+    $exitCode = $null
+    if ($exited -and $null -ne $script:svcProcess) {
+        try { $exitCode = $script:svcProcess.ExitCode } catch { $exitCode = $null }
+    }
+    if ($script:serviceKilled) {
+        Add-Skip -Name "service stopped cleanly" -Detail ("the service was terminated by taskkill /F because self-protection is off, so there is no clean shutdown to observe (taskkill exit=" + $killCode + ")")
+    } elseif ($null -eq $exitCode) {
+        # PowerShell 5.1 leaves ExitCode empty when the handle was never opened (KH-169); the
+        # end of the process is still evidence, so that is what is judged here.
+        Add-Check -Name "service stopped cleanly" -Condition $exited -Detail ("exited=" + $exited + " exit_code=unreadable") | Out-Null
+    } else {
+        Add-Check -Name "service stopped cleanly" -Condition ($exited -and ($exitCode -eq 0)) -Detail ("exited=" + $exited + " exit_code=" + $exitCode) | Out-Null
+    }
 
     $blockedCount = 0
+    $canaryBlockLines = 0
+    $logText = ""
     if (Test-Path $svcLog) {
-        $counterMatches = [regex]::Matches((Get-Content -Path $svcLog -Raw), "flt_blocked=(\d+)")
+        $logText = [string](Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue)
+        $canaryBlockLines = [regex]::Matches($logText, 'msg="flt_canary_blocked"').Count
+        $counterMatches = [regex]::Matches($logText, "flt_blocked=(\d+)")
         if ($counterMatches.Count -gt 0) {
             $blockedCount = [int]$counterMatches[$counterMatches.Count - 1].Groups[1].Value
         }
     }
-    Add-Check -Name "driver reported blocked verdicts" -Condition ($blockedCount -ge 1) -Detail ("flt_blocked=" + $blockedCount) | Out-Null
+    $summaryPresent = ($logText -match 'msg="shutdown"') -and ($logText -match "flt_blocked=")
+    if (-not $summaryPresent) {
+        Add-Skip -Name "driver reported blocked verdicts" -Detail ("the service did not write its shutdown summary, so flt_blocked cannot be read; the driver's block is visible as " + $canaryBlockLines + " flt_canary_blocked line(s) and the unchanged canary hash")
+    } else {
+        Add-Check -Name "driver reported blocked verdicts" -Condition ($blockedCount -ge 1) -Detail ("flt_blocked=" + $blockedCount + " (shutdown summary) canary_block_lines=" + $canaryBlockLines) | Out-Null
+    }
 
     # ---- cleanup
     if ($KeepDriver) {

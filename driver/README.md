@@ -123,7 +123,7 @@ Manual equivalent of what the script does:
 
 ```powershell
 Copy-Item .\driver\build\release\blackwall_flt.sys C:\Windows\System32\drivers\ -Force
-sc.exe create BlackWallFlt type= filesystem start= demand error= normal `
+sc.exe create BlackWallFlt type= filesys start= demand error= normal `
     binPath= \SystemRoot\System32\drivers\blackwall_flt.sys "DisplayName=" "BlackWall File Filter"
 New-Item "HKLM:\SYSTEM\CurrentControlSet\Services\BlackWallFlt\Instances\BlackWallFlt Instance" -Force
 Set-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\BlackWallFlt\Instances" DefaultInstance "BlackWallFlt Instance"
@@ -154,13 +154,29 @@ Guaranteed once a service is connected:
   I/O counters, so the service never freezes an innocent process because of this
   path (KH-023);
 * `taskkill /F`/`TerminateProcess`/`NtSuspendProcess` against `blackwall-svc` fails
-  in kernel mode, while `sc stop` (SCM, `services.exe`) keeps working;
+  in kernel mode **while the acknowledgement reports `self_protected=true`** (that is,
+  while `ObRegisterCallbacks` succeeded in this load), while `sc stop` (SCM,
+  `services.exe`) keeps working;
 * `TerminateThread`/`SuspendThread`/`SetThreadContext`/`SetThreadToken` against a
   thread **of that process** fail the same way: the thread callback resolves the
   owner with `IoThreadToProcess` and strips the matching thread rights (Phase 3
   Milestone 2). `ObRegisterCallbacks` does not refuse the open, it hands back a
   handle with fewer rights, so the observable effect is `SuspendThread` returning
   `ERROR_ACCESS_DENIED`.
+
+**When self-protection is *not* live, the log says why.** The acknowledgement carries the
+`NTSTATUS` of `ObRegisterCallbacks` (`BW_POLICY_ACK.SelfProtectStatus`, issue #10), and
+`blackwall-svc` writes it into the connection line:
+
+```
+[svc] t=0.882s level=warn msg="flt_port_connected" port=\BlackWallFltPort ... self_protected=false thread_protected=false self_protect_status=0xC0000022
+```
+
+The line is `warn` while either layer is missing, `info` when both are live. This was
+added because the first VM run (2026-12-14) showed `self_protected=false` and a succeeding
+`taskkill /F` with no way to tell which `NTSTATUS` had refused the registration - it was
+only visible to a kernel debugger through `BW_TRACE`. `driver-verify.ps1` reads the same
+field and prints the value with its meaning.
 
 Deliberately not covered (tracked in `docs/PROGRESS.md`):
 
