@@ -2495,7 +2495,7 @@
 
 - **작성일**: 2026-12-14
 - **관련 크레이트/파일**: `crates/blackwall-svc/src/watchdog.rs`(`DecoyExit`, `RestartPolicy`, `Health`), `crates/blackwall-svc/src/main.rs`(`handle_watchdog_events`), `crates/blackwall-svc/src/doctor.rs`(`describe_decoy_watchdog`), `crates/blackwall-core/src/decoy.rs`(`DecoyExitRecord`, `DecoyHealthFile`)
-- **상황 / 증상**: 이슈 #7의 VM 실측에서 런타임 DLL을 `target\release`에만 둔 채 `run-e2e.ps1`을 돌리자 `decoy watchdog process alive`가 실패하고, 이어진 시나리오 점수가 `90`(`WatchdogKillAttempt` 가중치)으로 나왔다. 디코이 복사본(`%ProgramData%\BlackWall\Quarantine\watchdogs\blackwall-wd-1.exe`)이 `VCRUNTIME140.dll`을 찾지 못해 **10 ms 만에 스스로 끝났고**, 서비스는 그것을 "살해"로 읽어 최근 30초 안에 시작한 무관한 프로세스를 지목·동결한 뒤 디코이를 **250 ms 간격 없이** 다시 띄웠다.
+- **상황 / 증상**: 이슈 #7의 VM 실측에서 런타임 DLL을 `target\release`에만 둔 채 `run-e2e.ps1`을 돌리자 `decoy watchdog process alive`가 실패하고, 이어진 시나리오 점수가 `90`(`WatchdogKillAttempt` 가중치)으로 나왔다. 디코이 복사본(`%ProgramData%\BlackWall\Quarantine\watchdogs\blackwall-wd-1.exe`)이 `VCRUNTIME140.dll`을 찾지 못해 **10 ms 남짓 만에 스스로 끝났고**(종료 코드 `0xC0000135`과 그 시간은 VM 실측이 아니라 원인에서 끌어낸 추정이다 — CI가 실제로 본 값은 `0x00000001` + 257 ms다. 추정과 실측을 섞어 적으면 다음 사람이 "그 코드로 죽는 것을 봤다"고 믿는다), 서비스는 그것을 "살해"로 읽어 최근 30초 안에 시작한 무관한 프로세스를 지목·동결한 뒤 디코이를 **250 ms 간격 없이** 다시 띄웠다.
 - **원인**: Windows는 `TerminateProcess`를 호출한 PID를 알려주지 않는다. 그래서 `is_alive()`가 "죽었나"만 보고, 귀속(attribution)은 "죽기 직전에 시작한 프로세스 하나"라는 간접 증거에 기댄다 — **죽음의 종류를 읽지 않으면 자멸도 살해로 보인다**. 종료 코드(`GetExitCodeProcess`)는 그 종류를 말해 주는데 아무도 읽지 않았다.
 - **검증된 해결책**:
   - **판정 순서가 중요하다: 나이 먼저, 코드 나중.** `uptime_ms < STARTUP_GRACE_MS(3 s)`이면 코드가 무엇이든 `start_failed`다. DLL 없음은 `0xC0000135`, 잘못된 이미지는 `0xC000007B`, DLL 초기화 실패는 `0xC0000142`, 진입점 없음은 `0xC0000139`로 끝나지만, **`0`이나 `1`로 끝나는 시작 실패도 실제로 있다**(러너가 실행을 거부하거나 정책이 막는 경우). 코드만 보면 그런 자멸을 `self_exit`/`terminated`로 잘못 읽는다.
