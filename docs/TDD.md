@@ -21,9 +21,9 @@
 | :--- | :--- | :--- |
 | **유휴 CPU 점유율 (Idle)** | `< 0.5%` | 일반 웹 브라우징/문서 작업 중 서비스 + 트레이 합산 |
 | **부하 시 CPU 점유율 (Burst)** | `< 5.0%` | 대량 파일 컴파일/압축 해제 시 화이트리스트 + Fast-Path 동작 |
-| **서비스 상시 RAM (`blackwall-svc`)** | `< 18 MB` | Working Set 기준 (Private Bytes `< 20 MB`) |
-| **트레이 UI 상시 RAM (`blackwall-tray`)** | `< 7 MB` | 대시보드 창 닫힘 상태(아이콘 + 메시지 루프만 유지) |
-| **총 상시 RAM 합계** | `< 25 MB` | 서비스 + 트레이 합산 상한 |
+| **서비스 상시 RAM (`blackwall-svc`)** | Private Bytes `< 10 MB`, Working Set `< 26 MB` | Working Set은 공유 이미지 페이지를 포함한다. 실측(VM `--console` 유휴: Working Set 20.21 MB / Private 5.31 MB, CI 러너 유휴: 16.21 MB 중 이미지·공유 12.88 MB, Private Working Set 3.33 MB, Private Bytes 5.30 MB, 실행 파일 7.71 MB). 이슈 #7 요청 4와 `KH-172` 참조 |
+| **트레이 UI 상시 RAM (`blackwall-tray`)** | Private Bytes `< 5 MB`, Working Set `< 12 MB` | 대시보드 창 닫힘 상태(아이콘 + 메시지 루프만 유지). VM 실측 9.29 MB / 1.33 MB |
+| **총 상시 RAM 합계** | Private Bytes `< 15 MB`, Working Set `< 38 MB` | 서비스 + 트레이 합산 상한. 원래의 `< 25 MB` 의도는 Private 기준으로 지켜지고(실측 6.6 MB), Working Set 상한은 `+crt-static`(이슈 #6)으로 늘어난 이미지 페이지 몫을 담는다 |
 | **탐지 → 프로세스 동결 지연** | `< 150 ms` | 카나리 변조 또는 임계 스코어 도달 시점 ~ `NtSuspendProcess` 완료 |
 | **네트워크 격리 지연** | `< 250 ms` | 동결 직후 WFP PID 아웃바운드 차단 필터 적용 완료 |
 | **부팅 후 보호 개시 시간** | `< 3 sec` | Windows Session 0 서비스 시작 → 감시 루프 활성 완료 |

@@ -2547,3 +2547,60 @@
   - 서비스 쪽 디코더는 **정확히 두 크기(24/28)만** 받고 그 사이 값은 거부한다. `Option<u32>`로 두어 "모른다"(`None`, 옛 드라이버)와 "성공"(0)을 **구분**한다 — `None`을 0으로 접으면 옛 드라이버에서 "등록됨"으로 읽힌다.
   - 로그는 한 줄에 `self_protect_status=0x%08X`로 남기고, 두 플래그 중 하나라도 false면 **레벨을 `warn`으로** 올린다. 운영자는 `info` 줄에서 어떤 필드를 봐야 하는지 알 필요가 없어야 한다. 스크립트(`driver-verify.ps1`)는 같은 값을 읽어 `STATUS_ACCESS_DENIED` 같은 말로 풀어 주고, `taskkill` 판정의 detail에도 함께 넣는다.
 - **재발 방지 주의사항**: ① 커널 실패값은 **커널 디버거 없이도 읽을 수 있게** 설계하라 — 실측 VM에는 디버거가 없다. ② 구조체 확장은 **꼬리에만**, 크기는 `Size` 필드로 말하고, 파서는 **아는 크기만** 받아라(추측 금지). ③ "모른다"와 "0(성공)"을 같은 값으로 표현하지 마라. ④ 진단 필드를 추가하면 **레벨도 함께** 설계하라: 정상은 `info`, 결함은 `warn`이어야 로그를 훑는 사람이 놓치지 않는다.
+
+### [KH-172] 메모리 예산은 Working Set 하나로 재지 마라 — Private Bytes·Working Set - Private을 함께 읽어라
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `scripts/vm-test/run-e2e.ps1`(`Measure-IdleBudget`·`Get-PrivateBytesMb`), `scripts/ci-smoke-windows.ps1`(`Invoke-IdleMemoryProbe`), `docs/TDD.md`(§2 성능 목표), `AGENTS.md`(§3 리소스 예산)
+- **상황 / 증상**: 이슈 #7 요청 4 — VM 실측이 `service idle RAM` 20.21 MB(예산 18 MB), `tray idle RAM` 9.29 MB(예산 7 MB), 합계 29.5 MB(예산 25 MB)로 세 검사가 모두 실패했다. 그런데 시나리오를 하나도 돌리지 않은 클린 설치 단발 측정은 서비스 Working Set 19.98 MB에 **Private 5.31 MB**였다. "18 MB를 넘었다"는 사실만으로는 제품이 메모리를 낭비하는지, 재는 방법이 틀렸는지 알 수 없었다.
+- **원인**:
+  - **Working Set은 상주한 모든 페이지**다. 프로세스가 매핑한 실행 파일의 이미지 페이지와 시스템 DLL(`kernel32`, `ntdll`, `winsqlite3`, `winhttp` …)의 공유 페이지가 전부 들어간다. `+crt-static`(이슈 #6)은 그 이미지를 크게 만들었고, 그 페이지들은 **파일 기반이라 압박을 받으면 회수된다** — 페이지 파일을 쓰지도 않는다.
+  - 작업 관리자의 "Private"(=`PrivateMemorySize64`, 커밋)는 **상주 여부와 무관한 약속된 메모리**다. 그래서 "Working Set 20 MB / Private 5 MB"는 모순이 아니라 서로 다른 질문의 답이다.
+  - 세 번째 숫자가 빠져 있었다: **Working Set - Private**(성능 카운터). 이것만이 "상주했으면서 다른 프로세스의 것이 아닌" 몫, 즉 이미지·공유 페이지를 뺀 실제 상주량이다.
+- **검증된 해결책**:
+  - CI 러너(`windows-latest`)에서 `blackwall-svc --console`을 샌드박스에 띄우고 12초 유휴 뒤 5회 표본으로 세 숫자를 함께 잰다: `Get-Process`의 `WorkingSet64`(Working Set), `Get-Counter '\Process(blackwall-svc)\Working Set - Private'`(성능 카운터, 실패하면 n/a), `PrivateMemorySize64`(커밋). 결과는 `ci-artifacts/idle-memory-<stamp>.json`으로 남긴다.
+  - **실측(2026-12-14, run 49308348255)**: 실행 파일 7.71 MB(디스크), Working Set **16.21 MB**, 그중 이미지·공유 **12.88 MB**, Working Set - Private **3.33 MB**, Private Bytes **5.30 MB**. 즉 VM이 "예산 초과"라고 부른 20 MB의 80 %는 제품이 상주시킨 자기 메모리가 아니다.
+  - 예산을 **두 지표**로 나눈다: Private Bytes(서비스 10 / 트레이 5 / 합계 15 MB, 실측의 약 2배)와 Working Set(서비스 26 / 트레이 12 / 합계 38 MB, 실측의 약 1.3배 — 회수 가능한 이미지 페이지 몫). E2E는 여섯 검사를 모두 남기고, 각 detail에 두 숫자를 함께 찍는다.
+  - **줄일 것을 찾았는가**: 찾지 못했다. Private Working Set 3.33 MB / 커밋 5.30 MB는 SQLite 페이지 캐시 상한 2 MB(`mmap_size=0`), ETW 버퍼, 감시 스레드 스택을 포함한 값이고, 상주 버퍼를 더 줄이면 기능(ETW·WFP·감시)을 빼야 한다. 늘어난 몫은 이미지이며, 그 이미지는 #6의 "VC++ 재배포 패키지 없이 뜨는 실행 파일"과 맞바꾼 값이다.
+- **재발 방지 주의사항**: ① 메모리 예산을 세울 때 **어느 지표인지** 먼저 적어라 — 지표 없는 "18 MB"는 아무것도 판정하지 못한다. ② Working Set만 보는 검사는 "이미지를 키운 커밋"을 회귀로 오인한다. 반대로 Private만 보면 "거대한 이미지"를 놓친다. 둘 다 남겨라. ③ 성능 카운터는 로컬라이즈된 인스턴스 이름을 쓰므로 실패를 삼키지 말고 `n/a`로 보고하라. ④ 측정 시점의 기능 플래그를 함께 적어라(설치된 서비스와 `--console`은 같지 않다).
+
+### [KH-173] `util:PermissionEx`는 DACL을 **교체**하지만 **보호**하지 않는다 — 상속을 끊는 것은 `PROTECTED_DACL`이고, 그 구현은 하나여야 한다
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `installer/BlackWall.wxs`(`HardenDataFolderAcl`), `crates/blackwall-svc/src/install_layout.rs`(`DATA_FOLDER_SDDL`·`harden_data_folders`·`DATA_FOLDER_SUBFOLDERS`), `crates/blackwall-svc/src/main.rs`(`--harden-data-acl`·서비스 기동), `scripts/vm-test/run-e2e.ps1`(`Get-DataFolderAclReport`)
+- **상황 / 증상**: 이슈 #8 — MSI로 설치한 뒤 `%ProgramData%\BlackWall`과 그 다섯 하위 폴더의 DACL을 읽어 보니 `AreAccessRulesProtected = False`였고, `util:PermissionEx`가 넣은 세 항목 **옆에** 부모에서 상속된 `(A;CIID;DCLCRPCR;;;BU)`(Users가 파일·폴더 생성)와 `(A;OICIIOID;GA;;;CO)`(만든 사람이 그 파일의 모든 권한)가 그대로 있었다. 권한을 올리지 않은 토큰이 실제로 데이터 폴더에 파일을 만들었다.
+- **원인**: `util:PermissionEx`는 지정한 계정의 항목을 **교체**할 뿐, DACL의 `SE_DACL_PROTECTED` 플래그를 세우지 않는다. 보호되지 않은 DACL에는 부모의 상속 가능 항목이 계속 도착한다 — 즉 "명시 항목을 썼다"와 "상속을 끊었다"는 다른 일이다. 주석이 후자를 했다고 적고 있었으니(그것도 틀린 방향으로) 문서만 읽어서는 알 수 없었다.
+- **검증된 해결책**:
+  - **SDDL 한 줄로 정책을 고정**: `O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)`. `D:PAI`의 `P`가 보호다. `0x1200a9`는 `Read+Traverse+ReadAttributes+ReadEA+ReadPermissions+Synchronize`(= `util:PermissionEx`가 만드는 마스크)를 숫자로 쓴 것이라, VM이 출력한 SDDL과 눈으로 대조할 수 있다.
+  - **적용은 Rust에서**: `SetNamedSecurityInfoW(path, SE_FILE_OBJECT, DACL | PROTECTED_DACL | OWNER, …)`. 소유자도 함께 SYSTEM으로 되돌린다 — **객체의 소유자는 언제나 DACL을 다시 쓸 수 있으므로**, 표준 사용자가 설치 전에 `C:\ProgramData\BlackWall`을 만들어 두었다면 항목만 고쳐서는 부족하다. 관리자 토큰은 `SeRestorePrivilege`가 **비활성**이라 1314가 나므로 `AdjustTokenPrivileges`로 먼저 켠다.
+  - **설치와 기동이 같은 함수를 부른다**: MSI는 `FileRef`+`ExeCommand` 타입 18, `Execute="deferred" Impersonate="no" Return="check"`, `InstallFiles` 뒤, 조건 `NOT REMOVE`로 `blackwall-svc --harden-data-acl`을 한 번 돌리고(제거 시에는 실행 파일이 이미 없을 수 있으니 제외), 서비스는 기동할 때마다 같은 함수를 다시 적용한다(구버전이 만든 폴더·미리 만들어진 폴더·손으로 고친 DACL의 자기 치유). 정책이 두 벌(icacls 문자열 + Rust)이 되지 않는다.
+  - **검증은 텍스트가 아니라 실물**: CI 러너는 진짜 NTFS이므로 `install_layout::acl_tests`가 부모에 Users 생성 권한을 심고 자식 폴더를 만든 뒤(VM이 측정한 상태) 적용하고 DACL을 다시 읽어 `protected=yes`·상속 항목 0·Users 쓰기 0·SYSTEM 전체·소유자 SYSTEM을 확인한다. **변경 전에 만든 파일**도 함께 확인한다 — Windows는 바뀐 상속 항목을 기존 자식에게 전파하므로 `allowlist.json` 같은 기존 파일도 함께 닫힌다.
+  - MSI 쪽은 `CustomAction`/`InstallExecuteSequence` 테이블을 읽어 확인한다(타입 3090 = 18|1024|2048|64, 시퀀스 4001, 조건 `NOT REMOVE`). 소스만 검사하면 `wix build`가 떨어뜨린 액션을 놓친다.
+- **재발 방지 주의사항**: ① "ACL을 썼다"와 "상속을 끊었다"를 같은 말로 쓰지 마라. ② 소유자를 빼먹으면 항목이 옳아도 그 폴더는 소유자의 것이다. ③ 권한 상승이 필요한 단계는 지연(deferred)·비임퍼소네이션으로 실행하고 실패를 `check`로 올려라 — 표준 사용자가 쓸 수 있는 데이터 폴더는 경고가 아니라 설치 실패다. ④ 자기 치유를 넣어라: 설치 시점에만 맞는 ACL은 다음 버전·다음 사용자·손으로 고친 뒤에 조용히 틀려진다. ⑤ Windows PowerShell의 `Get-Acl`로 읽은 `AreAccessRulesProtected`가 유일한 "상속이 끊겼다" 증거다(SDDL의 `AI`/`ID` 플래그와 함께 보라).
+
+### [KH-174] Windows PowerShell 5.1은 1요소 배열을 풀어 버린다 — `return ,$arr`와 호출부 `@()`를 함께 써라 (그리고 5.1 자식에게 PS7의 `PSModulePath`를 물려주지 마라)
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `scripts/vm-test/run-e2e.ps1`(`Get-BlackWallProducts`), `scripts/vm-test/Test-RunE2eHelpers.ps1`, `scripts/ci-smoke-windows.ps1`(5.1/pwsh 두 번 실행)
+- **상황 / 증상**: 이슈 #8 — VM의 Windows PowerShell 5.1.26100에서 프로그램 추가/제거 항목은 정확히 1개였는데 `Get-BlackWallProducts`의 반환값 `.Count`가 `$null`이어서 "Add/Remove Programs entry present"가 실패했다. 같은 스크립트가 CI(pwsh 7)에서는 초록이었다.
+- **원인**:
+  - 5.1은 함수의 출력 파이프라인을 **열거**하므로 1요소 배열이 스칼라(psobject)로 풀린다. 그 psobject에는 `Count` 속성이 없어 `.Count`가 `$null`이 된다(PS 7은 스칼라에도 `Count`=1을 준다 — 그래서 CI가 구조적으로 볼 수 없었다).
+  - 두 번째 함정은 **환경**이다: CI가 5.1 검사를 위해 `powershell.exe`를 띄우면 자식이 부모(pwsh 7)의 `PSModulePath`를 물려받고, 5.1은 PS7의 .NET Core 모듈 복사본(`Microsoft.PowerShell.Security`)을 찾아 **로드하지 못한다**. 첫 실행에서 `Set-Acl`/`Get-Acl`이 이것 때문에 실패했고, 그 실패는 제품 결함이 아니라 실행 환경 결함이었다.
+- **검증된 해결책**:
+  - 함수는 `return ,$found`로 **배열 자체**를 돌려주고, 호출부도 `@(Get-BlackWallProducts)`로 감싼다. 둘을 함께 두면 한쪽을 나중에 지워도 다른 쪽이 버틴다. 0건일 때는 `@($null).Count = 0`이 답이므로 호출부 `@()`가 반드시 필요하다.
+  - 헬퍼는 `-Roots`를 받아 테스트가 HKCU의 임시 키를 씨앗으로 쓸 수 있게 한다(실기 HKLM을 읽지 않고도 0/1/2건을 모두 재현).
+  - 5.1 자식은 `[Environment]::GetEnvironmentVariable("PSModulePath","Machine")` 값으로 실행하고, 끝나면 부모 값을 복원한다(`Start-Process` 직전에 `$env:PSModulePath`를 바꾸고 `finally`에서 되돌린다 — `-Command` 문자열 인용 문제를 피하는 가장 단순한 방법).
+  - 테스트를 **두 호스트에서 모두** 돌린다: `powershell.exe`(5.1)와 pwsh 7. 한쪽만 통과하면 고친 것이 아니다. 실측: 5.1 → `checks=32 pass=32`, pwsh 7.6.10 → `checks=32 pass=32`. 1요소 케이스는 5.1에서 `count=1 type=Object[]`로 확인된다.
+- **재발 방지 주의사항**: ① 함수가 "목록"을 돌려주면 `return ,$list` + 호출부 `@()`를 습관으로 삼아라. ② VM에서만 도는 스크립트의 결함은 CI가 **구조적으로** 볼 수 없다 — 그래서 그 스크립트의 헬퍼를 CI가 추출해 두 호스트에서 실행해야 한다. ③ 5.1을 자식으로 띄울 때는 `PSModulePath`를 기계 값으로 되돌려라. ④ `.Count`가 `$null`인지 0인지로 분기하지 말고 `@(...)`로 정규화하라.
+
+### [KH-175] ETW 소비자를 강제 종료하면 커널 세션이 남는다 — `--max-seconds`로 스스로 끝내게 하라
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `scripts/ci-smoke-windows.ps1`(`Invoke-IdleMemoryProbe`), `crates/blackwall-svc/src/etw.rs`, `crates/blackwall-svc/src/shutdown.rs`
+- **상황 / 증상**: 이슈 #7 요청 4의 메모리 측정을 위해 CI 스모크에 "유휴 서비스를 띄워 12초 재고 `Stop-Process -Force`로 정리"하는 단계를 넣었더니, 그 뒤에 도는 스모크의 ETW 검사 두 개가 실패했다(`kernel ETW session started (Kernel-Process + Kernel-File)`, `ETW reported a canary write with the exact kernel pid`). 제품 코드는 바뀌지 않았는데도.
+- **원인**: ETW 세션은 프로세스가 `CloseTrace`(또는 정상 종료 시 정리)로 닫아야 사라지고, 강제 종료는 그 정리를 건너뛴다. `StartTraceW`는 같은 이름의 세션이 남아 있으면 `ERROR_ALREADY_EXISTS`로 실패한다. 즉 **측정 도구가 다음 검사를 오염시켰다** — 제품 결함이 아니라 하네스 결함이다.
+- **검증된 해결책**:
+  - 서비스는 이미 `--max-seconds`로 **정상 종료**한다(종료 시퀀스가 ETW 세션을 닫고, WFP 필터를 정리하고, 동결한 프로세스를 재개한다). 측정 예산을 `유휴 + 표본 + 여유`로 주고, 표본이 끝나면 **스스로 끝날 때까지 기다린다**. 강제 종료는 예산을 넘겼을 때만, 그리고 그 사실을 WARN/FAIL로 남긴다(다음 검사가 왜 실패했는지 로그가 말하게).
+  - 종료 코드 0을 함께 단언한다 — `--max-seconds` 경로가 깨지면 측정 자체가 무효다.
+- **재발 방지 주의사항**: ① 커널 자원(ETW 세션·WFP 필터·드라이버 포트)을 잡는 프로세스는 **정상 종료 경로로** 정리하라. ② 측정·진단 도구도 테스트 환경의 일부다 — 도구가 만든 부작용은 다음 검사의 실패로 나타나고, 원인을 찾는 데 가장 오래 걸린다. ③ 강제 종료가 필요하면 그 직후 같은 자원을 쓰는 검사를 의심하라.
+

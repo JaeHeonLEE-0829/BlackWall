@@ -82,7 +82,18 @@
     How long the service/tray must sit idle before the Working Set is measured (default 60).
 
 .PARAMETER RamBudgetMb
-    Idle Working Set budget for `blackwall-svc` + `blackwall-tray` (default 25 MB).
+    Idle Working Set budget for `blackwall-svc` + `blackwall-tray` (default 38 MB), and
+    `-ServiceRamBudgetMb` / `-TrayRamBudgetMb` for the two processes (26 / 12 MB).
+
+    Working Set counts **shared** pages, and a statically linked executable (issue #6,
+    `+crt-static`) maps most of them: measured on the Windows CI runner with
+    `scripts/ci-smoke-windows.ps1`'s idle probe, an idle service had Working Set 16.21 MB of
+    which 12.88 MB was image and shared system pages, its own resident pages only 3.33 MB and
+    its commit 5.30 MB (the 7.71 MB executable on disk). The budget therefore has two halves:
+    a Working Set ceiling with headroom for those reclaimable pages, and
+    `-ServicePrivateBudgetMb` / `-TrayPrivateBudgetMb` / `-PairPrivateBudgetMb`
+    (10 / 5 / 15 MB) on Private Bytes - the memory the product actually commits, which is what
+    the TDD's "< 25 MB" was protecting (KH-172).
 
 .EXAMPLE
     # Runtime pipeline only, with the release binaries already built:
@@ -113,9 +124,16 @@ param(
     [int]$FreezeTimeoutSec = 40,
     [int]$IdleSeconds = 60,
 
-    [double]$RamBudgetMb = 25,
-    [double]$ServiceRamBudgetMb = 18,
-    [double]$TrayRamBudgetMb = 7,
+    # Issue #7 request 4: the Working Set ceilings carry ~30 % headroom over the measured values
+    # (VM: service 20.21, tray 9.29, pair 29.5 MB), because most of a Working Set is image and
+    # shared system pages. The private-byte budgets below are the ones that guard the product's
+    # own memory (VM: 5.31 / 1.33 MB), and they sit at roughly twice the measurement.
+    [double]$RamBudgetMb = 38,
+    [double]$ServiceRamBudgetMb = 26,
+    [double]$TrayRamBudgetMb = 12,
+    [double]$ServicePrivateBudgetMb = 10,
+    [double]$TrayPrivateBudgetMb = 5,
+    [double]$PairPrivateBudgetMb = 15,
 
     # Phase 3: when set, the kernel minifilter section runs first through
     # scripts/vm-test/driver-verify.ps1 (needs testsigning + a built driver).
@@ -389,6 +407,16 @@ function Remove-DirectoryWithRetry {
         }
     }
     Write-ReportLine ("[e2e] WARNING: could not fully remove " + $Path)
+}
+
+function Get-PrivateBytesMb {
+    # Private Bytes (commit charge) of one process, in MB: the memory this process would cost the
+    # machine even if none of its pages were shared. See Measure-IdleBudget for why both numbers
+    # are read.
+    param([int]$ProcessId)
+    $process = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
+    if ($null -eq $process) { return 0 }
+    return [math]::Round(($process.PrivateMemorySize64 / 1MB), 2)
 }
 
 function Get-WorkingSetMb {
@@ -1494,14 +1522,25 @@ function Measure-IdleBudget {
 
     Start-Sleep -Seconds $IdleSeconds
 
+    # Working Set **and** Private Bytes, because they answer different questions (issue #7
+    # request 4): Working Set counts every resident page including the file-backed image pages of
+    # a statically linked executable and the system DLLs, while Private Bytes is what the process
+    # committed - the memory this product actually costs the machine. A budget that only reads
+    # Working Set cannot tell "the product grew" from "the image is on disk".
     $svcMax = 0
     $trayMax = 0
+    $svcPrivateMax = 0
+    $trayPrivateMax = 0
     for ($i = 1; $i -le 5; $i++) {
         $svcMb = Get-WorkingSetMb -ProcessId $svcPid
         if ($svcMb -gt $svcMax) { $svcMax = $svcMb }
+        $svcPrivate = Get-PrivateBytesMb -ProcessId $svcPid
+        if ($svcPrivate -gt $svcPrivateMax) { $svcPrivateMax = $svcPrivate }
         if ($null -ne $script:trayProcess -and -not $script:trayProcess.HasExited) {
             $trayMb = Get-WorkingSetMb -ProcessId $script:trayProcess.Id
             if ($trayMb -gt $trayMax) { $trayMax = $trayMb }
+            $trayPrivate = Get-PrivateBytesMb -ProcessId $script:trayProcess.Id
+            if ($trayPrivate -gt $trayPrivateMax) { $trayPrivateMax = $trayPrivate }
         }
         Start-Sleep -Seconds 2
     }
@@ -1511,14 +1550,19 @@ function Measure-IdleBudget {
         $decoyMb = $decoyMb + [math]::Round(($decoy.WorkingSet64 / 1MB), 2)
     }
 
-    Add-Info ("idle Working Set: service=" + $svcMax + " MB, tray=" + $trayMax + " MB, decoys=" + $decoyMb + " MB (decoys are outside the 25 MB pair budget)")
-    Add-Check -Section $Section -Name ("service idle RAM < " + $ServiceRamBudgetMb + " MB") -Condition ($svcMax -gt 0 -and $svcMax -lt $ServiceRamBudgetMb) -Detail ($svcMax.ToString() + " MB") | Out-Null
+    Add-Info ("idle memory: service=" + $svcMax + " MB working set (" + $svcPrivateMax + " MB private), tray=" + $trayMax + " MB working set (" + $trayPrivateMax + " MB private), decoys=" + $decoyMb + " MB working set (decoys are outside the pair budget)")
+    Add-Info ("the Working Set ceilings (" + $ServiceRamBudgetMb + "/" + $TrayRamBudgetMb + "/" + $RamBudgetMb + " MB) carry the shared image pages of a statically linked build; the private budgets (" + $ServicePrivateBudgetMb + "/" + $TrayPrivateBudgetMb + "/" + $PairPrivateBudgetMb + " MB) guard what the product commits")
+    Add-Check -Section $Section -Name ("service idle RAM < " + $ServiceRamBudgetMb + " MB (working set)") -Condition ($svcMax -gt 0 -and $svcMax -lt $ServiceRamBudgetMb) -Detail ($svcMax.ToString() + " MB") | Out-Null
+    Add-Check -Section $Section -Name ("service idle private RAM < " + $ServicePrivateBudgetMb + " MB") -Condition ($svcPrivateMax -gt 0 -and $svcPrivateMax -lt $ServicePrivateBudgetMb) -Detail ($svcPrivateMax.ToString() + " MB") | Out-Null
     if ($null -ne $script:trayProcess -and -not $script:trayProcess.HasExited -and $trayMax -gt 0) {
-        Add-Check -Section $Section -Name ("tray idle RAM < " + $TrayRamBudgetMb + " MB") -Condition ($trayMax -lt $TrayRamBudgetMb) -Detail ($trayMax.ToString() + " MB") | Out-Null
-        Add-Check -Section $Section -Name ("service + tray idle RAM < " + $RamBudgetMb + " MB") -Condition (($svcMax + $trayMax) -lt $RamBudgetMb) -Detail (($svcMax + $trayMax).ToString() + " MB") | Out-Null
+        Add-Check -Section $Section -Name ("tray idle RAM < " + $TrayRamBudgetMb + " MB (working set)") -Condition ($trayMax -lt $TrayRamBudgetMb) -Detail ($trayMax.ToString() + " MB") | Out-Null
+        Add-Check -Section $Section -Name ("tray idle private RAM < " + $TrayPrivateBudgetMb + " MB") -Condition ($trayPrivateMax -gt 0 -and $trayPrivateMax -lt $TrayPrivateBudgetMb) -Detail ($trayPrivateMax.ToString() + " MB") | Out-Null
+        Add-Check -Section $Section -Name ("service + tray idle RAM < " + $RamBudgetMb + " MB (working set)") -Condition (($svcMax + $trayMax) -lt $RamBudgetMb) -Detail (($svcMax + $trayMax).ToString() + " MB") | Out-Null
+        Add-Check -Section $Section -Name ("service + tray idle private RAM < " + $PairPrivateBudgetMb + " MB") -Condition (($svcPrivateMax + $trayPrivateMax) -lt $PairPrivateBudgetMb) -Detail (($svcPrivateMax + $trayPrivateMax).ToString() + " MB") | Out-Null
         Stop-TrackedProcess -Process $script:trayProcess -Label "tray"
     } else {
-        Add-Skip -Section $Section -Name ("service + tray idle RAM < " + $RamBudgetMb + " MB") -Detail "tray could not run in this session"
+        Add-Skip -Section $Section -Name ("service + tray idle RAM < " + $RamBudgetMb + " MB (working set)") -Detail "tray could not run in this session"
+        Add-Skip -Section $Section -Name ("service + tray idle private RAM < " + $PairPrivateBudgetMb + " MB") -Detail "tray could not run in this session"
     }
 }
 

@@ -562,9 +562,24 @@ function Invoke-StaticChecks {
             } else {
                 # Out-of-process so the test really runs in 5.1: `& powershell.exe -File ...` is
                 # the only way to execute a Windows PowerShell-only defect.
+                #
+                # The child inherits this process's `PSModulePath`, which PowerShell 7 points at
+                # **its own** module copies (Microsoft.PowerShell.Security as a .NET Core
+                # assembly). Windows PowerShell 5.1 then finds that module and cannot load it -
+                # measured on the first run of this check: "The 'Set-Acl' command was found in
+                # the module 'Microsoft.PowerShell.Security', but the module could not be loaded",
+                # which made the ACL half of the helper test fail for an environment reason and
+                # not a defect. A child gets the machine's own module path for the duration.
+                $savedModulePath = $env:PSModulePath
+                $machineModulePath = [Environment]::GetEnvironmentVariable("PSModulePath", "Machine")
+                if (-not [string]::IsNullOrWhiteSpace($machineModulePath)) { $env:PSModulePath = $machineModulePath }
                 $argumentLine = ConvertTo-ArgumentLine @("-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", $helperTest, "-RepoRoot", $repoRoot)
                 $helperLine = Join-Path $artifactsDir ("run-e2e-helpers-" + $hostSpec.Label + "-" + $stamp + ".log")
-                $helperChild = Start-Process -FilePath $hostSpec.Exe -ArgumentList $argumentLine -PassThru -NoNewWindow -RedirectStandardOutput $helperLine -RedirectStandardError ($helperLine + ".err")
+                try {
+                    $helperChild = Start-Process -FilePath $hostSpec.Exe -ArgumentList $argumentLine -PassThru -NoNewWindow -RedirectStandardOutput $helperLine -RedirectStandardError ($helperLine + ".err")
+                } finally {
+                    $env:PSModulePath = $savedModulePath
+                }
                 if ($null -eq $helperChild) {
                     $helperExit = 99
                     $helperOutput = "could not start " + $hostSpec.Exe
@@ -766,7 +781,12 @@ function Invoke-IdleMemoryProbe {
         "--quarantine-dir", $quarantineDir,
         "--intel-dir", (Join-Path $dataRoot "Intel"),
         "--allowlist-file", (Join-Path $dataRoot "allowlist.json"),
-        "--max-seconds", [string]($IdleSeconds + 60),
+        # It stops **by itself** when the budget below is over. A force-killed ETW consumer leaves
+        # its kernel session behind, and the first run of this probe proved it: the smoke's own
+        # ETW check then failed with "kernel ETW session started (Kernel-Process + Kernel-File)"
+        # although nothing was wrong with the product. `--max-seconds` is the graceful exit the
+        # service already implements (shutdown sequence, ETW session closed, filters reconciled).
+        "--max-seconds", [string]($IdleSeconds + ($Samples * 2) + 15),
         "--no-log-file"
     )
     $probe = Start-Process -FilePath $svcExe -ArgumentList (ConvertTo-ArgumentLine $probeArgs) -PassThru -NoNewWindow -RedirectStandardOutput $probeOut -RedirectStandardError $probeErr
@@ -865,6 +885,20 @@ function Invoke-IdleMemoryProbe {
         Assert-True -Condition ($privateMax -gt 0 -and $privateMax -lt 32) -Message ("the idle service commits less than 32 MB of private bytes (" + $privateMax + " MB)") | Out-Null
         if ($privateWsMeasured) {
             Assert-True -Condition ($wsPrivateMax -lt 24) -Message ("the idle service's own resident pages stay under 24 MB (" + $wsPrivateMax + " MB)") | Out-Null
+        }
+        # Let it reach its own end: the service's shutdown closes the ETW session it opened. Killing
+        # it here would leave that session in the kernel and the next check could not start one.
+        $shortRunBudget = $IdleSeconds + ($Samples * 2) + 45
+        $exitDeadline = (Get-Date).AddSeconds($shortRunBudget)
+        while ((Get-Date) -lt $exitDeadline -and -not $probe.HasExited) { Start-Sleep -Milliseconds 250 }
+        if ($probe.HasExited) {
+            $probeExit = -1
+            try { $probeExit = $probe.ExitCode } catch { $probeExit = -1 }
+            Write-Summary ("[smoke] idle memory probe: the service stopped by itself (exit " + $probeExit + ")")
+            Assert-True -Condition ($probeExit -eq 0) -Message ("the idle memory probe's service shut down cleanly (exit " + $probeExit + ")") | Out-Null
+        } else {
+            Write-Summary "[smoke] idle memory probe: the service did not stop within its budget; killing it (its ETW session may make the next session check fail)"
+            Write-Failure "the idle memory probe's service ignored --max-seconds"
         }
     } finally {
         if (-not $probe.HasExited) {
