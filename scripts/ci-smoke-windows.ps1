@@ -1666,7 +1666,7 @@ Set-Content -LiteralPath $CountPath -Value ("done " + [string]$served) -Encoding
                 $livePipeStatus = [string](Get-JsonField -Document $check -Name "status")
                 $livePipeDetail = [string](Get-JsonField -Document $check -Name "detail")
                 Write-Summary ("[smoke] doctor ipc-pipe (live audit): " + $livePipeStatus + " " + $livePipeDetail)
-                Assert-True -Condition ($livePipeStatus -eq "PASS" or $livePipeStatus -eq "WARN") -Message ("a healthy lane audit does not fail the pipe check (got '" + $livePipeStatus + "')") | Out-Null
+                Assert-True -Condition (($livePipeStatus -eq "PASS") -or ($livePipeStatus -eq "WARN")) -Message ("a healthy lane audit does not fail the pipe check (got '" + $livePipeStatus + "')") | Out-Null
                 Assert-True -Condition ($livePipeDetail.Contains("audit:")) -Message ("the pipe check reads the service's own audit: " + $livePipeDetail) | Out-Null
                 Assert-True -Condition (-not $livePipeDetail.Contains("answering the")) -Message ("no lane is reported as answered by a stranger: " + $livePipeDetail) | Out-Null
             }
