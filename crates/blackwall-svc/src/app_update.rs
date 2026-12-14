@@ -1628,7 +1628,11 @@ mod tests {
         let calls = launcher.calls();
         assert_eq!(calls.len(), 1);
         let (package, log) = &calls[0];
-        assert!(package.to_string_lossy().contains("Staging/app/0.2.0"));
+        // Both separators: the tray/service run on Windows, this test on either host.
+        assert!(package
+            .to_string_lossy()
+            .replace('\\', "/")
+            .contains("Staging/app/0.2.0"));
         assert!(package.is_file());
         assert!(log.to_string_lossy().contains("app-update-msi.log"));
 
