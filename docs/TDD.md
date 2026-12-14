@@ -412,6 +412,8 @@ BlackWall의 핵심 차별점은 **상시 대기 시 존재감이 없는 초경�
 
 실제 메인 PC의 파일 손상, 서비스 충돌, 커널 BSOD를 원천 차단하기 위해 모든 통합·부하·커널 테스트는 **스냅샷 복원이 가능한 격리 VM(Hyper-V 또는 VirtualBox)**에서 자동화 스크립트(`scripts/vm-test/`)로 실행한다.
 
+> ⚠️ **실제 PC에서는 실행하지 않는다.** `driver/sign-driver.ps1`은 테스트 인증서를 `LocalMachine\Root`·`TrustedPublisher`에 신뢰시키고(요청 시 `-CleanupCert`로 제거), `scripts/vm-test/driver-verify.ps1`은 드라이버를 `System32\drivers`에 복사한 뒤 `fltmc load`로 **이 PC에 실제로 올린다**. 두 스크립트는 시작할 때 펌웨어가 알려 주는 게스트 신원(`Win32_ComputerSystem` 제조사/모델, SMBIOS 제품명, BIOS)을 확인하고 VM 게스트가 아니면 **exit 4로 즉시 중단**한다(하이퍼바이저 존재 여부는 근거로 쓰지 않는다 — VBS/Hyper-V가 켜진 실제 PC도 참이 되기 때문이다). VM의 SMBIOS가 특이해 판별이 안 되면 `-ConfirmVmGuest`로 명시적으로 단언하고, 실제 빌드 PC에서 EV 인증서로 **릴리스 서명**만 할 때는 `-AllowNonVmHost` + `-PfxPath`/`-CertThumbprint` 조합을 쓴다(이때 머신 신뢰 저장소는 건드리지 않는다).
+
 ```text
 [Host Build PC]
   1. cargo build --release (및 Phase 3 WDK .sys 빌드)

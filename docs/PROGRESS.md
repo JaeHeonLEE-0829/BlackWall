@@ -4,6 +4,37 @@
 
 ---
 
+## 0. VM 실기 검증 묶음 — 준비물과 순서 (한눈에)
+
+Tier 1(Linux) · Tier 2(`windows-latest`)는 컴파일·단위 테스트·스모크까지만 증명한다. **"실기에서 드라이버가 로드되어 쓰기를 막았다"** 는 아래 묶음만이 증명한다(KH-037: CI Run URL을 실기 증거로 쓰지 않는다).
+
+### 준비물
+
+| 준비물 | 내용 | 없으면 |
+| :--- | :--- | :--- |
+| **격리 Windows 11 VM** | 스냅샷 `BW-Base-Clean`(Hyper-V 또는 VirtualBox). 호스트 PC에서는 절대 실행하지 않는다 | 진행 불가 |
+| **VM 게스트 확인** | 두 스크립트가 펌웨어 신원으로 직접 판별한다(`Win32_ComputerSystem` 제조사/모델, SMBIOS 제품명, BIOS). 판별이 안 되는 VM만 `-ConfirmVmGuest`로 단언 | exit 4로 중단됨 |
+| **`testsigning on`** | `bcdedit /set testsigning on` → **재부팅**. Secure Boot는 꺼져 있어야 한다 | `fltmc load` 실패(0x80070483) |
+| **빌드 산출물** | `cargo build --workspace --release` + `driver\build-driver.ps1`(→ `blackwall_flt.sys`, `/INTEGRITYCHECK` 비트 확인) + `driver\sign-driver.ps1` | `driver-verify.ps1` 전제조건 FAIL |
+| **MSI(선택)** | `installer\build-msi.ps1 -DriverDir driver\build\release` | 설치/업그레이드/제거 항목만 SKIP |
+| **관리자 PowerShell** | 드라이버 등록(`sc create`)·`fltmc`·머신 저장소 쓰기 | 전제조건 FAIL |
+| **샌드박스 경로** | 기본 `C:\BlackWallSandbox` (이름에 `BlackWallSandbox` 필수). `..`·드라이브 루트·시스템 경로·데코이 외 파일이 있으면 **거부된다** | exit 1 |
+
+### 순서 (이 순서를 지킨다)
+
+1. **스냅샷 복원** → VM 부팅 → `testsigning on` 상태 확인(`bcdedit /enum {current}`), Driver Verifier는 **2단계에서만** 켠다.
+2. **드라이버 단독 검증**: `scripts\vm-test\driver-verify.ps1` — 설치→`fltmc load`→포트 연결→**프리-라이트 차단**(카나리 해시 불변 + `flt_canary_blocked pid=` + 동결)→`/INTEGRITYCHECK` 비트→`taskkill /F` 차단/`sc stop` 정상→스레드 권한 strip→언로드. 리포트는 `ci-artifacts/driver-verify-<stamp>.log|.json`.
+3. **Driver Verifier 24시간**: `verifier /standard /driver blackwall_flt.sys` → 재부팅 → 유휴·정상 워크로드 유지 → **BSOD 0건** 확인 → `verifier /reset`.
+4. **설치·기동 묶음**: `run-e2e.ps1`(MSI 1클릭 설치 → 재부팅 무인 가동 → 유휴 60초 RAM `< 25MB` → 셸 재시작 → 비승격 cmd에서 트레이 UAC 승인/취소 → 시작 메뉴 실물 → 업그레이드/제거).
+5. **정리**: `driver\sign-driver.ps1 -CleanupCert`(테스트 인증서를 `LocalMachine\Root`·`TrustedPublisher`에서 제거) → `fltmc unload`/`sc delete` 잔여 확인 → 스냅샷 복원.
+
+### 결과를 남기는 곳
+
+- 각 단계의 PASS/FAIL 로그·JSON을 `ci-artifacts/`에 두고, 이 문서의 해당 `[PENDING_WINDOWS_HOST_VERIFY]` 항목을 **실측값과 함께** 갱신한다.
+- 실패하면 스크립트가 지목한 파일(`driver-verify-*.log`, 서비스 로그 `msg=flt_*`, 이벤트 뷰어 `System`)을 근거로 `docs/KNOWHOW.md`에 `KH-XXX`를 남긴다.
+
+---
+
 ## 1. 현재 개발 상태 요약
 
 | 항목 | 현재 값 |

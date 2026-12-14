@@ -38,6 +38,15 @@ service scores CanaryModify (+100) → suspend tree → WFP block → fast_rw_du
 
 ## Sign
 
+> ⚠️ **실제 PC에서는 실행하지 않는다.** A default run creates a self-signed *test*
+certificate and trusts it machine-wide (`LocalMachine\Root`, `LocalMachine\TrustedPublisher`),
+which makes that PC accept every driver signed with it. The script therefore checks the
+firmware's guest identity first (`Win32_ComputerSystem` manufacturer/model, SMBIOS product,
+BIOS — *not* "a hypervisor is present", which VBS/Hyper-V on a physical PC also reports) and
+**stops with exit 4 on anything that is not a VM guest**. Use `-ConfirmVmGuest` for a VM whose
+SMBIOS is unusual; on a physical build machine only `-AllowNonVmHost` with a real
+`-PfxPath`/`-CertThumbprint` is accepted, and it never writes a trust anchor.
+
 ```powershell
 # Test path (VM with testsigning on): creates a self-signed Code Signing certificate,
 # trusts it in LocalMachine\Root/TrustedPublisher (needs elevation) and signs.
@@ -46,11 +55,16 @@ service scores CanaryModify (+100) → suspend tree → WFP block → fast_rw_du
 # Release path: an EV/attestation certificate exported as PFX, with a timestamp.
 .\driver\sign-driver.ps1 -PfxPath C:\certs\blackwall.pfx -PfxPassword (Read-Host -AsSecureString) `
     -TimestampUrl http://timestamp.digicert.com
+
+# Undo the trust a test run created (thumbprint is in sign.log; or match the default subject).
+.\driver\sign-driver.ps1 -CleanupCert
+.\driver\sign-driver.ps1 -CleanupCert -CertThumbprint 4B2C...AF
 ```
 
 Exit codes: `0` signed (a warning is printed when the chain is not trusted, which is
 the normal case for a test certificate), `3` no `signtool.exe` on this machine
-(SKIP), `2` bad input, `1` signing or verification failed.
+(SKIP), `2` bad input, `4` REFUSED (not a VM guest), `1` signing or verification
+failed.
 
 Add `-d DriverDir=<driver\build\release>` to `installer\build-msi.ps1` (or run that
 script, which detects the folder) to stage `blackwall_flt.sys`/`.inf`/`.cat` into
@@ -78,13 +92,26 @@ msbuild .\driver\blackwall_flt\blackwall_flt.vcxproj /p:Configuration=Release /p
 3. takes `shared`/`ucrt` from the installed Windows SDK (the WDK package only
    carries `km`),
 4. compiles with `cl /c /W4 /GS- /O2` and links with
-   `link /DRIVER /SUBSYSTEM:NATIVE /ENTRY:DriverEntry /NODEFAULTLIB ntoskrnl.lib fltMgr.lib`,
-5. prints size and SHA-256 (current build: ~a few tens of KiB).
+   `link /DRIVER /SUBSYSTEM:NATIVE /ENTRY:DriverEntry /INTEGRITYCHECK /NODEFAULTLIB
+   ntoskrnl.lib fltMgr.lib`,
+5. reads the produced PE header and fails when
+   `IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY` (`/INTEGRITYCHECK`, 0x0080) is absent —
+   `ObRegisterCallbacks` returns `STATUS_ACCESS_DENIED` without it, so the service would
+   silently lose handle-level self-protection (issue #1-3). `driver-verify.ps1` checks the
+   same bit on the binary it is about to load,
+6. prints size and SHA-256 (current build: ~a few tens of KiB).
 
 Exit codes: `0` built, `3` no toolchain/headers on this machine (the CI smoke
 script reports that as SKIP), `1` compilation failed (CI FAIL).
 
 ## Load it in a VM (test signing)
+
+> ⚠️ **실제 PC에서는 실행하지 않는다.** `driver-verify.ps1` copies the driver into
+`System32\drivers`, registers a service key and runs `fltmc load` — on a physical PC that is
+an experiment with the machine you actually use. It refuses to start (exit 4) unless the
+firmware identifies the computer as a VM guest, and `-SandboxDir` is refused if it contains
+`..`, points at a drive root or system location, or already holds anything other than canary
+decoys.
 
 ```powershell
 bcdedit /set testsigning on      # once; reboot afterwards. Secure Boot must be off.

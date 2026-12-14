@@ -172,6 +172,12 @@
 | [KH-150](#kh-150-readdirectorychangesw는-두-가지-방식으로-조용히-실패한다--0바이트-성공은-오버플로다) | `ReadDirectoryChangesW`는 두 가지 방식으로 조용히 실패한다 — 0바이트 성공은 오버플로다 | `crates/blackwall-svc/src/watcher.rs`(`classify_completion`, `WatchHealth`, `rearm_delay_ms`) | `#windows-api` `#security` `#hardening` | 2026-12-14 |
 | [KH-151](#kh-151-읽을-수-없는-마커는-없음이-아니다--세-가지-답으로-말하라) | 읽을 수 없는 마커는 "없음"이 아니다 — 세 가지 답으로 말하라 | `crates/blackwall-svc/src/intel.rs`(`DegradedMarker`, `inspect_degraded_marker`), `doctor.rs`(`with_unreadable_marker_note`) | `#rust` `#hardening` | 2026-12-14 |
 | [KH-152](#kh-152-복구-위저드의-작업량은-키-파일-하나가-정한다--읽을-때-세어라) | 복구 위저드의 작업량은 키 파일 하나가 정한다 — 읽을 때 세어라 | `crates/blackwall-core/src/recover.rs`(`load_candidates`, `MAX_LOADED_CANDIDATES`) | `#security` `#performance` `#hardening` | 2026-12-14 |
+| [KH-153](#kh-153-스핀락이-올린-irql에서-페이징-가능한-이름을-읽지-마라--정책만-복사하고-이름은-락-밖에서-비교한다) | 스핀락이 올린 IRQL에서 페이징 가능한 이름을 읽지 마라 — 정책만 복사하고 이름은 락 밖에서 비교한다 | `driver/blackwall_flt/blackwall_policy.c`(`BwPolicyNameMayMatch`) | `#kernel` `#security` | 2026-12-14 |
+| [KH-154](#kh-154-fltsendmessage와-fltcloseclientport는-같은-변수의-주소를-공유해야-한다) | `FltSendMessage`와 `FltCloseClientPort`는 "같은 변수의 주소"를 공유해야 한다 | `driver/blackwall_flt/blackwall_comm.c`(`BwCommAskVerdict`, `BwDisconnectNotify`, `BwCommClose`), `blackwall_flt.h` | `#kernel` `#windows-api` | 2026-12-14 |
+| [KH-155](#kh-155-fltsendmessage의-replybuffer에는-filter_reply_header가-들어-있다--오프셋은-offsetof로-길이는-replylength로) | `FltSendMessage`의 `ReplyBuffer`에는 `FILTER_REPLY_HEADER`가 들어 있다 — 오프셋은 `offsetof`로, 길이는 `ReplyLength`로 | `driver/blackwall_flt/blackwall_comm.c`(`BwDecodeReply`), `blackwall_protocol.h`, `crates/blackwall-svc/src/flt_port.rs`(`encode_reply_frame`, `REPLY_BYTES`) | `#kernel` `#rust` `#windows-api` | 2026-12-14 |
+| [KH-156](#kh-156-integritycheck는-명령줄이-아니라-pe-헤더가-증거다--dllcharacteristics를-읽어라) | `/INTEGRITYCHECK`는 명령줄이 아니라 PE 헤더가 증거다 — `DllCharacteristics`를 읽어라 | `driver/build-driver.ps1`(`Get-ImageDllCharacteristics`), `scripts/vm-test/driver-verify.ps1`, `blackwall_flt.vcxproj` | `#kernel` `#tooling` `#vm-test` | 2026-12-14 |
+| [KH-157](#kh-157-하이퍼바이저가-있다는-vm-게스트의-증거가-아니다--펌웨어-신원으로-판별하라) | "하이퍼바이저가 있다"는 VM 게스트의 증거가 아니다 — 펌웨어 신원으로 판별하라 | `driver/sign-driver.ps1`, `scripts/vm-test/driver-verify.ps1`(`Get-VirtualMachineEvidence`), `scripts/ci-smoke-windows.ps1` | `#vm-test` `#tooling` `#security` | 2026-12-14 |
+| [KH-158](#kh-158-지우는-경로-인자는-정규화화이트리스트기존-내용-검사-뒤에만-쓴다--그리고-만든-신뢰는-되돌리는-명령을-함께-준다) | 지우는 경로 인자는 정규화·화이트리스트·기존 내용 검사 뒤에만 쓴다 — 그리고 만든 신뢰는 되돌리는 명령을 함께 준다 | `scripts/vm-test/driver-verify.ps1`(`Resolve-SafeSandboxPath`), `driver/sign-driver.ps1`(`-CleanupCert`) | `#vm-test` `#security` `#tooling` | 2026-12-14 |
 
 ---
 
@@ -2253,3 +2259,77 @@
   - 두 상수가 **어긋나지 않도록** 서비스 쪽에 컴파일 타임 assert를 두었다(`artifacts.rs`: `MAX_KEY_CANDIDATES == KEY_CANDIDATES_WRITTEN_MAX`, `MAX_LOADED >= 8×`).
   - 테스트: 296개 키 문서 → 256개 로드 + 경고 2건(초과 사실·실제 개수).
 - **재발 방지 주의사항**: 파일이 **작업량**을 정하는 경로(키 × 파일, 항목 × 재시도)를 볼 때 ① 리더가 **개수를 세는가** ② 그 상한이 **제품이 쓰는 값**과 문서로 연결돼 있는가(한쪽만 바꾸면 경고가 쏟아진다) ③ 초과를 **조용히 자르지 않고** 말하는가.
+
+### [KH-153] 스핀락이 올린 IRQL에서 페이징 가능한 이름을 읽지 마라 — 정책만 복사하고 이름은 락 밖에서 비교한다
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `driver/blackwall_flt/blackwall_policy.c`(`BwPolicyNameMayMatch`), `blackwall_flt.h`
+- **상황 / 증상**: 정책 락(`KSPIN_LOCK`)을 잡은 채 파일 이름(`Name->Buffer`)을 훑고 있었다. 파일 이름은 `FILE_OBJECT->FileName`이든 `FltGetFileNameInformation`의 결과든 **페이징 가능한 풀**일 수 있는데, 스핀락은 IRQL을 DISPATCH_LEVEL로 올린다. 그 상태에서 페이징 메모리를 건드리면 페이지 폴트를 처리할 수 없어 `IRQL_NOT_LESS_OR_EQUAL` 버그체크로 끝난다(BlackWall 이슈 #1-1). 이 함수는 create/write/set-information마다 불리므로, VM에서 처음 로드하는 순간부터 맞을 수 있는 자리였다.
+- **원인**: 락이 지켜야 하는 것은 **공유 정책 테이블**인데, 편의상 "비교 전체"를 락 안에 넣었다. 보호 대상(공유 상태)과 접근 규칙(메모리 종류)이 섞인 전형적인 커널 실수다. 대안인 `EX_PUSH_LOCK`/`ERESOURCE`로 내리는 방법은 ERESOURCE만 APC_LEVEL 이하라, 콜백이 DISPATCH에서도 불릴 수 있다는 전제를 포기해야 한다.
+- **검증된 해결책**:
+  - 락 안에서는 **패턴 테이블만** 스택 버퍼로 복사한다(`WCHAR patterns[4][32]` + `ULONG lengths[4]` ≈ 272B, `RtlCopyMemory`는 사용 중인 항목 수만큼). 스택은 비페이징이므로 DISPATCH_LEVEL에서 읽어도 안전하다.
+  - 락을 풀고 **콜러의 IRQL에서** 이름을 훑는다. 이름 순회 비용(가장 긴 부분)은 락 밖으로 나가 락 점유 시간도 짧아졌다.
+  - `PatternCount`를 복사 시점에 `BW_MAX_PATTERNS`로 한번 더 클램프한다(방어적 — `BwPolicyApply`가 이미 거부하지만, 읽기 쪽이 그 불변식에 의존하지 않게).
+- **재발 방지 주의사항**: 락 안 코드를 볼 때 ① 락이 올리는 IRQL을 적어 보고 ② 그 IRQL에서 만지는 모든 포인터의 **풀 종류**를 확인하고 ③ 유저/파일에서 온 완충(buffer)은 원칙적으로 락 밖으로 빼라. 커널 스택 사용량은 한 번에 수백 바이트 이내로 유지한다.
+
+### [KH-154] `FltSendMessage`와 `FltCloseClientPort`는 "같은 변수의 주소"를 공유해야 한다
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `driver/blackwall_flt/blackwall_comm.c`(`BwCommAskVerdict`, `BwDisconnectNotify`, `BwCommClose`), `blackwall_flt.h`(`BW_GLOBALS.ClientPort`)
+- **상황 / 증상**: 전역 클라이언트 포트를 지역 변수에 복사한 뒤 `FltSendMessage(..., &localCopy, ...)`를 불렀고, `FltCloseClientPort`도 다른 지역 변수의 주소로 불렀다(이슈 #1-2).
+- **원인**: 두 API는 모두 `PFLT_PORT *`를 받는데, 그 이유가 문서에 명시돼 있다. MS Learn `FltCloseClientPort`: "To ensure that any messages sent by FltSendMessage are synchronized properly when the communication client port is being closed, **FltCloseClientPort sets this variable to NULL**." 즉 FltMgr는 **그 변수**를 NULL로 만들어 진행 중인 send와 close를 동기화한다. 지역 복사본은 값이 같을 뿐 **다른 변수**이므로, close가 send 쪽에 보이지 않는다 — 해제 중인 포트로 메시지를 보내는 경주가 남는다.
+- **검증된 해결책**:
+  - 구조체 필드 타입을 `PVOID` → `PFLT_PORT`로 바꾸고, 보내는 쪽은 `FltSendMessage(g_Bw.Filter, &g_Bw.ClientPort, ...)`, 닫는 쪽은 `FltCloseClientPort(g_Bw.Filter, &g_Bw.ClientPort)`로 **같은 필드의 주소**를 넘긴다(NULL 입력 금지이므로 호출 전에 `g_Bw.ClientPort != NULL` 확인 — FltCloseClientPort가 반환 시 NULL로 만든다).
+  - published 읽기/쓰기는 그대로 `InterlockedCompareExchangePointer((PVOID volatile *)&g_Bw.ClientPort, ...)`; 타입이 바뀌었으므로 캐스팅 지점을 함께 고친다.
+  - `FltSendMessage`는 IRQL ≤ APC_LEVEL이므로 PASSIVE 확인은 그대로 둔다(콜백이 fast path에서 DISPATCH로 올 수 있다).
+- **재발 방지 주의사항**: 포인터의 포인터를 받는 API를 볼 때 ① 문서에 "변수를 NULL로 만든다"는 문장이 있는지 ② 내가 넘긴 것이 그 변수인지(지역 복사본이 아닌지)를 확인하라. 핸들이나 포트를 다루는 API에서 "정리 함수와 사용 함수가 같은 변수를 공유"하는 패턴은 Windows 커널에서 반복해서 나온다.
+
+### [KH-155] `FltSendMessage`의 `ReplyBuffer`에는 `FILTER_REPLY_HEADER`가 들어 있다 — 오프셋은 `offsetof`로, 길이는 `ReplyLength`로
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `driver/blackwall_flt/blackwall_comm.c`(`BwDecodeReply`, `BwTryDecodeVerdict`), `blackwall_protocol.h`(`BW_REPLY_PACKET`), `crates/blackwall-svc/src/flt_port.rs`(`encode_reply_frame`, `REPLY_BYTES`)
+- **상황 / 증상**: 이슈 #1-4는 "커널 `ReplyBuffer`에는 본문만 오므로 `FIELD_OFFSET(BW_REPLY_PACKET, Verdict)`에서 읽으면 모든 응답이 잘못된 응답으로 처리되어 차단된다"고 추정했다. 실제로는 **본문이 아니라 헤더 포함 전체**가 오고, 현재 오프셋이 맞았다. 다만 그 추정이 사실이라면 증상은 "모든 카나리 쓰기 차단 + `BadReplies` 카운터"뿐이라 원인을 찾기 어렵다.
+- **원인**: 두 문서의 문장이 서로 다르게 읽힌다. `FltSendMessage` Remarks: "use **offsetof(REPLY_STRUCT, Data)** to locate the beginning of the Data structure within ReplyBuffer, and examine the **ReplyLength** output value to determine the actual number of bytes written by the user-mode application." 즉 커널이 받는 버퍼는 유저모드 `FilterReplyMessage`가 넘긴 `FILTER_REPLY_HEADER` + 본문 그대로이고, `ReplyLength`가 실제 기록된 바이트 수다.
+- **검증된 해결책**:
+  - `BW_REPLY_PACKET`(= `FILTER_REPLY_HEADER` + `BW_VERDICT`, 32B)를 유지하고 `C_ASSERT(FIELD_OFFSET(BW_REPLY_PACKET, Verdict) == sizeof(FILTER_REPLY_HEADER))`로 오프셋을 컴파일 타임에 고정한다.
+  - 디코더는 `BwTryDecodeVerdict`로 **필드 전부**(`Size`·`ProtocolVersion`·`DecisionId`·`Action`)를 검증하고, 문서 레이아웃(오프셋 16)을 먼저 시도한 뒤 **본문만 온 경우**(오프셋 0)도 같은 기준으로 받아 준다. 두 레이아웃은 첫 4바이트(헤더 `Status`=0 vs `Size`=16)로 절대 혼동되지 않는다 — 그 성질을 Rust 테스트로 고정했다.
+  - 유저모드 프레임 조립을 플랫폼 독립 함수(`encode_reply_frame`)로 빼서 **리눅스 단위 테스트**가 오프셋을 고정한다(`the_reply_frame_keeps_the_verdict_after_the_filter_reply_header`).
+- **재발 방지 주의사항**: 이슈/리뷰의 추정이 WDK 문서와 다르면 **코드를 만지기 전에 문서부터 인용해 판정**하고, 맞더라도 "틀렸을 때 조용히 망가지는" 자리면 양쪽 해석을 필드 검증으로 받아 주는 방어를 둔다. 커널-유저 프로토콜은 항상 `C_ASSERT` + 리눅스 단위 테스트 두 겹으로 고정한다.
+
+### [KH-156] `/INTEGRITYCHECK`는 명령줄이 아니라 PE 헤더가 증거다 — `DllCharacteristics`를 읽어라
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `driver/build-driver.ps1`(`Get-ImageDllCharacteristics`), `driver/blackwall_flt/blackwall_flt.vcxproj`, `scripts/vm-test/driver-verify.ps1`
+- **상황 / 증상**: `ObRegisterCallbacks`로 핸들 권한을 깎는 자기 보호는 `/INTEGRITYCHECK`로 링크된 이미지에서만 등록된다. 없으면 `STATUS_ACCESS_DENIED`로 실패하고, 드라이버는 그 실패를 삼켜 "자기 보호만 없는" 상태로 계속 돈다(이슈 #1-3). 그런데 이 옵션은 소스에 흔적을 남기지 않는다 — `#define`도 아니고 런타임 값도 아니다.
+- **원인**: 링커 플래그는 **산출물의 PE 옵셔널 헤더**에만 반영된다(`IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY` = `0x0080`). 빌드 스크립트가 인자를 넘겼다는 사실은 컴파일러 버전·프로젝트 파일·다른 빌드 경로 중 하나가 빠져도 증명이 되지 않는다(이 저장소는 `build-driver.ps1`(cl/link 직접)와 `.vcxproj`(WDK/msbuild) **두 경로**로 빌드한다).
+- **검증된 해결책**:
+  - `cl.exe`/`link.exe` 경로와 `.vcxproj`의 `<AdditionalOptions>` 양쪽에 `/INTEGRITYCHECK`를 넣는다.
+  - 빌드 스크립트가 산출된 `.sys`를 직접 열어 `e_lfanew`(0x3C) → `PE\0\0` → 옵셔널 헤더 매직(0x20B = PE32+) → `DllCharacteristics`(PE32+는 오프셋 0x46, PE32는 0x42)를 읽고 **0x0080 비트가 없으면 빌드 실패(exit 1)** 로 끝낸다. `Get-FileHash` 같은 모듈 cmdlet을 쓰지 않는 것과 같은 이유로 `BinaryReader`만 쓴다(KH-038).
+  - VM 검증 스크립트도 **로드하기 직전의 바이너리**에서 같은 비트를 검사해 션으로 남긴다 — "빌드가 통과했다"가 아니라 "올리려는 파일에 플래그가 있다"를 본다.
+- **재발 방지 주의사항**: 보안 관련 링커 옵션(`/INTEGRITYCHECK`, `/GUARD:CF`, `/DEP`, `/SAFESEH`)은 ① 모든 빌드 경로에 넣고 ② **산출물의 헤더를 읽어** 확인하라. "옵션을 넘겼다"는 주장은 회귀를 막지 못한다.
+
+### [KH-157] "하이퍼바이저가 있다"는 VM 게스트의 증거가 아니다 — 펌웨어 신원으로 판별하라
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `driver/sign-driver.ps1`(`Get-VirtualMachineEvidence`), `scripts/vm-test/driver-verify.ps1`, `scripts/ci-smoke-windows.ps1`
+- **상황 / 증상**: 드라이버를 실제로 올리는 스크립트(`driver-verify.ps1`)와 테스트 인증서를 머신 전체에 신뢰시키는 스크립트(`sign-driver.ps1`)가 **아무 확인 없이** 실제 PC에서도 그대로 진행됐다(이슈 #2-1).
+- **원인**: 흔히 쓰는 `Win32_Processor.VirtualizationFirmwareEnabled`/`HypervisorPresent`는 **게스트 여부**를 답하지 않는다. VBS(가상화 기반 보안)나 Hyper-V가 켜진 실제 PC에서도 참이고, 하이퍼바이저 **호스트**는 실제 머신이다. 반대로 "게스트 신원"은 펌웨어(SMBIOS)가 제조사·모델명에 직접 적어 두므로 그 값을 읽어야 한다.
+- **검증된 해결책**:
+  - `Win32_ComputerSystem`(Manufacturer/Model) + `Win32_ComputerSystemProduct`(Vendor/Name/Version) + `Win32_BIOS`(Manufacturer/SMBIOSBIOSVersion/SerialNumber)를 하나의 문자열로 모아 `VMware`, `VirtualBox`, `VBOX`, `innotek`, `QEMU`, `KVM`, `Xen`, `Parallels`, `Virtual Machine`(Hyper-V/Azure), `Hyper-V`, `Bochs`, `bhyve`, `OpenStack`, `Google Compute Engine`, `Amazon EC2`, `Droplet`, `HVM domU` 토큰으로 판정한다(`Get-CimInstance`, 실패 시 `Get-WmiObject`; `wmic`은 Windows 11 24H2에서 제거됨).
+  - 판별 결과와 근거 문자열을 **로그에 남긴다**(`manufacturer='' model=''`). 판별 불가는 "unknown"으로 말하고, 그때만 `-ConfirmVmGuest`(사람의 명시적 단언)를 받는다.
+  - 실제 PC에서의 릴리스 서명 경로는 살린다: `-AllowNonVmHost` + 실제 인증서(`-PfxPath`/`-CertThumbprint`)만 허용하고, 이때 머신 신뢰 저장소는 **강제로 건드리지 않는다**(`-NoTrust`와 동일). 자체 서명 테스트 경로는 어떤 스위치로도 실제 PC에서 진행되지 않는다.
+  - CI(`windows-latest`)는 Azure VM이라 모델이 `Virtual Machine`으로 나오지만, 러너 이미지가 SMBIOS 표기를 바꾸면 게이트가 조용히 CI를 막는다 → `ci-smoke-windows.ps1`이 `-ConfirmVmGuest`를 **명시적으로** 넘겨 게이트가 이미지 표기에 의존하지 않게 했다.
+- **재발 방지 주의사항**: "위험한 일을 하는 스크립트"에는 ① 대상 환경을 **적극적으로 식별**하는 게이트 ② 식별 불가 시 **중단**(추측 금지) ③ 사람의 명시적 단언 스위치 ④ 그 스위치의 **범위 제한**(무엇까지 허용하는지)을 함께 넣어라. 그리고 게이트를 넣을 때 **CI가 그 스크립트를 어떻게 부르는지** 먼저 확인하라 — 여기서는 워크플로가 아니라 `ci-smoke-windows.ps1`이 유일한 호출자였다.
+
+### [KH-158] 지우는 경로 인자는 정규화·화이트리스트·기존 내용 검사 뒤에만 쓴다 — 그리고 만든 신뢰는 되돌리는 명령을 함께 준다
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `scripts/vm-test/driver-verify.ps1`(`Resolve-SafeSandboxPath`), `driver/sign-driver.ps1`(`-CleanupCert`, `Remove-TestCertificate`)
+- **상황 / 증상**: `-SandboxDir`은 이름에 `BlackWallSandbox`가 들어 있기만 하면 통과했고, 이미 있는 폴더는 `Remove-Item -Recurse -Force`로 지웠다. `..`이 섞인 경로도, 시스템 폴더도 걸러지지 않았다. 또 테스트 인증서를 `LocalMachine\Root`·`TrustedPublisher`에 넣은 뒤 **지우는 단계가 없었다**(이슈 #2-2, #2-3).
+- **원인**: "이름 검사"는 경로 검사가 아니다. `C:\Windows\..\Windows\BlackWallSandbox`도 이름 검사를 통과하고, `Test-Path`로 존재를 본 뒤 재귀 삭제하는 코드는 인자가 무엇을 가리키는지 **먼저 확정하지 않는다**. 인증서 쪽은 "설치가 목적"이라 정리 단계를 설계에서 빼먹은 경우다.
+- **검증된 해결책**:
+  - 순서를 고정한다: ① 와일드카드/예약 문자 거부 ② 세그먼트에 `..`이 있으면 거부 ③ `[System.IO.Path]::GetFullPath`로 절대 경로화 ④ 드라이브 루트 거부 ⑤ 마지막 세그먼트가 `*BlackWallSandbox*`인지 ⑥ `$env:WINDIR`/`ProgramFiles`/`ProgramFiles(x86)`/`ProgramData` 및 그 하위 거부 ⑦ **이미 있으면 내용 검사**(하위 폴더·데코이가 아닌 파일·64개 초과면 거부 — 이 스크립트가 지울 대상이 아니다).
+  - 백슬래시 리터럴은 `[char]92`처럼 숫자로 써서 PowerShell 따옴표·인코딩 문제를 피한다(경로 문자열을 코드로 만드는 스크립트에서 반복해서 물린다).
+  - 인증서는 `-CleanupCert`(스위치)로 되돌린다. `-CertThumbprint`가 있으면 그 인증서, 없으면 `-Subject`(기본 `CN=BlackWall Test Code Signing`)와 일치하는 것을 `CurrentUser\My`, `LocalMachine\Root`, `LocalMachine\TrustedPublisher`에서 제거하고, 쓰기 실패한 저장소가 있으면 exit 2로 알린다. 서명 성공 시 **지우는 명령줄을 thumbprint와 함께 출력**하고 `sign.log`에도 남긴다.
+  - 정리 모드는 VM 게이트보다 **앞**에 둔다 — 실제 PC에서 잘못 신뢰한 인증서를 지우는 일은 오히려 실제 PC에서 필요하다.
+- **재발 방지 주의사항**: ① 인자를 받아 **삭제/덮어쓰기**하는 코드는 "정규화 → 화이트리스트 → 기존 내용 검사"를 함수 하나로 묶고, 거부 사유를 문장으로 돌려줘라(조용한 실패 금지) ② 환경을 바꾸는 스크립트(신뢰 저장소, 서비스 등록, 드라이버 로드)는 같은 스크립트 안에 **되돌리는 경로**를 함께 넣어라.
