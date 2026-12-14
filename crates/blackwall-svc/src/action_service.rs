@@ -136,6 +136,18 @@ impl<C: ProcessControl + Send, N: NetworkIsolator + Send> ServiceState<C, N> {
         }
     }
 
+    /// Takes the last backwards clock step the scorer absorbed, so it is logged once.
+    ///
+    /// The ten-second scoring window is measured against the wall clock, so a clock that is
+    /// set back holds every recorded window open (wave 21). What the scorer dropped to close it
+    /// is a fact about the machine that no other line would show.
+    pub fn take_clock_rewind(&self) -> Option<blackwall_core::scorer::ClockRewind> {
+        match self.runtime.lock() {
+            Ok(mut runtime) => runtime.take_clock_rewind(),
+            Err(_) => None,
+        }
+    }
+
     /// Takes the queued unauthorized edits of `allowlist.json` so each is logged exactly once.
     ///
     /// The store queues them from both paths that read the file — the detection fast path and

@@ -745,6 +745,25 @@ pub(crate) fn audit_view(
             format!(", every {} s", file.interval_s)
         }
     );
+    // The history, not only the current verdict (wave 21). A sighting from Monday that the
+    // current state no longer shows is exactly what this file was kept for: the user asking
+    // "why did the tray stop answering" days later has one place to look.
+    if !file.squats.is_empty() {
+        let newest = file.squats.last();
+        detail.push_str(&format!(
+            "; {} sighting(s) on record{}",
+            file.squats.len(),
+            newest
+                .map(|event| format!(
+                    ", newest {} lane pid {} ({}) {}",
+                    event.lane,
+                    event.pid,
+                    event.image,
+                    describe_age(now.saturating_sub(event.at_ms))
+                ))
+                .unwrap_or_default()
+        ));
+    }
     if !problems.is_empty() {
         detail = format!("{} — {}", problems.join("; "), detail);
     }
@@ -1291,14 +1310,28 @@ enum JsonState {
 fn inspect_allowlist(path: &Path) -> JsonState {
     // `robust` first: a byte-order mark is a formatting detail, and the repair path below
     // *moves the file aside and rewrites it empty* — so misreading a BOM as corruption would
-    // throw away the user's answered false positives.
-    let text = match blackwall_core::robust::read_artifact_text(path) {
-        Ok(artifact) => artifact.text,
+    // throw away the user's answered false positives. The read has the same size ceiling the
+    // service uses (wave 21): a `--doctor` is run on a machine whose state is in question, and
+    // a huge `allowlist.json` must not be loaded into memory here either. Refusing it is also
+    // what makes the repair path below keep it: the file is moved aside, never deleted.
+    let artifact = match blackwall_core::robust::read_artifact_text_limited(
+        path,
+        crate::allowlist::MAX_ALLOWLIST_BYTES,
+    ) {
+        Ok(artifact) => artifact,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return JsonState::Missing,
+        Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+            let bytes = std::fs::metadata(path).map(|data| data.len()).unwrap_or(0);
+            return JsonState::Corrupt(format!(
+                "the file is {bytes} bytes, larger than the {} byte limit this build reads",
+                crate::allowlist::MAX_ALLOWLIST_BYTES
+            ));
+        }
         Err(err) => {
             return JsonState::Corrupt(blackwall_core::robust::describe_io_error(&err));
         }
     };
+    let text = artifact.text;
     let value = match blackwall_core::robust::parse_json(&text) {
         Ok(value) => value,
         Err(problem) => return JsonState::Corrupt(problem.describe()),
@@ -2053,19 +2086,35 @@ fn check_intel_rules(env: &DoctorEnv) -> CheckResult {
 
     // The bundle is healthy. A missing last-known-good copy is not a fault today, but it is
     // the difference between "the next bad update self-heals" and "the next bad update leaves
-    // the user on the built-in rules", so it is worth a repair.
-    if state.active.is_ok() && !state.has_good && env.repair {
+    // the user on the built-in rules", so it is worth a repair. A copy that is *there* and
+    // does not compile is worse than a missing one — the rollback reaches for it and fails —
+    // and it is repaired the same way (wave 21: existence is not the question).
+    if state.active.is_ok() && state.good.is_err() && env.repair {
+        let was_broken = state.has_good;
         match ensure_last_known_good(&env.rules_root) {
-            Ok(true) => {
-                fixed_actions.push(format!(
-                    "copied the verified bundle to {} so the next bad update can roll back",
-                    env.rules_root.with_file_name("rules.good").display()
-                ));
+            Ok(copy) if copy.changed() => {
+                fixed_actions.push(if copy.repaired {
+                    format!(
+                        "replaced the last known good copy at {} (it did not compile, so a bad \
+                         update could not have rolled back); the broken copy was kept{}",
+                        blackwall_intel::updater::good_root_for(&env.rules_root).display(),
+                        copy.kept_at
+                            .as_ref()
+                            .map(|path| format!(" at {}", path.display()))
+                            .unwrap_or_default()
+                    )
+                } else {
+                    format!(
+                        "copied the verified bundle to {} so the next bad update can roll back",
+                        blackwall_intel::updater::good_root_for(&env.rules_root).display()
+                    )
+                });
                 state = inspect_rule_set(&env.rules_root);
             }
-            Ok(false) => {}
+            Ok(_) => {}
             Err(error) => fixed_actions.push(format!(
-                "could not create the last known good copy ({error})"
+                "could not {} the last known good copy ({error})",
+                if was_broken { "replace" } else { "create" }
             )),
         }
     }
@@ -2086,6 +2135,7 @@ fn check_intel_rules(env: &DoctorEnv) -> CheckResult {
     let whispers = match state.rollback {
         Some(Err(_)) => Some("the rollback record is unreadable: the installation healed itself but what it refused is not on the record"),
         _ if !state.has_good => Some("there is no last known good copy yet: a bad bundle would leave the built-in rules in force until the next update"),
+        _ if state.good.is_err() => Some("the last known good copy does not compile: a bad bundle would leave the built-in rules in force until the next update"),
         _ => None,
     };
 
@@ -2104,11 +2154,15 @@ fn check_intel_rules(env: &DoctorEnv) -> CheckResult {
 
 /// One sentence about the bundle, from the measured state.
 fn describe_rule_state(state: &blackwall_intel::updater::RuleSetState) -> String {
+    let good = match (&state.has_good, &state.good) {
+        (false, _) => "absent".to_string(),
+        (true, Ok(rules)) => format!("present ({rules} rule(s))"),
+        (true, Err(reason)) => format!("present but does not compile ({reason})"),
+    };
     match &state.active {
         Ok(rules) => format!(
-            "the installed bundle at {} compiles ({rules} rule(s)); last known good={}",
-            state.active_root.display(),
-            if state.has_good { "present" } else { "absent" }
+            "the installed bundle at {} compiles ({rules} rule(s)); last known good={good}",
+            state.active_root.display()
         ),
         Err(reason) => format!(
             "the installed bundle at {} does not compile ({reason})",
@@ -3553,6 +3607,61 @@ mod tests {
     }
 
     #[test]
+    fn a_last_good_copy_that_does_not_compile_is_a_finding_and_is_replaced() {
+        // Hardening wave 21: the copy exists, so nothing that only asks for the file notices
+        // that the installation can no longer heal itself. The doctor compiles it.
+        let env = healthy_env("rules-good-broken");
+        write_bundle(&env.rules_root, RULES_V1);
+        write_audit(&env.rules_root, RULES_V1);
+        let good = blackwall_intel::updater::good_root_for(&env.rules_root);
+        write_bundle(&good, RULES_V2);
+        std::fs::write(
+            good.join(blackwall_intel::updater::ACTIVE_RULES_FILE),
+            "rule Broken { condition: garbage( }\n",
+        )
+        .expect("break the copy");
+
+        let mut read_only = env.clone();
+        read_only.repair = false;
+        let reported = check_intel_rules(&read_only);
+        assert_eq!(reported.status, CheckStatus::Warn, "{}", reported.detail);
+        assert!(
+            reported
+                .detail
+                .contains("last known good=present but does not compile"),
+            "{}",
+            reported.detail
+        );
+        assert!(!reported.fixed);
+
+        let repaired = check_intel_rules(&env);
+        assert!(repaired.fixed, "{}", repaired.detail);
+        assert!(
+            repaired
+                .action
+                .as_deref()
+                .unwrap_or_default()
+                .contains("replaced the last known good copy"),
+            "{:?}",
+            repaired.action
+        );
+        let state = blackwall_intel::updater::inspect_rule_set(&env.rules_root);
+        assert!(state.has_good);
+        assert!(state.good.is_ok(), "{:?}", state.good);
+        let kept: Vec<PathBuf> = std::fs::read_dir(env.rules_root.parent().expect("parent"))
+            .expect("dir")
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().contains("rules.good.corrupt-"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        assert_eq!(kept.len(), 1, "the broken copy is kept: {kept:?}");
+        std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
+    }
+
+    #[test]
     fn a_tampered_bundle_is_a_failure_and_repair_restores_the_last_good_copy() {
         let env = healthy_env("rules-tampered");
         write_bundle(&env.rules_root, RULES_V1);
@@ -4116,6 +4225,18 @@ mod tests {
                     detail: String::new(),
                 })
                 .collect(),
+            squats: squat
+                .map(|(at, pid, image)| {
+                    vec![crate::pipe_audit::SquatEvent {
+                        lane: "control".to_string(),
+                        pid,
+                        image: image.to_string(),
+                        elevated: None,
+                        at_ms: at,
+                        detail: String::new(),
+                    }]
+                })
+                .unwrap_or_default(),
         };
         let path = crate::pipe_audit::path_in(&env.data_dir);
         std::fs::write(&path, serde_json::to_vec_pretty(&file).expect("json"))

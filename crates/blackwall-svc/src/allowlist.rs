@@ -51,6 +51,18 @@ use serde::{Deserialize, Serialize};
 /// dropped first; the user can always allow the program again.
 pub const MAX_ENTRIES: usize = 512;
 
+/// Largest `allowlist.json` a reader will load into memory.
+///
+/// [`MAX_ENTRIES`] decisions of a path and a digest are about a hundred kilobytes; four
+/// mebibytes is forty times that, and small enough that the service can hold the file and its
+/// parsed copy without touching the 25 MB idle budget. Before this ceiling the file was read
+/// with `read_artifact_text` and no size check at all: an `allowlist.json` replaced by a huge
+/// one was loaded whole by the service (at start-up, on every reload, and on every
+/// `[오탐: 재개]` merge) and by `--doctor`. The document is the user's decisions, so an oversized
+/// one is **refused, never truncated** — and it is moved aside before the next write (see
+/// [`AllowlistStore::persist`]) instead of being overwritten (hardening wave 21).
+pub const MAX_ALLOWLIST_BYTES: u64 = 4 * 1024 * 1024;
+
 /// Largest number of digests kept in memory.
 pub const MAX_HASH_CACHE: usize = 256;
 
@@ -149,6 +161,33 @@ impl AllowlistMatch {
             AllowlistMatch::HashMismatch { .. } => "allowlist_hash_mismatch",
             AllowlistMatch::Unverified { .. } => "allowlisted_unverified",
         }
+    }
+}
+
+/// An `allowlist.json` too large to read that a write moved aside first.
+///
+/// The service keeps protecting and honours the decision the user just made, but what was in
+/// that file is now a file rather than a memory: a support engineer can look at it, and nothing
+/// had to be thrown away to record the new decision (hardening wave 21).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreservedAllowlist {
+    /// The file that was too large to read.
+    pub path: String,
+    /// Where it went (`allowlist.json.oversize-<stamp>`), when the rename worked.
+    pub preserved_to: Option<String>,
+    /// Size on disk when it was refused.
+    pub bytes: u64,
+}
+
+impl PreservedAllowlist {
+    /// One line for the service log and the support bundle.
+    pub fn summary(&self) -> String {
+        format!(
+            "path={} bytes={} preserved_to={}",
+            self.path,
+            self.bytes,
+            self.preserved_to.as_deref().unwrap_or("-")
+        )
     }
 }
 
@@ -396,19 +435,21 @@ pub fn record_tamper_events(allowlist_file: &Path, events: &[TamperEvent]) -> Re
         .map_err(|err| format!("write {}: {err}", path.display()))
 }
 
-/// Renames an unreadable ledger to `allowlist_tamper.json.corrupt-<stamp>` (best effort).
+/// Renames `path` aside as `<file name>.<kind>-<stamp>`, returning where it went.
 ///
-/// Best effort on purpose: the caller is in the middle of protecting the machine and is about
-/// to write a valid ledger. A rename that fails (a lock, a read-only folder) must not stop
-/// that write — the evidence is worth keeping, not worth failing over.
-fn preserve_unreadable(path: &Path) {
+/// Best effort on purpose: the caller is about to write a fresh document and must not stop
+/// protecting because a rename failed. The name is derived from the file's own name, so a
+/// folder holding `allowlist.json` ends up with `allowlist.json.oversize-<stamp>` beside it and
+/// nothing else is touched.
+fn preserve_aside(path: &Path, kind: &str) -> Option<PathBuf> {
     if !path.exists() {
-        return;
+        return None;
     }
     let suffix = now_ms();
     for attempt in 0..8u32 {
         let name = format!(
-            "{TAMPER_FILE}.corrupt-{suffix}{}",
+            "{}.{kind}-{suffix}{}",
+            path.file_name()?.to_string_lossy(),
             if attempt == 0 {
                 String::new()
             } else {
@@ -420,12 +461,20 @@ fn preserve_unreadable(path: &Path) {
             continue;
         }
         if std::fs::rename(path, &target).is_ok() {
-            return;
+            return Some(target);
         }
         break;
     }
+    None
 }
 
+/// Renames an unreadable tamper ledger aside (`allowlist_tamper.json.corrupt-<stamp>`).
+///
+/// The ledger is read-modify-written, so the first event after a damaged read used to write a
+/// new ledger **over** the damage — the one moment its bytes matter most (KH-143).
+fn preserve_unreadable(path: &Path) {
+    let _ = preserve_aside(path, "corrupt");
+}
 /// What the service can truthfully say about a digest mismatch, and what the user can do.
 ///
 /// A hash mismatch has two equally plausible explanations — the program updated itself, or
@@ -624,6 +673,8 @@ pub struct AllowlistStore {
     pending_tamper: Mutex<Vec<TamperEvent>>,
     /// How many unauthorized edits this store has recorded.
     tampers: AtomicU64,
+    /// An allowlist too large to read that the last write moved aside.
+    last_oversize: Mutex<Option<PreservedAllowlist>>,
 }
 
 impl AllowlistStore {
@@ -650,6 +701,7 @@ impl AllowlistStore {
             last_mismatch: Mutex::new(None),
             pending_tamper: Mutex::new(Vec::new()),
             tampers: AtomicU64::new(0),
+            last_oversize: Mutex::new(None),
         }
     }
 
@@ -668,47 +720,18 @@ impl AllowlistStore {
         // A byte-order mark or UTF-16 encoding must not cost the user their allowlist: losing
         // it means their answered false-positive questions are asked again (a resumed backup
         // agent gets frozen a second time). The document is read through `robust`, and any
-        // repair is recorded so the log still shows what the file looked like.
-        match blackwall_core::robust::read_artifact_text(&path) {
-            Ok(artifact) => {
-                let parsed = blackwall_core::robust::parse_json(&artifact.text)
-                    .map_err(|problem| problem.describe())
-                    .and_then(|value| {
-                        serde_json::from_value::<AllowlistFile>(value)
-                            .map_err(|err| err.to_string())
-                    });
-                match parsed {
-                    Ok(file) => {
-                        // A file written by hand (or by a tool) can hold duplicates and empty
-                        // paths; keep the newest decision per path and cap the size, but say
-                        // what was dropped instead of doing it silently (KH-055).
-                        let (entries, notes) = sanitize(file.entries);
-                        if let Ok(mut slot) = store.entries.write() {
-                            *slot = entries;
-                        }
-                        let mut problems: Vec<String> = Vec::new();
-                        if !artifact.notes.is_empty() {
-                            problems.push(format!(
-                                "read despite damage ({})",
-                                artifact.notes.join("; ")
-                            ));
-                        }
-                        problems.extend(notes);
-                        if !problems.is_empty() {
-                            store.load_error =
-                                Some(format!("{}: {}", path.display(), problems.join("; ")));
-                        }
-                    }
-                    Err(reason) => store.load_error = Some(format!("{}: {reason}", path.display())),
+        // repair is recorded so the log still shows what the file looked like. A file above
+        // [`MAX_ALLOWLIST_BYTES`] is not read at all (hardening wave 21).
+        match read_file(&path) {
+            Ok((entries, notes)) => {
+                if let Ok(mut slot) = store.entries.write() {
+                    *slot = entries;
+                }
+                if !notes.is_empty() {
+                    store.load_error = Some(format!("{}: {}", path.display(), notes.join("; ")));
                 }
             }
-            Err(err) => {
-                store.load_error = Some(format!(
-                    "{}: {}",
-                    path.display(),
-                    blackwall_core::robust::describe_io_error(&err)
-                ))
-            }
+            Err(problem) => store.load_error = Some(problem.reason(&path)),
         }
 
         // What the file looked like at load time: the base a later rewrite merges against
@@ -1009,6 +1032,14 @@ impl AllowlistStore {
             .and_then(|mut slot| slot.take())
     }
 
+    /// Takes the report of an oversized file that a write moved aside, once.
+    pub fn take_oversize_notice(&self) -> Option<PreservedAllowlist> {
+        self.last_oversize
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+    }
+
     /// Adds an entry (replacing an entry with the same path) and persists the file.
     ///
     /// Returns the number of entries after the change. A persistence failure is returned
@@ -1096,8 +1127,32 @@ impl AllowlistStore {
             // A file that cannot be read is not merged against (nothing to merge with): the
             // session's decisions are written as they are, which is what the store did before
             // this wave and what keeps a damaged file from silently emptying the allowlist.
+            //
+            // An **oversized** file is the one case where writing "as they are" would destroy
+            // something we could not even look at, so it is moved aside first: the decision the
+            // user just made is written beside the evidence, not on top of it (wave 21).
             let disk = if path.is_file() {
-                read_file(path).ok().map(|(entries, _notes)| entries)
+                match read_file(path) {
+                    Ok((entries, _notes)) => Some(entries),
+                    Err(problem) if problem.keeps_bytes() => {
+                        let bytes = match &problem {
+                            ReadProblem::TooLarge { bytes } => *bytes,
+                            _ => 0,
+                        };
+                        let kept = preserve_aside(path, "oversize");
+                        if let Ok(mut slot) = self.last_oversize.lock() {
+                            *slot = Some(PreservedAllowlist {
+                                path: path.display().to_string(),
+                                preserved_to: kept
+                                    .as_ref()
+                                    .map(|target| target.display().to_string()),
+                                bytes,
+                            });
+                        }
+                        Some(Vec::new())
+                    }
+                    Err(_) => None,
+                }
             } else {
                 Some(Vec::new())
             };
@@ -1179,7 +1234,7 @@ impl AllowlistStore {
             None => (Vec::new(), Vec::new()),
             Some(_) => match read_file(path) {
                 Ok((entries, notes)) => (entries, notes),
-                Err(reason) => {
+                Err(problem) => {
                     // A file that no longer parses does not empty the session's decisions;
                     // the stamp still moves so it is not re-read on every event, and the
                     // reason travels with the report.
@@ -1191,7 +1246,7 @@ impl AllowlistStore {
                         added: 0,
                         removed: 0,
                         notes: Vec::new(),
-                        error: Some(reason),
+                        error: Some(problem.reason(path)),
                         tampered: 0,
                         reverted: false,
                     });
@@ -1623,7 +1678,7 @@ pub fn remove_from_file(path: &Path, image: &Path) -> Result<RemovalOutcome, Str
 
     let file_existed = path.is_file();
     let (entries, notes) = if file_existed {
-        read_file(path)?
+        read_file(path).map_err(|problem| problem.reason(path))?
     } else {
         (Vec::new(), Vec::new())
     };
@@ -1663,20 +1718,74 @@ pub fn remove_from_file(path: &Path, image: &Path) -> Result<RemovalOutcome, Str
 ///
 /// Returns the entries (after the same sanitising the store applies) and the notes describing
 /// what had to be repaired.
-fn read_file(path: &Path) -> Result<(Vec<AllowlistEntry>, Vec<String>), String> {
-    let artifact = blackwall_core::robust::read_artifact_text(path).map_err(|err| {
-        format!(
-            "{}: {}",
-            path.display(),
-            blackwall_core::robust::describe_io_error(&err)
-        )
-    })?;
+/// Why an allowlist file could not be turned into decisions.
+///
+/// The distinction matters at the write sites: a **damaged** or **unreadable** file is left
+/// exactly where it is (`--allowlist-remove` refuses, the running service keeps its own
+/// decisions, the doctor is the repair path), while an **oversized** one is not read at all and
+/// is therefore preserved before a write can replace it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReadProblem {
+    /// Larger than [`MAX_ALLOWLIST_BYTES`]; not one byte of it was read.
+    TooLarge {
+        /// Size on disk, as `metadata()` reported it.
+        bytes: u64,
+    },
+    /// The file could not be read at all (denied, a directory in the way, a vanished file).
+    Io(String),
+    /// The file was read but is not an allowlist document.
+    Damaged(String),
+}
+
+impl ReadProblem {
+    /// One sentence naming the file, suitable for a log line, a report or the tray.
+    fn reason(&self, path: &Path) -> String {
+        match self {
+            ReadProblem::TooLarge { bytes } => format!(
+                "{}: the file is {bytes} bytes, larger than the {MAX_ALLOWLIST_BYTES} byte limit \
+                 this build reads; nothing of it was read and it is left untouched",
+                path.display()
+            ),
+            ReadProblem::Io(detail) | ReadProblem::Damaged(detail) => {
+                format!("{}: {detail}", path.display())
+            }
+        }
+    }
+
+    /// `true` when the file still holds bytes a write would destroy.
+    fn keeps_bytes(&self) -> bool {
+        matches!(self, ReadProblem::TooLarge { .. })
+    }
+}
+
+/// Reads and parses an allowlist file, repairing nothing on disk.
+///
+/// Returns the entries (after the same sanitising the store applies) and the notes describing
+/// what had to be repaired. The size ceiling is checked **before** the read: a file somebody
+/// replaced with a huge one is refused with its size, not loaded into memory.
+fn read_file(path: &Path) -> Result<(Vec<AllowlistEntry>, Vec<String>), ReadProblem> {
+    let artifact = blackwall_core::robust::read_artifact_text_limited(path, MAX_ALLOWLIST_BYTES)
+        .map_err(|err| {
+            if err.kind() == std::io::ErrorKind::InvalidData {
+                let bytes = std::fs::metadata(path).map(|data| data.len()).unwrap_or(0);
+                ReadProblem::TooLarge { bytes }
+            } else {
+                ReadProblem::Io(blackwall_core::robust::describe_io_error(&err))
+            }
+        })?;
+    let mut notes = Vec::new();
+    if !artifact.notes.is_empty() {
+        notes.push(format!(
+            "read despite damage ({})",
+            artifact.notes.join("; ")
+        ));
+    }
     let value = blackwall_core::robust::parse_json(&artifact.text)
-        .map_err(|problem| format!("{}: {}", path.display(), problem.describe()))?;
+        .map_err(|problem| ReadProblem::Damaged(problem.describe()))?;
     let file: AllowlistFile = serde_json::from_value(value)
-        .map_err(|err| format!("{}: not an allowlist document ({err})", path.display()))?;
-    let (entries, mut notes) = sanitize(file.entries);
-    notes.extend(artifact.notes);
+        .map_err(|err| ReadProblem::Damaged(format!("not an allowlist document ({err})")))?;
+    let (entries, mut sanitize_notes) = sanitize(file.entries);
+    notes.append(&mut sanitize_notes);
     Ok((entries, notes))
 }
 
@@ -3091,6 +3200,114 @@ mod tests {
             25,
             "41 events in, 16 kept: the oldest 25 are the ones that go"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Hardening wave 21: `allowlist.json` has a read ceiling, and an oversized one is kept
+    // -----------------------------------------------------------------------------------
+
+    #[test]
+    fn an_oversized_allowlist_is_refused_before_it_is_read_and_kept_by_the_next_write() {
+        let dir = temp_dir("allowlist-oversized");
+        let path = dir.join("allowlist.json");
+        let huge = vec![b'x'; (MAX_ALLOWLIST_BYTES + 8) as usize];
+        std::fs::write(&path, &huge).expect("write");
+
+        let store = AllowlistStore::load(Some(path.clone()));
+        assert_eq!(store.len(), 0, "nothing of an oversized file is adopted");
+        let error = store.load_error().unwrap_or_default();
+        assert!(
+            error.contains("larger than the") && error.contains("left untouched"),
+            "the reason says it was refused for size, not parsed: {error}"
+        );
+
+        // A decision the user makes now must be recorded — and the file we could not read
+        // must survive as a file, not be written over.
+        let count = store
+            .add(AllowlistEntry::new(
+                r"C:\Apps\backup.exe",
+                Some("aa".to_string()),
+                None,
+                7,
+            ))
+            .expect("add");
+        assert_eq!(count, 1);
+
+        let notice = store
+            .take_oversize_notice()
+            .expect("the write says what it kept");
+        assert_eq!(notice.bytes, MAX_ALLOWLIST_BYTES + 8);
+        let kept = notice
+            .preserved_to
+            .expect("the oversized file was moved aside");
+        assert!(
+            kept.contains("allowlist.json.oversize-"),
+            "the copy is named after the file it came from: {kept}"
+        );
+        assert_eq!(
+            std::fs::read(&kept).expect("read copy"),
+            huge,
+            "byte for byte"
+        );
+
+        let reloaded = AllowlistStore::load(Some(path.clone()));
+        assert_eq!(reloaded.len(), 1, "the new decision is on disk");
+        assert_eq!(reloaded.load_error(), None);
+        assert!(store.take_oversize_notice().is_none(), "reported once");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_oversized_allowlist_is_never_rewritten_by_a_removal() {
+        let dir = temp_dir("allowlist-outsized-remove");
+        let path = dir.join("allowlist.json");
+        let huge = vec![b'{'; (MAX_ALLOWLIST_BYTES + 8) as usize];
+        std::fs::write(&path, &huge).expect("write");
+
+        let error = remove_from_file(&path, Path::new(r"C:\Apps\backup.exe"))
+            .expect_err("a file that cannot be read is not rewritten");
+        assert!(error.contains("larger than the"), "{error}");
+        assert_eq!(std::fs::read(&path).expect("read"), huge, "untouched");
+        let leftovers = std::fs::read_dir(&dir)
+            .expect("dir")
+            .filter_map(|entry| entry.ok())
+            .count();
+        assert_eq!(
+            leftovers, 1,
+            "nothing was moved aside for a read-only command"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_large_but_legitimate_allowlist_still_loads() {
+        // The ceiling must be above anything the product itself would write: a full list of
+        // long Windows paths is still a normal file.
+        let dir = temp_dir("allowlist-large-ok");
+        let path = dir.join("allowlist.json");
+        let store = AllowlistStore::load(Some(path.clone()));
+        // Sixty-four decisions of a long path are already an unusual allowlist; the point is
+        // that the ceiling is not something a list the product writes can reach.
+        for index in 0..64u64 {
+            let folder = format!(r"C:\Program Files\Vendor{}", "x".repeat(180));
+            store
+                .add(AllowlistEntry::new(
+                    format!(r"{folder}\app{index}.exe"),
+                    Some(format!("{index:064x}")),
+                    None,
+                    index,
+                ))
+                .expect("add");
+        }
+        let bytes = std::fs::metadata(&path).expect("metadata").len();
+        assert!(
+            bytes < MAX_ALLOWLIST_BYTES / 4,
+            "a full list is nowhere near the ceiling ({bytes} bytes)"
+        );
+        let reloaded = AllowlistStore::load(Some(path.clone()));
+        assert_eq!(reloaded.len(), 64);
+        assert_eq!(reloaded.load_error(), None);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

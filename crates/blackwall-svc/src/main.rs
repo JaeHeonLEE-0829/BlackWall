@@ -217,6 +217,10 @@ fn allowlist_check(image: &Path, list_file: &Path, json_output: bool) -> u8 {
     let store = AllowlistStore::load(Some(list_file.to_path_buf()));
     let verdict = store.check(image);
     let listed = store.contains(image);
+    // A file that could not be read is the answer to "why is this program frozen even though
+    // I cleared it" more often than the digest is: say it here, in the one-shot a support
+    // engineer runs on the user's machine (wave 21 — the read has a size ceiling now).
+    let load_error = store.load_error().map(|error| error.to_string());
     let (expected, actual) = match &verdict {
         crate::allowlist::AllowlistMatch::HashMismatch { expected, actual } => {
             (expected.clone(), actual.clone())
@@ -256,6 +260,7 @@ fn allowlist_check(image: &Path, list_file: &Path, json_output: bool) -> u8 {
             "allowlist_file": list_file.display().to_string(),
             "listed": listed,
             "status": verdict.label(),
+            "load_error": load_error,
             "bypass": verdict.bypasses(),
             "expected_sha256": expected,
             "actual_sha256": actual,
@@ -276,6 +281,7 @@ fn allowlist_check(image: &Path, list_file: &Path, json_output: bool) -> u8 {
         println!("allowlist_file={}", list_file.display());
         println!("listed={listed}");
         println!("status={}", verdict.label());
+        println!("load_error={}", load_error.as_deref().unwrap_or("-"));
         println!("bypass={}", verdict.bypasses());
         println!("expected_sha256={expected}");
         println!("actual_sha256={actual}");
@@ -510,6 +516,23 @@ fn ipc_lane_audit(data_dir: &Path, json_output: bool, out: Option<&Path>) -> u8 
             "result squatted={} unserved={} unchecked={} notices={:?}\n",
             squatted, unserved, unchecked, words
         ));
+        // The history, not only the current state (wave 21): a stranger that answered between
+        // two runs of this tool leaves no other trace on the machine.
+        document.push_str(&format!("history squats={}\n", file.squats.len()));
+        for event in &file.squats {
+            document.push_str(&format!(
+                "  squat lane={} pid={} image={} elevated={} at_ms={}\n",
+                event.lane,
+                event.pid,
+                event.image,
+                match event.elevated {
+                    Some(true) => "true",
+                    Some(false) => "false",
+                    None => "unknown",
+                },
+                event.at_ms
+            ));
+        }
         document
     };
 
@@ -543,6 +566,10 @@ fn notice_word(notice: &pipe_audit::Notice) -> String {
         pipe_audit::Notice::Recovered {
             lane, after_cycles, ..
         } => format!("recovered:{lane}:{after_cycles}"),
+        pipe_audit::Notice::RecordPreserved { kept_at, .. } => format!(
+            "preserved:record:{}",
+            kept_at.as_deref().unwrap_or("failed")
+        ),
     }
 }
 
@@ -2007,6 +2034,45 @@ pub(crate) fn run_service_loop(
                         ("stats", stats.summary()),
                         ("watch_dropped", watcher.dropped_events().to_string()),
                         ("allowlist_entries", allowlist.len().to_string()),
+                    ],
+                );
+            }
+            // A clock set backwards stops the ten-second window from ever closing, which is how
+            // a program the user resumed gets frozen again and again (wave 21). The scorer
+            // re-bases the window and drops what was ahead of the clock; this says so.
+            if let Some(rewind) = state.take_clock_rewind() {
+                logger.warn(
+                    "scorer_clock_rewind",
+                    &[
+                        ("at_ms", rewind.at_ms.to_string()),
+                        ("dropped", rewind.dropped.to_string()),
+                        ("rewinds", rewind.rewinds.to_string()),
+                        (
+                            "detail",
+                            "the system clock moved backwards by more than the scoring \
+                             window's tolerance, so the events it had recorded are dropped and \
+                             the window starts again; a score that was critical before the \
+                             jump is not carried across it"
+                                .to_string(),
+                        ),
+                    ],
+                );
+            }
+            // An `allowlist.json` too large to read is moved aside by the write that would
+            // otherwise have replaced it (wave 21). The user's decision took effect; this is
+            // where the file it could not read is accounted for, once.
+            if let Some(preserved) = allowlist.take_oversize_notice() {
+                logger.warn(
+                    "allowlist_oversize_preserved",
+                    &[
+                        ("detail", preserved.summary()),
+                        (
+                            "remediation",
+                            "this file is written by the service and by `--allowlist-remove` \
+                             only, so a file of this size was not written by either. It was kept \
+                             for inspection; the decisions recorded since are in the new file."
+                                .to_string(),
+                        ),
                     ],
                 );
             }

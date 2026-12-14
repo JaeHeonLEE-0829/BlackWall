@@ -1378,6 +1378,55 @@ Set-Content -LiteralPath $CountPath -Value ("done " + [string]$served) -Encoding
             Assert-True -Condition ((Get-Content -LiteralPath $squatAuditRecord -Raw).Contains("impostor")) -Message "the record keeps the stranger for the doctor and the support bundle" | Out-Null
         }
 
+        # (a3) Hardening wave 21: the record keeps a *history* of sightings, not only the last
+        #      one. It used to be overwritten every minute, so a lane squatted on Monday and by
+        #      another program on Wednesday could only answer about Wednesday — and the user
+        #      asking "why did the tray stop answering" is usually asking about Monday.
+        $squatHistoryFile = $null
+        if (Test-Path $squatAuditRecord) {
+            $squatHistoryFile = Get-Content -LiteralPath $squatAuditRecord -Raw | ConvertFrom-Json
+        }
+        $squatHistory = @()
+        if ($null -ne $squatHistoryFile) {
+            $squatHistory = @(Get-JsonField -Document $squatHistoryFile -Name "squats")
+        }
+        Write-Summary ("[smoke] ipc-lanes history: " + $squatHistory.Count + " sighting(s)")
+        Assert-True -Condition ($squatHistory.Count -ge 1) -Message ("the record keeps the sighting in a history (" + $squatHistory.Count + ")") | Out-Null
+        if ($squatHistory.Count -ge 1) {
+            $historyLane = [string](Get-JsonField -Document $squatHistory[0] -Name "lane")
+            $historyPid = [int](Get-JsonField -Document $squatHistory[0] -Name "pid")
+            Assert-True -Condition ($historyLane -eq "control") -Message ("the history names the lane that was squatted (got '" + $historyLane + "')") | Out-Null
+            if ($null -ne $impostorProc) {
+                Assert-True -Condition ($historyPid -eq $impostorProc.Id) -Message ("the history names the stranger's pid (" + $historyPid + " vs " + $impostorProc.Id + ")") | Out-Null
+            }
+        }
+        # The same stranger for another cycle is the same sighting, not one per minute.
+        $squatSecondAudit = Invoke-Svc -SvcArgs @(
+            "--ipc-lane-audit", "--json",
+            "--intel-dir", (Join-Path $squatDir "intel")
+        ) -Label "ipc-lane-audit-again"
+        $squatSecondDocument = ConvertFrom-JsonDocument -Text $squatSecondAudit.Output
+        if ($null -ne $squatSecondDocument) {
+            $secondHistory = @(Get-JsonField -Document $squatSecondDocument -Name "squats")
+            Write-Summary ("[smoke] ipc-lanes history after a second cycle: " + $secondHistory.Count)
+            Assert-True -Condition ($secondHistory.Count -eq $squatHistory.Count) -Message ("a second cycle with the same stranger adds no sighting (" + $secondHistory.Count + ")") | Out-Null
+        }
+
+        # (a4) Hardening wave 21: an unreadable record is kept, not overwritten. With the log
+        #      tail rotating underneath it, that file is the only proof a stranger answered.
+        $laneCorruptDir = Join-Path $env:TEMP ("BlackWallLaneCorrupt_" + $stamp)
+        New-Item -ItemType Directory -Path $laneCorruptDir -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $laneCorruptDir "ipc-lanes.json") -Value '{ "lanes": [ ' -Encoding ASCII
+        $laneCorruptRun = Invoke-Svc -SvcArgs @(
+            "--ipc-lane-audit", "--json",
+            "--intel-dir", (Join-Path $laneCorruptDir "intel")
+        ) -Label "ipc-lane-audit-corrupt"
+        $laneCorruptKept = @(Get-ChildItem -Path $laneCorruptDir -Filter "ipc-lanes.json.corrupt-*" -ErrorAction SilentlyContinue)
+        Write-Summary ("[smoke] ipc-lanes corrupt record: exit=" + $laneCorruptRun.ExitCode + " kept=" + $laneCorruptKept.Count)
+        Assert-True -Condition ($laneCorruptKept.Count -ge 1) -Message "an unreadable ipc-lanes.json is kept aside before it is replaced" | Out-Null
+        Assert-True -Condition ($laneCorruptRun.Output.Contains("preserved:record:")) -Message ("the cycle reports what it kept: " + ($laneCorruptRun.Output -replace "`r?`n", " ")) | Out-Null
+        Assert-True -Condition (Test-Path (Join-Path $laneCorruptDir "ipc-lanes.json")) -Message "a fresh record is written after the unreadable one is kept" | Out-Null
+
         # (b) The doctor reports the same fact as its `ipc-pipe` check.
         $squatDoctorRun = Invoke-Svc -SvcArgs @(
             "--doctor", "--json", "--no-repair",
@@ -3721,6 +3770,61 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
         }
     }
 
+    # 10d-quater-bis. Hardening wave 21: a last-known-good copy that is *there* but no longer
+    #                  compiles. It is worse than a missing one — the start-up rollback reaches
+    #                  for it and fails, leaving the built-in rules — and every check that only
+    #                  asked "is the file there" used to call it healthy. The doctor compiles it
+    #                  and replaces it, keeping the broken copy.
+    $goodRulesPath = Join-Path $rulesGood "rules.yar"
+    Set-Content -Path $goodRulesPath -Value "rule Truncated { strings: `$a = `"x`" condition: " -Encoding ascii -NoNewline
+    $goodBrokenNoRepair = Invoke-Svc -SvcArgs @(
+        "--doctor", "--json", "--no-repair",
+        "--intel-dir", $rulesRoot,
+        "--quarantine-dir", (Join-Path $doctorDir "Quarantine"),
+        "--allowlist-file", (Join-Path $doctorDir "allowlist.json"),
+        "--watch-dir", $SandboxDir
+    ) -Label "doctor-good-broken-norepair"
+    $goodBrokenDocument = ConvertFrom-JsonDocument -Text $goodBrokenNoRepair.Output
+    if ($null -ne $goodBrokenDocument) {
+        $goodBrokenStatus = $null
+        $goodBrokenDetail = ""
+        foreach ($check in @(Get-JsonField -Document $goodBrokenDocument -Name "checks")) {
+            if ([string](Get-JsonField -Document $check -Name "id") -eq "intel-rules") {
+                $goodBrokenStatus = [string](Get-JsonField -Document $check -Name "status")
+                $goodBrokenDetail = [string](Get-JsonField -Document $check -Name "detail")
+            }
+        }
+        Write-Summary ("[smoke] doctor with a broken last-good copy (--no-repair): " + $goodBrokenStatus + " " + $goodBrokenDetail)
+        Assert-True -Condition ($goodBrokenStatus -eq "WARN") -Message ("a last known good copy that does not compile is a warning, not a silent PASS (got '" + $goodBrokenStatus + "')") | Out-Null
+        Assert-True -Condition ($goodBrokenDetail.Contains("present but does not compile")) -Message ("the check says the copy is there and does not work: " + $goodBrokenDetail) | Out-Null
+    }
+    $goodBrokenRepair = Invoke-Svc -SvcArgs @(
+        "--doctor", "--json",
+        "--intel-dir", $rulesRoot,
+        "--quarantine-dir", (Join-Path $doctorDir "Quarantine"),
+        "--allowlist-file", (Join-Path $doctorDir "allowlist.json"),
+        "--watch-dir", $SandboxDir
+    ) -Label "doctor-good-broken-repair"
+    $goodBrokenRepairDocument = ConvertFrom-JsonDocument -Text $goodBrokenRepair.Output
+    if ($null -ne $goodBrokenRepairDocument) {
+        $goodRepairCheck = $null
+        foreach ($check in @(Get-JsonField -Document $goodBrokenRepairDocument -Name "checks")) {
+            if ([string](Get-JsonField -Document $check -Name "id") -eq "intel-rules") { $goodRepairCheck = $check }
+        }
+        Assert-True -Condition ($null -ne $goodRepairCheck) -Message "the repairing run reports intel-rules" | Out-Null
+        if ($null -ne $goodRepairCheck) {
+            $goodRepairFixed = Get-JsonField -Document $goodRepairCheck -Name "fixed"
+            $goodRepairAction = [string](Get-JsonField -Document $goodRepairCheck -Name "action")
+            Write-Summary ("[smoke] doctor broken last-good copy (repair): fixed=" + $goodRepairFixed + " action=" + $goodRepairAction)
+            Assert-True -Condition ($goodRepairFixed -eq $true) -Message "replacing the broken last known good copy is reported as a repair" | Out-Null
+            Assert-True -Condition ($goodRepairAction.Contains("replaced the last known good copy")) -Message "the repair says what it replaced" | Out-Null
+        }
+    }
+    $keptGoodCopies = @(Get-ChildItem -Path $rulesRoot -Filter "rules.good.corrupt-*" -ErrorAction SilentlyContinue)
+    Assert-True -Condition ($keptGoodCopies.Count -ge 1) -Message ("the broken copy was kept, not deleted (" + $keptGoodCopies.Count + ")") | Out-Null
+    $repairedGoodText = Get-Content -Path $goodRulesPath -Raw
+    Assert-True -Condition ($repairedGoodText.Contains("Smoke_Previous_Good")) -Message "the copy now holds the active bundle's rules, so a bad update can roll back" | Out-Null
+
     # A bundle that will not load and has no last-known-good copy: the doctor must move it
     # aside (kept for a post-mortem) instead of leaving a folder that fails on every start.
     $brokenRoot = Join-Path $env:TEMP ("BlackWallRulesBroken_CI_" + $stamp)
@@ -3999,6 +4103,40 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
     Write-Summary ("[smoke] allowlist remove (damaged file): exit=" + $damagedRun.ExitCode + " unchanged=" + ($damagedHashBefore -eq $damagedHashAfter))
     Assert-True -Condition ($damagedRun.ExitCode -ne 0) -Message "a damaged allowlist is a failure, not a silent rewrite" | Out-Null
     Assert-True -Condition ($damagedHashBefore -eq $damagedHashAfter) -Message "the damaged file is left exactly as it was" | Out-Null
+
+    # 10d-undecies-ter. Hardening wave 21: `allowlist.json` has a read ceiling (4 MiB).
+    #
+    #                  The file is the user's decisions, so an oversized one is refused before
+    #                  a byte is read and is never truncated: a huge file is what an attacker
+    #                  (or a broken tool) can leave behind to make the service allocate its way
+    #                  out of the 25 MB budget, and rewriting it would destroy whatever the user
+    #                  had recorded. The read-only command must leave it byte-for-byte.
+    $oversizeList = Join-Path $removeDir "oversize.json"
+    $oversizeBytes = (4 * 1024 * 1024) + 64
+    $oversizeStream = [System.IO.File]::Create($oversizeList)
+    try {
+        # Sparse on NTFS: the runner does not need 4 MiB of memory for this.
+        $oversizeStream.SetLength([int64]$oversizeBytes)
+    } finally {
+        $oversizeStream.Dispose()
+    }
+    $oversizeHashBefore = (Get-FileHash -LiteralPath $oversizeList -Algorithm SHA256).Hash
+    $oversizeRun = Invoke-Svc -SvcArgs @("--allowlist-remove", $dropExe, "--allowlist-file", $oversizeList) -Label "allowlist-remove-oversize"
+    $oversizeHashAfter = (Get-FileHash -LiteralPath $oversizeList -Algorithm SHA256).Hash
+    Write-Summary ("[smoke] allowlist remove (oversized file): exit=" + $oversizeRun.ExitCode + " unchanged=" + ($oversizeHashBefore -eq $oversizeHashAfter) + " | " + ($oversizeRun.Output -replace "`r?`n", " "))
+    Assert-True -Condition ($oversizeRun.ExitCode -ne 0) -Message "an oversized allowlist is a failure, not a silent rewrite" | Out-Null
+    Assert-True -Condition ($oversizeRun.Output.Contains("larger than the")) -Message "the refusal names the size limit that was passed" | Out-Null
+    Assert-True -Condition ($oversizeHashBefore -eq $oversizeHashAfter) -Message "the oversized file is left exactly as it was" | Out-Null
+    $oversizeCheck = Invoke-Svc -SvcArgs @("--allowlist-check", $dropExe, "--allowlist-file", $oversizeList, "--json") -Label "allowlist-check-oversize"
+    $oversizeDocument = ConvertFrom-JsonDocument -Text $oversizeCheck.Output
+    Assert-True -Condition ($null -ne $oversizeDocument) -Message "--allowlist-check --json prints a document for an oversized file" | Out-Null
+    if ($null -ne $oversizeDocument) {
+        $oversizeError = [string](Get-JsonField -Document $oversizeDocument -Name "load_error")
+        $oversizeListed = Get-JsonField -Document $oversizeDocument -Name "listed"
+        Write-Summary ("[smoke] allowlist check (oversized): listed=" + $oversizeListed + " error=" + $oversizeError)
+        Assert-True -Condition ($oversizeError.Contains("larger than the")) -Message "the check says why nothing was listed" | Out-Null
+        Assert-True -Condition ($oversizeListed -eq $false) -Message "no decision is adopted from an oversized file" | Out-Null
+    }
 
     # 10d-undecies-bis. Hardening wave 14: `--allowlist-remove --out` — the answer an elevated
     #                   child can give. The tray's `[허용 목록에서 제거]` button runs this command

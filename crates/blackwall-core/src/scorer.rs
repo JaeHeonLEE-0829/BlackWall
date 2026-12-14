@@ -29,6 +29,24 @@ pub const SUSPICIOUS_THRESHOLD: u32 = 60;
 /// Upper bound on retained events per process.
 pub const MAX_EVENTS_PER_PROCESS: usize = 64;
 
+/// How far the wall clock may step backwards before the window is re-based.
+///
+/// The service's `now_ms()` is `SystemTime`, not `Instant`, so the clock a score is measured
+/// against can move backwards: a time-service correction, a user setting the clock, a VM
+/// resumed from a snapshot, a laptop that sat a week without its RTC battery. Every expiry test
+/// in this module is `now.saturating_sub(event.at_ms) >= window`, and `saturating_sub` answers
+/// zero for an event *ahead* of `now` — so a step backwards does not cause a small error, it
+/// holds the window open: a process that touched a canary a second before the jump stays at
+/// 100 forever, [`BehavioralScorer::purge_expired`] never releases it, and the program the user
+/// resumed is frozen again on every resume (KH-019's loop, from a cause it never saw).
+///
+/// Two seconds is the tolerance for out-of-order delivery: events queued by one thread while
+/// another advances the clock are clamped to the newest timestamp instead of re-basing the
+/// window. A step larger than that is treated as a new timeline, and evidence recorded on the
+/// other side of it is dropped — the window is rebuilt by the next event, while a window that
+/// cannot close keeps freezing innocent programs.
+pub const CLOCK_REWIND_TOLERANCE_MS: u64 = 2_000;
+
 /// Upper bound on the number of processes the scorer tracks at once.
 ///
 /// One map entry per PID is small, but a machine that runs for weeks and a tool that spawns
@@ -255,11 +273,34 @@ impl ProcessState {
     }
 }
 
+/// A backwards clock step the scorer absorbed, waiting to be logged once.
+///
+/// It is a fact about the machine, not about a process: without it a user asking "why was this
+/// frozen again" has no way to see that the ten-second window was measured across a clock
+/// jump.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClockRewind {
+    /// The clock value the window was re-based to.
+    pub at_ms: u64,
+    /// Events dropped because they were in the future of the new timeline.
+    pub dropped: u64,
+    /// How many rewinds the scorer has absorbed.
+    pub rewinds: u64,
+}
+
 /// Sliding-window weighted scorer.
 #[derive(Debug, Clone)]
 pub struct BehavioralScorer {
     config: ScorerConfig,
     processes: HashMap<u32, ProcessState>,
+    /// Highest timestamp this scorer has seen; the clock a later event is compared with.
+    last_seen_ms: u64,
+    /// How many backwards steps were absorbed.
+    rewinds: u64,
+    /// Events dropped by those steps.
+    dropped_on_rewind: u64,
+    /// The newest step, kept until the service logs it.
+    pending_rewind: Option<ClockRewind>,
 }
 
 impl Default for BehavioralScorer {
@@ -279,7 +320,52 @@ impl BehavioralScorer {
         Self {
             config,
             processes: HashMap::new(),
+            last_seen_ms: 0,
+            rewinds: 0,
+            dropped_on_rewind: 0,
+            pending_rewind: None,
         }
+    }
+
+    /// The clock this call is measured against, after absorbing a backwards step.
+    fn observe_clock(&mut self, now_ms: u64) -> u64 {
+        if now_ms.saturating_add(CLOCK_REWIND_TOLERANCE_MS) < self.last_seen_ms {
+            let mut dropped = 0usize;
+            for state in self.processes.values_mut() {
+                let before = state.events.len();
+                state.events.retain(|event| event.at_ms <= now_ms);
+                dropped += before - state.events.len();
+            }
+            self.rewinds = self.rewinds.saturating_add(1);
+            self.dropped_on_rewind = self.dropped_on_rewind.saturating_add(dropped as u64);
+            self.last_seen_ms = now_ms;
+            self.pending_rewind = Some(ClockRewind {
+                at_ms: now_ms,
+                dropped: dropped as u64,
+                rewinds: self.rewinds,
+            });
+            return now_ms;
+        }
+        // A step that is small, or a caller handing events out of order, is clamped to the
+        // newest timestamp: the ring buffer stays sorted, which is what `prune` assumes.
+        let now_ms = now_ms.max(self.last_seen_ms);
+        self.last_seen_ms = now_ms;
+        now_ms
+    }
+
+    /// Takes the last backwards step so the service can log it once.
+    pub fn take_clock_rewind(&mut self) -> Option<ClockRewind> {
+        self.pending_rewind.take()
+    }
+
+    /// How many backwards clock steps this scorer has absorbed.
+    pub fn clock_rewinds(&self) -> u64 {
+        self.rewinds
+    }
+
+    /// Events dropped because they were ahead of the clock after a step backwards.
+    pub fn dropped_on_rewind(&self) -> u64 {
+        self.dropped_on_rewind
     }
 
     /// Current configuration.
@@ -296,6 +382,10 @@ impl BehavioralScorer {
         at_ms: u64,
     ) -> ScoreSnapshot {
         let config = self.config;
+        // The wall clock can step backwards; every expiry below trusts `at_ms`, so it is
+        // measured against the newest timestamp this scorer has seen (see
+        // [`CLOCK_REWIND_TOLERANCE_MS`]).
+        let at_ms = self.observe_clock(at_ms);
         if !self.processes.contains_key(&pid)
             && self.processes.len() >= config.max_tracked_processes
         {
@@ -421,6 +511,7 @@ impl BehavioralScorer {
     ///
     /// Returns the number of process entries removed.
     pub fn purge_expired(&mut self, now_ms: u64) -> usize {
+        let now_ms = self.observe_clock(now_ms);
         let window_ms = self.config.window_ms;
         let before = self.processes.len();
         self.processes.retain(|_, state| {
@@ -659,5 +750,68 @@ mod tests {
         });
         assert_eq!(scorer.config().max_events_per_process, 8);
         assert_eq!(Severity::from_score(50), Severity::Normal);
+    }
+
+    #[test]
+    fn a_backwards_clock_step_does_not_hold_the_window_open() {
+        // The clock is the wall clock, and it can be set back by an hour (a time-service
+        // correction, a VM snapshot, a dead RTC battery). `saturating_sub` would then read the
+        // event as "just now" forever, and the process would stay Critical for an hour.
+        let mut scorer = BehavioralScorer::new();
+        scorer.record_for_pid(7, Signal::CanaryModify, 3_600_000);
+        assert_eq!(scorer.score(7, 3_600_000), 100);
+
+        let rewind = scorer.take_clock_rewind();
+        assert!(rewind.is_none(), "nothing to report before a step");
+
+        // One hour back: the event lies in the future of the new timeline and is dropped.
+        assert_eq!(scorer.purge_expired(3_000_000), 1, "the entry is released");
+        assert_eq!(scorer.tracked_processes(), 0);
+        assert_eq!(scorer.score(7, 3_000_000), 0);
+        assert_eq!(scorer.clock_rewinds(), 1);
+        assert_eq!(scorer.dropped_on_rewind(), 1);
+        let rewind = scorer.take_clock_rewind().expect("the step is reported");
+        assert_eq!(rewind.at_ms, 3_000_000);
+        assert_eq!(rewind.dropped, 1);
+        assert_eq!(rewind.rewinds, 1);
+        assert!(scorer.take_clock_rewind().is_none(), "said once");
+    }
+
+    #[test]
+    fn the_first_event_after_a_step_back_scores_alone() {
+        let mut scorer = BehavioralScorer::new();
+        scorer.record_for_pid(7, Signal::CanaryModify, 3_600_000);
+        // The next event arrives on the new timeline: it must count 45, not 145 (which would
+        // freeze a process that only wrote one high-entropy file).
+        let snapshot = scorer.record_for_pid(7, Signal::EntropySpike, 3_000_000);
+        assert_eq!(snapshot.score, 45);
+        assert_eq!(snapshot.severity, Severity::Normal);
+        assert_eq!(snapshot.event_count, 1);
+        assert_eq!(snapshot.oldest_event_ms, Some(3_000_000));
+    }
+
+    #[test]
+    fn a_small_out_of_order_step_is_clamped_not_re_based() {
+        // Two threads hand events over inside one loop; a millisecond of ordering noise must
+        // not throw away a window's evidence.
+        let mut scorer = BehavioralScorer::new();
+        scorer.record_for_pid(11, Signal::MassModifyOrExtChange, 10_000);
+        let snapshot = scorer.record_for_pid(11, Signal::EntropySpike, 9_000);
+        assert_eq!(snapshot.event_count, 2, "both events are kept");
+        assert_eq!(snapshot.score, 95);
+        assert_eq!(scorer.clock_rewinds(), 0);
+        // Clamped to the newest timestamp, so the window still closes on schedule.
+        assert_eq!(snapshot.expires_at_ms, Some(20_000));
+        assert_eq!(scorer.score(11, 20_000), 0);
+    }
+
+    #[test]
+    fn a_forward_jump_expires_everything_immediately() {
+        let mut scorer = BehavioralScorer::new();
+        scorer.record_for_pid(5, Signal::CanaryModify, 1_000);
+        assert_eq!(scorer.purge_expired(100_000_000), 1);
+        assert_eq!(scorer.tracked_processes(), 0);
+        assert_eq!(scorer.clock_rewinds(), 0, "a step forward is not a rewind");
+        assert!(scorer.take_clock_rewind().is_none());
     }
 }

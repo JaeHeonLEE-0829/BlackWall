@@ -169,6 +169,15 @@ pub const DIAGNOSTIC_MARKERS: &[&str] = &[
     // added entry without a digest skips the detector — both are one line in the log and a
     // record beside the allowlist.
     "allowlist_external_tamper",
+    // Hardening wave 21: an `allowlist.json` too large to read, moved aside by the write that
+    // would otherwise have replaced it. One line, once — and the file it names is what a
+    // support engineer has to look at, so the line has to be in the index and not only in a
+    // rotating tail.
+    "allowlist_oversize_preserved",
+    // Hardening wave 21: the scorer's ten-second window was measured across a clock that moved
+    // backwards, and the events ahead of it were dropped. Without this line the only trace of
+    // the cause would be a freeze that keeps happening after the user resumes a program.
+    "scorer_clock_rewind",
     // Hardening wave 18: who holds the pipe names. A tray that "cannot reach the service" is
     // answered by these three, and the 400-line tail is exactly what a flood of them pushes
     // out — the index is where they survive.
@@ -186,6 +195,10 @@ pub const DIAGNOSTIC_MARKERS: &[&str] = &[
     "ipc_lane_unverified",
     "ipc_lane_busy",
     "ipc_lane_recovered",
+    // Hardening wave 21: the audit record itself was unreadable and was moved aside before the
+    // next cycle wrote a fresh one. Without this line the only evidence that a record ever
+    // held a sighting would be the `.corrupt-*` file nobody looks for.
+    "ipc_lanes_record_preserved",
 ];
 /// Field names whose string values are never exported.
 ///

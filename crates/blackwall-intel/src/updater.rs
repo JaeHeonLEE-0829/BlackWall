@@ -1145,29 +1145,128 @@ pub fn rollback_file_for(active_root: &Path) -> PathBuf {
         .join(ROLLBACK_FILE)
 }
 
-/// Makes `<active>.good` exist when the active bundle is healthy and no good copy is there.
+/// Makes `<active>.good` exist and **compile** when the active bundle is healthy.
 ///
 /// A bundle installed by a build from before the last-known-good mechanism (or one whose
 /// `.good` copy a cleanup tool removed) has no self-heal source: the next bad update would
 /// leave the installation on the built-in rules until someone updates again. This is the
-/// narrow repair the doctor performs — it copies an *already verified* bundle and never
-/// overwrites a good copy that exists.
+/// narrow repair the doctor performs — it copies an *already verified* bundle.
 ///
-/// Returns `true` when this call wrote the copy.
-pub fn ensure_last_known_good(active_root: &Path) -> Result<bool, IntelError> {
+/// "Exists" is not the question (hardening wave 21). A copy that is there but does not compile
+/// is worse than no copy at all: the start-up rollback reaches for it, fails, and leaves the
+/// built-in rules in force, while every inspection that only checks for the file says the
+/// installation can heal itself. So the copy is **compiled** here: a working one is never
+/// replaced, a broken one is kept aside as `<active>.good.corrupt-<stamp>` and rewritten from
+/// the active bundle. The write goes through a temporary directory and a rename, so a copy
+/// interrupted half-way never becomes the stable name.
+pub fn ensure_last_known_good(active_root: &Path) -> Result<GoodCopy, IntelError> {
     verify_rule_dir(active_root, None, false)?;
     let good = good_root_for(active_root);
-    if good.join(ACTIVE_RULES_FILE).is_file() {
-        return Ok(false);
+    let mut outcome = GoodCopy::default();
+
+    if verify_rule_dir(&good, None, false).is_ok() {
+        return Ok(outcome);
     }
-    copy_dir(active_root, &good)?;
+    if good.exists() {
+        // The copy is there and does not work. Keep it: it is the copy that was supposed to
+        // heal a bad update, so what is wrong with it is worth looking at.
+        match rename_aside(&good, "corrupt") {
+            Some(kept) => {
+                outcome.kept_at = Some(kept);
+                outcome.repaired = true;
+            }
+            None => {
+                return Err(IntelError::Io(format!(
+                    "the last known good copy at {} does not compile and could not be moved \
+                     aside, so a working copy cannot be written in its place",
+                    good.display()
+                )))
+            }
+        }
+    } else {
+        outcome.written = true;
+    }
+
+    // Temp directory + rename: `copy_dir` into the stable name would leave a half-copied
+    // bundle there if anything failed, which is exactly the state this function exists to
+    // prevent (and what a crashed doctor run would leave behind).
+    let staging = good.with_file_name(format!(
+        "{}.tmp-{}",
+        good.file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| "rules.good".to_string()),
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&staging);
+    copy_dir(active_root, &staging)?;
+    let copied = verify_rule_dir(&staging, None, false);
+    if let Err(error) = copied {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(IntelError::Io(format!(
+            "the copy of {} did not compile where it was written ({error})",
+            active_root.display()
+        )));
+    }
+    if let Err(error) = std::fs::rename(&staging, &good) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(IntelError::Io(format!(
+            "the verified copy could not be installed at {} ({error})",
+            good.display()
+        )));
+    }
     if !good.join(ACTIVE_RULES_FILE).is_file() {
         return Err(IntelError::Io(format!(
             "{} was written but holds no {ACTIVE_RULES_FILE}",
             good.display()
         )));
     }
-    Ok(true)
+    Ok(outcome)
+}
+
+/// What [`ensure_last_known_good`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GoodCopy {
+    /// A copy was written where there was none.
+    pub written: bool,
+    /// A copy that did not compile was replaced (and kept aside).
+    pub repaired: bool,
+    /// Where the broken copy went, when it was replaced.
+    pub kept_at: Option<PathBuf>,
+}
+
+impl GoodCopy {
+    /// `true` when the call changed anything on disk.
+    pub fn changed(&self) -> bool {
+        self.written || self.repaired
+    }
+}
+
+/// Renames `path` aside as `<name>.<kind>-<stamp>` (best effort, never deletes).
+fn rename_aside(path: &Path, kind: &str) -> Option<PathBuf> {
+    if !path.exists() {
+        return None;
+    }
+    let stamp = now_seconds();
+    for attempt in 0..8u32 {
+        let name = format!(
+            "{}.{kind}-{stamp}{}",
+            path.file_name()?.to_string_lossy(),
+            if attempt == 0 {
+                String::new()
+            } else {
+                format!("-{attempt}")
+            }
+        );
+        let target = path.with_file_name(name);
+        if target.exists() {
+            continue;
+        }
+        if std::fs::rename(path, &target).is_ok() {
+            return Some(target);
+        }
+        break;
+    }
+    None
 }
 
 /// What the doctor needs to know about the installed rule set, without changing anything.
@@ -1181,6 +1280,12 @@ pub struct RuleSetState {
     pub has_audit: bool,
     /// The last-known-good directory holds `rules.yar`.
     pub has_good: bool,
+    /// Compiled rules in the last-known-good copy, or the reason it does not compile.
+    ///
+    /// A copy that is present but broken is the state the self-heal cannot survive: it is what
+    /// the start-up rollback reaches for. `has_good` alone cannot tell it from a working one
+    /// (hardening wave 21).
+    pub good: Result<usize, String>,
     /// Compiled rules in the active bundle, or the reason it did not load.
     pub active: Result<usize, String>,
     /// Directories the rollback left behind (`rules.failed-<stamp>`), newest last.
@@ -1195,14 +1300,20 @@ impl RuleSetState {
         self.has_active && self.active.is_ok()
     }
 
+    /// `true` when a bad update could roll back: the last-known-good copy compiles.
+    pub fn can_heal(&self) -> bool {
+        self.good.is_ok()
+    }
+
     /// One line for the log and the doctor detail.
     pub fn summary(&self) -> String {
         format!(
-            "active={} compiles={} rules={} good={} audit={} failed={} rollback={}",
+            "active={} compiles={} rules={} good={} good_compiles={} audit={} failed={} rollback={}",
             self.has_active,
             self.active.is_ok(),
             self.active.as_ref().copied().unwrap_or(0),
             self.has_good,
+            self.good.is_ok(),
             self.has_audit,
             self.failed_dirs.len(),
             self.rollback.is_some()
@@ -1221,6 +1332,16 @@ pub fn inspect_rule_set(active_root: &Path) -> RuleSetState {
             "no {} at {}",
             ACTIVE_RULES_FILE,
             active_root.display()
+        ))
+    };
+    let good_root = good_root_for(active_root);
+    let good_result = if good_root.join(ACTIVE_RULES_FILE).is_file() {
+        verify_rule_dir(&good_root, None, false).map_err(|error| error.to_string())
+    } else {
+        Err(format!(
+            "no {} at {}",
+            ACTIVE_RULES_FILE,
+            good_root.display()
         ))
     };
     let rollback = match std::fs::read_to_string(rollback_file_for(active_root)) {
@@ -1251,7 +1372,8 @@ pub fn inspect_rule_set(active_root: &Path) -> RuleSetState {
         active_root: active_root.to_path_buf(),
         has_active: active_root.join(ACTIVE_RULES_FILE).is_file(),
         has_audit: active_root.join(APPLIED_FILE).is_file(),
-        has_good: good_root_for(active_root).join(ACTIVE_RULES_FILE).is_file(),
+        has_good: good_root.join(ACTIVE_RULES_FILE).is_file(),
+        good: good_result,
         active: active_result,
         failed_dirs,
         rollback,
@@ -2265,13 +2387,83 @@ rule Bundle_V2_Note { strings: $a = "all your documents are locked" ascii nocase
         let fixture = fixture("ensure-good");
         apply_release(&fixture, RULES_V1, "2026.12.1", 1_000);
         assert!(!good_root_for(&fixture.active).exists());
-        assert_eq!(ensure_last_known_good(&fixture.active), Ok(true));
+        let first = ensure_last_known_good(&fixture.active).expect("copy");
+        assert!(first.written && first.changed() && !first.repaired);
         assert!(good_root_for(&fixture.active)
             .join(ACTIVE_RULES_FILE)
             .is_file());
         // The audit document travels with the rules, or the copy is not loadable as a bundle.
         assert!(good_root_for(&fixture.active).join(APPLIED_FILE).is_file());
-        assert_eq!(ensure_last_known_good(&fixture.active), Ok(false));
+        let second = ensure_last_known_good(&fixture.active).expect("no-op");
+        assert!(!second.changed(), "a working copy is never replaced");
+        std::fs::remove_dir_all(&fixture.dir).ok();
+    }
+
+    #[test]
+    fn a_last_known_good_copy_that_no_longer_compiles_is_replaced_and_kept() {
+        // The copy exists, so every check that only looks for the file says the installation
+        // can heal itself. It cannot: the start-up rollback would reach for it and fail.
+        let fixture = fixture("ensure-repair");
+        apply_release(&fixture, RULES_V1, "2026.12.1", 1_000);
+        assert!(
+            ensure_last_known_good(&fixture.active)
+                .expect("copy")
+                .written
+        );
+        let good = good_root_for(&fixture.active);
+        let broken = "rule Truncated { strings: $a = \"x\" condition: ";
+        std::fs::write(good.join(ACTIVE_RULES_FILE), broken).expect("break the copy");
+
+        let state = inspect_rule_set(&fixture.active);
+        assert!(state.has_good, "the file is there");
+        assert!(
+            state.good.is_err(),
+            "but it does not compile: {:?}",
+            state.good
+        );
+        assert!(!state.can_heal());
+
+        let repaired = ensure_last_known_good(&fixture.active).expect("repair");
+        assert!(repaired.repaired && repaired.changed() && !repaired.written);
+        let kept = repaired.kept_at.expect("the broken copy is kept");
+        assert_eq!(
+            std::fs::read_to_string(kept.join(ACTIVE_RULES_FILE)).expect("read kept"),
+            broken
+        );
+        assert!(
+            inspect_rule_set(&fixture.active).good.is_ok(),
+            "the copy compiles again"
+        );
+        // And it really heals: break the active bundle and let start-up roll back.
+        std::fs::write(
+            fixture.active.join(ACTIVE_RULES_FILE),
+            "rule Broken { condition: garbage( }",
+        )
+        .expect("tamper");
+        assert_eq!(
+            load_active_bundle(&fixture.active).source,
+            BundleSource::LastGood
+        );
+        std::fs::remove_dir_all(&fixture.dir).ok();
+    }
+
+    #[test]
+    fn a_half_copied_last_known_good_directory_is_repaired_too() {
+        // A copy interrupted between two files leaves the folder with the name of the copy and
+        // none of its completeness: the shape a crashed doctor run used to leave behind.
+        let fixture = fixture("ensure-partial");
+        apply_release(&fixture, RULES_V1, "2026.12.1", 1_000);
+        let good = good_root_for(&fixture.active);
+        std::fs::create_dir_all(&good).expect("dir");
+        std::fs::write(good.join(ACTIVE_RULES_FILE), "rule Half { condition: ").expect("write");
+        assert!(inspect_rule_set(&fixture.active).good.is_err());
+        let repaired = ensure_last_known_good(&fixture.active).expect("repair");
+        assert!(repaired.repaired);
+        assert!(
+            good.join(APPLIED_FILE).is_file(),
+            "the whole bundle is back"
+        );
+        assert!(inspect_rule_set(&fixture.active).can_heal());
         std::fs::remove_dir_all(&fixture.dir).ok();
     }
 

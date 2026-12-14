@@ -91,6 +91,49 @@ pub const REPEAT_EVERY: u32 = 60;
 pub const SQUAT_MEMORY_MS: u64 = 24 * 60 * 60 * 1000;
 /// Largest audit record a reader will load (a real one is under 2 KiB).
 pub const MAX_AUDIT_BYTES: u64 = 256 * 1024;
+/// How many impersonation events the record keeps.
+///
+/// The record used to hold one sighting per lane (`last_squat_*`), rewritten every minute. That
+/// answers "is a stranger here now" and it answers "did one leave" for a day — but a lane that
+/// is squatted on Monday, freed on Tuesday and squatted by a different program on Wednesday has
+/// only the last of them on file, and the first is the one the user is asking about. Sixteen
+/// events is a few kilobytes, enough for a lifetime of ordinary sightings, and small enough that
+/// the record stays readable by a human and by `--doctor`.
+pub const MAX_SQUAT_HISTORY: usize = 16;
+
+/// One stranger that answered a lane, kept for the doctor and the support bundle.
+///
+/// An event is appended when a stranger is **newly** seen: the first cycle of an episode, or a
+/// cycle whose answering program is not the one recorded last for that lane. A stranger that
+/// keeps answering for an hour is one event with the same `at_ms`, not sixty — the history is
+/// about the events, and the current state has its own fields ([`LaneRecord::last_squat_ms`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SquatEvent {
+    /// `main` or `control`.
+    pub lane: String,
+    /// The answering process.
+    pub pid: u32,
+    /// Its image, as far as the OS named it.
+    pub image: String,
+    /// Whether its token was elevated, when that could be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elevated: Option<bool>,
+    /// When it was seen, Unix epoch milliseconds.
+    pub at_ms: u64,
+    /// The sentence the audit built at the time (which samples answered).
+    #[serde(default)]
+    pub detail: String,
+}
+
+impl SquatEvent {
+    /// One line for the log, `--doctor` and the one-shot report.
+    pub fn summary(&self) -> String {
+        format!(
+            "{} lane answered by pid {} ({}) {}",
+            self.lane, self.pid, self.image, self.at_ms
+        )
+    }
+}
 
 /// The verdict for one lane in one cycle.
 ///
@@ -345,6 +388,18 @@ pub enum Notice {
         /// What it was.
         was: Verdict,
     },
+    /// The record itself could not be read and was moved aside before being replaced.
+    ///
+    /// Not a verdict about a lane: it is the answer to "why does the doctor see no history"
+    /// when a record was damaged or too large. The bytes are kept under a `.corrupt-*` name.
+    RecordPreserved {
+        /// The record's path.
+        path: String,
+        /// Where the unreadable bytes went, when the rename worked.
+        kept_at: Option<String>,
+        /// Why it could not be read.
+        reason: String,
+    },
 }
 
 /// One lane's entry in [`AuditFile`].
@@ -416,6 +471,9 @@ pub struct AuditFile {
     /// One entry per lane.
     #[serde(default)]
     pub lanes: Vec<LaneRecord>,
+    /// The newest [`MAX_SQUAT_HISTORY`] impersonation events across both lanes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub squats: Vec<SquatEvent>,
 }
 
 impl AuditFile {
@@ -482,7 +540,19 @@ pub fn cycle(
     cycles: u64,
     sample: &dyn Fn(&'static str, &str) -> Vec<Sample>,
 ) -> (AuditFile, Vec<Notice>) {
-    let (previous, _notes) = load(path);
+    let (previous, notes) = load(path);
+    let mut notices = Vec::new();
+    // A record that could not be read is evidence about a machine that was being tampered with,
+    // and this function is about to write over it (hardening wave 21). Move it aside first; a
+    // failed rename does not stop the audit (the next cycle still needs a fresh record).
+    if !notes.is_empty() {
+        let kept = preserve_unreadable(path);
+        notices.push(Notice::RecordPreserved {
+            path: path.display().to_string(),
+            kept_at: kept.as_ref().map(|target| target.display().to_string()),
+            reason: notes.join("; "),
+        });
+    }
     let previous_cycles = previous.as_ref().map(|file| file.cycles).unwrap_or(0);
     let previous = previous.unwrap_or_default();
     // `cycles` counts the audits this record has seen, so it must never go backwards when two
@@ -491,14 +561,15 @@ pub fn cycle(
     // one-shot rewrote the file with `cycles=1`, and `--doctor` then reported "1 cycle(s)" on a
     // record the service had written twice for (run 49195215430).
     let cycles = cycles.max(previous_cycles.saturating_add(1));
+    let mut squats = previous.squats.clone();
     let mut file = AuditFile {
         schema_version: 1,
         updated_ms: now_ms,
         interval_s: INTERVAL_S,
         cycles,
         lanes: Vec::new(),
+        squats: Vec::new(),
     };
-    let mut notices = Vec::new();
     let our_pid = std::process::id();
     let our_image = pipe_probe::our_image();
 
@@ -510,8 +581,10 @@ pub fn cycle(
         if let Some(notice) = notice {
             notices.push(notice);
         }
+        note_squat(&mut squats, &record, prior, now_ms);
         file.lanes.push(record);
     }
+    file.squats = squats;
 
     if let Ok(body) = serde_json::to_vec_pretty(&file) {
         if let Err(err) = blackwall_core::atomic::replace(path, &body) {
@@ -644,6 +717,79 @@ pub fn decide(
     };
 
     (record, notice)
+}
+
+/// Appends this cycle's sighting to the history, when it is a sighting worth keeping.
+///
+/// Two rules, both about not drowning the record:
+///
+/// * a stranger that keeps answering for an hour is **one** event (same lane, same pid, same
+///   image, still the same episode) — otherwise sixteen entries would hold sixteen minutes of
+///   the same fact and the Monday sighting would fall off the end in twenty minutes;
+/// * a different program on the same lane, or the same program after the lane was healthy in
+///   between, is a new event: that is a second question for the user, not a longer first one.
+fn note_squat(
+    history: &mut Vec<SquatEvent>,
+    record: &LaneRecord,
+    prior: Option<&LaneRecord>,
+    now_ms: u64,
+) {
+    if record.verdict_word() != Some(Verdict::Impostor) {
+        return;
+    }
+    let (Some(pid), Some(image)) = (record.holder_pid, record.holder_image.clone()) else {
+        return;
+    };
+    let was_impostor = prior.and_then(LaneRecord::verdict_word) == Some(Verdict::Impostor);
+    let last_for_lane = history.iter().rev().find(|event| event.lane == record.lane);
+    let same_holder = last_for_lane
+        .map(|event| event.pid == pid && event.image == image)
+        .unwrap_or(false);
+    if was_impostor && same_holder {
+        return;
+    }
+    history.push(SquatEvent {
+        lane: record.lane.clone(),
+        pid,
+        image,
+        elevated: record.holder_elevated,
+        at_ms: now_ms,
+        detail: record.detail.clone(),
+    });
+    if history.len() > MAX_SQUAT_HISTORY {
+        let excess = history.len() - MAX_SQUAT_HISTORY;
+        history.drain(..excess);
+    }
+}
+
+/// Renames the audit record aside as `ipc-lanes.json.corrupt-<stamp>` (best effort).
+///
+/// The record is the only place a sighting survives the log tail, so an unreadable one is kept
+/// rather than replaced silently — the same rule the tamper ledger follows (KH-143).
+fn preserve_unreadable(path: &Path) -> Option<PathBuf> {
+    if !path.exists() {
+        return None;
+    }
+    let suffix = now_ms();
+    for attempt in 0..8u32 {
+        let name = format!(
+            "{FILE}.corrupt-{suffix}{}",
+            if attempt == 0 {
+                String::new()
+            } else {
+                format!("-{attempt}")
+            }
+        );
+        let target = path.with_file_name(name);
+        if target.exists() {
+            continue;
+        }
+        if std::fs::rename(path, &target).is_ok() {
+            return Some(target);
+        }
+        break;
+    }
+    None
 }
 
 /// Samples one lane the way the service does: [`SAMPLES`] connections with a reply budget.
@@ -793,6 +939,24 @@ pub fn log_notices(logger: &Logger, notices: &[Notice]) {
                     (
                         "detail",
                         "this product answers on the lane again".to_string(),
+                    ),
+                ],
+            ),
+            Notice::RecordPreserved {
+                path,
+                kept_at,
+                reason,
+            } => logger.warn(
+                "ipc_lanes_record_preserved",
+                &[
+                    ("record", path.clone()),
+                    ("kept_at", kept_at.clone().unwrap_or_else(|| "-".to_string())),
+                    ("reason", reason.clone()),
+                    (
+                        "detail",
+                        "the audit record could not be read, so the sightings it held are not in \
+                         the new one; the file was kept for a post-mortem"
+                            .to_string(),
                     ),
                 ],
             ),
@@ -1227,14 +1391,120 @@ mod tests {
         );
 
         let healthy = |_: &'static str, _: &str| vec![Sample::Answered(service(99))];
-        let (file, _) = cycle(&path, 5_000, 1, &healthy);
+        let (file, notices) = cycle(&path, 5_000, 1, &healthy);
         assert_eq!(file.lanes.len(), 2);
+        assert!(
+            notices.iter().any(|notice| matches!(
+                notice,
+                Notice::RecordPreserved {
+                    kept_at: Some(_),
+                    ..
+                }
+            )),
+            "the cycle says what it kept: {notices:?}"
+        );
+        let kept: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .expect("dir")
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .map(|name| name.to_string_lossy().contains(".corrupt-"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        assert_eq!(kept.len(), 1, "the damaged record is kept: {kept:?}");
+        assert_eq!(
+            std::fs::read(&kept[0]).expect("read kept"),
+            b"{ not json",
+            "byte for byte"
+        );
         let (loaded, notes) = load(&path);
         assert!(
             notes.is_empty(),
             "a fresh record replaced the damaged one: {notes:?}"
         );
         assert_eq!(loaded.expect("record").updated_ms, 5_000);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn one_stranger_is_one_event_however_many_minutes_it_answers() {
+        let dir = temp_dir("history");
+        let path = path_in(&dir);
+        let squatted = |_: &'static str, _: &str| vec![Sample::Answered(stranger())];
+        let (file, _) = cycle(&path, 10_000, 1, &squatted);
+        assert_eq!(
+            file.squats.len(),
+            2,
+            "both lanes are squatted by one program"
+        );
+        let first = &file.squats[0];
+        assert_eq!(first.pid, 5151);
+        assert_eq!(first.at_ms, 10_000);
+
+        // The same stranger for an hour is still the same sighting: the record is about what
+        // happened on this machine, not about how often we looked.
+        for cycle_index in 2..=60u64 {
+            let (file, _) = cycle(&path, 10_000 + cycle_index * 60_000, cycle_index, &squatted);
+            assert_eq!(file.squats.len(), 2, "cycle {cycle_index}");
+        }
+
+        // A different program on the control lane is a new event, and so is the same program
+        // coming back after the lane was ours again.
+        let other = |lane: &'static str, _: &str| {
+            if lane == "control" {
+                vec![Sample::Answered(holder(
+                    6060,
+                    r"C:\Temp\other.exe",
+                    Some(true),
+                ))]
+            } else {
+                vec![Sample::Answered(stranger())]
+            }
+        };
+        let (file, _) = cycle(&path, 4_000_000, 61, &other);
+        assert_eq!(file.squats.len(), 3);
+        assert_eq!(file.squats[2].pid, 6060);
+        assert_eq!(file.squats[2].elevated, Some(true));
+
+        let (file, _) = cycle(&path, 4_060_000, 62, &|_: &'static str, _: &str| {
+            vec![Sample::Answered(stranger())]
+        });
+        assert_eq!(
+            file.squats.len(),
+            4,
+            "a stranger that returns after the lane was healthy is a new sighting"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_history_keeps_the_newest_sixteen_sightings() {
+        let dir = temp_dir("history-cap");
+        let path = path_in(&dir);
+        for index in 0..(MAX_SQUAT_HISTORY as u64 + 6) {
+            let pid = 5_000 + index as u32;
+            let squatted = move |_: &'static str, _: &str| {
+                vec![Sample::Answered(holder(
+                    pid,
+                    &format!(r"C:\Temp\p{pid}.exe"),
+                    None,
+                ))]
+            };
+            let (file, _) = cycle(&path, 1_000 + index * 60_000, index + 1, &squatted);
+            assert!(file.squats.len() <= MAX_SQUAT_HISTORY, "cycle {index}");
+            if index + 1 > MAX_SQUAT_HISTORY as u64 {
+                // Two events per cycle (both lanes), so the oldest go first and the newest
+                // cycle's events are the last two.
+                assert_eq!(file.squats.len(), MAX_SQUAT_HISTORY);
+                assert_eq!(file.squats.last().expect("newest").pid, pid);
+            }
+        }
+        let (loaded, notes) = load(&path);
+        assert!(notes.is_empty(), "{notes:?}");
+        let loaded = loaded.expect("record");
+        assert_eq!(loaded.squats.len(), MAX_SQUAT_HISTORY);
         std::fs::remove_dir_all(&dir).ok();
     }
 

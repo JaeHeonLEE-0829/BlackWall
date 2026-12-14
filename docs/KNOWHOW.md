@@ -163,6 +163,10 @@
 | [KH-141](#kh-141-이름은-기동할-때만-물을-수-없다--클라이언트의-질문을-주기적으로-다시-물어라) | 이름은 기동할 때만 물을 수 없다 — 클라이언트의 질문을 주기적으로 다시 물어라 | `crates/blackwall-svc/src/pipe_audit.rs`(신규), `pipe_probe.rs`(`sample`), `main.rs`(`--ipc-lane-audit`), `doctor.rs`(`audit_view`) | `#ipc` `#windows-api` `#hardening` | 2026-12-14 |
 | [KH-142](#kh-142-프레임-예산의-가드는-제품의-상한에서-닿지-않을-수-있다--상한과-넘는-지점을-둘-다-재라) | 프레임 예산의 가드는 제품의 상한에서 닿지 않을 수 있다 — 상한과 넘는 지점을 둘 다 재라 | `crates/blackwall-svc/src/main.rs`(`--status-frame-load`, `measure_status_frame_load`), `crates/blackwall-core/src/ipc.rs`(`fit_status_frame`) | `#ipc` `#measurement` `#hardening` | 2026-12-14 |
 | [KH-143](#kh-143-읽을-수-없는-기록은-덮어쓰기-전에-옆으로-옮겨라--기록은-그-때가-가장-아깝다) | 읽을 수 없는 기록은 덮어쓰기 전에 옆으로 옮겨라 — 기록은 그 때가 가장 아깝다 | `crates/blackwall-svc/src/allowlist.rs`(`record_tamper_events`, `preserve_unreadable`, `MAX_TAMPER_BYTES`) | `#security` `#rust` `#hardening` | 2026-12-14 |
+| [KH-144](#kh-144-사용자의-결정-파일은-자르지-말고-천장을-두고-옆으로-옮겨라) | 사용자의 결정 파일은 자르지 말고, 천장을 두고 옆으로 옮겨라 | `crates/blackwall-svc/src/allowlist.rs`(`MAX_ALLOWLIST_BYTES`, `read_file`, `persist`), `doctor.rs`(`inspect_allowlist`), `main.rs`(`--allowlist-check`) | `#security` `#hardening` | 2026-12-14 |
+| [KH-145](#kh-145-매분-덮어쓰는-기록은-지금만-말한다--상한-있는-이력을-남기고-손상분은-보존하라) | 매분 덮어쓰는 기록은 "지금"만 말한다 — 상한 있는 이력을 남기고 손상분은 보존하라 | `crates/blackwall-svc/src/pipe_audit.rs`(`SquatEvent`, `note_squat`, `preserve_unreadable`), `doctor.rs`(`audit_view`), `main.rs`(`--ipc-lane-audit`) | `#ipc` `#hardening` | 2026-12-14 |
+| [KH-146](#kh-146-벽시계가-뒤로-가면-10초-창은-영원히-열려-있다--saturating_sub은-미래를-만료시키지-못한다) | 벽시계가 뒤로 가면 10초 창은 영원히 열려 있다 — `saturating_sub`은 미래를 만료시키지 못한다 | `crates/blackwall-core/src/scorer.rs`(`observe_clock`, `CLOCK_REWIND_TOLERANCE_MS`), `runtime.rs`(`StateStats`), `main.rs`(`scorer_clock_rewind`) | `#rust` `#security` `#hardening` | 2026-12-14 |
+| [KH-147](#kh-147-있다와-되돌릴-수-있다는-다르다--마지막-정상-본은-컴파일해-보고-임시-폴더로-복사하라) | "있다"와 "되돌릴 수 있다"는 다르다 — 마지막 정상 본은 컴파일해 보고 임시 폴더로 복사하라 | `crates/blackwall-intel/src/updater.rs`(`ensure_last_known_good`, `GoodCopy`, `inspect_rule_set`), `doctor.rs`(`check_intel_rules`) | `#updater` `#hardening` | 2026-12-14 |
 
 ---
 
@@ -2125,3 +2129,58 @@
   - `record_tamper_events`가 load의 **notes가 비어 있지 않으면** 쓰기 전에 `allowlist_tamper.json.corrupt-<stamp>`로 **옮긴다**(best effort, 이름 충돌 시 `-1`… 접미사). 옮기기는 실패해도 쓰기를 막지 않는다 — 증거는 지키되 보호를 멈추지 않는다.
   - 테스트 3건: 손상 원장이 **바이트 그대로** `.corrupt-*`로 남고 새 원장은 정상 로드 / 초과 원장은 읽지 않고 거부된 뒤에도 보존 / 손으로 40건을 채운 원장에 1건을 더하면 **최신 16건**만 남고 가장 오래된 25건이 사라진다(회전 경계).
 - **재발 방지 주의사항**: 읽기-수정-쓰기로 갱신되는 **기록·원장·카운터** 파일을 다시 볼 때 ① 읽기 실패 시 무엇을 쓰는가(빈 값 위에 쓰는가) ② 쓰기 전에 **원본을 보존**하는가 ③ 읽기에 **크기 천장**이 있는가 ④ 손상은 "없음"으로 읽히는가("읽을 수 없음"과 구분되는가) ⑤ 회전 상한을 넘겼을 때 **무엇이 사라지는지** 테스트가 고정하는가를 확인하십시오.
+
+### [KH-144] 사용자의 결정 파일은 자르지 말고, 천장을 두고 옆으로 옮겨라
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/allowlist.rs`(`MAX_ALLOWLIST_BYTES`, `read_file`, `ReadProblem`, `persist`, `PreservedAllowlist`), `crates/blackwall-svc/src/doctor.rs`(`inspect_allowlist`), `crates/blackwall-svc/src/main.rs`(`--allowlist-check`, `allowlist_oversize_preserved`)
+- **태그**: `#security` `#hardening`
+- **상황 / 증상**: Wave 20이 변조 원장(`allowlist_tamper.json`)에만 1 MiB 천장을 두었고, **결정 본문인 `allowlist.json`은 끝까지 상한 없이** `read_artifact_text`로 읽혔다. 세 곳이 그랬다: 서비스 기동(`load`), 실행 중 재읽기(`refresh_if_changed`)와 쓰기 병합(`persist`), 그리고 `--doctor`. 512건 상한 × 경로가 정상이면 100 KB 남짓인 파일을 몇 MiB로 바꿔 두면 25 MB 예산을 쓰는 서비스가 통째로 메모리에 올렸다. 그리고 그 상태에서 사용자가 `[오탐: 재개]`를 누르면 병합이 디스크를 `None`(읽을 수 없음)으로 보고 **메모리 내용을 그 위에 썼다** — 한 번도 읽지 못한 파일이 조용히 사라졌다.
+- **검증된 해결책**:
+  - 읽기를 한 함수(`read_file`)로 모으고 **읽기 전에 4 MiB 천장**(`MAX_ALLOWLIST_BYTES`; 64건 × 260자 경로 ≈ 18 KB, 512건 정상 ≈ 100 KB이므로 40배 여유)을 둔다. 초과는 **자르지 않고 거부**한다 — 결정은 증거이므로 반쪽짜리 목록을 채택하면 사용자가 지운 프로그램이 다시 동결된다.
+  - 거부 사유를 종류로 나눈다(`ReadProblem::{TooLarge, Io, Damaged}`). 그것이 쓰기 지점의 행동을 가른다: 손상·읽기 불가는 **그대로 둔다**(`--allowlist-remove`는 거부, 실행 중 서비스는 자기 결정 유지), **너무 큰 파일만** `allowlist.json.oversize-<stamp>`로 옮긴 뒤 새 파일을 쓴다. 방금 내린 결정은 증거 **옆에** 기록되고, 아무것도 덮어 지우지 않는다(KH-143의 규칙을 결정 파일에 적용).
+  - 보존은 **쓰기 시점 한 번**: 옆으로 옮긴 뒤에는 파일이 없으므로 재시도 루프의 다음 회차가 정상적으로 병합·기록한다(루프 상한 3회 안에서 끝난다). 옮기기가 실패해도 쓰기는 막지 않는다 — 보호를 멈추지 않는다는 KH-143의 원칙 그대로다.
+  - 남기는 곳: ① `allowlist_oversize_preserved`(경로·바이트·옮긴 곳) 경고 로그 ② `--allowlist-check`의 `load_error=`(그 자리에서 "왜 아무것도 목록에 없나"를 답한다) ③ `--doctor`의 `config-json` 검사가 같은 천장으로 읽고, 초과면 손상으로 보고해 **옮겨서 보관한 뒤** 빈 목록을 새로 만든다.
+  - 테스트 3건: 초과 파일은 **읽지 않고 거부**되며 다음 쓰기가 **바이트 그대로** `.oversize-*`로 보존하고 새 결정 1건을 기록한다 / `--allowlist-remove` 같은 읽기 전용 명령은 초과 파일을 **건드리지 않고** 실패한다(옆으로 옮기지도 않는다) / 64건·긴 경로 목록(≈18 KB)은 정상 로드된다(천장이 실사용을 방해하지 않는다).
+- **재발 방지 주의사항**: 상한을 두는 파일이 **사람의 결정을 담고 있을 때** ① 초과를 자를 것인가 거부할 것인가(자를 수 있는 것은 로그뿐이다) ② 거부한 뒤 **쓰기 경로**가 그 파일을 덮어쓰는가 ③ 덮어쓴다면 쓰기 **전에** 옆으로 옮기는가 ④ 읽기 전용 명령도 같은 거부를 지키는가 ⑤ 그 사실이 **로그·원샷 도구·닥터** 세 곳에서 같은 문장으로 보이는가를 확인하십시오.
+
+### [KH-145] 매분 덮어쓰는 기록은 "지금"만 말한다 — 상한 있는 이력을 남기고 손상분은 보존하라
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/pipe_audit.rs`(`MAX_SQUAT_HISTORY`, `SquatEvent`, `note_squat`, `preserve_unreadable`, `AuditFile::squats`, `Notice::RecordPreserved`), `crates/blackwall-svc/src/doctor.rs`(`audit_view`), `crates/blackwall-svc/src/main.rs`(`--ipc-lane-audit`, `notice_word`)
+- **태그**: `#ipc` `#hardening`
+- **상황 / 증상**: Wave 20의 `ipc-lanes.json`은 매 분 덮어써지면서 레인마다 **마지막 사칭 1건**(`last_squat_ms/pid/image`)만 남겼다. 그래서 월요일에 사칭이 있었고 수요일에 다른 프로그램이 사칭하면 기록에는 수요일만 남는다 — 사용자가 "어제 왜 트레이가 답을 안 했나"를 물을 때 답할 곳이 없다. 그리고 이 기록은 **읽을 수 없으면 다음 주기가 그대로 덮어썼다**: 손상 자체가 변조의 흔적일 수 있는데, 가장 아까운 순간에 사라졌다(KH-143이 원장에 적용한 규칙이 이 파일에는 빠져 있었다).
+- **검증된 해결책**:
+  - `AuditFile.squats: Vec<SquatEvent>` — 최신 `MAX_SQUAT_HISTORY`(16)건의 **상한 있는 이력**. 16건이면 몇 KB이고, 사람과 `--doctor`가 그대로 읽을 수 있다.
+  - **이력은 "본 횟수"가 아니라 "사건"을 센다**(`note_squat`): 같은 레인에 같은 pid·이미지가 계속 답하면 한 건(한 시간이 지나도 한 건), 다른 프로그램이 답하거나 레인이 정상으로 돌아온 뒤 다시 사칭하면 새 건. 이 규칙이 없으면 16건이 16분치가 되어 월요일 기록이 20분 만에 밀려난다.
+  - 읽을 수 없는 기록은 **덮어쓰기 전에** `ipc-lanes.json.corrupt-<stamp>`로 옮긴다(`preserve_unreadable`, best effort — 옮기기 실패가 주기를 막지 않는다). 그 사실은 `Notice::RecordPreserved`로 로그(`ipc_lanes_record_preserved`)·원샷 보고(`preserved:record:<path>`)·마커 색인에 함께 남는다.
+  - 보이는 곳을 늘렸다: `--ipc-lane-audit` 텍스트 보고는 `history squats=N`과 각 사건 한 줄, JSON은 `squats` 배열, `--doctor`의 `ipc-pipe` 상세는 "N sighting(s) on record, newest … lane pid … (언제)".
+  - 테스트 2건 신규(+기존 1건 확장): 같은 사칭이 60주기 답해도 1건·다른 프로그램은 새 건·정상 복귀 뒤 같은 프로그램도 새 건 / 17주기(34사건)를 넘기면 **최신 16건**만 남고 마지막이 최신 사건 / 손상 기록이 **바이트 그대로** `.corrupt-*`로 남고 새 기록은 정상 로드.
+- **재발 방지 주의사항**: 주기적으로 **덮어쓰는** 상태 파일을 다시 볼 때 ① 그것이 답해야 하는 질문이 "지금"뿐인가, 과거도 있는가 ② 과거가 필요하면 **상한 있는 이력**이 있고 회전이 **사건 단위**인가(주기 단위면 이력이 몇 분치밖에 안 된다) ③ 읽기 실패 시 덮어쓰기 전에 **보존**하는가 ④ 이력이 로그·원샷·닥터·번들에서 보이는가를 확인하십시오.
+
+### [KH-146] 벽시계가 뒤로 가면 10초 창은 영원히 열려 있다 — `saturating_sub`은 미래를 만료시키지 못한다
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `crates/blackwall-core/src/scorer.rs`(`CLOCK_REWIND_TOLERANCE_MS`, `BehavioralScorer::observe_clock`, `ClockRewind`), `crates/blackwall-svc/src/runtime.rs`(`StateStats::clock_rewinds`, `take_clock_rewind`), `crates/blackwall-svc/src/main.rs`(`scorer_clock_rewind`)
+- **태그**: `#rust` `#security` `#hardening`
+- **상황 / 증상**: 점수 창의 만료 판정은 전부 `now_ms.saturating_sub(event.at_ms) >= window`다. 서비스의 `now_ms()`는 `Instant`가 아니라 **`SystemTime`(벽시계)** 이므로 시간 서비스 보정·사용자의 시계 변경·VM 스냅샷 복원·RTC 배터리 방전으로 **뒤로 갈 수 있고**, 그때 `saturating_sub`은 미래의 이벤트에 대해 0을 돌려준다 → 그 이벤트는 **영원히 "방금"** 이다. 카나리를 건드린 프로세스의 점수 100이 시계가 따라잡을 때까지(한 시간일 수도, 하루일 수도) 유지되고, `purge_expired`도 그 항목을 놓지 못하며, 사용자가 오탐으로 재개한 프로그램이 재개될 때마다 다시 동결된다(KH-019의 재동결 루프가 전혀 다른 원인으로 재현). 게다가 링 버퍼가 정렬을 잃어 `prune`이 앞에서 멈춘다.
+- **검증된 해결책**:
+  - 창을 재는 모든 진입점(`record`, `purge_expired`)이 먼저 **시계를 흡수**한다(`observe_clock`): 마지막으로 본 타임스탬프보다 `CLOCK_REWIND_TOLERANCE_MS`(2초) 넘게 뒤로 가면 **새 시간선**으로 보고, 새 `now`보다 미래인 이벤트를 **버린다**(그 이벤트에는 정직한 만료를 계산할 방법이 없다). 창은 다음 이벤트가 다시 채운다 — 닫히지 않는 창이 무고한 프로그램을 계속 동결하는 쪽보다 약한 증거 몇 초를 잃는 쪽이 싸다.
+  - 2초 이내의 역행(스레드 간 전달 순서 흔들림)은 **버리지 않고 클램프**한다: `now = max(now, last_seen)`으로 링 버퍼의 단조성을 지키고, 증거를 잃지 않는다.
+  - `ClockRewind { at_ms, dropped, rewinds }`를 큐에 두고 서비스 30초 스윕이 `scorer_clock_rewind` 한 줄로 남긴다. `StateStats` 요약에도 `rewinds=…/…`가 들어가 30초마다 `state_caps`에 실린다.
+  - 테스트 4건: 한 시간 뒤로 간 시계에서 `purge_expired`가 항목을 **풀어 준다**(점수 0, `rewinds=1`, `dropped=1`, 통지는 한 번) / 역행 뒤 첫 이벤트는 45점만 센다(145점이면 동결) / 1초 역행은 클램프되어 두 이벤트가 살고 창은 제때 닫힌다 / 앞으로 점프하면 즉시 전부 만료되고 역행으로 세지 않는다.
+- **재발 방지 주의사항**: 시간 기반 창·TTL·스로틀을 다시 볼 때 ① 시계가 **단조인가**(`Instant`인가 `SystemTime`인가) ② 만료 판정이 `saturating_sub`으로 미래를 0으로 접는가 ③ 시계가 뒤로 갔을 때 **미래로 남은 항목**을 누가 지우는가 ④ 그 사실이 로그·상태 요약에 보이는가 ⑤ 클램프(작은 흔들림)와 재기준(큰 역행)의 **경계값**이 테스트로 고정됐는가를 확인하십시오.
+
+### [KH-147] "있다"와 "되돌릴 수 있다"는 다르다 — 마지막 정상 본은 컴파일해 보고 임시 폴더로 복사하라
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `crates/blackwall-intel/src/updater.rs`(`ensure_last_known_good`, `GoodCopy`, `rename_aside`, `RuleSetState::good`/`can_heal`), `crates/blackwall-svc/src/doctor.rs`(`check_intel_rules`, `describe_rule_state`)
+- **태그**: `#updater` `#hardening`
+- **상황 / 증상**: 자가치유의 원천인 `<rules>.good`(마지막 정상 본)을 검사하는 코드는 **`rules.yar` 파일이 있는지**만 물었다(`has_good`). 그래서 ① 부분 복사(복사 중 크래시·디스크 참)로 잘린 `rules.yar`가 들어간 `.good` ② 손으로/도구로 망가진 `.good` 둘 다 "있음"으로 보고됐고, `--doctor --repair`조차 `!has_good`일 때만 복사했으므로 **영원히 고쳐지지 않았다**. 그 상태에서 나쁜 업데이트가 오면 기동 롤백이 `.good`을 컴파일하다 실패하고 사용자는 내장 룰로 남는다 — "스스로 치유된다"는 초록불이 가장 나쁜 종류의 초록불이다(KH-139와 같은 교훈이 업데이터에 그대로 있었다). 덤으로 `copy_dir`을 **안정된 이름에 바로** 했기 때문에, 복사가 중간에 실패하면 반쪽 `.good`이 남아 그 다음 검사가 또 "있음"이라고 답했다.
+- **검증된 해결책**:
+  - `inspect_rule_set`이 `good: Result<usize, String>`을 낸다 — 본문을 **컴파일해 보고** 규칙 수 또는 이유를 담는다. `has_good`(파일 존재)와 `can_heal()`(컴파일됨)을 분리하고, `summary()`에도 `good_compiles=`를 넣는다.
+  - `ensure_last_known_good`는 **동작하는 사본은 절대 건드리지 않고**, 깨진 사본은 `<rules>.good.corrupt-<stamp>`로 **보존한 뒤** 활성 번들에서 다시 만든다. 반환값은 `GoodCopy { written, repaired, kept_at }`.
+  - 새 사본은 **임시 디렉터리(`<rules>.good.tmp-<pid>`)에 복사 → 그 자리에서 컴파일 검증 → rename**. 중간 실패는 임시 폴더를 지우고 오류를 돌려주므로 반쪽 `.good`이 안정된 이름이 되는 일이 없다.
+  - 닥터는 `active.is_ok() && good.is_err()`이면 `--repair`에서 같은 함수를 부르고, 상세 문장은 `last known good=present but does not compile (…)`, 조치 문장은 "replaced the last known good copy at … (it did not compile, so a bad update could not have rolled back); the broken copy was kept at …"가 된다.
+  - 테스트 3건 신규(+기존 1건 갱신): 잘린 `.good`은 `state.good.is_err()`로 드러나고 복구 뒤 **실제로 롤백이 된다**(활성 번들을 망가뜨려 `source=last_good` 확인) / 반쪽 `.good`(rules.yar만, applied.json 없음)도 복구되어 전체 번들이 돌아온다 / 동작하는 사본은 두 번째 호출에서 `changed()==false`.
+- **재발 방지 주의사항**: "백업/사본이 있으면 치유된다"고 말하는 코드를 다시 볼 때 ① 검사가 **존재**인가 **기능**인가 ② 기능 검사가 실패했을 때 **고치는 경로**가 있는가(없으면 그 실패는 영원하다) ③ 사본 만들기가 **원자적인가**(임시 이름 + rename) ④ 고칠 때 원본을 **보존**하는가 ⑤ "없음"과 "있지만 작동 안 함"이 로그·닥터·요약에서 **다른 문장**인가를 확인하십시오.

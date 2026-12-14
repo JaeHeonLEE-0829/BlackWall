@@ -306,6 +306,10 @@ pub struct StateStats {
     pub tracked_processes: usize,
     /// PID decisions dropped by the cap.
     pub evicted_handled: u64,
+    /// Backwords clock steps the scorer absorbed (the wall clock is not monotonic).
+    pub clock_rewinds: u64,
+    /// Events dropped because a clock step put them in the future.
+    pub dropped_on_rewind: u64,
     /// Frozen records dropped by the cap.
     pub evicted_records: u64,
     /// Alerts dropped by the cap.
@@ -318,7 +322,7 @@ impl StateStats {
     /// One-line, greppable summary for the service log.
     pub fn summary(&self) -> String {
         format!(
-            "handled={} records={} frozen={} alerts={}/{} actions={} scored={} evicted={},{},{},{}",
+            "handled={} records={} frozen={} alerts={}/{} actions={} scored={} evicted={},{},{},{} rewinds={}/{}",
             self.handled_pids,
             self.frozen_records,
             self.frozen_pids,
@@ -329,7 +333,9 @@ impl StateStats {
             self.evicted_handled,
             self.evicted_records,
             self.evicted_alerts,
-            self.evicted_actions
+            self.evicted_actions,
+            self.clock_rewinds,
+            self.dropped_on_rewind
         )
     }
 }
@@ -1400,7 +1406,14 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
             evicted_records: self.evicted_records,
             evicted_alerts: self.evicted_alerts,
             evicted_actions: self.evicted_actions,
+            clock_rewinds: self.scorer.clock_rewinds(),
+            dropped_on_rewind: self.scorer.dropped_on_rewind(),
         }
+    }
+
+    /// Takes the last backwards clock step the scorer absorbed, so it is logged once.
+    pub fn take_clock_rewind(&mut self) -> Option<blackwall_core::scorer::ClockRewind> {
+        self.scorer.take_clock_rewind()
     }
 
     fn describe_process(&self, pid: ProcessId, _now_ms: u64) -> ProcessInfo {
