@@ -483,7 +483,14 @@ pub fn cycle(
     sample: &dyn Fn(&'static str, &str) -> Vec<Sample>,
 ) -> (AuditFile, Vec<Notice>) {
     let (previous, _notes) = load(path);
+    let previous_cycles = previous.as_ref().map(|file| file.cycles).unwrap_or(0);
     let previous = previous.unwrap_or_default();
+    // `cycles` counts the audits this record has seen, so it must never go backwards when two
+    // writers take turns: the service writes its own counter and `--ipc-lane-audit` writes 1.
+    // Measured on the runner before this line existed: the service logged its first cycle, the
+    // one-shot rewrote the file with `cycles=1`, and `--doctor` then reported "1 cycle(s)" on a
+    // record the service had written twice for (run 49195215430).
+    let cycles = cycles.max(previous_cycles.saturating_add(1));
     let mut file = AuditFile {
         schema_version: 1,
         updated_ms: now_ms,
@@ -1182,6 +1189,28 @@ mod tests {
         assert_eq!(main.since_ms, 1_000);
         let control = file.lane("control").expect("control");
         assert_eq!(control.last_squat_pid, Some(5151));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_cycle_count_never_goes_backwards_when_two_writers_take_turns() {
+        // The service writes its own counter; `--ipc-lane-audit` writes 1. Before this rule the
+        // one-shot reset the count and `--doctor` reported fewer cycles than the record had
+        // seen (measured on the Windows runner, wave 20).
+        let dir = temp_dir("cycles");
+        let path = path_in(&dir);
+        let healthy = |_: &'static str, _: &str| vec![Sample::Answered(service(99))];
+
+        let (file, _) = cycle(&path, 1_000, 1, &healthy);
+        assert_eq!(file.cycles, 1);
+        let (file, _) = cycle(&path, 61_000, 2, &healthy);
+        assert_eq!(file.cycles, 2);
+        // The one-shot runs a real cycle, so it counts as one even though it passes `1`.
+        let (file, _) = cycle(&path, 75_000, 1, &healthy);
+        assert_eq!(file.cycles, 3);
+        // The service's next cycle continues from there instead of dropping back to 3.
+        let (file, _) = cycle(&path, 121_000, 4, &healthy);
+        assert_eq!(file.cycles, 4);
         std::fs::remove_dir_all(&dir).ok();
     }
 

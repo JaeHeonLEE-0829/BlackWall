@@ -160,6 +160,9 @@
 | [KH-138](#kh-138-동결은-사실이고-덤프는-운이다--증거-폴더를-덤프보다-먼저-만들어라) | 동결은 사실이고 덤프는 운이다 — 증거 폴더를 덤프보다 먼저 만들어라 | `crates/blackwall-core/src/pipeline.rs`, `crates/blackwall-svc/src/runtime.rs` | `#rust` `#hardening` | 2026-12-14 |
 | [KH-139](#kh-139-디코이가-있다는-것과-작동한다는-것은-다르다--읽기-전용과-0바이트를-고쳐라) | 디코이가 "있다"는 것과 "작동한다"는 것은 다르다 — 읽기 전용과 0바이트를 고쳐라 | `crates/blackwall-svc/src/decoy_guard.rs` | `#security` `#hardening` | 2026-12-14 |
 | [KH-140](#kh-140-로그-꼬리에만-남는-상태는-번들이-설명할-수-없다--마커를-상태와-같이-등록하라) | 로그 꼬리에만 남는 상태는 번들이 설명할 수 없다 — 마커를 상태와 같이 등록하라 | `crates/blackwall-svc/src/support_bundle.rs`(`DIAGNOSTIC_MARKERS`) | `#tooling` `#hardening` | 2026-12-14 |
+| [KH-141](#kh-141-이름은-기동할-때만-물을-수-없다--클라이언트의-질문을-주기적으로-다시-물어라) | 이름은 기동할 때만 물을 수 없다 — 클라이언트의 질문을 주기적으로 다시 물어라 | `crates/blackwall-svc/src/pipe_audit.rs`(신규), `pipe_probe.rs`(`sample`), `main.rs`(`--ipc-lane-audit`), `doctor.rs`(`audit_view`) | `#ipc` `#windows-api` `#hardening` | 2026-12-14 |
+| [KH-142](#kh-142-프레임-예산의-가드는-제품의-상한에서-닿지-않을-수-있다--상한과-넘는-지점을-둘-다-재라) | 프레임 예산의 가드는 제품의 상한에서 닿지 않을 수 있다 — 상한과 넘는 지점을 둘 다 재라 | `crates/blackwall-svc/src/main.rs`(`--status-frame-load`, `measure_status_frame_load`), `crates/blackwall-core/src/ipc.rs`(`fit_status_frame`) | `#ipc` `#measurement` `#hardening` | 2026-12-14 |
+| [KH-143](#kh-143-읽을-수-없는-기록은-덮어쓰기-전에-옆으로-옮겨라--기록은-그-때가-가장-아깝다) | 읽을 수 없는 기록은 덮어쓰기 전에 옆으로 옮겨라 — 기록은 그 때가 가장 아깝다 | `crates/blackwall-svc/src/allowlist.rs`(`record_tamper_events`, `preserve_unreadable`, `MAX_TAMPER_BYTES`) | `#security` `#rust` `#hardening` | 2026-12-14 |
 
 ---
 
@@ -2078,3 +2081,45 @@
   - 상태 파일이 있으면 번들에 **문서로** 복사한다: `allowlist-tamper.json`(없으면 `missing`에 이름이 남는다 — "기록이 없다"와 "담지 않았다"를 구분).
   - 새 상태를 만드는 웨이브는 **같은 커밋에서** 마커를 등록하는 것이 규칙이다(체크리스트: 새 `logger.warn/info` 이름이 한 줄짜리 상태인가? 그렇다면 마커 목록에 넣는다).
 - **재발 방지 주의사항**: 진단 번들이 "로그 꼬리 + 마커 색인" 구조라면 ① 새 상태 이름을 **누가 언제** 등록하는가 ② 등록되지 않은 이름을 잡아내는 검사가 있는가(예: 소스의 `logger.*("...")` 목록과 마커 목록의 차집합) ③ 마커가 0건일 때도 행이 남는가 ④ 새 **상태 파일**이 생겼을 때 번들·닥터·대시보드 세 곳이 같은 사실을 말하는가를 확인하십시오.
+
+### [KH-141] 이름은 기동할 때만 물을 수 없다 — 클라이언트의 질문을 주기적으로 다시 물어라
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/pipe_audit.rs`(신규: `Verdict`, `reading`, `decide`, `cycle`, `AuditFile`), `crates/blackwall-svc/src/pipe_probe.rs`(`Sample`, `sample`, `ask_status`), `crates/blackwall-svc/src/main.rs`(`--ipc-lane-audit`, 서비스 주기 점검), `crates/blackwall-svc/src/doctor.rs`(`audit_view`), `scripts/ci-smoke-windows.ps1`(0f·3a-2)
+- **태그**: `#ipc` `#windows-api` `#hardening`
+- **상황 / 증상**: Wave 18은 `FILE_FLAG_FIRST_PIPE_INSTANCE`로 **기동 시점에 한 번** "이 이름이 아직 내 것인가"를 물었다(KH-133). 그런데 서비스는 몇 주를 산다. 그 사이 ① 워커가 인스턴스를 만들지 못해 **이름이 비고**(그 순간 누구나 차지할 수 있다) ② 다른 프로세스가 같은 이름에 **인스턴스를 더 만들고**(이름 하나에 서버 여럿 — 커널이 어느 쪽으로 연결할지 정한다) ③ 이름은 있는데 **아무 답도 없고**(모든 인스턴스가 무언 피어에 붙잡혀) ④ 풀이 死해 이름이 사라질 수 있다. 네 가지 모두 기동 로그에는 아무 흔적이 없다.
+- **검증된 해결책**:
+  - **클라이언트의 질문을 서비스 안에서 되풀이한다**(`sample`): `CreateFileW` → `GetNamedPipeServerProcessId`로 **누가 답했는지** 먼저 읽고 → 진짜 `Status` 프레임을 보내 → **완성된 답**을 예산(750 ms) 안에서 디코드한다. 한 번의 왕복이 "누가 있나"와 "답이 오나"를 함께 답한다.
+  - **연결만 하고 끊는 프로브는 쓰지 않는다**: 서버 쪽에서 그것은 **프레임 도중에 끊긴 클라이언트**와 구분되지 않아 워커가 `ipc_frame_rejected`(경고)를 남긴다 — 분당 두 줄의 경고는 로그를 무시하게 만든다. `Status` 요청은 트레이가 보내는 것과 같으므로 서버는 평범한 클라이언트로 본다(그리고 감사는 accept→파싱→디스패치→프레임 축약→전달까지 **전 구간**을 검증한다).
+  - **정체는 답이 아니라 연결에서 정한다**: 무언 사칭 프로세스도 이름을 쥐고 있으면 트레이에 답할 수 있는 위치에 있다 → `Silent`가 아니라 **`Impostor`**로 판정한다(침묵은 "우리 레인이 죽었다"는 뜻이지 "낯선 놈이 아니다"가 아니다).
+  - **한 표본은 표본일 뿐이다**: 이름 하나에 서버가 둘이면 커널이 연결마다 정하므로, 레인당 **3표본**을 떠서 **최악**을 취한다(`reading`). 사칭이 세 번 중 한 번 잡히면 보고한다 — 시작 시점의 claim은 **인구조사**, 주기 감사는 **순찰**이다.
+  - **상태 머신은 순수 함수**(`decide`): 사칭은 **첫 주기에 즉시**, 그 밖의 상태(`vacant`·`silent`·`unverified`·`busy`·`unchecked`)는 **두 번째 주기**에 확정(기동·폭주 중 한 번은 사실일 수 있다), 나쁜 상태가 계속되면 **한 시간에 한 번**만 되풀이하고, 회복은 한 번만 말한다(`ipc_lane_recovered`). 로그는 `ipc_pipe_squatted … detected=runtime`, `ipc_lane_vacant`, `ipc_lane_unresponsive`, `ipc_lane_unverified`, `ipc_lane_busy`.
+  - **기록은 로그 밖에 둔다**: `ipc-lanes.json`(레인별 verdict·서빙 수·연속 주기·마지막 사칭 시각/pid/이미지). `--doctor ipc-pipe`가 이 파일을 **합쳐** 읽는다 — 신선한 사칭은 FAIL, 떠난 사칭은 24시간 WARN("그때는 다른 프로그램이 답했습니다"), 서비스가 도는데 기록이 오래됐다면 WARN(감사 자체가 멈췄다). 지원 번들에도 동봉.
+  - **한 번만 묻는 도구를 따로 둔다**(`--ipc-lane-audit`, exit 0/3/4/5): 서비스 루프와 **같은 `cycle`**을 부르므로 도구가 통과하는데 서비스가 실패할 수 없다. Windows CI는 이 도구로 세 경우(사칭이 쥔 레인·빈 레인·정상 서비스)를 실측한다.
+- **실측(Windows CI 예정) / 리눅스 단위 테스트**: 판정표·보고 정책·기록 회전은 Linux에서 19개 테스트로 고정. Linux에서 `--ipc-lane-audit`는 `verdict=unchecked`·exit 4로 "물어보지 못했다"를 0으로 말하지 않는다.
+- **재발 방지 주의사항**: "기동 때 확인했다"로 끝나는 검사를 다시 볼 때 ① 그 사실이 **시간이 지나면 변할 수 있는가**(이름·소유권·포트·파일 권한·세션) ② 변했을 때 **누가 알아야 하는가**(사용자·닥터·번들) ③ 확인 자체가 **대상에 부담**을 주는가(여기서는 경고 로그) ④ 표본 수와 확정 규칙이 **소음과 발견 사이**에서 정해졌는가 ⑤ 그 검사를 **한 번만 실행하는 도구**가 있는가(CI가 증명할 수 있게)를 확인하십시오.
+
+### [KH-142] 프레임 예산의 가드는 제품의 상한에서 닿지 않을 수 있다 — 상한과 넘는 지점을 둘 다 재라
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/main.rs`(`--status-frame-load`, `measure_status_frame_load`, `load_snapshot`), `crates/blackwall-core/src/ipc.rs`(`fit_status_frame`, `MAX_FRAME_BYTES`), `crates/blackwall-svc/src/runtime.rs`(`MAX_FROZEN_RECORDS`)
+- **태그**: `#ipc` `#measurement` `#hardening`
+- **상황 / 증상**: Wave 18은 1 MiB를 넘는 상태 답변이 `protected:false`로 폴백되던 것을 경로 축약 → 레코드 축약 → 감시 폴더 축약으로 바꾸고 버린 수를 `frozen_truncated`로 말하게 했다(KH-134). 그런데 "수천 동결에서 실제로 그 일이 나는가"는 **아무도 재지 않았다**. 그리고 재어 보니: 런타임의 동결 목록 상한이 **512건**이므로 그 가드는 **제품 자신의 상태에서는 닿지 않는다**.
+- **검증된 해결책**:
+  - `--status-frame-load N [--frame-path-chars N] [--json]`: **합성 스냅샷**으로 `fit_status_frame`을 그대로 통과시켜 `unfitted_bytes`·`fitted_bytes`·`dropped`·`frozen_truncated`·`decoded`·`protected`·`elapsed_ms`를 낸다. 보고서가 `synthetic=true`와 "이 측정은 아무 프로세스도 동결하지 않는다"를 **먼저** 말한다(합성 데이터를 실측처럼 보이게 하지 않는다).
+  - 측정값(2026-12-14, Linux debug 빌드): 512건·경로 260자 → 311 KB, **dropped=0**. 512건·경로 32,767자(Windows 최대) → 원본 33.8 MB → **836 KB**, **dropped=0**(경로 축약이 일했다). 2,048건(상한의 4배) → 1.24 MB → 624 KB, **dropped=1,024 = frozen_truncated**, `protected=true`, 디코드 성공. 20,000건 → 12.2 MB → 767 KB, dropped=18,750, **1,230 ms**.
+  - 그러므로 오늘의 답은 **"가드는 옳고, 상한 아래에서는 불필요하다"**이다. 테스트 3건이 그 경계를 고정한다: 상한에서 dropped=0(정상 경로·최대 경로 둘 다) / 상한 4배에서 dropped>0이고 **센 수 = 버린 수**이며 `protected`가 살아 있다.
+  - 상한을 올리는 변경(예: 동결 목록 512 → 4,096)은 이제 **측정으로 승인**할 수 있다: `--status-frame-load 4096`이 dropped>0을 말하면 트레이는 `2건 (일부 생략 N건)`을 그리게 되고, 그것이 허용 가능한지가 결정 사항이 된다. 반대로 20,000건의 1.2초는 축약이 `O(n log n)`(반씩 줄이며 매번 복제·직렬화)임을 보여 준다 — 상한을 크게 올릴 계획이면 축약 알고리즘부터 손봐야 한다.
+- **재발 방지 주의사항**: "넘치면 줄인다"류의 방어를 만들었을 때 ① **현재 상한에서 그 상황이 실제로 도달 가능한가** ② 도달 불가능하다면 그것을 **문서에 적었는가**(다음 사람이 "왜 이 코드가 있나"를 묻지 않게) ③ 상한을 올릴 때 **무엇을 재야 하는지** 도구가 있는가 ④ 그 도구의 출력이 **합성임을 스스로 말하는가** ⑤ 축약의 비용(시간·복제)도 측정했는가를 확인하십시오.
+
+### [KH-143] 읽을 수 없는 기록은 덮어쓰기 전에 옆으로 옮겨라 — 기록은 그 때가 가장 아깝다
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/allowlist.rs`(`load_tamper_ledger`, `record_tamper_events`, `preserve_unreadable`, `MAX_TAMPER_BYTES`), `crates/blackwall-core/src/robust.rs`(`read_artifact_text_limited`)
+- **태그**: `#security` `#rust` `#hardening`
+- **상황 / 증상**: `allowlist_tamper.json`(변조 원장, 최신 16건)은 읽기-수정-쓰기로 갱신된다. 그 읽기가 **손상된 파일**을 만나면 빈 원장 + note를 돌려주고, 다음 변조 이벤트가 그 위에 **새 원장을 썼다** — 즉 손상은 "읽을 수 없다"고 보고된 뒤 **첫 이벤트에서 조용히 사라졌다**. 하필 그 순간이 가장 아까운 순간이다(손상 자체가 변조의 흔적일 수 있다). 덤으로 이 파일은 **상한 없이** `read_artifact_text`로 읽혀서, 큰 파일로 바꿔 두면 서비스(변조 이벤트마다)와 `--doctor`가 그대로 메모리에 올렸다(KH-135의 규칙이 이 파일에만 빠져 있었다).
+- **검증된 해결책**:
+  - 읽기에 **1 MiB 천장**(`MAX_TAMPER_BYTES`, 실제 원장은 ~6 KB)을 둔다 — 초과는 **자르지 않고 거부**한다(기록은 증거다).
+  - `record_tamper_events`가 load의 **notes가 비어 있지 않으면** 쓰기 전에 `allowlist_tamper.json.corrupt-<stamp>`로 **옮긴다**(best effort, 이름 충돌 시 `-1`… 접미사). 옮기기는 실패해도 쓰기를 막지 않는다 — 증거는 지키되 보호를 멈추지 않는다.
+  - 테스트 3건: 손상 원장이 **바이트 그대로** `.corrupt-*`로 남고 새 원장은 정상 로드 / 초과 원장은 읽지 않고 거부된 뒤에도 보존 / 손으로 40건을 채운 원장에 1건을 더하면 **최신 16건**만 남고 가장 오래된 25건이 사라진다(회전 경계).
+- **재발 방지 주의사항**: 읽기-수정-쓰기로 갱신되는 **기록·원장·카운터** 파일을 다시 볼 때 ① 읽기 실패 시 무엇을 쓰는가(빈 값 위에 쓰는가) ② 쓰기 전에 **원본을 보존**하는가 ③ 읽기에 **크기 천장**이 있는가 ④ 손상은 "없음"으로 읽히는가("읽을 수 없음"과 구분되는가) ⑤ 회전 상한을 넘겼을 때 **무엇이 사라지는지** 테스트가 고정하는가를 확인하십시오.
