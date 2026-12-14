@@ -6234,6 +6234,20 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
             Start-Sleep -Milliseconds 250
         }
         if ($null -eq $wave22Lost) { $wave22Lost = "" }
+        # `watch_lost` and the failed re-arm are two events, not one: the watcher names the loss
+        # first and only then tries to open the folder again (its wait starts at a fraction of a
+        # second and doubles to five), so reading the log once at the moment `watch_lost` appears
+        # is a race - the run of 2026-12-14 23:5x failed exactly here with
+        # `lost_logged=True rearm_failed_logged=False`. Wait for the second line the same way the
+        # third one is waited for below; the folder is created only after it (creating it earlier
+        # would make the re-arm succeed and turn the failure into a pass that proves nothing).
+        $wave22RearmFailDeadline = (Get-Date).AddSeconds(15)
+        while ((Get-Date) -lt $wave22RearmFailDeadline) {
+            if ($wave22Lost.Contains('msg="watch_rearm_failed"')) { break }
+            Start-Sleep -Milliseconds 250
+            $wave22Lost = Get-Content -LiteralPath $wave22Log -Raw -ErrorAction SilentlyContinue
+            if ($null -eq $wave22Lost) { $wave22Lost = "" }
+        }
         Write-Summary ("[smoke] watcher: lost_logged=" + $wave22Lost.Contains('msg="watch_lost"') + " rearm_failed_logged=" + $wave22Lost.Contains('msg="watch_rearm_failed"'))
         Assert-True -Condition ($wave22Lost.Contains('msg="watch_lost"')) -Message "a folder that stops being readable is named in the log (watch_lost)" | Out-Null
         Assert-True -Condition ($wave22Lost.Contains('msg="watch_rearm_failed"')) -Message "the reason it cannot be opened again is named (watch_rearm_failed)" | Out-Null
