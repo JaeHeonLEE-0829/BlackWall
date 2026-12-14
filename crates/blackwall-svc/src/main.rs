@@ -2006,6 +2006,10 @@ pub(crate) fn run_service_loop(
                     let id = watchdogs.next_id();
                     if spawn_decoy(spawner, &mut watchdogs, id, &logger, now) {
                         decoy_policy.record_restart();
+                        // The registry is what the simulator, the tray and the VM test read: a
+                        // replacement that is not published looks like "no decoy at all" (the
+                        // smoke and `run-e2e.ps1` both failed on exactly that before this line).
+                        publish_decoys(&config, &watchdogs, &logger);
                     } else {
                         let decision = decoy_policy.on_spawn_failure(now);
                         log_restart_decision(&logger, &decision, &decoy_policy);
