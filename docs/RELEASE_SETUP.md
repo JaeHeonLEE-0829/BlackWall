@@ -18,15 +18,29 @@ BlackWall이 새 버전을 **스스로 내려받아 서명을 검증하고 설�
 powershell -ExecutionPolicy Bypass -File scripts/setup-app-update-key.ps1
 ```
 
+**이 스크립트는 BlackWall을 빌드하거나 실행하지 않습니다.** 소유자 PC에서는 BlackWall을 VM 밖에서
+빌드·실행하지 않는 것이 규칙이고, 그 VM에는 네트워크가 없어 `gh`로 Environment/Secret을 등록할 수
+없기 때문입니다. 서명 키는 결국 숫자 32바이트이므로 범용 도구로 만듭니다 — `openssl genpkey
+-algorithm ed25519`(Git for Windows에 포함된 `openssl.exe`)로 만든 PKCS#8 DER의 **마지막 32바이트가
+시드**, SPKI DER의 **마지막 32바이트가 공개키**이고, 이는 `blackwall-svc --app-update-sign`이 읽는
+64자 hex 시드와 같은 값입니다. (개발 PC에서 이미 빌드된 바이너리가 있다면 `-UseBlackwallBinary`로
+예전 경로도 쓸 수 있지만, 소유자 설정에는 필요 없습니다.)
+
 이 스크립트가 하는 일:
 
 | # | 하는 일 | 남는 것 |
 | :--- | :--- | :--- |
-| 1 | `blackwall-svc --app-update-keygen` 로 Ed25519 키 쌍 생성 (`%TEMP%\blackwall-app-update-key`) | `app-update-signing-key.seed`(개인키), `app-update-pubkey.txt`(공개키) |
+| 1 | 호스트 안전 경로: `openssl genpkey -algorithm ed25519` → DER에서 시드·공개키 추출 (BlackWall 빌드·실행 없음) | `app-update-signing-key.seed`(64자 hex), `.pem`(openssl로 다시 열 수 있는 원본), `app-update-pubkey.txt` |
 | 2 | 공개키를 `crates/blackwall-intel/app_update_pubkey.txt`의 값 줄에 기록 | 커밋할 변경 1줄 |
 | 3 | GitHub Environment `app-update-signing` 생성 + **필수 검토자**(본인) 지정 | 승인 없이는 서명 불가 |
-| 4 | 개인키를 그 Environment의 Secret `APP_UPDATE_SIGNING_KEY`로 등록 | 저장소·로그·아티팩트에 남지 않음 |
-| 5 | 개인키 파일을 안전한 곳으로 옮기라는 안내 출력 | 로컬 백업(잃으면 새로 만들고 재배포) |
+| 4 | 시드를 그 Environment의 Secret `APP_UPDATE_SIGNING_KEY`로 등록 (`gh secret set`, stdin) | 저장소·로그·아티팩트에 남지 않음 |
+| 5 | 시드 파일을 오프라인 보관 매체로 옮기고 로컬 사본을 지우라는 안내 출력 | 로컬 백업(잃으면 `-Rotate`) |
+
+> **공개키와 개인키가 맞는지 확인되는 곳**: 릴리즈 워크플로가 서명 직후 `blackwall-svc
+> --app-update-verify blackwall-app-manifest.json`을 실행합니다. 이 검증은 **그 빌드에 박혀 나가는
+> 공개키**(`app_update_pubkey.txt`)를 쓰므로, 2단계 커밋을 빠뜨렸거나 다른 키를 등록했다면 워크플로가
+> 그 자리에서 실패하고 **릴리즈를 만들지 않습니다**. 즉 "키 쌍이 서로 맞는지"와 "빌드에 들어간 공개키가
+> 그 키의 것인지"가 배포 전에 자동으로 확인됩니다.
 
 ### 2. 워크플로 파일 복사
 
@@ -34,7 +48,8 @@ powershell -ExecutionPolicy Bypass -File scripts/setup-app-update-key.ps1
 Copy-Item docs/release-workflow-template.yml .github/workflows/release.yml
 ```
 
-(에이전트 토큰에는 `workflows` 권한이 없어 대신 푸시할 수 없습니다 — `KH-021`.)
+(에이전트 토큰에는 `workflows` 권한이 없어 대신 푸시할 수 없습니다 — `KH-021`. **키 설정이 끝난 뒤
+말씀해 주시면 협업 에이전트가 이 파일을 PR로 올릴 수 있습니다.**)
 
 ### 3. 커밋 & 푸시
 
@@ -54,16 +69,29 @@ git push origin v0.2.0
 태그를 밀면 워크플로가 MSI를 빌드하고, 매니페스트를 쓰고, **Environment 승인**을 기다립니다.
 GitHub의 *Actions → release → Review deployments*에서 승인하면 서명과 릴리즈 업로드가 진행됩니다.
 
-### 5. 클라이언트가 따라가는지 확인 (선택, 권장)
+### 5. VM 안에서 오프라인으로 확인 (선택, 권장)
+
+이 확인은 **설치본이 있는 격리 VM 안에서** 합니다. 그 VM에는 네트워크가 없으므로 GitHub Releases를
+당겨오는 확인은 여기서 할 수 없고, **로컬 릴리즈 폴더**를 릴리즈 서버처럼 쓰는 오프라인 경로가 VM에서의
+경로입니다:
 
 ```powershell
-# 설치된 서비스가 쓰는 데이터 폴더에서 한 번 확인 (관리자)
-& "$env:ProgramFiles\BlackWall\blackwall-svc.exe" --app-update-check
-# → [app-update] ... policy=notify announced version=0.2.0 ...  (또는 staged)
+# VM 안, 관리자 PowerShell. 폴더에는 매니페스트·.sig·MSI 세 파일이 있으면 된다.
+#   (예: 호스트에서 만든 릴리즈 폴더를 VM에 복사)
+& "$env:ProgramFiles\BlackWall\blackwall-svc.exe" --app-update-check `
+    --app-update-url C:\BlackWallReleases\0.2.0 `
+    --app-update-public-key <64자 hex 공개키> `
+    --app-update-data-dir C:\ProgramData\BlackWall
+# → [app-update] ... policy=notify staged version=0.2.0 path=...  (또는 announced/up_to_date)
+# 트레이가 읽는 상태(네트워크 불필요):
+& "$env:ProgramFiles\BlackWall\blackwall-tray.exe" --print-app-update
 ```
 
-정책이 `notify`(기본)이면 **알림만** 뜹니다. 설치하려면 트레이 메뉴의
-`[새 버전 0.2.0 설치]`를 누르거나(승격 필요) 같은 명령에 `--app-update-apply`를 붙입니다.
+`--app-update-public-key`를 주지 않으면 **빌드에 박힌 공개키**로 검증합니다(정상 경로). 위처럼 넘기는
+것은 일회용 키로 시험할 때입니다. 설치까지 해 보려면 같은 명령에 `--app-update-apply`를 붙입니다
+(`[PENDING_WINDOWS_HOST_VERIFY]` 항목 — 실제 MSI 교체·서비스 재기동은 VM에서만).
+
+인터넷이 되는 환경이라면 `--app-update-url` 없이 실행해 GitHub Releases의 `latest`를 그대로 확인합니다.
 
 ---
 
