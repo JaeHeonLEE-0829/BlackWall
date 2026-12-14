@@ -2087,7 +2087,7 @@
 - **작성일**: 2026-12-14
 - **관련 크레이트/파일**: `crates/blackwall-svc/src/pipe_audit.rs`(신규: `Verdict`, `reading`, `decide`, `cycle`, `AuditFile`), `crates/blackwall-svc/src/pipe_probe.rs`(`Sample`, `sample`, `ask_status`), `crates/blackwall-svc/src/main.rs`(`--ipc-lane-audit`, 서비스 주기 점검), `crates/blackwall-svc/src/doctor.rs`(`audit_view`), `scripts/ci-smoke-windows.ps1`(0f·3a-2)
 - **태그**: `#ipc` `#windows-api` `#hardening`
-- **상황 / 증상**: Wave 18은 `FILE_FLAG_FIRST_PIPE_INSTANCE`로 **기동 시점에 한 번** "이 이름이 아직 내 것인가"를 물었다(KH-133). 그런데 서비스는 몇 주를 산다. 그 사이 ① 워커가 인스턴스를 만들지 못해 **이름이 비고**(그 순간 누구나 차지할 수 있다) ② 다른 프로세스가 같은 이름에 **인스턴스를 더 만들고**(이름 하나에 서버 여럿 — 커널이 어느 쪽으로 연결할지 정한다) ③ 이름은 있는데 **아무 답도 없고**(모든 인스턴스가 무언 피어에 붙잡혀) ④ 풀이 死해 이름이 사라질 수 있다. 네 가지 모두 기동 로그에는 아무 흔적이 없다.
+- **상황 / 증상**: Wave 18은 `FILE_FLAG_FIRST_PIPE_INSTANCE`로 **기동 시점에 한 번** "이 이름이 아직 내 것인가"를 물었다(KH-133). 그런데 서비스는 몇 주를 산다. 그 사이 ① 워커가 인스턴스를 만들지 못해 **이름이 비고**(그 순간 누구나 차지할 수 있다) ② 다른 프로세스가 같은 이름에 **인스턴스를 더 만들고**(이름 하나에 서버 여럿 — 커널이 어느 쪽으로 연결할지 정한다) ③ 이름은 있는데 **아무 답도 없고**(모든 인스턴스가 무언 피어에 붙잡혀) ④ 풀이 죽어 이름이 사라질 수 있다. 네 가지 모두 기동 로그에는 아무 흔적이 없다.
 - **검증된 해결책**:
   - **클라이언트의 질문을 서비스 안에서 되풀이한다**(`sample`): `CreateFileW` → `GetNamedPipeServerProcessId`로 **누가 답했는지** 먼저 읽고 → 진짜 `Status` 프레임을 보내 → **완성된 답**을 예산(750 ms) 안에서 디코드한다. 한 번의 왕복이 "누가 있나"와 "답이 오나"를 함께 답한다.
   - **연결만 하고 끊는 프로브는 쓰지 않는다**: 서버 쪽에서 그것은 **프레임 도중에 끊긴 클라이언트**와 구분되지 않아 워커가 `ipc_frame_rejected`(경고)를 남긴다 — 분당 두 줄의 경고는 로그를 무시하게 만든다. `Status` 요청은 트레이가 보내는 것과 같으므로 서버는 평범한 클라이언트로 본다(그리고 감사는 accept→파싱→디스패치→프레임 축약→전달까지 **전 구간**을 검증한다).
@@ -2096,7 +2096,9 @@
   - **상태 머신은 순수 함수**(`decide`): 사칭은 **첫 주기에 즉시**, 그 밖의 상태(`vacant`·`silent`·`unverified`·`busy`·`unchecked`)는 **두 번째 주기**에 확정(기동·폭주 중 한 번은 사실일 수 있다), 나쁜 상태가 계속되면 **한 시간에 한 번**만 되풀이하고, 회복은 한 번만 말한다(`ipc_lane_recovered`). 로그는 `ipc_pipe_squatted … detected=runtime`, `ipc_lane_vacant`, `ipc_lane_unresponsive`, `ipc_lane_unverified`, `ipc_lane_busy`.
   - **기록은 로그 밖에 둔다**: `ipc-lanes.json`(레인별 verdict·서빙 수·연속 주기·마지막 사칭 시각/pid/이미지). `--doctor ipc-pipe`가 이 파일을 **합쳐** 읽는다 — 신선한 사칭은 FAIL, 떠난 사칭은 24시간 WARN("그때는 다른 프로그램이 답했습니다"), 서비스가 도는데 기록이 오래됐다면 WARN(감사 자체가 멈췄다). 지원 번들에도 동봉.
   - **한 번만 묻는 도구를 따로 둔다**(`--ipc-lane-audit`, exit 0/3/4/5): 서비스 루프와 **같은 `cycle`**을 부르므로 도구가 통과하는데 서비스가 실패할 수 없다. Windows CI는 이 도구로 세 경우(사칭이 쥔 레인·빈 레인·정상 서비스)를 실측한다.
-- **실측(Windows CI 예정) / 리눅스 단위 테스트**: 판정표·보고 정책·기록 회전은 Linux에서 19개 테스트로 고정. Linux에서 `--ipc-lane-audit`는 `verdict=unchecked`·exit 4로 "물어보지 못했다"를 0으로 말하지 않는다.
+- **실측(Windows runner, Run [49195215430](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/49195215430))**: ① 사칭이 제어 레인을 쥔 동안 `--ipc-lane-audit` **exit=3**·`control verdict=impostor served=3/3 holder_pid=<powershell>`·`main verdict=vacant`·`notices=["squatted:control:1"]`, 같은 기록을 읽은 `--doctor`가 **FAIL + "answering the control lane at runtime"** ② 실행 중 서비스가 **t=10.107 s**에 스스로 `ipc_lane_audit lanes="main=ours,control=ours"`를 남기고 `%ProgramData%\BlackWall\ipc-lanes.json`을 썼으며 원샷이 **exit=0**·양 레인 `ours 3/3 holder_pid=<서비스 pid>`. 리눅스에서는 `verdict=unchecked`·exit 4로 "물어보지 못했다"를 0으로 말하지 않는다(테스트 20개).
+- **파생 결함(같은 날, 러너가 잡음)**: 서비스가 1주기를 쓴 뒤 원샷이 `cycles=1`로 기록을 덮어써 `--doctor`가 "1 cycle(s)"라고 말했다 → `cycles = max(자기 카운터, 이전+1)`로 **최고값**을 유지(원샷도 실제로 돌린 1주기를 센다). 두 writer가 번갈아 쓰는 카운터는 "각자의 값"이 아니라 **관측된 최고값**이어야 한다.
+- **주의**: `dual service`(같은 제품의 두 번째 인스턴스)는 `ours`로 접는다 — 트레이의 KH-132 판정과 같은 이유(정상 업그레이드·포터블 사본마다 FAIL을 찍지 않는다).
 - **재발 방지 주의사항**: "기동 때 확인했다"로 끝나는 검사를 다시 볼 때 ① 그 사실이 **시간이 지나면 변할 수 있는가**(이름·소유권·포트·파일 권한·세션) ② 변했을 때 **누가 알아야 하는가**(사용자·닥터·번들) ③ 확인 자체가 **대상에 부담**을 주는가(여기서는 경고 로그) ④ 표본 수와 확정 규칙이 **소음과 발견 사이**에서 정해졌는가 ⑤ 그 검사를 **한 번만 실행하는 도구**가 있는가(CI가 증명할 수 있게)를 확인하십시오.
 
 ### [KH-142] 프레임 예산의 가드는 제품의 상한에서 닿지 않을 수 있다 — 상한과 넘는 지점을 둘 다 재라
@@ -2107,7 +2109,7 @@
 - **상황 / 증상**: Wave 18은 1 MiB를 넘는 상태 답변이 `protected:false`로 폴백되던 것을 경로 축약 → 레코드 축약 → 감시 폴더 축약으로 바꾸고 버린 수를 `frozen_truncated`로 말하게 했다(KH-134). 그런데 "수천 동결에서 실제로 그 일이 나는가"는 **아무도 재지 않았다**. 그리고 재어 보니: 런타임의 동결 목록 상한이 **512건**이므로 그 가드는 **제품 자신의 상태에서는 닿지 않는다**.
 - **검증된 해결책**:
   - `--status-frame-load N [--frame-path-chars N] [--json]`: **합성 스냅샷**으로 `fit_status_frame`을 그대로 통과시켜 `unfitted_bytes`·`fitted_bytes`·`dropped`·`frozen_truncated`·`decoded`·`protected`·`elapsed_ms`를 낸다. 보고서가 `synthetic=true`와 "이 측정은 아무 프로세스도 동결하지 않는다"를 **먼저** 말한다(합성 데이터를 실측처럼 보이게 하지 않는다).
-  - 측정값(2026-12-14, Linux debug 빌드): 512건·경로 260자 → 311 KB, **dropped=0**. 512건·경로 32,767자(Windows 최대) → 원본 33.8 MB → **836 KB**, **dropped=0**(경로 축약이 일했다). 2,048건(상한의 4배) → 1.24 MB → 624 KB, **dropped=1,024 = frozen_truncated**, `protected=true`, 디코드 성공. 20,000건 → 12.2 MB → 767 KB, dropped=18,750, **1,230 ms**.
+  - 측정값(2026-12-14; Linux debug 빌드와 **Windows release runner**가 같은 바이트 수를 냈다): 512건·경로 260자 → **311,187 B**, **dropped=0**(release 1 ms). 512건·경로 32,767자(Windows 최대) → 원본 **33,858,407 B** → **836,167 B**, **dropped=0**(경로 축약이 일했다). 2,048건(상한의 4배) → **1,242,071 B** → **623,861 B**, **dropped=1,024 = frozen_truncated**, `protected=true`, 디코드 성공(release 11 ms). 20,000건(debug) → 12.2 MB → 767 KB, dropped=18,750, **1,230 ms**.
   - 그러므로 오늘의 답은 **"가드는 옳고, 상한 아래에서는 불필요하다"**이다. 테스트 3건이 그 경계를 고정한다: 상한에서 dropped=0(정상 경로·최대 경로 둘 다) / 상한 4배에서 dropped>0이고 **센 수 = 버린 수**이며 `protected`가 살아 있다.
   - 상한을 올리는 변경(예: 동결 목록 512 → 4,096)은 이제 **측정으로 승인**할 수 있다: `--status-frame-load 4096`이 dropped>0을 말하면 트레이는 `2건 (일부 생략 N건)`을 그리게 되고, 그것이 허용 가능한지가 결정 사항이 된다. 반대로 20,000건의 1.2초는 축약이 `O(n log n)`(반씩 줄이며 매번 복제·직렬화)임을 보여 준다 — 상한을 크게 올릴 계획이면 축약 알고리즘부터 손봐야 한다.
 - **재발 방지 주의사항**: "넘치면 줄인다"류의 방어를 만들었을 때 ① **현재 상한에서 그 상황이 실제로 도달 가능한가** ② 도달 불가능하다면 그것을 **문서에 적었는가**(다음 사람이 "왜 이 코드가 있나"를 묻지 않게) ③ 상한을 올릴 때 **무엇을 재야 하는지** 도구가 있는가 ④ 그 도구의 출력이 **합성임을 스스로 말하는가** ⑤ 축약의 비용(시간·복제)도 측정했는가를 확인하십시오.
