@@ -2523,7 +2523,7 @@
 - **관련 크레이트/파일**: `scripts/vm-test/driver-verify.ps1`(`Test-LogContains` 호출부 전부, `Get-TestsigningState`, 스레드 프로브, 종료·카운터 판정), `crates/blackwall-svc/src/logging.rs`(`format_line`), `crates/blackwall-svc/src/main.rs`(`detection`·`suspended`·`shutdown`)
 - **상황 / 증상**: VM 실측(이슈 #9)에서 같은 실행이 **맞는 줄을 FAIL**로 판정하고(`flt_port_connected`, `flt_canary_blocked pid=`), **맞지 않는 줄을 PASS**로 판정했다(`service froze the attacking process`, `thread handle rights stripped`, `service stopped cleanly`, `flt_blocked=0`). 스크립트의 실패 4건 중 2건이 스크립트 쪽 이유였고, 통과 22건 중 3건은 근거가 없었다.
 - **원인 4가지 — 모두 "판정이 무엇을 읽었는지"를 확인하지 않은 같은 결함이다**:
-  1. **로그가 따옴표를 붙인다**: `logging.rs`가 `msg=\"{}\"`로 쓰므로 실제 줄은 `msg=\"flt_port_connected\"`다. 스크립트는 `msg=flt_port_connected`를 정규식으로 찾았다 — 있는 줄을 못 찾는다.
+  1. **로그가 따옴표를 붙인다**: `logging.rs`가 `msg="{}"`로 쓰므로 실제 줄은 `msg="flt_port_connected"`다. 스크립트는 `msg=flt_port_connected`를 정규식으로 찾았다 — 있는 줄을 못 찾는다.
   2. **`-or`는 줄 끝에서 식을 잇지 않는다**: 명령 호출(`Test-LogContains -Path ... -or` + 다음 줄 `(...)`)에서 첫 줄은 그 자리에서 끝나고 둘째 줄은 별개 문장이 된다. 스크립트 블록이 **값 두 개**를 내고 `[bool](& $Condition)`은 두 원소짜리 배열을 **항상 참**으로 읽는다 → 로그와 무관하게 PASS. `(...) -or (...)`로 묶으면 하나의 불리언이 된다.
   3. **이미 끝난 프로세스를 검사했다**: `taskkill /F`가 성공하면 서비스는 없다. 그 뒤 `$svcProcess.Threads`는 빈 목록이고 `attempts=0` 경로가 SKIP이 아니라 다른 분기를 타 PASS가 됐으며, `WaitForExit`는 이미 끝난 프로세스에 즉시 `true`를 돌려주고, `flt_blocked`는 **서비스가 스스로 쓴 `shutdown` 요약 줄에만** 있으므로 강제 종료된 실행에서는 0으로 읽힌다. 셋 다 "살아 있는 서비스"를 전제한 판정이다.
   4. **설치 실패를 다음 줄이 덮었다**: `sc create`가 실패해도 `New-Item`이 서비스 키를 만들기 때문에 "service key installed"가 PASS였다. 게다가 `type=`의 값 목록은 `own|share|kernel|filesys|rec|interact`뿐이라 `filesystem`은 그 자체로 실패다(0x800704db는 그 결과).
