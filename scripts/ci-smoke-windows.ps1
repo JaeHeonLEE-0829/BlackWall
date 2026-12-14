@@ -1765,8 +1765,22 @@ Set-Content -LiteralPath $CountPath -Value ("done " + [string]$served) -Encoding
     try {
         $impostorArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $impostorScript, "BlackWallIPCControl", $impostorStop, $impostorCount)
         $impostorProc = Start-Process -FilePath "powershell.exe" -ArgumentList (ConvertTo-ArgumentLine $impostorArgs) -PassThru -WindowStyle Hidden
-        Start-Sleep -Seconds 3
         Assert-True -Condition ($null -ne $impostorProc) -Message "the impostor pipe server started" | Out-Null
+        # Readiness, not a fixed three-second sleep. `powershell.exe -File` takes as long as a
+        # loaded runner makes it take, and the run of 2026-12-14 15:1x probed a pipe that did not
+        # exist yet ("The system cannot find the file specified (0x80070002)" after 12 attempts)
+        # although the impostor had been started: every assertion after it then measured a vacant
+        # lane instead of a stranger. The impostor creates the server at the top of its loop and
+        # holds it until somebody connects, so the name appearing is exactly "it is ready".
+        $impostorReady = $false
+        $impostorDeadline = (Get-Date).AddSeconds(45)
+        while ((Get-Date) -lt $impostorDeadline) {
+            if (Test-Path -LiteralPath "\\.\pipe\BlackWallIPCControl") { $impostorReady = $true; break }
+            if ($null -ne $impostorProc -and $impostorProc.HasExited) { break }
+            Start-Sleep -Milliseconds 250
+        }
+        Write-Summary ("[smoke] impostor serving the control lane: " + $impostorReady)
+        Assert-True -Condition $impostorReady -Message "the impostor holds the control lane name before the probe runs" | Out-Null
         if ($null -ne $impostorProc -and $impostorProc.HasExited) {
             # Not a failure by itself: the assertions below say what the probe must answer.
             Write-Summary ("[smoke] WARNING: the impostor pipe server exited before the probe (code " + $impostorProc.ExitCode + ")")
