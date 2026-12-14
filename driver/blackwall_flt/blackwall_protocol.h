@@ -118,7 +118,11 @@ typedef struct _BW_VERDICT {
 
 /* The kernel's ReplyBuffer must be one contiguous FILTER_REPLY_HEADER + BW_VERDICT and
    its length must be sizeof(BW_REPLY_PACKET), padding included (FltSendMessage
-   documentation: "ReplyLength should be set to sizeof(REPLY_STRUCT)"). */
+   documentation: "ReplyLength should be set to sizeof(REPLY_STRUCT)"). The verdict is
+   read at FIELD_OFFSET(BW_REPLY_PACKET, Verdict) - the documented
+   `offsetof(REPLY_STRUCT, Data)` - and blackwall_comm.c also accepts a body-only reply
+   (validated field by field) so a change in what FltMgr copies back cannot turn every
+   verdict into "unusable", which the driver treats as BLOCK (issue #1-4 / KNOWHOW KH-155). */
 typedef struct _BW_REPLY_PACKET {
     FILTER_REPLY_HEADER Header;
     BW_VERDICT          Verdict;

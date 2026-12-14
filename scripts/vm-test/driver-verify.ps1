@@ -35,6 +35,16 @@
     own guard to accept it (PICKLE_BRIEF 4.1).
 
     Safety notes that are part of the design, not limitations of the harness:
+      * **VM guest only** (issue #2-1): this script copies a driver into
+        `System32\drivers`, registers a service key and runs `fltmc load` on the
+        machine it is started on. It therefore first identifies the firmware as a
+        virtual machine (manufacturer/model, SMBIOS product, BIOS - *not* "a
+        hypervisor is present", which a physical PC with VBS reports too) and
+        **refuses to start with exit 4** on anything else. `-ConfirmVmGuest` asserts
+        the guest identity by hand for a VM whose SMBIOS is unusual.
+      * `-SandboxDir` is normalised to an absolute path and refused when it contains
+        `..`, when it is a drive root or a system location, or when the folder that
+        would be deleted holds anything other than canary decoys (issue #2-3).
       * the filter protects the service process, so this script never calls
         Stop-Process on it; the service is started with `--max-seconds` and is
         allowed to exit, and if it must be stopped the filter is unloaded first
@@ -42,6 +52,8 @@
         connection),
       * a test-signed driver only loads with Secure Boot off or with
         `testsigning on`; the script reports the BCD state instead of changing it.
+
+    Exit codes: 0 = PASS, 1 = FAIL, 4 = REFUSED (not a VM guest).
 
     PowerShell 5.1 compatible (KH-004): no `&&`/`||`/ternary, every native call is
     followed by a `$LASTEXITCODE` check, every wait has a deadline (KH-021).
@@ -66,6 +78,11 @@
 .PARAMETER KeepDriver
     Leave the filter loaded and the service key in place after the run.
 
+.PARAMETER ConfirmVmGuest
+    Assert that this computer is a throwaway VM guest. Needed only when the guest
+    identity cannot be read; the check itself is a positive identification of a
+    virtual machine, not a hypervisor probe.
+
 .EXAMPLE
     .\scripts\vm-test\driver-verify.ps1
     .\scripts\vm-test\driver-verify.ps1 -DriverDir .\driver\build\debug -Configuration debug
@@ -82,6 +99,7 @@ param(
     [int]$LoadTimeoutSec = 30,
     [switch]$SkipSelfProtection,
     [switch]$KeepDriver,
+    [switch]$ConfirmVmGuest,
     [string]$ReportPath = ""
 )
 
@@ -309,6 +327,210 @@ function Get-FileSha256 {
     return (-join ($bytes | ForEach-Object { $_.ToString("x2") }))
 }
 
+function Get-CimInstanceSafe {
+    # Get-CimInstance exists in PowerShell 5.1 and 7; Get-WmiObject is the fallback for a
+    # session whose CimCmdlets module did not load (and is absent from PowerShell 7).
+    param([string]$ClassName)
+    $instance = $null
+    try {
+        $instance = Get-CimInstance -ClassName $ClassName -ErrorAction Stop
+    } catch {
+        $instance = $null
+    }
+    if ($null -eq $instance) {
+        try {
+            $instance = Get-WmiObject -Class $ClassName -ErrorAction Stop
+        } catch {
+            $instance = $null
+        }
+    }
+    return $instance
+}
+
+function Get-VirtualMachineEvidence {
+    # Issue #2-1: a hypervisor merely existing is not evidence - VBS/Hyper-V report that on a
+    # physical PC and a hypervisor host is a real machine. Only the guest identity the
+    # firmware reports is used, and "cannot read it" is reported as such, never guessed.
+    $evidence = New-Object psobject
+    $evidence | Add-Member -MemberType NoteProperty -Name IsGuest -Value $false
+    $evidence | Add-Member -MemberType NoteProperty -Name Vendor -Value ""
+    $evidence | Add-Member -MemberType NoteProperty -Name Model -Value ""
+    $evidence | Add-Member -MemberType NoteProperty -Name Bios -Value ""
+    $evidence | Add-Member -MemberType NoteProperty -Name Detection -Value ""
+
+    $system = Get-CimInstanceSafe -ClassName "Win32_ComputerSystem"
+    $product = Get-CimInstanceSafe -ClassName "Win32_ComputerSystemProduct"
+    $bios = Get-CimInstanceSafe -ClassName "Win32_BIOS"
+
+    $vendor = ""
+    $model = ""
+    if ($null -ne $system) {
+        if ($null -ne $system.Manufacturer) { $vendor = [string]$system.Manufacturer }
+        if ($null -ne $system.Model) { $model = [string]$system.Model }
+    }
+    $productText = ""
+    if ($null -ne $product) {
+        $productText = ((([string]$product.Vendor) + " " + ([string]$product.Name) + " " + ([string]$product.Version))).Trim()
+    }
+    $biosText = ""
+    if ($null -ne $bios) {
+        $biosText = ((([string]$bios.Manufacturer) + " " + ([string]$bios.SMBIOSBIOSVersion) + " " + ([string]$bios.SerialNumber))).Trim()
+    }
+    $evidence.Vendor = $vendor
+    $evidence.Model = $model
+    $evidence.Bios = $biosText
+
+    $haystack = $vendor + " | " + $model + " | " + $productText + " | " + $biosText
+    if ([string]::IsNullOrWhiteSpace(($haystack -replace "\|", "").Trim())) {
+        $evidence.Detection = "unknown: the machine identity could not be read"
+        return $evidence
+    }
+
+    $tokens = @(
+        "VMware",
+        "VirtualBox",
+        "VBOX",
+        "innotek",
+        "QEMU",
+        "KVM",
+        "Xen",
+        "Parallels",
+        "Virtual Machine",
+        "Hyper-V",
+        "Bochs",
+        "bhyve",
+        "OpenStack",
+        "Google Compute Engine",
+        "Amazon EC2",
+        "Droplet",
+        "HVM domU"
+    )
+    $matched = @()
+    foreach ($token in $tokens) {
+        if ($haystack -match [regex]::Escape($token)) { $matched += $token }
+    }
+    if ($matched.Count -gt 0) {
+        $evidence.IsGuest = $true
+        $evidence.Detection = "guest identity matched: " + ($matched -join ", ")
+        return $evidence
+    }
+    $evidence.Detection = "no guest identity found (manufacturer/model read as physical hardware)"
+    return $evidence
+}
+
+function Get-ImageDllCharacteristics {
+    # Reads IMAGE_OPTIONAL_HEADER.DllCharacteristics out of a PE image, so this check looks at
+    # the binary that is about to be loaded rather than at the command line that built it
+    # (issue #1-3: ObRegisterCallbacks needs IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY, 0x0080).
+    param([string]$Path)
+    $stream = $null
+    $reader = $null
+    try {
+        $stream = [System.IO.File]::OpenRead($Path)
+        $reader = New-Object System.IO.BinaryReader($stream)
+        if ($stream.Length -lt 0x40) { return -1 }
+        $stream.Position = 0x3C
+        $peOffset = $reader.ReadInt32()
+        if ($peOffset -le 0 -or ($peOffset + 0x60) -gt $stream.Length) { return -1 }
+        $stream.Position = $peOffset
+        if ($reader.ReadUInt32() -ne 0x00004550) { return -1 }
+        $stream.Position = $peOffset + 24
+        $magic = $reader.ReadUInt16()
+        $dllOffset = $peOffset + 24 + 0x42
+        if ($magic -eq 0x20B) { $dllOffset = $peOffset + 24 + 0x46 }
+        $stream.Position = $dllOffset
+        return [int]$reader.ReadUInt16()
+    } catch {
+        return -1
+    } finally {
+        if ($null -ne $reader) { $reader.Dispose() }
+        if ($null -ne $stream) { $stream.Dispose() }
+    }
+}
+
+function Resolve-SafeSandboxPath {
+    # Issue #2-3: `-SandboxDir` is deleted with Remove-Item -Recurse -Force before the run, so
+    # a wrong value is destructive. Accept only an absolute, already-normalised path whose
+    # leaf names a BlackWall sandbox, that contains no `..`, that is not a drive root or a
+    # system location, and (when it already exists) that holds nothing but canary decoys.
+    param([string]$Path)
+    $result = New-Object psobject
+    $result | Add-Member -MemberType NoteProperty -Name FullPath -Value ""
+    $result | Add-Member -MemberType NoteProperty -Name IsSafe -Value $false
+    $result | Add-Member -MemberType NoteProperty -Name Reason -Value ""
+
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        $result.Reason = "empty"
+        return $result
+    }
+    if ($Path -match '[<>|?*]') {
+        $result.Reason = "contains a wildcard or a reserved character"
+        return $result
+    }
+    $segments = $Path.Split([char[]]@([char]92, [char]47))
+    foreach ($segment in $segments) {
+        if ($segment -eq "..") {
+            $result.Reason = "contains '..'"
+            return $result
+        }
+    }
+    $full = ""
+    try {
+        if (-not [System.IO.Path]::IsPathRooted($Path)) {
+            $Path = Join-Path (Get-Location).Path $Path
+        }
+        $full = [System.IO.Path]::GetFullPath($Path)
+    } catch {
+        $result.Reason = "is not a valid path (" + $_.Exception.Message + ")"
+        return $result
+    }
+    $trimmed = $full.TrimEnd([char]92)
+    if ([string]::IsNullOrWhiteSpace($trimmed) -or $trimmed -match '^[A-Za-z]:$') {
+        $result.Reason = "is a drive root"
+        return $result
+    }
+    $leaf = [System.IO.Path]::GetFileName($trimmed)
+    if ($leaf -notlike "*BlackWallSandbox*") {
+        $result.Reason = "the folder name does not contain 'BlackWallSandbox'"
+        return $result
+    }
+    $systemRoots = @()
+    if (-not [string]::IsNullOrWhiteSpace($env:WINDIR)) { $systemRoots += $env:WINDIR }
+    if (-not [string]::IsNullOrWhiteSpace($env:ProgramFiles)) { $systemRoots += $env:ProgramFiles }
+    if (-not [string]::IsNullOrWhiteSpace($env:ProgramData)) { $systemRoots += $env:ProgramData }
+    $programFilesX86 = ${env:ProgramFiles(x86)}
+    if (-not [string]::IsNullOrWhiteSpace($programFilesX86)) { $systemRoots += $programFilesX86 }
+    foreach ($root in $systemRoots) {
+        $rootTrimmed = ([string]$root).TrimEnd([char]92)
+        if ([string]::IsNullOrWhiteSpace($rootTrimmed)) { continue }
+        if ($trimmed -eq $rootTrimmed) { $result.Reason = ("is the system location " + $rootTrimmed); return $result }
+        if ($trimmed.StartsWith($rootTrimmed + [string][char]92, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $result.Reason = ("is inside the system location " + $rootTrimmed)
+            return $result
+        }
+    }
+    if (Test-Path $trimmed) {
+        $entries = @(Get-ChildItem -Path $trimmed -Force -ErrorAction SilentlyContinue)
+        if ($entries.Count -gt 64) {
+            $result.Reason = ("already holds " + $entries.Count + " entries, more than a canary sandbox ever has")
+            return $result
+        }
+        foreach ($entry in $entries) {
+            if ($entry.PSIsContainer) {
+                $result.Reason = ("already holds a folder (" + $entry.Name + ") that this script would delete")
+                return $result
+            }
+            if ($entry.Name -notlike "*bw_canary_*") {
+                $result.Reason = ("already holds " + $entry.Name + ", which is not a canary decoy")
+                return $result
+            }
+        }
+    }
+    $result.FullPath = $trimmed
+    $result.IsSafe = $true
+    return $result
+}
+
 # ---------------------------------------------------------------- main
 
 try {
@@ -317,6 +539,24 @@ try {
     Write-Line ("[driver-verify] service=" + $ServiceExe)
     Write-Line ("[driver-verify] sandbox=" + $SandboxDir)
     Write-Line ("[driver-verify] report=" + $ReportPath)
+
+    # ---- vm guest gate (issue #2-1)
+    # This script copies a driver into System32\drivers, writes a service key and runs
+    # `fltmc load` on the machine it is started on. On a real PC that is an experiment with
+    # the user's working machine, so the firmware identity is checked first and the run is
+    # refused with exit 4 when it does not name a virtual machine guest.
+    $vm = Get-VirtualMachineEvidence
+    Write-Line ("[driver-verify] vm guest=" + $vm.IsGuest + " (" + $vm.Detection + ") manufacturer='" + $vm.Vendor + "' model='" + $vm.Model + "'")
+    if ($ConfirmVmGuest) {
+        Write-Line "[driver-verify] vm guest asserted by -ConfirmVmGuest"
+    }
+    if (-not $vm.IsGuest -and -not $ConfirmVmGuest) {
+        Write-Line "[driver-verify] REFUSED: this computer is not a virtual machine guest, and this script loads a kernel driver into it."
+        Write-Line "[driver-verify] REFUSED: run it inside the disposable Windows 11 VM (or pass -ConfirmVmGuest if the VM identity cannot be read)."
+        Write-Line ("[driver-verify] REFUSED: bios='" + $vm.Bios + "'")
+        Write-Line "[driver-verify] RESULT: REFUSED (not a VM guest)"
+        exit 4
+    }
 
     # ---- prerequisites
     Add-Check -Name "Windows host" -Condition ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT) -Detail ([System.Environment]::OSVersion.VersionString) | Out-Null
@@ -343,6 +583,20 @@ try {
     Add-Check -Name "service binary present" -Condition (Test-Path $ServiceExe) -Detail $ServiceExe | Out-Null
     Add-Check -Name "simulator present" -Condition (Test-Path $simExe) -Detail $simExe | Out-Null
 
+    # Issue #1-3: ObRegisterCallbacks needs IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY in the
+    # image itself (linker /INTEGRITYCHECK), otherwise it returns STATUS_ACCESS_DENIED and the
+    # service silently loses handle-level self-protection (the taskkill assertion below would
+    # then fail with no explanation of why). The PE header is read, not the build command line.
+    if (Test-Path $driverSys) {
+        $dllCharacteristics = Get-ImageDllCharacteristics -Path $driverSys
+        $forceIntegrity = $false
+        if ($dllCharacteristics -ge 0) {
+            $forceIntegrity = (($dllCharacteristics -band 0x0080) -ne 0)
+        }
+        Add-Check -Name "/INTEGRITYCHECK (IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY)" -Condition $forceIntegrity `
+            -Detail ("dll_characteristics=0x" + $dllCharacteristics.ToString("X4") + " - ObRegisterCallbacks fails with STATUS_ACCESS_DENIED without it") | Out-Null
+    }
+
     if ($script:failures -gt 0) {
         Write-Line "[driver-verify] RESULT: FAIL (prerequisites)"
         exit 1
@@ -355,10 +609,16 @@ try {
     }
 
     # ---- sandbox
-    if (-not ($SandboxDir -like "*BlackWallSandbox*")) {
-        Add-Check -Name "sandbox name is safe" -Condition $false -Detail "the simulator only accepts a path containing 'BlackWallSandbox'" | Out-Null
+    # Issue #2-3: the folder is emptied with Remove-Item -Recurse -Force before the run, so a
+    # mistyped -SandboxDir is destructive. Accept only an absolute path without '..', outside
+    # system locations, whose leaf names a BlackWall sandbox and which holds nothing but decoys.
+    $sandbox = Resolve-SafeSandboxPath -Path $SandboxDir
+    if (-not $sandbox.IsSafe) {
+        Add-Check -Name "sandbox path is safe" -Condition $false -Detail ("refused '" + $SandboxDir + "': " + $sandbox.Reason) | Out-Null
         exit 1
     }
+    $SandboxDir = $sandbox.FullPath
+    Write-Line ("[driver-verify] sandbox resolved=" + $SandboxDir)
     if (Test-Path $SandboxDir) {
         Remove-Item -Path $SandboxDir -Recurse -Force -ErrorAction SilentlyContinue
     }

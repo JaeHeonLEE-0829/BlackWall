@@ -1096,6 +1096,13 @@ function Invoke-DriverBuild {
         # signature is also what lets the MSI's staged copy be installed by INF later.
         # sign-driver.ps1 exits 3 when signtool.exe is absent (runner without the SDK), so
         # the toolchain-absent case is a SKIP like the driver build itself.
+        #
+        # `-ConfirmVmGuest` (BlackWall issue #2-1): sign-driver.ps1 refuses to run on a
+        # machine that does not identify itself as a virtual machine guest, because a test
+        # run trusts a self-signed certificate machine-wide. A GitHub-hosted runner is a
+        # throwaway Azure VM (Win32_ComputerSystem reports Model='Virtual Machine') *and*
+        # is thrown away after the job, so the guest identity is asserted explicitly here:
+        # the gate must never depend on how one runner image spells its SMBIOS.
         $signedOk = $false
         $signScript = Join-Path $repoRoot "driver\sign-driver.ps1"
         if (-not (Test-Path $signScript)) {
@@ -1103,7 +1110,7 @@ function Invoke-DriverBuild {
         } else {
             $signExit = 1
             try {
-                & $signScript -DriverDir $driverOut
+                & $signScript -DriverDir $driverOut -ConfirmVmGuest
                 $signExit = $LASTEXITCODE
             } catch {
                 Write-Summary ("[smoke] driver signing threw: " + $_.Exception.Message + " at " + $_.InvocationInfo.PositionMessage)

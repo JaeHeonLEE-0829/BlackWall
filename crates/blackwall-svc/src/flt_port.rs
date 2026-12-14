@@ -68,6 +68,9 @@ pub const POLICY_HEADER_BYTES: usize = 24;
 pub const POLICY_ACK_BYTES: usize = 24;
 /// Size of `FILTER_MESSAGE_HEADER` / `FILTER_REPLY_HEADER` on x64, in bytes.
 pub const FLT_HEADER_BYTES: usize = 16;
+/// Size of one `FilterReplyMessage` frame: the header plus a [`Verdict`].
+/// The kernel's smallest acceptable reply is exactly this (see [`encode_reply_frame`]).
+pub const REPLY_BYTES: usize = FLT_HEADER_BYTES + VERDICT_BYTES;
 
 /// How long the kernel may wait for a verdict before it applies its safe fallback.
 ///
@@ -383,6 +386,25 @@ pub fn encode_verdict(decision_id: u32, block: bool) -> [u8; VERDICT_BYTES] {
         if block { ACTION_BLOCK } else { ACTION_ALLOW },
     );
     buffer
+}
+
+/// One `FilterReplyMessage` frame: `FILTER_REPLY_HEADER` + [`Verdict`].
+///
+/// The kernel receives this frame *with* its header and reads the verdict at
+/// `offsetof(REPLY_STRUCT, Data)` - the FltSendMessage documentation's own wording is
+/// "use offsetof(REPLY_STRUCT, Data) to locate the beginning of the Data structure within
+/// ReplyBuffer, and examine the ReplyLength output value" - so the body starts at
+/// [`FLT_HEADER_BYTES`] and the shortest acceptable reply is [`REPLY_BYTES`]
+/// (BlackWall issue #1-4). Keeping the layout in one platform-independent function is what
+/// lets a unit test on Linux pin the byte offsets the driver depends on.
+pub fn encode_reply_frame(message_id: u64, decision_id: u32, block: bool) -> [u8; REPLY_BYTES] {
+    let mut frame = [0u8; REPLY_BYTES];
+    // FILTER_REPLY_HEADER { NTSTATUS Status; ULONG_PTR MessageId; }: Status 0 means "the
+    // verdict is in the payload", MessageId must echo the id FilterGetMessage reported.
+    frame[0..4].copy_from_slice(&0i32.to_le_bytes());
+    frame[8..FLT_HEADER_BYTES].copy_from_slice(&message_id.to_le_bytes());
+    frame[FLT_HEADER_BYTES..].copy_from_slice(&encode_verdict(decision_id, block));
+    frame
 }
 
 /// What the reader thread produced for the main loop.
@@ -800,7 +822,7 @@ mod platform {
 
     use super::{
         decode_event, IncomingMessage, PolicyAck, PolicyRequest, PortError, EVENT_BYTES,
-        FLT_HEADER_BYTES, POLICY_ACK_BYTES, PORT_NAME, VERDICT_BYTES,
+        POLICY_ACK_BYTES, PORT_NAME,
     };
 
     /// `FILTER_MESSAGE_HEADER` followed by one `BW_EVENT`, in one alignable buffer.
@@ -926,14 +948,9 @@ mod platform {
 
         fn reply(&self, message_id: u64, decision_id: u32, block: bool) -> Result<(), PortError> {
             let handle = self.handle()?;
-            let verdict = super::encode_verdict(decision_id, block);
-            let mut frame = [0u8; FLT_HEADER_BYTES + VERDICT_BYTES];
-            // FILTER_REPLY_HEADER { NTSTATUS Status; ULONG_PTR MessageId; } - Status 0 means
-            // "the verdict is in the payload", MessageId must echo the message id.
-            frame[0..4].copy_from_slice(&0i32.to_le_bytes());
-            frame[8..16].copy_from_slice(&message_id.to_le_bytes());
-            frame[FLT_HEADER_BYTES..].copy_from_slice(&verdict);
-            // SAFETY: the frame is a complete `FILTER_REPLY_HEADER` + payload.
+            let frame = super::encode_reply_frame(message_id, decision_id, block);
+            // SAFETY: the frame is a complete `FILTER_REPLY_HEADER` + payload, which is what
+            // FilterReplyMessage documents.
             let result = unsafe {
                 FilterReplyMessage(
                     handle,
@@ -1149,6 +1166,40 @@ mod tests {
         assert_eq!(POLICY_BYTES, 24 + 4 * 32 * 2 + 16 * 4);
         assert_eq!(POLICY_ACK_BYTES, 24);
         assert_eq!(FLT_HEADER_BYTES, 16);
+        assert_eq!(REPLY_BYTES, 32);
+    }
+
+    #[test]
+    fn the_reply_frame_keeps_the_verdict_after_the_filter_reply_header() {
+        // Issue #1-4: the kernel reads the verdict at offsetof(REPLY_STRUCT, Data) and needs
+        // ReplyLength to be at least that offset plus 16. Moving the body would make every
+        // verdict arrive "unusable", which the driver treats as BLOCK.
+        let message_id = 0x1122_3344_5566_7788u64;
+        let frame = encode_reply_frame(message_id, 77, true);
+        assert_eq!(frame.len(), REPLY_BYTES);
+        // FILTER_REPLY_HEADER { Status = 0 (the verdict is in the payload); MessageId echoed }.
+        let status = i32::from_le_bytes(frame[0..4].try_into().expect("status"));
+        let echoed = u64::from_le_bytes(frame[8..FLT_HEADER_BYTES].try_into().expect("id"));
+        assert_eq!(status, 0);
+        assert_eq!(echoed, message_id);
+        // The body, read the way blackwall_comm.c reads it: Size, version, decision, action.
+        assert_eq!(get_u32(&frame, FLT_HEADER_BYTES), VERDICT_BYTES as u32);
+        assert_eq!(get_u32(&frame, FLT_HEADER_BYTES + 4), PROTOCOL_VERSION);
+        assert_eq!(get_u32(&frame, FLT_HEADER_BYTES + 8), 77);
+        assert_eq!(get_u32(&frame, FLT_HEADER_BYTES + 12), ACTION_BLOCK);
+        let allow = encode_reply_frame(message_id, 77, false);
+        assert_eq!(get_u32(&allow, FLT_HEADER_BYTES + 12), ACTION_ALLOW);
+    }
+
+    #[test]
+    fn the_two_reply_layouts_accepted_by_the_driver_cannot_be_confused() {
+        // The driver accepts the documented header+body layout first and a body-only layout
+        // second, each validated field by field. That stays unambiguous only because the
+        // header's first four bytes (STATUS_SUCCESS = 0) can never equal a verdict Size (16).
+        let frame = encode_reply_frame(5, 9, true);
+        assert_eq!(get_u32(&frame, 0), 0);
+        assert_eq!(get_u32(&frame, FLT_HEADER_BYTES), VERDICT_BYTES as u32);
+        assert_ne!(get_u32(&frame, 0), get_u32(&frame, FLT_HEADER_BYTES));
     }
 
     #[test]

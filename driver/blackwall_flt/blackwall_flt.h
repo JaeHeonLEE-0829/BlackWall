@@ -22,6 +22,9 @@
     * Everything shared is protected by a KSPIN_LOCK (policy) or by
       InterlockedXxx on the client port pointer / counters, so the same structures
       are safe at DISPATCH_LEVEL.
+    * The spin lock guards the policy table only, never a file name: `Name->Buffer`
+      can be paged pool, so the pattern table is copied out under the lock and the
+      name is scanned after it is released (issue #1-1, KNOWHOW KH-153).
     * Pool: non-paged only (POOL_FLAG_NON_PAGED). Nothing in the I/O path may
       rely on a pageable section.
 ==============================================================================*/
@@ -55,7 +58,10 @@
 typedef struct _BW_GLOBALS {
     PFLT_FILTER Filter;
     PFLT_PORT   ServerPort;
-    PVOID       ClientPort;        /* PFLT_PORT, published with InterlockedCompareExchangePointer */
+    PFLT_PORT   ClientPort;        /* published with InterlockedCompareExchangePointer; the
+                                      address of THIS field is what FltSendMessage and
+                                      FltCloseClientPort are given, because FltMgr nulls it
+                                      to synchronise a send against a close (issue #1-2) */
 
     KSPIN_LOCK  PolicyLock;
     BOOLEAN     PolicyInitialized;
@@ -122,7 +128,9 @@ BOOLEAN BwPolicyIsProtectedPid(_In_ ULONG ProcessId);
 
 /* Cheap, IRQL-safe name test: could `Name` be a canary?
    `Name` is either FileObject->FileName (fast, no allocation) or a normalized
-   FltGetFileNameInformation path. Matching is case-insensitive on the file part. */
+   FltGetFileNameInformation path. Matching is case-insensitive on the file part.
+   `Name->Buffer` may be paged, so it is only read at the caller's IRQL: the policy
+   lock copies the pattern table and is released before the name is scanned. */
 BOOLEAN BwPolicyNameMayMatch(_In_opt_ PCUNICODE_STRING Name);
 
 /* ---------------------------------------------------------------- port (blackwall_comm.c) */

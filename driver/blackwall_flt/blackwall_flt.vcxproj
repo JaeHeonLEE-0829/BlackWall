@@ -68,6 +68,12 @@
     <Link>
       <AdditionalDependencies>$(DDK_LIB_PATH)\ntoskrnl.lib;$(DDK_LIB_PATH)\BufferOverflowK.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <EntryPointSymbol>DriverEntry</EntryPointSymbol>
+      <!-- ObRegisterCallbacks (self-protection) needs an image linked with
+           /INTEGRITYCHECK: without IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY the
+           registration fails with STATUS_ACCESS_DENIED (BlackWall issue #1-3).
+           driver/build-driver.ps1 passes the same flag on its own link line and
+           verifies the PE header of the produced .sys. -->
+      <AdditionalOptions>/INTEGRITYCHECK %(AdditionalOptions)</AdditionalOptions>
     </Link>
   </ItemDefinitionGroup>
 

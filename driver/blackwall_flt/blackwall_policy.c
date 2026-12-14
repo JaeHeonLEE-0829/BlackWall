@@ -10,6 +10,13 @@
   * One KSPIN_LOCK guards the whole snapshot. Callers may be in a pre-operation
     callback at PASSIVE_LEVEL or, defensively, above it, so the lock is a spin
     lock and every field it protects is read inside it.
+  * The lock never covers the *name*: a file name (`Name->Buffer`, or a
+    FltGetFileNameInformation result) can live in paged pool, and a spin lock
+    raises IRQL to DISPATCH_LEVEL, where touching paged memory is a bug check
+    (IRQL_NOT_LESS_OR_EQUAL). The lock only copies the bounded pattern table into
+    a stack buffer (BW_MAX_PATTERNS * BW_MAX_PATTERN_CHARS WCHARs, 272 bytes at
+    the shipped sizes); the matching runs after the lock is released, at the
+    caller's IRQL (BlackWall issue #1-1, KNOWHOW KH-153).
   * The match is a case-insensitive substring search over the *file part* of the
     name only. `!00_bw_canary_01.docx` and `zzz_bw_canary_04.txt` both contain
     `bw_canary_`, and so does an already renamed `!00_bw_canary_01.docx.locked`,
@@ -281,6 +288,11 @@ BOOLEAN BwPolicyIsProtectedPid(_In_ ULONG ProcessId)
 
 BOOLEAN BwPolicyNameMayMatch(_In_opt_ PCUNICODE_STRING Name)
 {
+    /* Snapshot of what the lock protects, small enough to live on the stack (a
+       callback stack is non-paged, so reading it at DISPATCH_LEVEL is safe). */
+    WCHAR patterns[BW_MAX_PATTERNS][BW_MAX_PATTERN_CHARS];
+    ULONG lengths[BW_MAX_PATTERNS];
+    ULONG patternCount;
     BOOLEAN matched = FALSE;
     KIRQL oldIrql;
     ULONG start;
@@ -293,15 +305,30 @@ BOOLEAN BwPolicyNameMayMatch(_In_opt_ PCUNICODE_STRING Name)
         return FALSE;
     }
 
-    start = BwFilePartOffset(Name);
-
+    /* Only the policy table is read under the lock; the file name is not touched
+       until the lock is released, because it may be paged memory and the lock
+       raises IRQL to DISPATCH_LEVEL (issue #1-1). BwPolicyApply writes the table
+       under the same lock, and PatternCount is clamped there, so the defensive
+       clamp below can only ever shrink the copy. */
     KeAcquireSpinLock(&g_Bw.PolicyLock, &oldIrql);
-    for (index = 0; index < g_Bw.PatternCount; index++) {
-        if (BwFilePartContains(Name, start, g_Bw.Patterns[index], g_Bw.PatternLengths[index])) {
+    patternCount = g_Bw.PatternCount;
+    if (patternCount > BW_MAX_PATTERNS) {
+        patternCount = BW_MAX_PATTERNS;
+    }
+    RtlCopyMemory(patterns, g_Bw.Patterns, (SIZE_T)patternCount * sizeof(patterns[0]));
+    RtlCopyMemory(lengths, g_Bw.PatternLengths, (SIZE_T)patternCount * sizeof(lengths[0]));
+    KeReleaseSpinLock(&g_Bw.PolicyLock, oldIrql);
+
+    if (patternCount == 0) {
+        return FALSE;
+    }
+
+    start = BwFilePartOffset(Name);
+    for (index = 0; index < patternCount; index++) {
+        if (BwFilePartContains(Name, start, patterns[index], lengths[index])) {
             matched = TRUE;
             break;
         }
     }
-    KeReleaseSpinLock(&g_Bw.PolicyLock, oldIrql);
     return matched;
 }

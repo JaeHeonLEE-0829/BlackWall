@@ -15,9 +15,11 @@
       3. take `shared` and `ucrt` from the installed Windows SDK (the WDK package
          only carries `km`; the SDK supplies the rest of the header tree),
       4. compile the four C files with `cl.exe` and link with `link.exe`
-         (`/DRIVER /SUBSYSTEM:NATIVE /ENTRY:DriverEntry`, `ntoskrnl.lib` +
-         `fltMgr.lib`),
-      5. print the size and SHA-256 of the produced `blackwall_flt.sys`.
+         (`/DRIVER /SUBSYSTEM:NATIVE /ENTRY:DriverEntry /INTEGRITYCHECK`,
+         `ntoskrnl.lib` + `fltMgr.lib`),
+      5. verify the produced PE header carries IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY
+         (the flag ObRegisterCallbacks needs) and print the size and SHA-256 of
+         `blackwall_flt.sys`.
 
     Exit codes, chosen so a pipeline can tell "cannot build here" from "broken":
       0 = built, 3 = toolchain or headers absent (SKIP), 1 = compilation failed.
@@ -117,6 +119,38 @@ function Get-Sha256Hex {
         $sha.Dispose()
     }
     return (-join ($bytes | ForEach-Object { $_.ToString("x2") }))
+}
+
+function Get-ImageDllCharacteristics {
+    # Reads IMAGE_OPTIONAL_HEADER.DllCharacteristics straight out of a PE image, so the
+    # build can prove the linker really applied a flag instead of trusting its command
+    # line (issue #1-3: /INTEGRITYCHECK is what ObRegisterCallbacks requires).
+    # Returns -1 when the file is not a PE image. No module cmdlet is used (KH-038).
+    param([string]$Path)
+    $stream = $null
+    $reader = $null
+    try {
+        $stream = [System.IO.File]::OpenRead($Path)
+        $reader = New-Object System.IO.BinaryReader($stream)
+        if ($stream.Length -lt 0x40) { return -1 }
+        $stream.Position = 0x3C
+        $peOffset = $reader.ReadInt32()
+        if ($peOffset -le 0 -or ($peOffset + 0x60) -gt $stream.Length) { return -1 }
+        $stream.Position = $peOffset
+        if ($reader.ReadUInt32() -ne 0x00004550) { return -1 }
+        # 4-byte signature + 20-byte COFF header, then the optional header.
+        $stream.Position = $peOffset + 24
+        $magic = $reader.ReadUInt16()
+        $dllOffset = $peOffset + 24 + 0x42
+        if ($magic -eq 0x20B) { $dllOffset = $peOffset + 24 + 0x46 }
+        $stream.Position = $dllOffset
+        return [int]$reader.ReadUInt16()
+    } catch {
+        return -1
+    } finally {
+        if ($null -ne $reader) { $reader.Dispose() }
+        if ($null -ne $stream) { $stream.Dispose() }
+    }
 }
 
 function Save-Log {
@@ -423,6 +457,10 @@ $linkArgs = @(
     "/NODEFAULTLIB",
     "/OPT:REF",
     "/RELEASE",
+    # ObRegisterCallbacks refuses to register from an image without the integrity flag
+    # (STATUS_ACCESS_DENIED), so the same flag the .vcxproj sets is passed here and then
+    # verified in the produced PE header below (BlackWall issue #1-3).
+    "/INTEGRITYCHECK",
     ('/OUT:"' + (Join-Path $OutDir "blackwall_flt.sys") + '"'),
     ('/LIBPATH:"' + $kmLibX64 + '"'),
     "ntoskrnl.lib",
@@ -499,6 +537,23 @@ $size = (Get-Item $driverPath).Length
 # hash is computed with the BCL, which is always there.
 $hash = Get-Sha256Hex -Path $driverPath
 Write-Step ("blackwall_flt.sys " + $size + " bytes sha256=" + $hash)
+
+# /INTEGRITYCHECK is a link option, not a #define: only the produced image says whether it
+# was applied. IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY is 0x0080; without it
+# ObRegisterCallbacks returns STATUS_ACCESS_DENIED and the service loses handle-level
+# self-protection without any visible symptom (issue #1-3).
+$dllCharacteristics = Get-ImageDllCharacteristics -Path $driverPath
+if ($dllCharacteristics -lt 0) {
+    Save-Log
+    Write-Fail "blackwall_flt.sys is not a readable PE image, so its linker flags cannot be checked"
+}
+$forceIntegrity = (($dllCharacteristics -band 0x0080) -ne 0)
+Write-Step ("dll_characteristics=0x" + $dllCharacteristics.ToString("X4") + " force_integrity=" + $forceIntegrity)
+if (-not $forceIntegrity) {
+    Save-Log
+    Write-Fail "blackwall_flt.sys was linked without /INTEGRITYCHECK (IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY); ObRegisterCallbacks would fail with STATUS_ACCESS_DENIED"
+}
+
 Write-Step ("output " + $OutDir)
 Save-Log
 Write-Host "[driver] RESULT: PASS"

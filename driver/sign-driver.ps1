@@ -43,6 +43,24 @@
     into the tree, and the certificate password is never echoed (AGENTS.md
     guardrail).
 
+    VM guest gate (issue #2-1): a default run creates a self-signed *test*
+    certificate and adds it to `LocalMachine\Root` and
+    `LocalMachine\TrustedPublisher`. On a real PC that is a lasting weakening of the
+    machine's trust, and the driver is only ever loaded in a throwaway VM, so the
+    script first asks the firmware who it is talking to (`Win32_ComputerSystem`
+    manufacturer/model, `Win32_ComputerSystemProduct`, `Win32_BIOS`) and **stops with
+    exit 4 when the answer is not a VM guest**. A hypervisor merely being present is
+    deliberately not used as evidence: VBS/Hyper-V on a physical PC report that too.
+    `-ConfirmVmGuest` asserts the guest identity by hand (a VM whose SMBIOS is
+    unusual), and `-AllowNonVmHost` lets a physical build machine do *release*
+    signing with a real certificate (`-PfxPath`/`-CertThumbprint`) while never
+    touching the machine trust stores.
+
+    Certificate cleanup (issue #2-2): `-CleanupCert` removes the test certificate
+    from `CurrentUser\My`, `LocalMachine\Root` and `LocalMachine\TrustedPublisher`
+    (by `-CertThumbprint`, or by the `-Subject` the certificate was created with), so
+    "trust it once, trust it forever" is not the only option.
+
     PowerShell 5.1 compatible (KH-004): no `&&`/`||`/ternary, every native call is
     followed by an explicit `$LASTEXITCODE` check, and the SHA-256 is computed with
     the BCL because `Get-FileHash` is not autoloaded in a child process (KH-038).
@@ -51,6 +69,7 @@
       0  signed and verified (a warning is printed when the chain is untrusted)
       2  bad input (missing driver, bad PFX, thumbprint not found)
       3  SKIP: no signtool.exe, no cert store support, or nothing to sign
+      4  REFUSED: not a VM guest (see the gate above)
       1  signing or verification failed
 
 .PARAMETER DriverDir
@@ -85,10 +104,29 @@
 .PARAMETER RequireCatalog
     Treat a missing or failing `inf2cat` as a failure instead of a warning.
 
+.PARAMETER ConfirmVmGuest
+    Assert that this computer is a throwaway VM guest. Needed only when the guest
+    identity cannot be read (an unusual SMBIOS); the check itself is a positive
+    identification of a virtual machine, not a hypervisor probe.
+
+.PARAMETER AllowNonVmHost
+    Release signing on a physical machine. Only accepted together with `-PfxPath` or
+    `-CertThumbprint` (a real certificate); the self-signed test path stays VM-only
+    and the machine trust stores are left untouched.
+
+.PARAMETER CleanupCert
+    Remove the test certificate instead of signing: from `CurrentUser\My`,
+    `LocalMachine\Root` and `LocalMachine\TrustedPublisher`. Matches
+    `-CertThumbprint` when given, otherwise the `-Subject` (default
+    `CN=BlackWall Test Code Signing`). An elevated prompt is needed for the
+    LocalMachine stores.
+
 .EXAMPLE
     .\driver\sign-driver.ps1
     .\driver\sign-driver.ps1 -TimestampUrl http://timestamp.digicert.com
     .\driver\sign-driver.ps1 -PfxPath C:\certs\blackwall-ev.pfx -PfxPassword (Read-Host -AsSecureString)
+    .\driver\sign-driver.ps1 -CleanupCert
+    .\driver\sign-driver.ps1 -CleanupCert -CertThumbprint 4B2C...AF
 #>
 [CmdletBinding()]
 param(
@@ -110,7 +148,13 @@ param(
 
     [switch]$RequireCatalog,
 
-    [switch]$KeepPfxCert
+    [switch]$KeepPfxCert,
+
+    [switch]$ConfirmVmGuest,
+
+    [switch]$AllowNonVmHost,
+
+    [switch]$CleanupCert
 )
 
 $ErrorActionPreference = "Stop"
@@ -121,15 +165,16 @@ if ([string]::IsNullOrWhiteSpace($DriverDir)) {
     $DriverDir = Join-Path $scriptRoot "build\release"
 }
 $resolvedDir = Resolve-Path -Path $DriverDir -ErrorAction SilentlyContinue
-if ($null -eq $resolvedDir -or -not (Test-Path $DriverDir)) {
-    Write-Host ("[sign] SKIP: driver folder not found: " + $DriverDir + " (build it first with driver\build-driver.ps1)")
-    exit 3
+# A missing driver folder is not an error yet: `-CleanupCert` must work on a machine where
+# the build output is already gone, so "nothing to sign" is reported further down.
+$driverDirPath = ""
+if ($null -ne $resolvedDir) {
+    $driverDirPath = $resolvedDir.Path
 }
-$driverDirPath = $resolvedDir.Path
-$sysPath = Join-Path $driverDirPath "blackwall_flt.sys"
-$infPath = Join-Path $driverDirPath "blackwall_flt.inf"
-$catPath = Join-Path $driverDirPath "blackwall_flt.cat"
-$logPath = Join-Path $driverDirPath "sign.log"
+$sysPath = Join-Path $DriverDir "blackwall_flt.sys"
+$infPath = Join-Path $DriverDir "blackwall_flt.inf"
+$catPath = Join-Path $DriverDir "blackwall_flt.cat"
+$logPath = Join-Path $DriverDir "sign.log"
 
 $script:lines = @()
 
@@ -259,7 +304,219 @@ function Add-CertToStore {
     }
 }
 
+# ---------------------------------------------------------------- vm guest gate
+
+function Get-CimInstanceSafe {
+    # Get-CimInstance is the supported way and exists in PowerShell 5.1 and 7. Get-WmiObject
+    # is the fallback for a session whose CimCmdlets module did not load (it is absent from
+    # PowerShell 7, which is why it comes second). `wmic` is not used: Windows 11 24H2
+    # removed it.
+    param([string]$ClassName)
+    $instance = $null
+    try {
+        $instance = Get-CimInstance -ClassName $ClassName -ErrorAction Stop
+    } catch {
+        $instance = $null
+    }
+    if ($null -eq $instance) {
+        try {
+            $instance = Get-WmiObject -Class $ClassName -ErrorAction Stop
+        } catch {
+            $instance = $null
+        }
+    }
+    return $instance
+}
+
+function Get-VirtualMachineEvidence {
+    # Issue #2-1: "a hypervisor exists" is NOT evidence of a VM guest - Virtualization Based
+    # Security and Hyper-V report that on a physical PC too, and a hypervisor *host* is a
+    # real machine. Only the guest identity the firmware reports is used: the
+    # manufacturer/model of the computer system, the SMBIOS product name and the BIOS
+    # identity. An unreadable identity is reported as such (the caller then needs
+    # -ConfirmVmGuest), never turned into a guess.
+    $evidence = New-Object psobject
+    $evidence | Add-Member -MemberType NoteProperty -Name IsGuest -Value $false
+    $evidence | Add-Member -MemberType NoteProperty -Name Vendor -Value ""
+    $evidence | Add-Member -MemberType NoteProperty -Name Model -Value ""
+    $evidence | Add-Member -MemberType NoteProperty -Name Product -Value ""
+    $evidence | Add-Member -MemberType NoteProperty -Name Bios -Value ""
+    $evidence | Add-Member -MemberType NoteProperty -Name Detection -Value ""
+
+    $system = Get-CimInstanceSafe -ClassName "Win32_ComputerSystem"
+    $product = Get-CimInstanceSafe -ClassName "Win32_ComputerSystemProduct"
+    $bios = Get-CimInstanceSafe -ClassName "Win32_BIOS"
+
+    $vendor = ""
+    $model = ""
+    if ($null -ne $system) {
+        if ($null -ne $system.Manufacturer) { $vendor = [string]$system.Manufacturer }
+        if ($null -ne $system.Model) { $model = [string]$system.Model }
+    }
+    $productText = ""
+    if ($null -ne $product) {
+        $productText = ((([string]$product.Vendor) + " " + ([string]$product.Name) + " " + ([string]$product.Version))).Trim()
+    }
+    $biosText = ""
+    if ($null -ne $bios) {
+        $biosText = ((([string]$bios.Manufacturer) + " " + ([string]$bios.SMBIOSBIOSVersion) + " " + ([string]$bios.SerialNumber))).Trim()
+    }
+    $evidence.Vendor = $vendor
+    $evidence.Model = $model
+    $evidence.Product = $productText
+    $evidence.Bios = $biosText
+
+    $haystack = $vendor + " | " + $model + " | " + $productText + " | " + $biosText
+    if ([string]::IsNullOrWhiteSpace(($haystack -replace "\|", "").Trim())) {
+        $evidence.Detection = "unknown: the machine identity could not be read"
+        return $evidence
+    }
+
+    $tokens = @(
+        "VMware",
+        "VirtualBox",
+        "VBOX",
+        "innotek",
+        "QEMU",
+        "KVM",
+        "Xen",
+        "Parallels",
+        "Virtual Machine",
+        "Hyper-V",
+        "Bochs",
+        "bhyve",
+        "OpenStack",
+        "Google Compute Engine",
+        "Amazon EC2",
+        "Droplet",
+        "HVM domU"
+    )
+    $matched = @()
+    foreach ($token in $tokens) {
+        if ($haystack -match [regex]::Escape($token)) { $matched += $token }
+    }
+    if ($matched.Count -gt 0) {
+        $evidence.IsGuest = $true
+        $evidence.Detection = "guest identity matched: " + ($matched -join ", ")
+        return $evidence
+    }
+    $evidence.Detection = "no guest identity found (manufacturer/model read as physical hardware)"
+    return $evidence
+}
+
+function Remove-TestCertificate {
+    # Issue #2-2: the self-signed test certificate is added to LocalMachine\Root and
+    # LocalMachine\TrustedPublisher so `signtool verify /pa` can build a chain. Nothing
+    # removed it afterwards, so a machine that ran this once kept trusting
+    # "CN=BlackWall Test Code Signing" for three years. This is the way back.
+    param([string]$Thumbprint, [string]$SubjectName)
+
+    $stores = @(
+        @{ Path = "Cert:\CurrentUser\My"; Label = "CurrentUser\My" },
+        @{ Path = "Cert:\LocalMachine\Root"; Label = "LocalMachine\Root" },
+        @{ Path = "Cert:\LocalMachine\TrustedPublisher"; Label = "LocalMachine\TrustedPublisher" }
+    )
+    $normalizedThumbprint = ($Thumbprint -replace "\s", "").ToUpperInvariant()
+    $result = New-Object psobject
+    $result | Add-Member -MemberType NoteProperty -Name Removed -Value 0
+    $result | Add-Member -MemberType NoteProperty -Name Failed -Value 0
+
+    foreach ($storeRef in $stores) {
+        $storePath = [string]$storeRef.Path
+        $label = [string]$storeRef.Label
+        try {
+            if (-not (Test-Path $storePath)) { continue }
+            $candidates = @(Get-ChildItem -Path $storePath -ErrorAction Stop)
+        } catch {
+            Write-Step ("could not read " + $label + ": " + $_.Exception.Message)
+            $result.Failed = 1
+            continue
+        }
+        foreach ($candidate in $candidates) {
+            $match = $false
+            if (-not [string]::IsNullOrWhiteSpace($normalizedThumbprint)) {
+                if (([string]$candidate.Thumbprint).ToUpperInvariant() -eq $normalizedThumbprint) { $match = $true }
+            } elseif (-not [string]::IsNullOrWhiteSpace($SubjectName)) {
+                if ([string]$candidate.Subject -eq $SubjectName) { $match = $true }
+            }
+            if (-not $match) { continue }
+            try {
+                Remove-Item -Path ($storePath + "\" + [string]$candidate.Thumbprint) -Force -ErrorAction Stop
+                Write-Step ("removed " + [string]$candidate.Subject + " (" + [string]$candidate.Thumbprint + ") from " + $label)
+                $result.Removed = $result.Removed + 1
+            } catch {
+                Write-Step ("could not remove " + [string]$candidate.Thumbprint + " from " + $label + ": " + $_.Exception.Message + " (LocalMachine stores need an elevated prompt)")
+                $result.Failed = 1
+            }
+        }
+    }
+    return $result
+}
+
+# ---------------------------------------------------------------- cleanup mode
+
+if ($CleanupCert) {
+    Write-Step "cleanup mode: removing the BlackWall test certificate instead of signing"
+    $cleanup = Remove-TestCertificate -Thumbprint $CertThumbprint -SubjectName $Subject
+    Write-Step ("cleanup removed " + $cleanup.Removed + " certificate(s); stores that could not be written = " + $cleanup.Failed)
+    if ($cleanup.Removed -eq 0 -and $cleanup.Failed -eq 0) {
+        Write-Step ("nothing matched (thumbprint '" + $CertThumbprint + "' / subject '" + $Subject + "')")
+    }
+    Save-Log
+    if ($cleanup.Failed -ne 0) {
+        Write-Host "[sign] RESULT: FAIL (some stores could not be cleaned; rerun from an elevated prompt)"
+        exit 2
+    }
+    Write-Host "[sign] RESULT: PASS (certificate cleanup)"
+    exit 0
+}
+
+# ---------------------------------------------------------------- vm guest gate
+
+# Issue #2-1 / AGENTS.md guardrail: the driver is only ever *loaded* in a throwaway VM and a
+# test certificate is only ever trusted there, so a run that would trust a self-signed test
+# certificate refuses to start on anything that does not identify itself as a VM guest.
+$vm = Get-VirtualMachineEvidence
+$releaseCertificate = (-not [string]::IsNullOrWhiteSpace($PfxPath)) -or (-not [string]::IsNullOrWhiteSpace($CertThumbprint))
+$machineTrust = -not [bool]$NoTrust
+if ($vm.IsGuest) {
+    Write-Step ("vm guest = TRUE (" + $vm.Detection + "); manufacturer='" + $vm.Vendor + "' model='" + $vm.Model + "'")
+} else {
+    Write-Step ("vm guest = FALSE (" + $vm.Detection + "); manufacturer='" + $vm.Vendor + "' model='" + $vm.Model + "' bios='" + $vm.Bios + "'")
+}
+if ($ConfirmVmGuest) {
+    Write-Step "vm guest = CONFIRMED by -ConfirmVmGuest (the caller asserts this computer is a throwaway VM)"
+}
+if (-not $vm.IsGuest -and -not $ConfirmVmGuest) {
+    if (-not $AllowNonVmHost) {
+        Write-Host ("[sign] REFUSED: this computer is not a virtual machine guest (" + $vm.Detection + ")")
+        Write-Host "[sign] REFUSED: a test run would add a self-signed certificate to LocalMachine\Root and LocalMachine\TrustedPublisher,"
+        Write-Host "[sign] REFUSED: which makes this PC trust every driver signed with it (issue #2). Run this in the disposable VM."
+        Write-Host "[sign] REFUSED: a VM whose SMBIOS is unusual needs -ConfirmVmGuest; release signing on a physical build machine"
+        Write-Host "[sign] REFUSED: needs -AllowNonVmHost together with -PfxPath or -CertThumbprint."
+        $script:lines += ("[sign] REFUSED: not a VM guest (" + $vm.Detection + ")")
+        Save-Log
+        exit 4
+    }
+    if (-not $releaseCertificate) {
+        Write-Host "[sign] REFUSED: -AllowNonVmHost only covers release signing with a real certificate."
+        Write-Host "[sign] REFUSED: the self-signed test certificate path is VM-only; pass -PfxPath or -CertThumbprint."
+        $script:lines += "[sign] REFUSED: test signing on a physical host"
+        Save-Log
+        exit 4
+    }
+    # Release signing leaves no lasting mark on the machine: the PFX is imported into the
+    # current user's store for the duration of the run and removed again, and no trust
+    # anchor is written. Force that last part even if the caller forgot -NoTrust.
+    $machineTrust = $false
+    Write-Step "-AllowNonVmHost: release signing only; the machine trust stores are left untouched (as -NoTrust)"
+}
+
 # ---------------------------------------------------------------- preconditions
+
+if ([string]::IsNullOrWhiteSpace($driverDirPath) -or -not (Test-Path $driverDirPath)) {
+    Write-Skip ("driver folder not found: " + $DriverDir + " (build it first with driver\build-driver.ps1)")
+}
 
 if (-not (Test-Path $sysPath)) {
     Write-Skip ("blackwall_flt.sys is not in " + $driverDirPath)
@@ -328,7 +585,7 @@ if (-not [string]::IsNullOrWhiteSpace($PfxPath)) {
     }
     $createdTestCert = $true
     Write-Step ("test certificate = " + $cert.Subject + " (thumbprint " + $cert.Thumbprint + ")")
-    if (-not $NoTrust) {
+    if ($machineTrust) {
         if (-not (Test-IsAdministrator)) {
             Write-Step "not elevated: the certificate stays out of LocalMachine trust stores (signtool verify may report an untrusted chain)"
         } else {
@@ -496,6 +753,10 @@ if ($importedPfx -and -not $KeepPfxCert) {
 
 Write-Step ("signer = " + $cert.Subject + " (" + $thumbprint + ")")
 Write-Step ("test certificate = " + $createdTestCert + ", catalog signed = " + $catalogSigned)
+if ($createdTestCert -and $machineTrust) {
+    # Issue #2-2: say how to undo the trust this run created, while the thumbprint is here.
+    Write-Step ("to remove the trusted test certificate: .\driver\sign-driver.ps1 -CleanupCert -CertThumbprint " + $thumbprint)
+}
 Save-Log
 
 if (-not $allVerified) {

@@ -25,6 +25,17 @@
       The caller BLOCKS a canary modification and counts it: a hung service must not
       become an open door for the one file class that no real program touches.
     - Malformed or foreign verdict    -> treated as BLOCK and counted as BadReplies.
+
+  Two rules from the FltMgr documentation that this file follows literally
+  (BlackWall issue #1-2, KNOWHOW KH-154):
+
+    * FltSendMessage takes the *address* of the variable that holds the client
+      port, because "FltCloseClientPort sets this variable to NULL" to synchronise
+      an in-flight send with a disconnect. A local copy is a different variable, so
+      FltMgr cannot see the close through it: the address of g_Bw.ClientPort is
+      passed instead.
+    * FltCloseClientPort is then called with that same address, which is how the
+      variable the send path reads becomes NULL.
 ==============================================================================*/
 
 #include "blackwall_flt.h"
@@ -52,7 +63,8 @@ ULONGLONG BwUnixTimeMs(VOID)
 /* Client port read: never held across a wait, always a fresh snapshot. */
 static PFLT_PORT BwGetClientPort(VOID)
 {
-    return (PFLT_PORT)InterlockedCompareExchangePointer(&g_Bw.ClientPort, NULL, NULL);
+    return (PFLT_PORT)InterlockedCompareExchangePointer(
+        (PVOID volatile *)&g_Bw.ClientPort, NULL, NULL);
 }
 
 /* Copies at most `Capacity` WCHARs of `Source` into the event, reporting truncation. */
@@ -95,7 +107,8 @@ NTSTATUS BwConnectNotify(
 
     /* One service owns the port. MaxConnections is 1, so this is a safety net rather
        than the primary limit (a second connection attempt fails in FltMgr). */
-    if (InterlockedCompareExchangePointer(&g_Bw.ClientPort, ClientPort, NULL) != NULL) {
+    if (InterlockedCompareExchangePointer(
+            (PVOID volatile *)&g_Bw.ClientPort, ClientPort, NULL) != NULL) {
         BW_TRACE(DPFLTR_WARNING_LEVEL, "second service connection refused count=%lu", (ULONG)(ULONG_PTR)ClientPort);
         return STATUS_CONNECTION_COUNT_LIMIT;
     }
@@ -108,15 +121,14 @@ NTSTATUS BwConnectNotify(
 _Function_class_(PFLT_DISCONNECT_NOTIFY)
 VOID BwDisconnectNotify(_In_opt_ PVOID ConnectionCookie)
 {
-    PFLT_PORT port;
-
     UNREFERENCED_PARAMETER(ConnectionCookie);
 
-    port = (PFLT_PORT)InterlockedExchangePointer(&g_Bw.ClientPort, NULL);
-    if (port != NULL) {
-        FltCloseClientPort(g_Bw.Filter, &port);
+    /* The same variable, by address: FltCloseClientPort nulls it, which is the signal
+       an in-flight FltSendMessage watches for (issue #1-2). */
+    if (g_Bw.ClientPort != NULL) {
+        FltCloseClientPort(g_Bw.Filter, &g_Bw.ClientPort);
     }
-    /* Fail open: the service is gone, so nothing can answer verdicts. The watcher,
+    /* Fail open: the source is gone, so nothing can answer verdicts. The watcher,
        ETW and the polling paths keep protecting the decoys. */
     if (g_Bw.PolicyInitialized) {
         KIRQL oldIrql;
@@ -125,7 +137,7 @@ VOID BwDisconnectNotify(_In_opt_ PVOID ConnectionCookie)
         KeReleaseSpinLock(&g_Bw.PolicyLock, oldIrql);
     }
     InterlockedIncrement(&g_Bw.Disconnects);
-    BW_TRACE(DPFLTR_INFO_LEVEL, "service disconnected; enforcement paused count=%lu", (ULONG)(ULONG_PTR)port);
+    BW_TRACE(DPFLTR_INFO_LEVEL, "service disconnected; enforcement paused");
 }
 
 _Function_class_(PFLT_MESSAGE_NOTIFY)
@@ -229,16 +241,69 @@ NTSTATUS BwCommCreate(_In_ PFLT_FILTER Filter)
 
 VOID BwCommClose(VOID)
 {
-    PFLT_PORT client;
-
-    client = (PFLT_PORT)InterlockedExchangePointer(&g_Bw.ClientPort, NULL);
-    if (client != NULL) {
-        FltCloseClientPort(g_Bw.Filter, &client);
+    /* The same address FltSendMessage reads: FltCloseClientPort nulls it on return. */
+    if (g_Bw.ClientPort != NULL) {
+        FltCloseClientPort(g_Bw.Filter, &g_Bw.ClientPort);
     }
     if (g_Bw.ServerPort != NULL) {
         FltCloseCommunicationPort(g_Bw.ServerPort);
         g_Bw.ServerPort = NULL;
     }
+}
+
+/* Decodes one verdict at `Offset` in the reply buffer. Every field is validated, so a
+   wrong layout cannot produce a plausible-looking answer. */
+static BOOLEAN BwTryDecodeVerdict(
+    _In_reads_bytes_(Length) PUCHAR Buffer,
+    _In_ ULONG Length,
+    _In_ ULONG Offset,
+    _In_ ULONG DecisionId,
+    _Out_ PBOOLEAN Block)
+{
+    PBW_VERDICT verdict;
+
+    if (Length < Offset + (ULONG)sizeof(BW_VERDICT)) {
+        return FALSE;
+    }
+    verdict = (PBW_VERDICT)(Buffer + Offset);
+    if (verdict->Size != (ULONG)sizeof(BW_VERDICT) ||
+        verdict->ProtocolVersion != BW_PROTOCOL_VERSION ||
+        verdict->DecisionId != DecisionId ||
+        (verdict->Action != BW_ACTION_ALLOW && verdict->Action != BW_ACTION_BLOCK)) {
+        return FALSE;
+    }
+    *Block = (verdict->Action == BW_ACTION_BLOCK);
+    return TRUE;
+}
+
+/* Reads the verdict out of the buffer FltMgr filled in.
+
+   The documented layout is `FILTER_REPLY_HEADER` + body: the user-mode side hands
+   FilterReplyMessage one contiguous frame (16-byte header + 16-byte BW_VERDICT) and
+   FltSendMessage's Remarks say to locate the payload with `offsetof(REPLY_STRUCT, Data)`
+   and to read ReplyLength for the number of bytes written (BlackWall issue #1-4,
+   KNOWHOW KH-155). The body-only layout is accepted as well - validated field by field,
+   exactly like the documented one - so that a reply format change cannot silently turn
+   every verdict into "unusable", which this driver treats as BLOCK (a fail-closed
+   outage: every canary write denied with only the BadReplies counter as a clue).
+
+   The two layouts cannot be confused: the first four bytes of a documented reply are the
+   header's NTSTATUS (0), never the verdict's Size (16). */
+static BOOLEAN BwDecodeReply(
+    _In_reads_bytes_(Length) PUCHAR Buffer,
+    _In_ ULONG Length,
+    _In_ ULONG DecisionId,
+    _Out_ PBOOLEAN Block)
+{
+    if (BwTryDecodeVerdict(Buffer, Length, (ULONG)FIELD_OFFSET(BW_REPLY_PACKET, Verdict), DecisionId, Block)) {
+        return TRUE;
+    }
+    if (BwTryDecodeVerdict(Buffer, Length, 0, DecisionId, Block)) {
+        BW_TRACE(DPFLTR_WARNING_LEVEL,
+                 "verdict arrived without FILTER_REPLY_HEADER reply_length=%lu", Length);
+        return TRUE;
+    }
+    return FALSE;
 }
 
 NTSTATUS BwCommAskVerdict(
@@ -249,7 +314,6 @@ NTSTATUS BwCommAskVerdict(
 {
     PBW_EVENT event;
     PBW_REPLY_PACKET reply;
-    PFLT_PORT client;
     LARGE_INTEGER timeout;
     ULONG replyLength;
     ULONG timeoutMs;
@@ -261,8 +325,7 @@ NTSTATUS BwCommAskVerdict(
     }
     *Block = FALSE;
 
-    client = BwGetClientPort();
-    if (client == NULL) {
+    if (BwGetClientPort() == NULL) {
         return STATUS_PORT_DISCONNECTED;
     }
 
@@ -305,9 +368,11 @@ NTSTATUS BwCommAskVerdict(
     timeout.QuadPart = -10000LL * (LONGLONG)timeoutMs;
 
     InterlockedIncrement(&g_Bw.EventsSent);
+    /* &g_Bw.ClientPort, not a copy: FltCloseClientPort nulls that variable, and FltMgr
+       uses it to keep a send safe while the client port is closing (issue #1-2). */
     status = FltSendMessage(
         g_Bw.Filter,
-        &client,
+        &g_Bw.ClientPort,
         event,
         sizeof(BW_EVENT),
         reply,
@@ -327,14 +392,10 @@ NTSTATUS BwCommAskVerdict(
         }
         InterlockedIncrement(&g_Bw.SendFailures);
     } else {
-        PBW_VERDICT verdict = (PBW_VERDICT)((PUCHAR)reply + FIELD_OFFSET(BW_REPLY_PACKET, Verdict));
-        ULONG minimum = (ULONG)FIELD_OFFSET(BW_REPLY_PACKET, Verdict) + (ULONG)sizeof(BW_VERDICT);
+        BOOLEAN block = FALSE;
 
-        if (replyLength >= minimum &&
-            verdict->Size == sizeof(BW_VERDICT) &&
-            verdict->ProtocolVersion == BW_PROTOCOL_VERSION &&
-            verdict->DecisionId == decisionId) {
-            *Block = (verdict->Action == BW_ACTION_BLOCK);
+        if (BwDecodeReply((PUCHAR)reply, replyLength, decisionId, &block)) {
+            *Block = block;
             InterlockedIncrement(&g_Bw.VerdictsReceived);
             if (*Block) {
                 InterlockedIncrement(&g_Bw.Blocks);
