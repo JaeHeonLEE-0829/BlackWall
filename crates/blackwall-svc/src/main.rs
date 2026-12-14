@@ -309,6 +309,52 @@ fn allowlist_check(image: &Path, list_file: &Path, json_output: bool) -> u8 {
     0
 }
 
+/// `--harden-data-acl`: apply the data-folder descriptor and report what the file system says.
+///
+/// Exit codes: `0` every folder now carries [`install_layout::DATA_FOLDER_SDDL`], `1` at least one
+/// does not (the report names the entry or the owner), `3` when this build cannot read a Windows
+/// security descriptor. The installer treats a non-zero answer as a failed install on purpose: a
+/// data folder a standard user can write to is a defect, not a warning (issue #8).
+fn harden_data_acl(options: &CliOptions) -> u8 {
+    let root = config::data_dir_from(options);
+    let outcomes = install_layout::harden_data_folders(&root);
+    let mut failed = 0usize;
+    for outcome in &outcomes {
+        let detail = outcome.detail();
+        let problems = outcome
+            .acl
+            .as_ref()
+            .map(|acl| acl.violations())
+            .unwrap_or_default();
+        println!(
+            "[acl] {} {} {}",
+            outcome.path.display(),
+            if outcome.is_hardened() { "OK" } else { "FAIL" },
+            detail
+        );
+        for problem in &problems {
+            println!("[acl]   {}", problem);
+        }
+        if !outcome.is_hardened() {
+            failed += 1;
+        }
+    }
+    println!(
+        "[acl] RESULT: {} folders={} failed={} sddl={}",
+        if failed == 0 { "PASS" } else { "FAIL" },
+        outcomes.len(),
+        failed,
+        install_layout::DATA_FOLDER_SDDL
+    );
+    if failed == 0 {
+        0
+    } else if outcomes.iter().all(|outcome| outcome.acl.is_none()) && cfg!(not(windows)) {
+        3
+    } else {
+        1
+    }
+}
+
 /// `--pipe-selfcheck`: who holds `\\.\pipe\BlackWallIPC` and `\\.\pipe\BlackWallIPCControl`.
 ///
 /// The start-up claim of hardening wave 18, asked as a one-shot. A named pipe is created by
@@ -1028,6 +1074,13 @@ fn main() -> ExitCode {
         return ExitCode::from(allowlist_check(&image, &list_file, options.json));
     }
 
+    // One-shot: the data folder ACL, applied and read back (issue #8). The installer runs this
+    // as a deferred custom action after `CreateFolders`, and a service start calls the same
+    // function, so the package and the running service cannot disagree about the descriptor.
+    if options.harden_data_acl {
+        return ExitCode::from(harden_data_acl(&options));
+    }
+
     // One-shot: who holds our pipe names right now (hardening wave 18). This asks exactly the
     // question the service's start-up claim asks, so the smoke and a user get the same answer
     // without a running service.
@@ -1253,6 +1306,59 @@ pub(crate) fn run_service_loop(
 
     if let Err(err) = canary_deploy::ensure_directory(&config.quarantine_root) {
         logger.warn("quarantine_create_failed", &[("detail", err.to_string())]);
+    }
+
+    // 0a. The data folders' DACL, re-applied on every start (issue #8). The installer runs the
+    //     same function as a deferred custom action, so this is not a second policy: it is the
+    //     repair path for the three states the installer cannot cover — a data folder created by
+    //     an older version, a `C:\ProgramData\BlackWall` a standard user pre-created (the owner
+    //     can always rewrite a DACL, which is why the descriptor is applied, not just the
+    //     entries), and someone having edited the ACL by hand. An SCM start only: a `--console`
+    //     run points at a throwaway folder whose owners are the person running the test.
+    if !options.console {
+        let data_root = config::data_dir_from(options);
+        let outcomes = install_layout::harden_data_folders(&data_root);
+        let hardened = outcomes
+            .iter()
+            .filter(|outcome| outcome.is_hardened())
+            .count();
+        for outcome in &outcomes {
+            if outcome.is_hardened() {
+                continue;
+            }
+            let problems = outcome
+                .acl
+                .as_ref()
+                .map(|acl| acl.violations().join("; "))
+                .unwrap_or_default();
+            logger.warn(
+                "data_acl_unexpected",
+                &[
+                    ("path", outcome.path.display().to_string()),
+                    ("detail", outcome.detail()),
+                    ("violations", problems),
+                    (
+                        "remediation",
+                        "the service re-applies the data folder ACL on every start; if this \
+                         persists, an administrator must take ownership of the folder"
+                            .to_string(),
+                    ),
+                ],
+            );
+        }
+        logger.info(
+            "data_acl_hardened",
+            &[
+                ("folders", format!("{hardened}/{}", outcomes.len())),
+                ("sddl", install_layout::DATA_FOLDER_SDDL.to_string()),
+                (
+                    "detail",
+                    "DACL protected from the parent's inherited ACEs; owner SYSTEM; \
+                     SYSTEM/Administrators full, Users read+execute"
+                        .to_string(),
+                ),
+            ],
+        );
     }
 
     // 0b. One service per data folder. A duplicate exits **successfully** with a WARN so the

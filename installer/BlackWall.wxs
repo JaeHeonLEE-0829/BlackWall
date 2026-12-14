@@ -89,13 +89,30 @@
     would work for the administrator who tested it and fail with `ACCESS_DENIED` for the user
     who needs it.
 
-    Two properties of this phrasing matter:
+    Three properties of this phrasing matter, and the first one used to be written down
+    wrongly (issue #8):
 
-    * `util:PermissionEx` **replaces** the object's DACL with the listed entries (no
-      `Append`), so an inherited "CREATOR OWNER: full" cannot survive on these folders.
+    * `util:PermissionEx` **replaces the entries** but does **not protect** the DACL. A VM
+      measured the result of this package (main `8428f71`): every folder carried the three
+      entries *beside* the ones inherited from `C:\ProgramData` — `(A;CIID;DCLCRPCR;;;BU)`,
+      which lets `BUILTIN\Users` create files and folders, and `(A;OICIIOID;GA;;;CO)`, which
+      gives whoever creates a file full control of it — and `AreAccessRulesProtected` was
+      `False` on all six. An unelevated token really could create files in
+      `%ProgramData%\BlackWall`. Saying "an inherited CREATOR OWNER cannot survive" was the
+      opposite of what the package did.
+    * What closes it is a **protected** DACL: `blackwall-svc` in its harden-data-acl mode, run as a
+      deferred custom action after the folders exist (`HardenDataFolderAcl` below). It applies
+      `O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)` with
+      `SetNamedSecurityInfoW(..., DACL | PROTECTED_DACL | OWNER)` — the `P` is the part an MSI
+      permission table cannot express — and reads the DACL back, so the installer fails instead
+      of claiming success. The same function runs on every service start
+      (`install_layout::harden_data_folders`), which repairs a data folder an older version
+      created and a folder a standard user created *before* the install (whoever owns an object
+      can rewrite its DACL, so the descriptor takes the owner back to SYSTEM as well).
     * `Inheritable="yes"` is written out explicitly. Each of the six folders carries its own
       copy of the policy rather than relying on the parent's ACE to propagate into folders
-      the Windows Installer created *earlier in the same install*.
+      the Windows Installer created *earlier in the same install*. (After the protected DACL
+      this is belt and braces: the folders stay right even if the custom action is skipped.)
 
     Group names (`SYSTEM`, `Administrators`, `Users`) rather than localized display names:
     these are the SAM account names of the built-in groups and do not change with the display
@@ -200,6 +217,33 @@
 
     <Property Id="ARPNOMODIFY" Value="1" />
     <Property Id="ARPHELPLINK" Value="https://github.com/JaeHeonLEE-0829/BlackWall" />
+
+    <!-- Issue #8: the data folders' DACL, protected from the parent's inherited ACEs.
+
+         `util:PermissionEx` (below) writes the three entries but leaves the DACL inheriting, and
+         `C:\ProgramData` hands `BUILTIN\Users` create-files/create-folders plus creator-owner
+         full control — measured in a VM, not guessed. This deferred action runs the installed
+         service binary in its one-shot harden-data-acl mode, which applies
+         `O:SYG:SYD:PAI(...)` and then reads the DACL back. One implementation, not a second copy
+         of the policy in `icacls` syntax: the Windows CI runner runs the same function against a
+         real folder in `install_layout::acl_tests`, and a service start re-applies it.
+
+         `Execute="deferred" Impersonate="no"` runs it as SYSTEM in the execute sequence — the only
+         context that may take ownership of a folder a standard user created. It is scheduled
+         after `InstallFiles` (the folders exist by then, `CreateFolders` runs earlier in the same
+         script) and is skipped on uninstall (`NOT REMOVE`), because by then the executable it
+         starts may already be gone. `Return="check"` is deliberate: a package that installs a
+         data folder a standard user can write to must fail, not warn. -->
+    <CustomAction Id="HardenDataFolderAcl"
+                  FileRef="BlackWallSvcExe"
+                  ExeCommand="--harden-data-acl"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="check" />
+
+    <InstallExecuteSequence>
+      <Custom Action="HardenDataFolderAcl" After="InstallFiles" Condition="NOT REMOVE" />
+    </InstallExecuteSequence>
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="BlackWall">

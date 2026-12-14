@@ -115,6 +115,16 @@ pub struct CliOptions {
     /// prove that a swapped binary at an allowlisted path loses the user's bypass without
     /// needing a running service and a real canary attack (hardening wave 6).
     pub allowlist_check: Option<PathBuf>,
+    /// Apply the data-folder ACL (protection, owner, SYSTEM/Administrators/Users) to the data
+    /// directory and its five sub-folders, read it back and exit (`--harden-data-acl`).
+    ///
+    /// Issue #8: `util:PermissionEx` writes the explicit entries but does **not** stop the DACL
+    /// from inheriting `C:\ProgramData`'s `(A;CIID;DCLCRPCR;;;BU)` and `(A;OICIIOID;GA;;;CO)`, so
+    /// a standard user could create files in `%ProgramData%\BlackWall` (measured in a VM). The
+    /// installer runs this as a deferred custom action after the folders exist, and a service
+    /// start re-applies it; the flag is the one implementation both of them call, and what the
+    /// Windows smoke test drives to read a real DACL back.
+    pub harden_data_acl: bool,
     /// Report which process holds the service's pipe names, and exit
     /// (`--pipe-selfcheck [--json]`).
     ///
@@ -300,6 +310,7 @@ impl Default for CliOptions {
             recover_stop_file: None,
             intel_rules_check: None,
             decoy_heal_check: None,
+            harden_data_acl: false,
             exclusion_check: None,
             allowlist_check: None,
             allowlist_remove: None,
@@ -353,6 +364,7 @@ USAGE:
     blackwall-svc --service
     blackwall-svc --recover <INCIDENT_DIR> [--dry-run] [OPTIONS]
     blackwall-svc --doctor [--json] [--no-repair] [--out <PATH>]
+    blackwall-svc --harden-data-acl [--intel-dir <DIR>]
     blackwall-svc --pipe-selfcheck [--json] [--out <PATH>]
     blackwall-svc --ipc-lane-audit [--json] [--out <PATH>] [--intel-dir <DIR>]
     blackwall-svc --status-frame-load <N> [--json] [--out <PATH>]
@@ -420,6 +432,12 @@ OPTIONS:
     --intel-rules-check <INTEL_DIR>
                              Load INTEL_DIR\rules like a start-up would, roll back to the
                              last known good bundle if it will not load, and report.
+    --harden-data-acl        Apply the data-folder ACL (DACL protected from the parent's inherited
+                             ACEs, owner SYSTEM, SYSTEM/Administrators full, Users read+execute)
+                             to the data directory and its five sub-folders, then read it back
+                             and report. Exit 0 when every folder ends up hardened, 1 when a
+                             folder keeps an inherited or writable entry, 3 off Windows.
+                             --intel-dir points at <data dir>\\intel, as for every other mode.
     --pipe-selfcheck         Who holds \\\\.\\pipe\\BlackWallIPC and \\\\.\\pipe\\BlackWallIPCControl
                              right now (clear | ours | service | impostor | unknown). Exit 0 when
                              nothing else holds them, 3 when somebody else does, 4 when the
@@ -684,6 +702,7 @@ where
                 options.allowlist_remove =
                     Some(PathBuf::from(take_value(&flag, inline, &mut iter)?));
             }
+            "--harden-data-acl" => options.harden_data_acl = true,
             "--pipe-selfcheck" => options.pipe_selfcheck = true,
             "--ipc-lane-audit" => options.ipc_lane_audit = true,
             "--status-frame-load" => {
