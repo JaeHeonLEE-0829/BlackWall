@@ -362,8 +362,9 @@ pub fn record_tamper_events(allowlist_file: &Path, events: &[TamperEvent]) -> Re
         return Ok(());
     }
     let path = tamper_path(allowlist_file);
-    let _lock = blackwall_core::atomic::DirLock::acquire(&path, LOCK_BUDGET, LOCK_STALE_AFTER)
-        .unwrap_or_default();
+    let _lock =
+        blackwall_core::atomic::DirLock::acquire(&path, TAMPER_LOCK_BUDGET, LOCK_STALE_AFTER)
+            .unwrap_or_default();
     let mut ledger = load_tamper_ledger(allowlist_file).0;
     ledger.version = 1;
     ledger.events.extend(events.iter().cloned());
@@ -1026,7 +1027,7 @@ impl AllowlistStore {
         // Best effort: `None` means another writer held it for our whole budget, or the
         // folder refused a lock directory at all. The merge below still prevents a blind
         // overwrite in that case.
-        let _lock = blackwall_core::atomic::DirLock::acquire(path, LOCK_BUDGET, LOCK_STALE_AFTER)
+        let guard = blackwall_core::atomic::DirLock::acquire(path, LOCK_BUDGET, LOCK_STALE_AFTER)
             .unwrap_or_default();
 
         let memory = self
@@ -1039,37 +1040,55 @@ impl AllowlistStore {
             .read()
             .map(|entries| entries.clone())
             .unwrap_or_default();
-        // A file that cannot be read is not merged against (nothing to merge with): the
-        // session's decisions are written as they are, which is what the store did before
-        // this wave and what keeps a damaged file from silently emptying the allowlist.
-        let disk = if path.is_file() {
-            match read_file(path) {
-                Ok((entries, _notes)) => Some(entries),
-                Err(_) => None,
-            }
-        } else {
-            Some(Vec::new())
-        };
 
-        let (merged, changes) = match disk {
-            Some(disk) => reconcile_entries(&base, &memory, &disk),
-            None => (memory, Vec::new()),
-        };
+        let mut changes: Vec<TamperChange> = Vec::new();
+        let mut written: Result<(), String> = Ok(());
+        for attempt in 0..PERSIST_ATTEMPTS {
+            let before = read_stamp(path);
+            // A file that cannot be read is not merged against (nothing to merge with): the
+            // session's decisions are written as they are, which is what the store did before
+            // this wave and what keeps a damaged file from silently emptying the allowlist.
+            let disk = if path.is_file() {
+                read_file(path).ok().map(|(entries, _notes)| entries)
+            } else {
+                Some(Vec::new())
+            };
+            let (merged, found) = match disk {
+                Some(disk) => reconcile_entries(&base, &memory, &disk),
+                None => (memory.clone(), Vec::new()),
+            };
+            changes = found;
+            // Somebody wrote between our read and our write. The lock is best effort, so this
+            // is where a writer that did not get it would otherwise drop the other side's
+            // decision; merging again against the newer file costs one `metadata()`.
+            if attempt + 1 < PERSIST_ATTEMPTS && read_stamp(path) != before {
+                continue;
+            }
+            written = write_file(path, &merged);
+            if written.is_ok() {
+                if let Ok(mut entries) = self.entries.write() {
+                    *entries = merged.clone();
+                }
+                if let Ok(mut baseline) = self.baseline.write() {
+                    *baseline = merged;
+                }
+                if let Ok(mut stamp) = self.stamp.lock() {
+                    *stamp = read_stamp(path);
+                }
+            }
+            break;
+        }
+        // The lock is released *before* the tamper ledger is touched. That ledger has a lock
+        // of its own, and doing a second read-modify-write inside this one turned a queue of
+        // writers into a queue of writers each waiting twice: on a slow disk six overlapping
+        // approvals outlived the 1.5 s budget, one proceeded unlocked, and a decision was lost
+        // (`writers_that_overlap_keep_every_decision`, Windows runner, 2026-12-14).
+        drop(guard);
         // An external edit found while writing is an event too (wave 19): a hand edit that
         // lands just before a user press would otherwise be merged in silently and only
         // surface at the next read.
         self.note_tamper(path, &changes, now_ms());
-        write_file(path, &merged)?;
-        if let Ok(mut entries) = self.entries.write() {
-            *entries = merged.clone();
-        }
-        if let Ok(mut baseline) = self.baseline.write() {
-            *baseline = merged;
-        }
-        if let Ok(mut stamp) = self.stamp.lock() {
-            *stamp = read_stamp(path);
-        }
-        Ok(())
+        written
     }
 
     /// Adopts an edit somebody else made to the file, if there is one.
@@ -1331,6 +1350,22 @@ pub const REFRESH_INTERVAL_MS: u64 = 500;
 const LOCK_BUDGET: std::time::Duration = std::time::Duration::from_millis(1500);
 /// How old a lock directory may be before it is taken over (a killed writer).
 const LOCK_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How many times a write re-merges when the file changed while it was being read.
+///
+/// The cross-process lock is best effort by design (a decision the user just made must not be
+/// dropped because another process was slow), so the unlocked path needs its own guard: a
+/// write that would overwrite a change it never saw merges again against the newer file. Three
+/// attempts is enough for the contention this file sees (a click, a removal, a doctor run).
+const PERSIST_ATTEMPTS: usize = 3;
+
+/// How long the tamper ledger's own lock is waited for.
+///
+/// Shorter than the allowlist's budget on purpose: the ledger is a diagnostic record whose
+/// event is already in the log and in the in-memory queue, so a busy ledger is worth giving up
+/// on (the next read-modify-write still replaces the file atomically) — while a writer that
+/// waits here must never be waiting inside the allowlist's critical section.
+const TAMPER_LOCK_BUDGET: std::time::Duration = std::time::Duration::from_millis(400);
 
 /// `(size, modified_ms)` of the file, or `None` when there is no regular file.
 fn read_stamp(path: &Path) -> Option<(u64, u64)> {
