@@ -5518,6 +5518,108 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
         Assert-True -Condition ($script:simProcess.HasExited) -Message "the watchdog simulator exited after the explicit terminate" | Out-Null
     }
 
+    # 16-bis. Issue #7: a decoy that cannot start is not an attack.
+    #
+    #      The VM run proved the old behaviour: a decoy copy that could not find its runtime DLL
+    #      died in 10 ms, the service called that a kill, froze a process that had merely started
+    #      at the wrong moment, and restarted the decoy every 250 ms. Here the decoy *image* is
+    #      planted before the service starts (the spawner only re-copies an image older than the
+    #      service binary), so the decoy runs `whoami.exe` and exits in a few milliseconds with
+    #      an ordinary code. What must hold now:
+    #        (a) the death is logged as `watchdog_decoy_ended` with its exit code, never as an
+    #            attributed kill;
+    #        (b) nothing is frozen — a process started just before the decoy dies, the only
+    #            recent start the old code could name, is still running at the end;
+    #        (c) replacements back off (`watchdog_restart_deferred`) and the breaker suspends
+    #            the loop (`watchdog_suspended`);
+    #        (d) `watchdogs\health.json` says the same, and `--doctor` repeats it.
+    $selfExitRoot = Join-Path $env:TEMP ("BlackWallDecoySelfExit_CI_" + $stamp)
+    $selfExitQuarantine = Join-Path $selfExitRoot "Quarantine"
+    $selfExitWatch = Join-Path $selfExitRoot "Protected"
+    $selfExitIntel = Join-Path $selfExitRoot "intel"
+    $selfExitLog = Join-Path $selfExitRoot "svc-self-exit.log"
+    $selfExitDecoyDir = Join-Path $selfExitQuarantine "watchdogs"
+    $selfExitHealth = Join-Path $selfExitDecoyDir "health.json"
+    New-Item -ItemType Directory -Path $selfExitIntel -Force | Out-Null
+    New-Item -ItemType Directory -Path $selfExitDecoyDir -Force | Out-Null
+    New-Item -ItemType Directory -Path $selfExitWatch -Force | Out-Null
+    $selfExitImage = Join-Path $selfExitDecoyDir "blackwall-wd-1.exe"
+    Copy-Item -Path (Join-Path $env:WINDIR "System32\whoami.exe") -Destination $selfExitImage -Force
+    # `Copy-Item` keeps the source's timestamp, and the spawner replaces an image that is older
+    # than the service binary. Stamping it now is what makes this a planted image, not a copy
+    # the service immediately overwrites.
+    (Get-Item $selfExitImage).LastWriteTime = Get-Date
+    $selfExitArgs = @(
+        "--console",
+        "--watch-dir", $selfExitWatch,
+        "--no-canary", "--no-flt",
+        "--intel-dir", $selfExitIntel,
+        "--quarantine-dir", $selfExitQuarantine,
+        "--allowlist-file", (Join-Path $selfExitRoot "allowlist.json"),
+        "--max-seconds", "20",
+        "--log-file", $selfExitLog
+    )
+    # The innocent bystander: started just before the service, so it is the single recent
+    # process the attributor would name when the decoy dies.
+    $bystander = Start-Process -FilePath (Join-Path $env:WINDIR "System32\cmd.exe") -ArgumentList "/c ping -n 60 127.0.0.1 > nul" -PassThru -WindowStyle Hidden
+    $selfExitRun = Invoke-Svc -SvcArgs $selfExitArgs -Label "svc-decoy-self-exit" -TimeoutMs 90000
+    Write-Summary ("[smoke] service with a decoy that cannot start: exit=" + $selfExitRun.ExitCode)
+    Assert-True -Condition ($selfExitRun.ExitCode -eq 0) -Message ("a decoy that cannot start does not stop the service (exit " + $selfExitRun.ExitCode + ")") | Out-Null
+    $selfExitText = ""
+    if (Test-Path $selfExitLog) { $selfExitText = Get-Content -Path $selfExitLog -Raw -ErrorAction SilentlyContinue }
+    if ($null -eq $selfExitText) { $selfExitText = "" }
+    if (-not $selfExitText.Contains('msg="watchdog_decoy_ended"')) {
+        Write-Summary ("[smoke] self-exit log tail: " + $selfExitText.Substring([Math]::Max(0, $selfExitText.Length - 1500)))
+    }
+    Assert-True -Condition ($selfExitText.Contains('msg="watchdog_decoy_ended"')) -Message "the decoy that cannot start is logged as an end, not a kill" | Out-Null
+    Assert-True -Condition ($selfExitText.Contains("kind=start_failed")) -Message "the end names the reading: kind=start_failed" | Out-Null
+    Assert-True -Condition ($selfExitText.Contains("exit_code=0x")) -Message "the end carries the exit code the service read" | Out-Null
+    Assert-True -Condition (-not $selfExitText.Contains('msg="watchdog_kill_attributed"')) -Message "nobody is named for a decoy that ended on its own" | Out-Null
+    Assert-True -Condition (-not $selfExitText.Contains('msg="suspended"')) -Message "the innocent bystander was not frozen" | Out-Null
+    $bystanderAlive = -not $bystander.HasExited
+    Write-Summary ("[smoke] bystander pid=" + $bystander.Id + " alive=" + $bystanderAlive)
+    Assert-True -Condition $bystanderAlive -Message "the process started just before the decoy died is still running" | Out-Null
+    if (-not $bystander.HasExited) { Stop-Process -Id $bystander.Id -Force -ErrorAction SilentlyContinue }
+    Assert-True -Condition ($selfExitText.Contains('msg="watchdog_restart_deferred"')) -Message "replacements wait instead of spinning (watchdog_restart_deferred)" | Out-Null
+    Assert-True -Condition ($selfExitText.Contains('msg="watchdog_suspended"')) -Message "the breaker stopped the restart loop (watchdog_suspended)" | Out-Null
+    Assert-True -Condition (Test-Path $selfExitHealth) -Message ("the watchdog wrote its own state: " + $selfExitHealth) | Out-Null
+    $selfExitHealthDoc = $null
+    if (Test-Path $selfExitHealth) {
+        $selfExitHealthDoc = Get-Content -Path $selfExitHealth -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json
+    }
+    Assert-True -Condition ($null -ne $selfExitHealthDoc) -Message "the health file parses" | Out-Null
+    if ($null -ne $selfExitHealthDoc) {
+        $selfExitKind = [string](Get-JsonField -Document (Get-JsonField -Document $selfExitHealthDoc -Name "last_exit") -Name "kind")
+        $selfExitSuspended = [bool](Get-JsonField -Document $selfExitHealthDoc -Name "suspended")
+        $selfExitEnds = [int](Get-JsonField -Document $selfExitHealthDoc -Name "ends")
+        Write-Summary ("[smoke] health: kind=" + $selfExitKind + " ends=" + $selfExitEnds + " suspended=" + $selfExitSuspended)
+        Assert-True -Condition ($selfExitKind -eq "start_failed") -Message "the health file names the last end as a start failure" | Out-Null
+        Assert-True -Condition ($selfExitSuspended) -Message "the health file says the breaker is suspended" | Out-Null
+        Assert-True -Condition ($selfExitEnds -ge 5) -Message ("the breaker tripped after its threshold of self-exits (ends=" + $selfExitEnds + ")") | Out-Null
+    }
+    # The doctor reads the same file, so a user who runs --doctor sees the reason too.
+    $selfExitDoctorRun = Invoke-Svc -SvcArgs @(
+        "--doctor", "--json",
+        "--intel-dir", $selfExitIntel,
+        "--quarantine-dir", $selfExitQuarantine,
+        "--allowlist-file", (Join-Path $selfExitRoot "allowlist.json")
+    ) -Label "doctor-decoy-self-exit"
+    $selfExitDoctor = ConvertFrom-JsonDocument -Text $selfExitDoctorRun.Stdout
+    $selfExitDoctorDetail = ""
+    $selfExitDoctorStatus = ""
+    if ($null -ne $selfExitDoctor) {
+        foreach ($check in @(Get-JsonField -Document $selfExitDoctor -Name "checks")) {
+            if ([string](Get-JsonField -Document $check -Name "id") -eq "data-dir") {
+                $selfExitDoctorStatus = [string](Get-JsonField -Document $check -Name "status")
+                $selfExitDoctorDetail = [string](Get-JsonField -Document $check -Name "detail")
+            }
+        }
+    }
+    Write-Summary ("[smoke] doctor data-dir on a suspended watchdog: " + $selfExitDoctorStatus + " - " + $selfExitDoctorDetail)
+    Assert-True -Condition ($selfExitDoctorStatus -eq "WARN") -Message ("the doctor warns about a watchdog that cannot run (got '" + $selfExitDoctorStatus + "')") | Out-Null
+    Assert-True -Condition ($selfExitDoctorDetail.Contains("decoy watchdog")) -Message "the doctor's data-dir line carries the watchdog state" | Out-Null
+    Assert-True -Condition ($selfExitDoctorDetail.Contains("suspended after")) -Message "the doctor says the watchdog is suspended and why" | Out-Null
+
     # 16b. Hardening wave 17: a removal made from another process reaches the running service.
     #
     #      `--allowlist-remove` edits `allowlist.json` directly (an elevated child cannot inherit

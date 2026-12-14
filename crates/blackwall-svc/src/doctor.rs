@@ -1515,13 +1515,97 @@ fn check_data_dir(env: &DoctorEnv) -> CheckResult {
         ));
     }
 
-    if modified.is_empty() && missing.is_empty() {
+    // The decoy *watchdog's* own state (issue #7): a decoy that keeps ending on its own is not
+    // a kill attempt, and the service records why beside the registry. A missing file only
+    // means the service has not run its watchdogs since this data folder was created.
+    let health_path = env
+        .decoy_registry
+        .with_file_name(crate::watchdog::HEALTH_FILE);
+    let mut watchdog_warn = false;
+    match blackwall_core::decoy::read_health(&health_path) {
+        Ok(None) => {}
+        Ok(Some(health)) => {
+            let (line, warn) = describe_decoy_watchdog(&health, now_ms());
+            watchdog_warn = warn;
+            detail.push_str(&format!("; {line}"));
+        }
+        Err(problem) => {
+            watchdog_warn = true;
+            detail.push_str(&format!(
+                "; {} could not be read ({problem})",
+                health_path.display()
+            ));
+        }
+    }
+
+    if modified.is_empty() && missing.is_empty() && !watchdog_warn {
         CheckResult::pass("data-dir", "data directory", detail)
     } else {
         CheckResult::warn("data-dir", "data directory", detail).with_remediation(
             "start the service once so it deploys the decoys; a changed decoy means something wrote to it (check the quarantine folder)",
         )
     }
+}
+
+/// How long a self-exit stays worth a WARN: long enough to cover the backoff and the breaker.
+const DECOY_FAILURE_WINDOW_MS: u64 = 10 * 60 * 1000;
+
+/// One sentence about the decoy watchdog, and whether the reader should worry (issue #7).
+///
+/// The service keeps one decoy alive and replaces it; what the doctor must say out loud is
+/// whether the decoy is running, and when it is not, *why* — a start-up failure the host
+/// causes is the user's to fix, and it is not a kill attempt on their machine.
+fn describe_decoy_watchdog(
+    health: &blackwall_core::decoy::DecoyHealthFile,
+    now_ms: u64,
+) -> (String, bool) {
+    let live = health.decoys.len();
+    let mut line = format!(
+        "decoy watchdog: {live}/{} alive, {} replacement(s), {} kill attempt(s)",
+        health.target, health.restarts, health.kills
+    );
+    let Some(last) = &health.last_exit else {
+        return (line, false);
+    };
+    let age = describe_age(now_ms.saturating_sub(last.at_ms));
+    if health.suspended {
+        return (
+            format!(
+                "{line}; suspended after {} decoy(s) ended on their own — last: {} ({age}); retrying every {} min (a decoy that cannot run here is not a kill attempt)",
+                health.consecutive_failures,
+                last.detail,
+                crate::watchdog::SUSPENDED_RETRY_MS / 60_000,
+            ),
+            true,
+        );
+    }
+    if last.suspected_pid.is_none() && last.kind != "terminated" {
+        let warn = now_ms.saturating_sub(last.at_ms) <= DECOY_FAILURE_WINDOW_MS;
+        let waiting = health
+            .next_restart_at_ms
+            .map(|at| describe_wait(at.saturating_sub(now_ms)))
+            .unwrap_or_else(|| "unknown".to_string());
+        line.push_str(&format!(
+            "; last decoy ended on its own ({}), next replacement in {waiting}",
+            last.detail
+        ));
+        return (line, warn);
+    }
+    if let Some(pid) = last.suspected_pid {
+        line.push_str(&format!("; last decoy was killed by pid {pid} ({age})"));
+    }
+    (line, false)
+}
+
+/// A wait a reader can check against a clock: seconds below a minute, minutes above it.
+fn describe_wait(wait_ms: u64) -> String {
+    if wait_ms < 1_000 {
+        return format!("{wait_ms} ms");
+    }
+    if wait_ms < 60_000 {
+        return format!("{:.1} s", wait_ms as f64 / 1_000.0);
+    }
+    format!("{} min", wait_ms / 60_000)
 }
 
 /// 7. Signed driver staging.
@@ -3082,6 +3166,155 @@ mod tests {
         assert_eq!(check.status, CheckStatus::Warn);
         assert!(
             check.detail.contains("could not be parsed"),
+            "{}",
+            check.detail
+        );
+        std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
+    }
+
+    fn write_health_fixture(env: &DoctorEnv, health: &blackwall_core::decoy::DecoyHealthFile) {
+        let path = env
+            .decoy_registry
+            .with_file_name(crate::watchdog::HEALTH_FILE);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("watchdogs");
+        blackwall_core::decoy::write_health(&path, health).expect("health");
+    }
+
+    fn health_fixture(
+        suspended: bool,
+        last: Option<blackwall_core::decoy::DecoyExitRecord>,
+    ) -> blackwall_core::decoy::DecoyHealthFile {
+        blackwall_core::decoy::DecoyHealthFile {
+            version: blackwall_core::decoy::DECOY_SCHEMA_VERSION,
+            updated_at_ms: now_ms(),
+            target: 1,
+            decoys: Vec::new(),
+            consecutive_failures: if suspended { 5 } else { 1 },
+            suspended,
+            next_restart_at_ms: Some(now_ms() + 8_000),
+            restarts: 4,
+            kills: 0,
+            ends: if suspended { 5 } else { 1 },
+            last_exit: last,
+        }
+    }
+
+    #[test]
+    fn a_decoy_that_cannot_start_is_named_in_the_data_dir_check() {
+        // Issue #7: the VM's decoy copy could not find its runtime DLL. The doctor must say
+        // so instead of leaving a bare "1/1 decoys intact" line that hides a dead watchdog.
+        let env = healthy_env("decoy-health-start-failed");
+        write_health_fixture(
+            &env,
+            &health_fixture(
+                false,
+                Some(blackwall_core::decoy::DecoyExitRecord {
+                    decoy_id: 1,
+                    decoy_pid: 6372,
+                    exit_code: Some(crate::watchdog::STATUS_DLL_NOT_FOUND),
+                    uptime_ms: 12,
+                    kind: "start_failed".to_string(),
+                    detail:
+                        "could not start: STATUS_DLL_NOT_FOUND (exit code 0xC0000135 after 12 ms)"
+                            .to_string(),
+                    at_ms: now_ms(),
+                    suspected_pid: None,
+                }),
+            ),
+        );
+        let report = check_all(&env);
+        let check = find(&report, "data-dir");
+        assert_eq!(check.status, CheckStatus::Warn, "{}", check.detail);
+        assert!(
+            check.detail.contains("decoy watchdog: 0/1 alive"),
+            "{}",
+            check.detail
+        );
+        assert!(
+            check.detail.contains("STATUS_DLL_NOT_FOUND"),
+            "{}",
+            check.detail
+        );
+        assert!(
+            check.detail.contains("next replacement in"),
+            "{}",
+            check.detail
+        );
+        std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
+    }
+
+    #[test]
+    fn a_suspended_watchdog_is_a_warning_with_the_reason_and_the_retry() {
+        let env = healthy_env("decoy-health-suspended");
+        write_health_fixture(
+            &env,
+            &health_fixture(
+                true,
+                Some(blackwall_core::decoy::DecoyExitRecord {
+                    decoy_id: 1,
+                    decoy_pid: 6400,
+                    exit_code: Some(0),
+                    uptime_ms: 20,
+                    kind: "start_failed".to_string(),
+                    detail: "could not start: exited inside the start-up window (exit code 0x00000000 after 20 ms)"
+                        .to_string(),
+                    at_ms: now_ms(),
+                    suspected_pid: None,
+                }),
+            ),
+        );
+        let report = check_all(&env);
+        let check = find(&report, "data-dir");
+        assert_eq!(check.status, CheckStatus::Warn, "{}", check.detail);
+        assert!(
+            check.detail.contains("suspended after 5"),
+            "{}",
+            check.detail
+        );
+        assert!(
+            check.detail.contains("not a kill attempt"),
+            "{}",
+            check.detail
+        );
+        std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
+    }
+
+    #[test]
+    fn a_watchdog_watching_a_live_decoy_stays_a_pass() {
+        let env = healthy_env("decoy-health-live");
+        let mut health = health_fixture(false, None);
+        health.decoys = vec![blackwall_core::decoy::DecoyRecord {
+            id: 1,
+            pid: 4321,
+            image: "watchdogs/blackwall-wd-1.exe".to_string(),
+        }];
+        health.restarts = 1;
+        health.ends = 0;
+        write_health_fixture(&env, &health);
+        let report = check_all(&env);
+        let check = find(&report, "data-dir");
+        assert_eq!(check.status, CheckStatus::Pass, "{}", check.detail);
+        assert!(
+            check.detail.contains("decoy watchdog: 1/1 alive"),
+            "{}",
+            check.detail
+        );
+        std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
+    }
+
+    #[test]
+    fn an_unreadable_watchdog_health_file_is_a_warning_not_a_crash() {
+        let env = healthy_env("decoy-health-broken");
+        let path = env
+            .decoy_registry
+            .with_file_name(crate::watchdog::HEALTH_FILE);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("watchdogs");
+        std::fs::write(&path, b"{ not a document").expect("write");
+        let report = check_all(&env);
+        let check = find(&report, "data-dir");
+        assert_eq!(check.status, CheckStatus::Warn, "{}", check.detail);
+        assert!(
+            check.detail.contains("could not be read"),
             "{}",
             check.detail
         );

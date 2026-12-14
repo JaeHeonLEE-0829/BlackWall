@@ -275,6 +275,47 @@ function Get-JsonField {
     return $property.Value
 }
 
+function Get-DecoyWatchdogSummary {
+    # One line from `watchdogs\health.json` (issue #7): what the service decided about a decoy
+    # that is not alive — the exit code it read, whether the breaker suspended the restarts,
+    # and when the next replacement is due. Empty when the file is not there yet.
+    param([string]$Path)
+    if (-not (Test-Path $Path)) { return "health: not written yet" }
+    try {
+        $health = Get-Content -Path $Path -Raw -ErrorAction Stop | ConvertFrom-Json
+    } catch {
+        return ("health: unreadable (" + $_.Exception.Message + ")")
+    }
+    if ($null -eq $health) { return "health: empty" }
+    $live = @(Get-JsonField -Document $health -Name "decoys").Count
+    $target = Get-JsonField -Document $health -Name "target"
+    $text = "health: " + $live + "/" + $target + " alive, restarts=" + (Get-JsonField -Document $health -Name "restarts") +
+        ", ends=" + (Get-JsonField -Document $health -Name "ends") +
+        ", kills=" + (Get-JsonField -Document $health -Name "kills") +
+        ", suspended=" + (Get-JsonField -Document $health -Name "suspended")
+    $next = Get-JsonField -Document $health -Name "next_restart_at_ms"
+    if ($null -ne $next) {
+        try {
+            $remaining = ([double]$next - [double]([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())) / 1000
+            if ($remaining -lt 0) { $remaining = 0 }
+            $text = $text + ", next in " + [math]::Round($remaining, 1) + " s"
+        } catch { }
+    }
+    $last = Get-JsonField -Document $health -Name "last_exit"
+    if ($null -ne $last) {
+        $code = Get-JsonField -Document $last -Name "exit_code"
+        $codeText = "unreadable"
+        if ($null -ne $code) {
+            try { $codeText = "0x" + ([uint32]$code).ToString("X8") } catch { $codeText = [string]$code }
+        }
+        $text = $text + "; last=" + (Get-JsonField -Document $last -Name "kind") +
+            " exit=" + $codeText +
+            " after " + (Get-JsonField -Document $last -Name "uptime_ms") + " ms (" +
+            (Get-JsonField -Document $last -Name "detail") + ")"
+    }
+    return $text
+}
+
 # ---------------------------------------------------------------- process helpers
 
 function Get-ProcessCpuSeconds {
@@ -401,6 +442,11 @@ function Invoke-Tray {
             $code = 3
             break
         }
+        # Windows PowerShell 5.1: `Start-Process -PassThru` returns a Process object whose
+        # `ExitCode` stays empty after `WaitForExit` unless the *process handle* was opened
+        # while the process was alive. Reading `.Handle` once here is that open (issue #7:
+        # every `tray ... exit ` line in the VM run was this, not a tray defect).
+        try { $null = $child.Handle } catch { Write-ReportLine ("[e2e] WARNING: could not open the tray process handle: " + $_.Exception.Message) }
         if (-not $child.WaitForExit(15000)) {
             Stop-Process -Id $child.Id -Force -ErrorAction SilentlyContinue
             Write-ReportLine ("[e2e] WARNING: blackwall-tray " + ($TrayArgs -join " ") + " did not exit within 15s")
@@ -472,6 +518,8 @@ function Invoke-Msi {
     Write-ReportLine ("[e2e] msiexec " + $argLine)
     $process = Start-Process -FilePath "msiexec.exe" -ArgumentList $argLine -Wait -PassThru
     if ($null -eq $process) { return -1 }
+    # Same 5.1 rule as Invoke-Tray: open the handle before `-Wait` reaps it, or `ExitCode` is empty.
+    try { $null = $process.Handle } catch { }
     return $process.ExitCode
 }
 
@@ -1033,6 +1081,9 @@ function Invoke-ConsolePipeline {
         Add-Check -Section $section -Name "console service starts" -Condition $false -Detail "Start-Process returned null" | Out-Null
         return
     }
+    # Windows PowerShell 5.1: `.Handle` must be opened while the child is alive, otherwise every
+    # later `$svcProcess.ExitCode` (the "service exited with code ..." failures) reads empty (issue #7).
+    try { $null = $script:svcProcess.Handle } catch { }
     Add-Info ("console service pid=" + $script:svcProcess.Id)
 
     $ready = Wait-ForCondition -Condition {
@@ -1062,14 +1113,33 @@ function Invoke-ConsolePipeline {
     $decoyPid = 0
     $decoyImage = ""
     if ($registryOk) {
-        $registry = Get-Content -Path $watchdogRegistry -Raw | ConvertFrom-Json
-        $decoys = @(Get-JsonField -Document $registry -Name "decoys")
-        if ($decoys.Count -ge 1) {
-            $decoyPid = [int](Get-JsonField -Document $decoys[0] -Name "pid")
-            $decoyImage = [string](Get-JsonField -Document $decoys[0] -Name "image")
+        # A decoy that was just replaced is briefly absent from the registry, and one that could
+        # not start is replaced on a backoff; give the service that window before failing the
+        # check, and say why it is not alive when it still is not (issue #7).
+        $script:liveDecoyPid = 0
+        $script:liveDecoyImage = ""
+        $decoyAlive = Wait-ForCondition -Condition {
+            if (-not (Test-Path $watchdogRegistry)) { return $false }
+            try { $document = Get-Content -Path $watchdogRegistry -Raw -ErrorAction Stop | ConvertFrom-Json } catch { return $false }
+            foreach ($entry in @(Get-JsonField -Document $document -Name "decoys")) {
+                $candidatePid = [int](Get-JsonField -Document $entry -Name "pid")
+                $candidateImage = [string](Get-JsonField -Document $entry -Name "image")
+                if ($candidatePid -gt 0 -and ($candidateImage -match 'blackwall-wd-\d+\.exe$') -and $null -ne (Get-Process -Id $candidatePid -ErrorAction SilentlyContinue)) {
+                    $script:liveDecoyPid = $candidatePid
+                    $script:liveDecoyImage = $candidateImage
+                    return $true
+                }
+            }
+            return $false
+        } -TimeoutSec 15
+        $decoyPid = $script:liveDecoyPid
+        $decoyImage = $script:liveDecoyImage
+        $watchdogHealth = Get-DecoyWatchdogSummary -Path (Join-Path $watchdogDir "health.json")
+        $decoyDetail = "pid=" + $decoyPid + " image=" + $decoyImage + "; " + $watchdogHealth
+        Add-Check -Section $section -Name "decoy watchdog process alive" -Condition $decoyAlive -Detail $decoyDetail | Out-Null
+        if (-not $decoyAlive) {
+            Write-ReportLine ("[e2e] decoy watchdog is not alive: " + $watchdogHealth)
         }
-        $decoyAlive = ($null -ne (Get-Process -Id $decoyPid -ErrorAction SilentlyContinue))
-        Add-Check -Section $section -Name "decoy watchdog process alive" -Condition ($decoyAlive -and ($decoyImage -match 'blackwall-wd-\d+\.exe$')) -Detail ("pid=" + $decoyPid + " image=" + $decoyImage) | Out-Null
     }
 
     # Canaries.
@@ -1090,6 +1160,8 @@ function Invoke-ConsolePipeline {
         Add-Check -Section $section -Name "simulator starts" -Condition $false -Detail "Start-Process returned null" | Out-Null
         return
     }
+    # 5.1: open the handle while it lives, or the "simulator exited with code" text is blank (issue #7).
+    try { $null = $script:simProcess.Handle } catch { }
     $simPid = $script:simProcess.Id
     Add-Info ("simulator pid=" + $simPid)
 
@@ -1270,6 +1342,7 @@ function Invoke-WatchdogScenario {
         Add-Check -Section $Section -Name "watchdog simulator starts" -Condition $false -Detail "Start-Process returned null" | Out-Null
         return
     }
+    try { $null = $script:simProcess.Handle } catch { }
     $watchdogSimPid = $script:simProcess.Id
 
     $attributed = Wait-ForCondition -Condition {
@@ -1314,6 +1387,8 @@ function Measure-IdleBudget {
     if (-not [string]::IsNullOrWhiteSpace($TrayPath) -and (Test-Path $TrayPath)) {
         try {
             $script:trayProcess = Start-Process -FilePath $TrayPath -PassThru
+            # 5.1: the "exited immediately ... exit " detail needs the handle opened now (issue #7).
+            try { $null = $script:trayProcess.Handle } catch { }
             Start-Sleep -Seconds 4
             if ($script:trayProcess.HasExited) {
                 Add-Skip -Section $Section -Name "tray idle Working Set" -Detail ("blackwall-tray.exe exited immediately (no interactive desktop?): exit " + $script:trayProcess.ExitCode)
@@ -1434,7 +1509,11 @@ function Invoke-UninstallSection {
     Write-ReportLine ("[e2e] msiexec " + $argLine)
     $process = Start-Process -FilePath "msiexec.exe" -ArgumentList $argLine -Wait -PassThru
     $exitCode = -1
-    if ($null -ne $process) { $exitCode = $process.ExitCode }
+    # Same 5.1 rule: open the handle before `-Wait` lets the OS reap it (issue #7).
+    if ($null -ne $process) {
+        try { $null = $process.Handle } catch { }
+        $exitCode = $process.ExitCode
+    }
     $uninstalled = Add-Check -Section $section -Name "MSI uninstalls" -Condition (Test-MsiSuccess -ExitCode $exitCode) -Detail ("msiexec exit " + $exitCode + ", log " + $uninstallLog)
     if (-not $uninstalled) {
         Show-LogTail -Path $uninstallLog -Lines 30

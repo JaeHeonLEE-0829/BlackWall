@@ -1650,6 +1650,10 @@ pub(crate) fn run_service_loop(
     // 4a. Decoy watchdogs (`KilledProcessCanary`).
     let watchdog_attributor = build_kill_attributor(&config, recent_processes.clone(), &logger);
     let mut watchdogs = WatchdogSupervisor::new();
+    // When a lost decoy is replaced, and when the loop has to stop trying (issue #7).
+    let mut decoy_policy = watchdog::RestartPolicy::new();
+    // The last health record written, so the 250 ms poll does not rewrite it for nothing.
+    let mut decoy_health_cache: Option<blackwall_core::decoy::DecoyHealthFile> = None;
     let mut decoy_spawner: Option<watchdog::PlatformDecoySpawner> = None;
     if !config.watchdog {
         logger.info(
@@ -1665,9 +1669,18 @@ pub(crate) fn run_service_loop(
         match watchdog::PlatformDecoySpawner::new(&config.watchdog_dir) {
             Ok(spawner) => {
                 for id in 1..=config.watchdog_count {
-                    spawn_decoy(&spawner, &mut watchdogs, id, &logger);
+                    if spawn_decoy(&spawner, &mut watchdogs, id, &logger, now_ms()) {
+                        decoy_policy.record_restart();
+                    }
                 }
                 publish_decoys(&config, &watchdogs, &logger);
+                write_decoy_health(
+                    &config,
+                    &watchdogs,
+                    &decoy_policy,
+                    &mut decoy_health_cache,
+                    &logger,
+                );
                 decoy_spawner = Some(spawner);
             }
             Err(err) => logger.warn("watchdog_unavailable", &[("detail", err)]),
@@ -1762,6 +1775,7 @@ pub(crate) fn run_service_loop(
     let mut last_isolation_check = Instant::now();
     let mut last_retention = Instant::now();
     let mut watchdog_kills = 0u64;
+    let mut decoy_ends = 0u64;
     let mut recovery_commands = 0u64;
     // Decoy self-heal: a decoy that a legitimate tool removed (Defender quarantine, a sync
     // client rewriting the folder, the user emptying it) is re-created, at a bounded rate and
@@ -1948,27 +1962,63 @@ pub(crate) fn run_service_loop(
             );
         }
 
-        // Decoy watchdog: a decoy that disappeared without being asked to was killed.
+        // Decoy watchdog: a decoy that disappeared without being asked to was killed — unless
+        // its own exit code says nobody killed it (issue #7).
         if last_watchdog_poll.elapsed() >= Duration::from_millis(watchdog::WATCHDOG_POLL_MS) {
             last_watchdog_poll = Instant::now();
             let now = now_ms();
-            let killed = watchdogs.poll(now);
-            if !killed.is_empty() {
-                watchdog_kills += killed.len() as u64;
+            if watchdogs.note_healthy(now) > 0 {
+                decoy_policy.on_healthy();
+                logger.info(
+                    "watchdog_recovered",
+                    &[("uptime_ms", watchdog::HEALTHY_UPTIME_MS.to_string())],
+                );
+            }
+            let ended = watchdogs.poll(now);
+            if !ended.is_empty() {
+                watchdog_kills += ended
+                    .iter()
+                    .filter(|event| event.exit().is_external())
+                    .count() as u64;
+                decoy_ends += ended
+                    .iter()
+                    .filter(|event| !event.exit().is_external())
+                    .count() as u64;
                 handle_watchdog_events(
-                    killed,
+                    ended,
                     &mut watchdogs,
                     &watchdog_attributor,
                     &WatchdogContext {
                         config: &config,
                         state: &state,
                         logger: &logger,
-                        spawner: decoy_spawner.as_ref(),
                         upgrade_marker: Some(app_update_paths.handoff().as_path()),
                     },
-                    now,
+                    &mut decoy_policy,
                 );
             }
+            // Replace what is gone, when the policy's clock allows it: a decoy that keeps
+            // ending on its own waits longer each time and the breaker stops the fast loop.
+            if let Some(spawner) = decoy_spawner.as_ref() {
+                if watchdogs.specs().len() < config.watchdog_count as usize
+                    && decoy_policy.is_due(now)
+                {
+                    let id = watchdogs.next_id();
+                    if spawn_decoy(spawner, &mut watchdogs, id, &logger, now) {
+                        decoy_policy.record_restart();
+                    } else {
+                        let decision = decoy_policy.on_spawn_failure(now);
+                        log_restart_decision(&logger, &decision, &decoy_policy);
+                    }
+                }
+            }
+            write_decoy_health(
+                &config,
+                &watchdogs,
+                &decoy_policy,
+                &mut decoy_health_cache,
+                &logger,
+            );
         }
 
         // Lane audit (hardening wave 20): the same cycle `--ipc-lane-audit` runs once.
@@ -2185,8 +2235,16 @@ pub(crate) fn run_service_loop(
     record_step("stop_new_work");
     if decoy_spawner.is_some() {
         watchdogs.stop_all();
-        // Publish an empty registry so tooling never sees a stale decoy PID.
+        // Publish an empty registry so tooling never sees a stale decoy PID, and the last
+        // health state so the doctor knows why the watchdog last stopped a decoy.
         publish_decoys(&config, &watchdogs, &logger);
+        write_decoy_health(
+            &config,
+            &watchdogs,
+            &decoy_policy,
+            &mut decoy_health_cache,
+            &logger,
+        );
     }
     record_step("stop_decoys");
     if let Some(mut bridge) = flt_bridge.take() {
@@ -2231,6 +2289,8 @@ pub(crate) fn run_service_loop(
             ("etw_canary_writes", etw_canary_writes.to_string()),
             ("recovery_disable_commands", recovery_commands.to_string()),
             ("watchdog_kills", watchdog_kills.to_string()),
+            ("decoy_ends", decoy_ends.to_string()),
+            ("decoy_restarts", decoy_policy.restarts().to_string()),
             ("decoy_heals", decoy_heals.to_string()),
             (
                 "flt_events",
@@ -2342,12 +2402,16 @@ fn build_kill_attributor(
 }
 
 /// Starts one decoy and hands it to the supervisor.
+///
+/// `true` when a decoy process exists and is now watched; `false` when it could not be started
+/// (the caller counts that against the restart policy).
 fn spawn_decoy(
     spawner: &watchdog::PlatformDecoySpawner,
     supervisor: &mut WatchdogSupervisor,
     id: u32,
     logger: &Arc<Logger>,
-) {
+    started_at_ms: u64,
+) -> bool {
     let image = spawner
         .dir()
         .join(format!("{}-{id}.exe", watchdog::DECOY_PREFIX));
@@ -2362,11 +2426,97 @@ fn spawn_decoy(
                     ("image", image.display().to_string()),
                 ],
             );
-            supervisor.adopt(watchdog::DecoySpec::new(id, pid, image), handle);
+            supervisor.adopt(
+                watchdog::DecoySpec::new(id, pid, image),
+                handle,
+                started_at_ms,
+            );
+            true
         }
-        Err(err) => logger.warn(
-            "watchdog_spawn_failed",
-            &[("decoy_id", id.to_string()), ("detail", err)],
+        Err(err) => {
+            logger.warn(
+                "watchdog_spawn_failed",
+                &[("decoy_id", id.to_string()), ("detail", err)],
+            );
+            false
+        }
+    }
+}
+
+/// Writes the watchdog's own state beside the registry (`--doctor` and the VM test read it).
+///
+/// The file is rewritten when something actually changed, and once per
+/// [`watchdog::HEALTH_REFRESH_MS`] so its stamp and countdown stay honest: the poll runs every
+/// 250 ms and this must not become its own I/O load.
+fn write_decoy_health(
+    config: &ServiceConfig,
+    supervisor: &WatchdogSupervisor,
+    policy: &watchdog::RestartPolicy,
+    cache: &mut Option<blackwall_core::decoy::DecoyHealthFile>,
+    logger: &Arc<Logger>,
+) {
+    let now = now_ms();
+    let live = supervisor.specs();
+    let health = watchdog::health_record(now, config.watchdog_count, &live, policy);
+    if let Some(previous) = cache.as_ref() {
+        let unchanged = previous.target == health.target
+            && previous.decoys == health.decoys
+            && previous.consecutive_failures == health.consecutive_failures
+            && previous.suspended == health.suspended
+            && previous.restarts == health.restarts
+            && previous.kills == health.kills
+            && previous.ends == health.ends
+            && previous.last_exit == health.last_exit;
+        let fresh = now.saturating_sub(previous.updated_at_ms) < watchdog::HEALTH_REFRESH_MS;
+        if unchanged && fresh {
+            return;
+        }
+    }
+    match watchdog::publish_health(&config.watchdog_dir, &health) {
+        Ok(()) => *cache = Some(health),
+        Err(err) => logger.warn("watchdog_health_failed", &[("detail", err)]),
+    }
+}
+
+/// Says what the restart policy decided, once per death.
+fn log_restart_decision(
+    logger: &Arc<Logger>,
+    decision: &watchdog::RestartDecision,
+    policy: &watchdog::RestartPolicy,
+) {
+    match decision {
+        watchdog::RestartDecision::Now => {}
+        watchdog::RestartDecision::At(at_ms) => logger.info(
+            "watchdog_restart_deferred",
+            &[
+                ("next_attempt_at_ms", at_ms.to_string()),
+                ("in_ms", at_ms.saturating_sub(now_ms()).to_string()),
+                (
+                    "consecutive_failures",
+                    policy.consecutive_failures().to_string(),
+                ),
+                (
+                    "detail",
+                    policy
+                        .last_exit()
+                        .map(|exit| exit.describe())
+                        .unwrap_or_default(),
+                ),
+            ],
+        ),
+        watchdog::RestartDecision::Suspended { failures } => logger.warn(
+            "watchdog_suspended",
+            &[
+                ("consecutive_failures", failures.to_string()),
+                ("retry_in_ms", watchdog::SUSPENDED_RETRY_MS.to_string()),
+                (
+                    "detail",
+                    policy
+                        .last_exit()
+                        .map(|exit| exit.describe())
+                        .unwrap_or_default(),
+                ),
+            ],
         ),
     }
 }
@@ -2404,47 +2554,66 @@ struct WatchdogContext<'a> {
     config: &'a ServiceConfig,
     state: &'a Service,
     logger: &'a Arc<Logger>,
-    spawner: Option<&'a watchdog::PlatformDecoySpawner>,
     /// Upgrade hand-off marker: while it is in force, a dead decoy is the installer's doing.
     upgrade_marker: Option<&'a std::path::Path>,
 }
 
-/// Acts on the decoys that died without being asked to.
+/// Acts on the decoys that are gone.
+///
+/// Only a death that points at another process is attributed and scored; a decoy that ended on
+/// its own is logged with its exit code and counted against the restart policy, and nobody is
+/// frozen for it (issue #7).
 fn handle_watchdog_events(
     events: Vec<WatchdogEvent>,
     supervisor: &mut WatchdogSupervisor,
     attributor: &watchdog::ChainedAttributor,
     context: &WatchdogContext<'_>,
-    now: u64,
+    policy: &mut watchdog::RestartPolicy,
 ) {
     let WatchdogContext {
         config,
         state,
         logger,
-        spawner,
         upgrade_marker,
     } = *context;
     for event in events {
-        let WatchdogEvent::Killed {
-            decoy,
-            detected_at_ms,
-        } = event;
-        logger.warn(
-            "watchdog_killed",
-            &[
-                ("decoy_id", decoy.id.to_string()),
-                ("decoy_pid", decoy.pid.to_string()),
-                ("image", decoy.image.display().to_string()),
-            ],
-        );
+        let decoy = event.decoy().clone();
+        let exit = event.exit().clone();
+        let detected_at_ms = match &event {
+            WatchdogEvent::Killed { detected_at_ms, .. }
+            | WatchdogEvent::Ended { detected_at_ms, .. } => *detected_at_ms,
+        };
+        let mut fields = vec![
+            ("decoy_id", decoy.id.to_string()),
+            ("decoy_pid", decoy.pid.to_string()),
+            ("image", decoy.image.display().to_string()),
+            ("kind", exit.kind().to_string()),
+            ("uptime_ms", exit.uptime_ms().to_string()),
+            ("detail", exit.describe()),
+        ];
+        if let Some(code) = exit.code() {
+            fields.push(("exit_code", format!("0x{code:08X}")));
+        }
+        match &event {
+            WatchdogEvent::Killed { .. } => logger.warn("watchdog_killed", &fields),
+            WatchdogEvent::Ended { .. } => {
+                fields.push((
+                    "policy",
+                    "not attributed: a decoy that ends on its own freezes nothing".to_string(),
+                ));
+                logger.warn("watchdog_decoy_ended", &fields);
+            }
+        }
 
         // An upgrade in flight explains this death: `msiexec` stops the service, the decoys
         // go with it, and a fresh `msiexec.exe` would otherwise be the perfect suspect
         // (KH-023's rule is that a *wrong* guess freezes an innocent program — and here the
         // innocent program is the installer that is replacing BlackWall). The event is still
-        // logged above; only the attribution and the response are withheld.
+        // logged above; only the attribution and the response are withheld, and the death is
+        // not charged to the restart policy either (it is the installer's doing, not a sign
+        // that this host cannot run a decoy).
         if let Some(marker) = upgrade_marker {
-            if let Some(handoff) = blackwall_core::upgrade::active_handoff(marker, now) {
+            if let Some(handoff) = blackwall_core::upgrade::active_handoff(marker, detected_at_ms) {
                 logger.warn(
                     "watchdog_kill_suppressed_upgrade",
                     &[
@@ -2453,51 +2622,55 @@ fn handle_watchdog_events(
                         ("handoff", handoff.describe()),
                     ],
                 );
-                if let Some(spawner) = spawner {
-                    spawn_decoy(spawner, supervisor, decoy.id, logger);
-                }
+                let decision =
+                    policy.on_suppressed_death(decoy.id, decoy.pid, detected_at_ms, exit);
+                supervisor.forget(decoy.pid);
+                publish_decoys(config, supervisor, logger);
+                log_restart_decision(logger, &decision, policy);
                 continue;
             }
         }
 
-        match attributor.attribute(&decoy, detected_at_ms) {
-            KillAttribution::Unique(pid) => {
-                logger.warn(
-                    "watchdog_kill_attributed",
+        if matches!(event, WatchdogEvent::Killed { .. }) {
+            match attributor.attribute(&decoy, detected_at_ms) {
+                KillAttribution::Unique(pid) => {
+                    logger.warn(
+                        "watchdog_kill_attributed",
+                        &[
+                            ("decoy_pid", decoy.pid.to_string()),
+                            ("suspect_pid", pid.to_string()),
+                        ],
+                    );
+                    policy.set_last_suspect(pid);
+                    // The runtime resolves the image from the process tree; an empty path here
+                    // only means "let the OS say which executable this is".
+                    let verdict =
+                        state.on_watchdog_kill(ProcessId(pid), Path::new(""), detected_at_ms);
+                    log_verdict(logger, &verdict);
+                }
+                KillAttribution::Ambiguous(count) => logger.warn(
+                    "watchdog_kill_unattributed",
                     &[
                         ("decoy_pid", decoy.pid.to_string()),
-                        ("suspect_pid", pid.to_string()),
+                        ("reason", "ambiguous".to_string()),
+                        ("candidates", count.to_string()),
                     ],
-                );
-                // The runtime resolves the image from the process tree; an empty path here
-                // only means "let the OS say which executable this is".
-                let verdict = state.on_watchdog_kill(ProcessId(pid), Path::new(""), now);
-                log_verdict(logger, &verdict);
+                ),
+                KillAttribution::Unknown => logger.warn(
+                    "watchdog_kill_unattributed",
+                    &[
+                        ("decoy_pid", decoy.pid.to_string()),
+                        ("reason", "no_candidate".to_string()),
+                    ],
+                ),
             }
-            KillAttribution::Ambiguous(count) => logger.warn(
-                "watchdog_kill_unattributed",
-                &[
-                    ("decoy_pid", decoy.pid.to_string()),
-                    ("reason", "ambiguous".to_string()),
-                    ("candidates", count.to_string()),
-                ],
-            ),
-            KillAttribution::Unknown => logger.warn(
-                "watchdog_kill_unattributed",
-                &[
-                    ("decoy_pid", decoy.pid.to_string()),
-                    ("reason", "no_candidate".to_string()),
-                ],
-            ),
         }
 
-        // Keep the pattern alive: replace the lost decoy (its id becomes free again).
+        let decision = policy.on_death(decoy.id, decoy.pid, detected_at_ms, exit);
+        // The replacement is started from the service loop when the policy's clock allows it.
         supervisor.forget(decoy.pid);
-        if let Some(spawner) = spawner {
-            let id = supervisor.next_id();
-            spawn_decoy(spawner, supervisor, id, logger);
-        }
         publish_decoys(config, supervisor, logger);
+        log_restart_decision(logger, &decision, policy);
     }
 }
 
