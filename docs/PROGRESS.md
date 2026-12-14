@@ -297,6 +297,8 @@ Tier 1(Linux) · Tier 2(`windows-latest`)는 컴파일·단위 테스트·스모
 **로컬 실측(리눅스, `FsTransport` E2E)**: keygen → 매니페스트 작성(96 KiB MSI) → sign → verify → check(스테이징) → 트레이 `--print-app-update`(풍선 1건) → 변조/절단/구버전/다른 키/비대 매니페스트 전부 거부, hand-off 0건.
 **Tier 2**: `windows-ci.yml` 스모크에 `Invoke-AppUpdateCheck` 추가 — Windows에서 **같은 전 과정** + 세 가지 거부 + 정책 파일·트레이 읽기를 실제 바이너리로 검증(CI Run: `CI_RUN_PLACEHOLDER`).
 
+**소유자 설정 경로(리뷰 반영)** — 소유자 PC에서는 BlackWall을 빌드·실행하지 않고, 네트워크 없는 VM에서는 `gh`를 쓸 수 없다는 두 제약을 함께 만족시키기 위해 `scripts/setup-app-update-key.ps1`의 **기본 경로를 openssl 호스트 안전 모드**로 바꿨다(`openssl genpkey -algorithm ed25519` → PKCS#8/SPKI DER의 마지막 32바이트에서 시드·공개키 추출, `-UseBlackwallBinary`는 개발 PC 전용 옵션). 이렇게 만든 시드로 서명하고 그 공개키로 검증되는 것을 로컬에서 실측했다. 공개키-개인키 일치와 빌드에 박힌 공개키 일치는 릴리즈 워크플로의 `--app-update-verify` 단계가 **배포 전에** 확인한다(`docs/RELEASE_SETUP.md` 1·2단계). VM 오프라인 확인은 `--app-update-url <DIR>`(로컬 릴리즈 폴더)로 안내한다.
+
 **남은 것** — ① 소유자 설정(키·워크플로·태그) ② VM에서 `--app-update-apply` 실기(실제 교체·서비스 재기동·트레이 복귀) `[PENDING_WINDOWS_HOST_VERIFY]` ③ GitHub Releases 실다운로드(TLS)는 네트워크 허용 뒤.
 
 

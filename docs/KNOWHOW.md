@@ -2480,7 +2480,14 @@
   - 소유자 수작업은 `scripts/setup-app-update-key.ps1` 하나로 접었다: 키 쌍 생성 → 공개키 파일에 기록 → GitHub Environment(`app-update-signing` + 필수 검토자) 생성 → `gh secret set`(stdin으로 넣어 프로세스 목록에도 안 남음). 그 뒤는 워크플로 파일 복사 + 커밋 + 태그뿐이다.
   - 릴리즈 워크플로는 **Environment의 필수 검토자**가 붙은 secret으로만 서명하고, 서명 뒤 `--app-update-verify`로 **그 빌드의 공개키**로 검증해 실패하면 릴리즈를 만들지 않는다(공개키 커밋을 잊은 상태로 배포되는 것을 막는 마지막 문).
   - 서비스 쪽에는 `--app-update-public-key`(신뢰 키 주입)를 두어 **VM E2E가 일회용 키 쌍으로 전 과정**을 돌 수 있게 했다(제품 키는 그대로 자리표시자).
-- **재발 방지 주의사항**: ① 신뢰 뿌리를 파일 하나로 두면 교체가 "1줄 커밋"이 된다 — 대신 **자리표시자를 명시적으로 거부**하라. ② 개인키는 `RUNNER_TEMP`에 쓰고 `finally`에서 지운다(로그·아티팩트·저장소 어디에도 남기지 않는다). ③ PowerShell 스크립트는 ASCII로 쓴다(PowerShell 5.1이 BOM 없는 파일을 ANSI로 읽는다 — KH-004).
+- **호스트 안전 키 생성 (이슈 #5 리뷰 반영)**: 소유자 규칙은 BlackWall을 VM 안에서만 빌드·실행하는 것인데, 그 VM에는 네트워크가 없어 `gh`로 Secret을 등록할 수 없다 → 키 생성과 Secret 등록이 **서로 다른 기계**에서 가능해야 한다. 서명 키는 결국 32바이트이므로 범용 도구로 만든다:
+  ```
+  openssl genpkey -algorithm ED25519 -out key.pem
+  openssl pkey -in key.pem -outform DER -out priv.der        # PKCS#8: 302e020100300506032b657004220420 + seed(32)
+  openssl pkey -in key.pem -pubout -outform DER -out pub.der # SPKI: 302a300506032b6570032100 + pubkey(32)
+  ```
+  **접두사를 검사하고 마지막 32바이트를 꺼낸다**(길이만 믿지 않는다). 이렇게 꺼낸 시드로 `--app-update-sign`, 그 공개키로 `--app-update-verify`가 통과하는 것을 로컬에서 실측했다 — `blackwall-svc`를 빌드·실행하지 않고도 제품이 쓰는 것과 **같은 키 쌍**을 만들 수 있다. 스크립트 기본값은 이 경로이고 `-UseBlackwallBinary`는 개발 PC 전용 옵션으로 분리했다. Git for Windows의 `openssl.exe`가 PATH에 없는 흔한 경우를 위해 후보 경로(`Program Files` 아래 `Git` 폴더의 `usr`·`mingw64` `bin`)를 순서대로 찾는다.
+- **재발 방지 주의사항**: ① 신뢰 뿌리를 파일 하나로 두면 교체가 "1줄 커밋"이 된다 — 대신 **자리표시자를 명시적으로 거부**하라. ② 개인키는 `RUNNER_TEMP`에 쓰고 `finally`에서 지운다(로그·아티팩트·저장소 어디에도 남기지 않는다). ③ PowerShell 스크립트는 ASCII로 쓴다(PowerShell 5.1이 BOM 없는 파일을 ANSI로 읽는다 — KH-004). ④ 시드 파일에 **줄바꿈을 넣지 마라**(`Set-Content -NoNewline`): 다른 도구가 읽을 때 64자가 아니게 된다. ⑤ 키를 만드는 기계와 Secret을 등록하는 기계가 다를 수 있다는 제약을 스크립트 설계에 반영하라(네트워크가 필요한 단계와 키 자료가 필요한 단계를 분리).
 
 ### [KH-168] 디코이의 죽음은 종료 코드가 지목한다 — 시작 실패와 외부 살해를 가르는 순서
 
