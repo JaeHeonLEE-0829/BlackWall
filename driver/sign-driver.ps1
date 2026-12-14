@@ -48,7 +48,9 @@
     `LocalMachine\TrustedPublisher`. On a real PC that is a lasting weakening of the
     machine's trust, and the driver is only ever loaded in a throwaway VM, so the
     script first asks the firmware who it is talking to (`Win32_ComputerSystem`
-    manufacturer/model, `Win32_ComputerSystemProduct`, `Win32_BIOS`) and **stops with
+    manufacturer/model, `Win32_ComputerSystemProduct` vendor/name/version, and the
+    `Win32_BIOS` *manufacturer* - not its serial number or BIOS version, which are asset
+    tags and firmware build strings rather than an identity, issue #3-1) and **stops with
     exit 4 when the answer is not a VM guest**. A hypervisor merely being present is
     deliberately not used as evidence: VBS/Hyper-V on a physical PC report that too.
     `-ConfirmVmGuest` asserts the guest identity by hand (a VM whose SMBIOS is
@@ -332,9 +334,18 @@ function Get-VirtualMachineEvidence {
     # Issue #2-1: "a hypervisor exists" is NOT evidence of a VM guest - Virtualization Based
     # Security and Hyper-V report that on a physical PC too, and a hypervisor *host* is a
     # real machine. Only the guest identity the firmware reports is used: the
-    # manufacturer/model of the computer system, the SMBIOS product name and the BIOS
-    # identity. An unreadable identity is reported as such (the caller then needs
-    # -ConfirmVmGuest), never turned into a guess.
+    # manufacturer/model of the computer system, the SMBIOS product vendor/name/version and
+    # the BIOS manufacturer. An unreadable identity is reported as such (the caller then
+    # needs -ConfirmVmGuest), never turned into a guess.
+    #
+    # Issue #3-1: the BIOS **serial number** and the BIOS **version** are deliberately not
+    # read any more. Those two fields hold asset tags, service tags and firmware build
+    # strings ("...VBOX...", "KVM", a vendor's "Xen" codename), and a physical PC whose
+    # serial or BIOS version happens to contain a token would have been judged a VM guest -
+    # which *opens* the gate on the machine the gate exists to protect. Only fields that
+    # name the machine's identity are compared, and every token is matched on a **word
+    # boundary** so "KVM" matches a field that says KVM, not "KVMX1234567" or a serial with
+    # the letters inside a longer word (issue #3-1).
     $evidence = New-Object psobject
     $evidence | Add-Member -MemberType NoteProperty -Name IsGuest -Value $false
     $evidence | Add-Member -MemberType NoteProperty -Name Vendor -Value ""
@@ -357,17 +368,31 @@ function Get-VirtualMachineEvidence {
     if ($null -ne $product) {
         $productText = ((([string]$product.Vendor) + " " + ([string]$product.Name) + " " + ([string]$product.Version))).Trim()
     }
+    # Issue #3-1: BIOS manufacturer only - `SerialNumber` and `SMBIOSBIOSVersion` are not
+    # read at all (see the comment above the function).
     $biosText = ""
     if ($null -ne $bios) {
-        $biosText = ((([string]$bios.Manufacturer) + " " + ([string]$bios.SMBIOSBIOSVersion) + " " + ([string]$bios.SerialNumber))).Trim()
+        if ($null -ne $bios.Manufacturer) { $biosText = ([string]$bios.Manufacturer).Trim() }
     }
     $evidence.Vendor = $vendor
     $evidence.Model = $model
     $evidence.Product = $productText
     $evidence.Bios = $biosText
 
-    $haystack = $vendor + " | " + $model + " | " + $productText + " | " + $biosText
-    if ([string]::IsNullOrWhiteSpace(($haystack -replace "\|", "").Trim())) {
+    # Each field is kept apart (label + text) so the log can say *which* field named the
+    # guest, and so a word-boundary match is made against one field rather than against a
+    # concatenation where a token could straddle two adjacent values (issue #3-1).
+    $fields = @(
+        @{ Label = "system manufacturer"; Text = $vendor },
+        @{ Label = "system model"; Text = $model },
+        @{ Label = "product vendor/name/version"; Text = $productText },
+        @{ Label = "BIOS manufacturer"; Text = $biosText }
+    )
+    $readable = 0
+    foreach ($field in $fields) {
+        if (-not [string]::IsNullOrWhiteSpace([string]$field.Text)) { $readable = $readable + 1 }
+    }
+    if ($readable -eq 0) {
         $evidence.Detection = "unknown: the machine identity could not be read"
         return $evidence
     }
@@ -393,7 +418,17 @@ function Get-VirtualMachineEvidence {
     )
     $matched = @()
     foreach ($token in $tokens) {
-        if ($haystack -match [regex]::Escape($token)) { $matched += $token }
+        # \b on both ends: the token must stand alone in the field. `-match` is
+        # case-insensitive by default, so `VBOX` also matches `VBox`.
+        $pattern = "\b" + [regex]::Escape($token) + "\b"
+        foreach ($field in $fields) {
+            $text = [string]$field.Text
+            if ([string]::IsNullOrWhiteSpace($text)) { continue }
+            if ($text -match $pattern) {
+                $hit = $token + " (" + [string]$field.Label + ")"
+                if ($matched -notcontains $hit) { $matched += $hit }
+            }
+        }
     }
     if ($matched.Count -gt 0) {
         $evidence.IsGuest = $true
@@ -480,10 +515,11 @@ $vm = Get-VirtualMachineEvidence
 $releaseCertificate = (-not [string]::IsNullOrWhiteSpace($PfxPath)) -or (-not [string]::IsNullOrWhiteSpace($CertThumbprint))
 $machineTrust = -not [bool]$NoTrust
 if ($vm.IsGuest) {
-    Write-Step ("vm guest = TRUE (" + $vm.Detection + "); manufacturer='" + $vm.Vendor + "' model='" + $vm.Model + "'")
+    Write-Step ("vm guest = TRUE (" + $vm.Detection + "); manufacturer='" + $vm.Vendor + "' model='" + $vm.Model + "' product='" + $vm.Product + "' bios='" + $vm.Bios + "'")
 } else {
-    Write-Step ("vm guest = FALSE (" + $vm.Detection + "); manufacturer='" + $vm.Vendor + "' model='" + $vm.Model + "' bios='" + $vm.Bios + "'")
+    Write-Step ("vm guest = FALSE (" + $vm.Detection + "); manufacturer='" + $vm.Vendor + "' model='" + $vm.Model + "' product='" + $vm.Product + "' bios='" + $vm.Bios + "'")
 }
+Write-Step "vm guest identity fields compared: system manufacturer, system model, product vendor/name/version, BIOS manufacturer (BIOS serial number and BIOS version are not compared; tokens match on word boundaries - issue #3-1)"
 if ($ConfirmVmGuest) {
     Write-Step "vm guest = CONFIRMED by -ConfirmVmGuest (the caller asserts this computer is a throwaway VM)"
 }

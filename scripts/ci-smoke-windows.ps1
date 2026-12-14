@@ -1097,20 +1097,40 @@ function Invoke-DriverBuild {
         # sign-driver.ps1 exits 3 when signtool.exe is absent (runner without the SDK), so
         # the toolchain-absent case is a SKIP like the driver build itself.
         #
-        # `-ConfirmVmGuest` (BlackWall issue #2-1): sign-driver.ps1 refuses to run on a
-        # machine that does not identify itself as a virtual machine guest, because a test
-        # run trusts a self-signed certificate machine-wide. A GitHub-hosted runner is a
-        # throwaway Azure VM (Win32_ComputerSystem reports Model='Virtual Machine') *and*
-        # is thrown away after the job, so the guest identity is asserted explicitly here:
-        # the gate must never depend on how one runner image spells its SMBIOS.
+        # `-ConfirmVmGuest` (BlackWall issue #2-1, narrowed by issue #3-2): sign-driver.ps1
+        # refuses to run on a machine that does not identify itself as a virtual machine
+        # guest, because a test run trusts a self-signed certificate machine-wide. A
+        # GitHub-hosted runner is a throwaway Azure VM (Win32_ComputerSystem reports
+        # Model='Virtual Machine') *and* is thrown away after the job, so on CI the guest
+        # identity is asserted explicitly: the gate must never depend on how one runner
+        # image spells its SMBIOS.
+        #
+        # Issue #3-2: the switch is passed **only when this really is GitHub Actions**
+        # (`GITHUB_ACTIONS=true`). Passing it unconditionally meant that an operator who ran
+        # this smoke from an elevated prompt on their own PC skipped the gate and got the test
+        # certificate into LocalMachine\Root and LocalMachine\TrustedPublisher. Off CI the
+        # signer's own firmware detection decides, and its refusal (exit 4) is reported as a
+        # SKIP: this machine is not where the driver step is meant to run, and the correct
+        # outcome is that nothing was trusted.
         $signedOk = $false
         $signScript = Join-Path $repoRoot "driver\sign-driver.ps1"
+        $onGitHubActions = ($env:GITHUB_ACTIONS -eq "true")
         if (-not (Test-Path $signScript)) {
             Write-Summary "[smoke] SKIP driver signing: driver\sign-driver.ps1 not found"
         } else {
+            # Named splatting needs a hashtable: an array splats its elements as *positional*
+            # arguments, so the literal `-DriverDir` would have landed in `$DriverDir` and the
+            # path in the next parameter. The switch goes in only on CI (issue #3-2).
+            $signParams = @{ DriverDir = $driverOut }
+            if ($onGitHubActions) {
+                $signParams["ConfirmVmGuest"] = $true
+                Write-Summary "[smoke] driver signing: VM guest asserted (-ConfirmVmGuest) because GITHUB_ACTIONS=true"
+            } else {
+                Write-Summary "[smoke] driver signing: no -ConfirmVmGuest (GITHUB_ACTIONS is not 'true'); sign-driver.ps1's firmware detection decides and refuses on a physical PC"
+            }
             $signExit = 1
             try {
-                & $signScript -DriverDir $driverOut -ConfirmVmGuest
+                & $signScript @signParams
                 $signExit = $LASTEXITCODE
             } catch {
                 Write-Summary ("[smoke] driver signing threw: " + $_.Exception.Message + " at " + $_.InvocationInfo.PositionMessage)
@@ -1122,6 +1142,8 @@ function Invoke-DriverBuild {
             }
             if ($signExit -eq 3) {
                 Write-Summary "[smoke] SKIP driver signing: signtool.exe or a certificate store is not available on this runner (reason in sign.log)"
+            } elseif ($signExit -eq 4 -and -not $onGitHubActions) {
+                Write-Summary "[smoke] SKIP driver signing: sign-driver.ps1 refused (exit 4) because this computer is not a VM guest; the test certificate was NOT trusted here (issue #3-2)"
             } else {
                 Assert-True -Condition ($signExit -eq 0) -Message ("blackwall_flt.sys is signed and the signature verifies (signer exit " + $signExit + ")") | Out-Null
                 $signedOk = ($signExit -eq 0)

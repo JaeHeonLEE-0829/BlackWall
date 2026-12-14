@@ -174,10 +174,12 @@
 | [KH-152](#kh-152-복구-위저드의-작업량은-키-파일-하나가-정한다--읽을-때-세어라) | 복구 위저드의 작업량은 키 파일 하나가 정한다 — 읽을 때 세어라 | `crates/blackwall-core/src/recover.rs`(`load_candidates`, `MAX_LOADED_CANDIDATES`) | `#security` `#performance` `#hardening` | 2026-12-14 |
 | [KH-153](#kh-153-스핀락이-올린-irql에서-페이징-가능한-이름을-읽지-마라--정책만-복사하고-이름은-락-밖에서-비교한다) | 스핀락이 올린 IRQL에서 페이징 가능한 이름을 읽지 마라 — 정책만 복사하고 이름은 락 밖에서 비교한다 | `driver/blackwall_flt/blackwall_policy.c`(`BwPolicyNameMayMatch`) | `#kernel` `#security` | 2026-12-14 |
 | [KH-154](#kh-154-fltsendmessage와-fltcloseclientport는-같은-변수의-주소를-공유해야-한다) | `FltSendMessage`와 `FltCloseClientPort`는 "같은 변수의 주소"를 공유해야 한다 | `driver/blackwall_flt/blackwall_comm.c`(`BwCommAskVerdict`, `BwDisconnectNotify`, `BwCommClose`), `blackwall_flt.h` | `#kernel` `#windows-api` | 2026-12-14 |
-| [KH-155](#kh-155-fltsendmessage의-replybuffer에는-filter_reply_header가-들어-있다--오프셋은-offsetof로-길이는-replylength로) | `FltSendMessage`의 `ReplyBuffer`에는 `FILTER_REPLY_HEADER`가 들어 있다 — 오프셋은 `offsetof`로, 길이는 `ReplyLength`로 | `driver/blackwall_flt/blackwall_comm.c`(`BwDecodeReply`), `blackwall_protocol.h`, `crates/blackwall-svc/src/flt_port.rs`(`encode_reply_frame`, `REPLY_BYTES`) | `#kernel` `#rust` `#windows-api` | 2026-12-14 |
+| [KH-155](#kh-155-fltsendmessage의-replybuffer에는-filter_reply_header가-들어-있다--오프셋은-offsetof로-길이는-replylength로) | `FltSendMessage`의 `ReplyBuffer`에는 `FILTER_REPLY_HEADER`가 들어 있다 — 오프셋은 `offsetof`로, 길이는 `ReplyLength`로 **`[PENDING_WINDOWS_HOST_VERIFY]`**(문서 해석, VM 실측 전) | `driver/blackwall_flt/blackwall_comm.c`(`BwDecodeReply`), `blackwall_protocol.h`, `crates/blackwall-svc/src/flt_port.rs`(`encode_reply_frame`, `REPLY_BYTES`) | `#kernel` `#rust` `#windows-api` | 2026-12-14 |
 | [KH-156](#kh-156-integritycheck는-명령줄이-아니라-pe-헤더가-증거다--dllcharacteristics를-읽어라) | `/INTEGRITYCHECK`는 명령줄이 아니라 PE 헤더가 증거다 — `DllCharacteristics`를 읽어라 | `driver/build-driver.ps1`(`Get-ImageDllCharacteristics`), `scripts/vm-test/driver-verify.ps1`, `blackwall_flt.vcxproj` | `#kernel` `#tooling` `#vm-test` | 2026-12-14 |
 | [KH-157](#kh-157-하이퍼바이저가-있다는-vm-게스트의-증거가-아니다--펌웨어-신원으로-판별하라) | "하이퍼바이저가 있다"는 VM 게스트의 증거가 아니다 — 펌웨어 신원으로 판별하라 | `driver/sign-driver.ps1`, `scripts/vm-test/driver-verify.ps1`(`Get-VirtualMachineEvidence`), `scripts/ci-smoke-windows.ps1` | `#vm-test` `#tooling` `#security` | 2026-12-14 |
 | [KH-158](#kh-158-지우는-경로-인자는-정규화화이트리스트기존-내용-검사-뒤에만-쓴다--그리고-만든-신뢰는-되돌리는-명령을-함께-준다) | 지우는 경로 인자는 정규화·화이트리스트·기존 내용 검사 뒤에만 쓴다 — 그리고 만든 신뢰는 되돌리는 명령을 함께 준다 | `scripts/vm-test/driver-verify.ps1`(`Resolve-SafeSandboxPath`), `driver/sign-driver.ps1`(`-CleanupCert`) | `#vm-test` `#security` `#tooling` | 2026-12-14 |
+| [KH-159](#kh-159-안전-스위치를-호출자가-조건-없이-넘기면-게이트는-없는-것과-같다--호출-조건은-환경-신호로-좁혀라) | 안전 스위치를 호출자가 조건 없이 넘기면 게이트는 없는 것과 같다 — 호출 조건은 환경 신호로 좁혀라 | `scripts/ci-smoke-windows.ps1`(운전자 서명 블록), `driver/sign-driver.ps1`(`-ConfirmVmGuest`) | `#tooling` `#security` `#vm-test` | 2026-12-14 |
+| [KH-160](#kh-160-powershell-배열-스플래팅은-위치-인자다--명명-인자는-해시테이블로-넘겨라) | PowerShell 배열 스플래팅(`@array`)은 위치 인자다 — 명명 인자는 해시테이블로 넘겨라 | `scripts/ci-smoke-windows.ps1`(`$signParams`), 모든 PS 스크립트의 조건부 인자 | `#tooling` `#powershell` | 2026-12-14 |
 
 ---
 
@@ -2286,15 +2288,21 @@
 
 ### [KH-155] `FltSendMessage`의 `ReplyBuffer`에는 `FILTER_REPLY_HEADER`가 들어 있다 — 오프셋은 `offsetof`로, 길이는 `ReplyLength`로
 
-- **작성일**: 2026-12-14
+> **상태 표기: `[PENDING_WINDOWS_HOST_VERIFY]`** — "헤더 포함 전체가 온다"는 **VM에서 아직 실측하지 않은 문서 해석**이다(2026-12-14 이슈 #3-3이 지적). 코드는 두 레이아웃을 모두 받으므로 어느 쪽이 오든 동작하지만, **어느 레이아웃이 실제로 오는지는 VM 실측으로만 확정된다.**
+
+- **작성일**: 2026-12-14 (2026-12-14 표기 보완 — 이슈 #3-3)
 - **관련 크레이트/파일**: `driver/blackwall_flt/blackwall_comm.c`(`BwDecodeReply`, `BwTryDecodeVerdict`), `blackwall_protocol.h`(`BW_REPLY_PACKET`), `crates/blackwall-svc/src/flt_port.rs`(`encode_reply_frame`, `REPLY_BYTES`)
-- **상황 / 증상**: 이슈 #1-4는 "커널 `ReplyBuffer`에는 본문만 오므로 `FIELD_OFFSET(BW_REPLY_PACKET, Verdict)`에서 읽으면 모든 응답이 잘못된 응답으로 처리되어 차단된다"고 추정했다. 실제로는 **본문이 아니라 헤더 포함 전체**가 오고, 현재 오프셋이 맞았다. 다만 그 추정이 사실이라면 증상은 "모든 카나리 쓰기 차단 + `BadReplies` 카운터"뿐이라 원인을 찾기 어렵다.
-- **원인**: 두 문서의 문장이 서로 다르게 읽힌다. `FltSendMessage` Remarks: "use **offsetof(REPLY_STRUCT, Data)** to locate the beginning of the Data structure within ReplyBuffer, and examine the **ReplyLength** output value to determine the actual number of bytes written by the user-mode application." 즉 커널이 받는 버퍼는 유저모드 `FilterReplyMessage`가 넘긴 `FILTER_REPLY_HEADER` + 본문 그대로이고, `ReplyLength`가 실제 기록된 바이트 수다.
+- **상황 / 증상**: 이슈 #1-4는 "커널 `ReplyBuffer`에는 본문만 오므로 `FIELD_OFFSET(BW_REPLY_PACKET, Verdict)`에서 읽으면 모든 응답이 잘못된 응답으로 처리되어 차단된다"고 추정했다. **WDK 문서(Remarks)는 헤더를 포함한 전체가 온다고 읽히고, 현재 오프셋(16)이 그 해석과 일치한다.** 다만 그 추정이 사실이었다면 증상은 "모든 카나리 쓰기 차단 + `BadReplies` 카운터"뿐이라 원인을 찾기 어렵다.
+- **원인**: 두 문서의 문장이 서로 다르게 읽힌다. `FltSendMessage` Remarks: "use **offsetof(REPLY_STRUCT, Data)** to locate the beginning of the Data structure within ReplyBuffer, and examine the **ReplyLength** output value to determine the actual number of bytes written by the user-mode application." 즉 커널이 받는 버퍼는 유저모드 `FilterReplyMessage`가 넘긴 `FILTER_REPLY_HEADER` + 본문 그대로이고, `ReplyLength`가 실제 기록된 바이트 수다. **반대 근거(이슈 #3-3)**: Microsoft의 scanner 미니필터 샘플은 커널에서 `replyLength = sizeof(SCANNER_REPLY)`로 받고 버퍼 맨 앞에서 본문을 읽는 것으로 알려져 있다. 그렇다면 실제로는 **본문만** 오고 두 번째 경로(오프셋 0)가 쓰이며 `verdict arrived without FILTER_REPLY_HEADER` 경고가 **나오는 쪽이 정상**이다. 어느 해석이 맞는지는 문서 문장만으로 갈리지 않으므로, 여기서는 **추론으로 표기**하고 실측으로 넘긴다.
 - **검증된 해결책**:
   - `BW_REPLY_PACKET`(= `FILTER_REPLY_HEADER` + `BW_VERDICT`, 32B)를 유지하고 `C_ASSERT(FIELD_OFFSET(BW_REPLY_PACKET, Verdict) == sizeof(FILTER_REPLY_HEADER))`로 오프셋을 컴파일 타임에 고정한다.
   - 디코더는 `BwTryDecodeVerdict`로 **필드 전부**(`Size`·`ProtocolVersion`·`DecisionId`·`Action`)를 검증하고, 문서 레이아웃(오프셋 16)을 먼저 시도한 뒤 **본문만 온 경우**(오프셋 0)도 같은 기준으로 받아 준다. 두 레이아웃은 첫 4바이트(헤더 `Status`=0 vs `Size`=16)로 절대 혼동되지 않는다 — 그 성질을 Rust 테스트로 고정했다.
   - 유저모드 프레임 조립을 플랫폼 독립 함수(`encode_reply_frame`)로 빼서 **리눅스 단위 테스트**가 오프셋을 고정한다(`the_reply_frame_keeps_the_verdict_after_the_filter_reply_header`).
-- **재발 방지 주의사항**: 이슈/리뷰의 추정이 WDK 문서와 다르면 **코드를 만지기 전에 문서부터 인용해 판정**하고, 맞더라도 "틀렸을 때 조용히 망가지는" 자리면 양쪽 해석을 필드 검증으로 받아 주는 방어를 둔다. 커널-유저 프로토콜은 항상 `C_ASSERT` + 리눅스 단위 테스트 두 겹으로 고정한다.
+- **`[PENDING_WINDOWS_HOST_VERIFY]` 실측 절차 (VM에서 이 순서로)**: `driver-verify.ps1` 실행 중 커널 추적(DebugView/WinDbg, `DPFLTR_WARNING_LEVEL`)에서 아래 문장을 찾아 **그 결과를 이 항목에 그대로 적는다**:
+  - `verdict arrived without FILTER_REPLY_HEADER reply_length=16` → **본문만 오는 레이아웃**이다. 문서 해석이 틀렸다는 뜻이므로 이 제목·결론을 그 사실로 고치고, 오프셋 16 경로를 "기본"으로 설명하지 않는다(같은 로그에서 `BadReplies=0`·카나리 차단·`flt_canary_blocked`가 정상인지 함께 확인).
+  - 문장이 없음 → **헤더 포함 레이아웃**이 맞다. `reply_length=32`가 남는지도 함께 적는다.
+  - 어느 쪽이든 **추론을 사실로 올려 적지 않고**, 확인한 문장과 값만 쓴다. 확인 뒤 이 표기를 지운다.
+- **재발 방지 주의사항**: 이슈/리뷰의 추정이 WDK 문서와 다르면 **코드를 만지기 전에 문서부터 인용해 판정**하고, 맞더라도 "틀렸을 때 조용히 망가지는" 자리면 양쪽 해석을 필드 검증으로 받아 주는 방어를 둔다. 커널-유저 프로토콜은 항상 `C_ASSERT` + 리눅스 단위 테스트 두 겹으로 고정한다. **문서 해석만으로 내린 결론에는 `[PENDING_WINDOWS_HOST_VERIFY]`를 붙이고, 어떤 로그의 어떤 문장을 보면 확정되는지까지 적어 둔다.**
 
 ### [KH-156] `/INTEGRITYCHECK`는 명령줄이 아니라 PE 헤더가 증거다 — `DllCharacteristics`를 읽어라
 
@@ -2315,10 +2323,11 @@
 - **상황 / 증상**: 드라이버를 실제로 올리는 스크립트(`driver-verify.ps1`)와 테스트 인증서를 머신 전체에 신뢰시키는 스크립트(`sign-driver.ps1`)가 **아무 확인 없이** 실제 PC에서도 그대로 진행됐다(이슈 #2-1).
 - **원인**: 흔히 쓰는 `Win32_Processor.VirtualizationFirmwareEnabled`/`HypervisorPresent`는 **게스트 여부**를 답하지 않는다. VBS(가상화 기반 보안)나 Hyper-V가 켜진 실제 PC에서도 참이고, 하이퍼바이저 **호스트**는 실제 머신이다. 반대로 "게스트 신원"은 펌웨어(SMBIOS)가 제조사·모델명에 직접 적어 두므로 그 값을 읽어야 한다.
 - **검증된 해결책**:
-  - `Win32_ComputerSystem`(Manufacturer/Model) + `Win32_ComputerSystemProduct`(Vendor/Name/Version) + `Win32_BIOS`(Manufacturer/SMBIOSBIOSVersion/SerialNumber)를 하나의 문자열로 모아 `VMware`, `VirtualBox`, `VBOX`, `innotek`, `QEMU`, `KVM`, `Xen`, `Parallels`, `Virtual Machine`(Hyper-V/Azure), `Hyper-V`, `Bochs`, `bhyve`, `OpenStack`, `Google Compute Engine`, `Amazon EC2`, `Droplet`, `HVM domU` 토큰으로 판정한다(`Get-CimInstance`, 실패 시 `Get-WmiObject`; `wmic`은 Windows 11 24H2에서 제거됨).
-  - 판별 결과와 근거 문자열을 **로그에 남긴다**(`manufacturer='' model=''`). 판별 불가는 "unknown"으로 말하고, 그때만 `-ConfirmVmGuest`(사람의 명시적 단언)를 받는다.
+  - `Win32_ComputerSystem`(Manufacturer/Model) + `Win32_ComputerSystemProduct`(Vendor/Name/Version) + `Win32_BIOS`(**Manufacturer만**)를 **필드별로 따로** 두고 `VMware`, `VirtualBox`, `VBOX`, `innotek`, `QEMU`, `KVM`, `Xen`, `Parallels`, `Virtual Machine`(Hyper-V/Azure), `Hyper-V`, `Bochs`, `bhyve`, `OpenStack`, `Google Compute Engine`, `Amazon EC2`, `Droplet`, `HVM domU` 토큰으로 판정한다(`Get-CimInstance`, 실패 시 `Get-WmiObject`; `wmic`은 Windows 11 24H2에서 제거됨).
+  - **증거는 '신원 필드'에서만, 짧은 토큰은 단어 경계로(이슈 #3-1)**: BIOS **일련번호(`SerialNumber`)와 BIOS 버전(`SMBIOSBIOSVersion`)은 비교하지 않는다.** 이 두 필드는 자산 태그·서비스 태그·펌웨어 빌드 문자열이라 실제 PC에서 `KVM`·`XEN`·`VBOX`가 **우연히 부분 일치**할 수 있고, 그 오판은 게이트를 **열어** 버리므로(보호하려는 기계에서) 위험한 방향의 오판이다. 토큰 비교는 `\b` + `[regex]::Escape($token)` + `\b` — `KVM`은 KVM이라 적힌 필드에만 맞고 `KVMX1234`에는 맞지 않는다. 필드를 하나로 합치지 않는 이유도 같다(인접한 두 값 사이에서 토큰이 걸칠 수 있다).
+  - 판별 결과와 근거를 **필드 이름과 함께** 로그에 남긴다(`guest identity matched: Virtual Machine (system model), Hyper-V (product vendor/name/version)` + `manufacturer='' model='' product='' bios=''`). 비교한 필드 목록과 "일련번호·BIOS 버전은 비교하지 않는다"도 한 줄 남긴다. 판별 불가는 "unknown"으로 말하고, 그때만 `-ConfirmVmGuest`(사람의 명시적 단언)를 받는다.
   - 실제 PC에서의 릴리스 서명 경로는 살린다: `-AllowNonVmHost` + 실제 인증서(`-PfxPath`/`-CertThumbprint`)만 허용하고, 이때 머신 신뢰 저장소는 **강제로 건드리지 않는다**(`-NoTrust`와 동일). 자체 서명 테스트 경로는 어떤 스위치로도 실제 PC에서 진행되지 않는다.
-  - CI(`windows-latest`)는 Azure VM이라 모델이 `Virtual Machine`으로 나오지만, 러너 이미지가 SMBIOS 표기를 바꾸면 게이트가 조용히 CI를 막는다 → `ci-smoke-windows.ps1`이 `-ConfirmVmGuest`를 **명시적으로** 넘겨 게이트가 이미지 표기에 의존하지 않게 했다.
+  - CI(`windows-latest`)는 Azure VM이라 모델이 `Virtual Machine`으로 나오지만, 러너 이미지가 SMBIOS 표기를 바꾸면 게이트가 조용히 CI를 막는다 → `ci-smoke-windows.ps1`은 **`$env:GITHUB_ACTIONS -eq 'true'`일 때만** `-ConfirmVmGuest`를 넘긴다(이슈 #3-2에서 "상시 전달"을 좁혔다. 상시 전달은 실제 PC에서 관리자 권한으로 돌린 스모크에서 게이트를 통째로 건너뛰게 했다 → KH-159).
 - **재발 방지 주의사항**: "위험한 일을 하는 스크립트"에는 ① 대상 환경을 **적극적으로 식별**하는 게이트 ② 식별 불가 시 **중단**(추측 금지) ③ 사람의 명시적 단언 스위치 ④ 그 스위치의 **범위 제한**(무엇까지 허용하는지)을 함께 넣어라. 그리고 게이트를 넣을 때 **CI가 그 스크립트를 어떻게 부르는지** 먼저 확인하라 — 여기서는 워크플로가 아니라 `ci-smoke-windows.ps1`이 유일한 호출자였다.
 
 ### [KH-158] 지우는 경로 인자는 정규화·화이트리스트·기존 내용 검사 뒤에만 쓴다 — 그리고 만든 신뢰는 되돌리는 명령을 함께 준다
@@ -2333,3 +2342,27 @@
   - 인증서는 `-CleanupCert`(스위치)로 되돌린다. `-CertThumbprint`가 있으면 그 인증서, 없으면 `-Subject`(기본 `CN=BlackWall Test Code Signing`)와 일치하는 것을 `CurrentUser\My`, `LocalMachine\Root`, `LocalMachine\TrustedPublisher`에서 제거하고, 쓰기 실패한 저장소가 있으면 exit 2로 알린다. 서명 성공 시 **지우는 명령줄을 thumbprint와 함께 출력**하고 `sign.log`에도 남긴다.
   - 정리 모드는 VM 게이트보다 **앞**에 둔다 — 실제 PC에서 잘못 신뢰한 인증서를 지우는 일은 오히려 실제 PC에서 필요하다.
 - **재발 방지 주의사항**: ① 인자를 받아 **삭제/덮어쓰기**하는 코드는 "정규화 → 화이트리스트 → 기존 내용 검사"를 함수 하나로 묶고, 거부 사유를 문장으로 돌려줘라(조용한 실패 금지) ② 환경을 바꾸는 스크립트(신뢰 저장소, 서비스 등록, 드라이버 로드)는 같은 스크립트 안에 **되돌리는 경로**를 함께 넣어라.
+
+### [KH-159] 안전 스위치를 호출자가 조건 없이 넘기면 게이트는 없는 것과 같다 — 호출 조건은 환경 신호로 좁혀라
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `scripts/ci-smoke-windows.ps1`(드라이버 서명 블록), `driver/sign-driver.ps1`(`-ConfirmVmGuest`, exit 4), `scripts/vm-test/driver-verify.ps1`
+- **상황 / 증상**: 이슈 #2에서 `sign-driver.ps1`·`driver-verify.ps1`에 "VM 게스트가 아니면 exit 4로 중단" 게이트를 넣었는데, 이슈 #3-2가 **유일한 호출자**를 지적했다: `ci-smoke-windows.ps1`이 서명기를 부를 때 `-ConfirmVmGuest`를 **항상** 넘겼고, 스크립트 자신은 자기가 CI 러너인지 확인하지 않았다. 그래서 빌드 도구가 있는 **실제 PC에서 관리자 권한으로** 스모크를 돌리면 판별을 통째로 건너뛰고 테스트 인증서가 `LocalMachine\Root`·`LocalMachine\TrustedPublisher`에 들어갔다 — #2 답글의 "실제 PC에서는 구조적으로 불가능"이 이 경로에서만은 성립하지 않았다.
+- **원인**: 게이트는 스크립트가 **스스로** 판별하도록 설계했는데, 그 스위치의 실제 의미는 "판별하지 말고 통과시켜라"(게이트 해제)였다. 이름은 `-ConfirmVmGuest`(게스트임을 확인한다)라서 호출자 입장에서는 **안전해 보였고**, "러너 이미지의 SMBIOS 표기가 바뀌어도 CI가 막히지 않게" 하려는 의도가 상시 전달로 굳었다. 게이트를 만든 사람과 호출자를 고친 사람이 같은 커밋에서 **호출 경로를 함께 보지 않은** 것이 원인이다.
+- **검증된 해결책**:
+  - 호출 조건을 **환경 신호**로 좁힌다: `$onGitHubActions = ($env:GITHUB_ACTIONS -eq "true")`일 때만 `-ConfirmVmGuest`를 넘기고, 그 사실과 아니면 "서명기 자체 판별에 맡긴다"를 **요약에 한 줄** 남긴다. 
+  - 비CI 실행에서 서명기가 **게이트 때문에 거부(exit 4)**하면 그건 실패가 아니라 **SKIP**이다 — 올바른 결과는 "아무것도 신뢰되지 않았다"이고, 스모크의 서명 단계는 원래 그 기계에서 돌릴 단계가 아니다. 문장에 "테스트 인증서는 여기서 신뢰되지 않았다"를 적는다.
+  - **CI에서는 exit 4를 SKIP으로 가리지 않는다**(`-and -not $onGitHubActions` 조건). CI는 항상 게스트를 단언하므로 거기서 exit 4가 나오면 그것은 진짜 회귀다 — 빨간불이어야 한다.
+  - 로그·요약에 **어느 경로로 갔는지**(`VM guest asserted (-ConfirmVmGuest) because GITHUB_ACTIONS=true` / `no -ConfirmVmGuest (GITHUB_ACTIONS is not 'true')`)를 남겨, 아티팩트만 보고 판단할 수 있게 한다.
+- **재발 방지 주의사항**: ① 게이트를 넣을 때 **호출자 전부를 `grep`해서** 스위치가 상시 전달되는 곳이 없는지 확인하라(여기서 호출자는 워크플로가 아니라 `ci-smoke-windows.ps1` 하나였다 — KH-157). ② 스위치 이름은 **무엇을 하는지**(게이트 해제)로 짓고, "확인"처럼 들리게 짓지 마라. ③ 자동화 신호(`GITHUB_ACTIONS`)와 사람의 단언은 **다른 조건**으로 다뤄라. ④ 거부를 SKIP으로 낮추는 예외는 **비CI에만** 한정하고, 그 예외가 CI까지 덮지 않는지 조건문을 눈으로 확인하라.
+
+### [KH-160] PowerShell 배열 스플래팅은 위치 인자다 — 명명 인자는 해시테이블로 넘겨라
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `scripts/ci-smoke-windows.ps1`(드라이버 서명 블록), 조건부 인자를 만드는 모든 `.ps1`
+- **상황 / 증상**: 이슈 #3-2로 `& $signScript -DriverDir $driverOut -ConfirmVmGuest`를 조건부 호출로 바꾸면서 `$signArgs = @("-DriverDir", $driverOut)` + `& $signScript @signArgs`로 적었다. 파싱은 통과하고 스크립트도 실행됐지만, 가짜 서명기로 실제 블록을 돌려 보니 서명기가 `DriverDir='-DriverDir'`로 받았다 — 인자가 **한 칸씩 밀려** 경로가 다음 파라미터(`-CertThumbprint`)로 들어갔고, 서명은 엉뚱한 이유로 실패했을 것이다. `-ConfirmVmGuest` 스위치도 위치 인자 문자열로 넘어가 **켜지지 않았다**.
+- **원인**: PowerShell의 `@변수` 스플래팅은 **배열이면 요소를 위치 인자로**, **해시테이블이면 키를 명명 인자로** 펼친다. `"-DriverDir"`은 파라미터 **이름**이 아니라 그냥 문자열 값이므로 첫 번째 위치 파라미터에 들어간다. 문법 오류가 아니라 **바인딩 의미**의 문제라 정적 검사(AST 파싱)로는 잡히지 않는다.
+- **검증된 해결책**:
+  - 명명 인자는 해시테이블로 만든다: `$signParams = @{ DriverDir = $driverOut }` → 조건이 맞으면 `$signParams["ConfirmVmGuest"] = $true` → `& $signScript @signParams`. PowerShell 5.1에서도 동작하고, 스위치에는 `$true`를 넣으면 된다.
+  - 호출 블록을 **가짜 실행 파일로 실제 실행하는 테스트**를 붙여 확인했다: `scripts/ci-smoke-windows.ps1`의 서명 블록을 AST(`IfStatementAst`)로 잘라 내고, 인자를 `$args`/`param`으로 찍는 가짜 `sign-driver.ps1`을 임시 `repoRoot`에 두고 네 경우(CI/비CI × exit 0/4)를 돌려 ① `-ConfirmVmGuest` 전달 여부 ② exit 4 → SKIP ③ CI에서 exit 4 → FAIL ④ 요약 문장을 고정했다.
+- **재발 방지 주의사항**: 인자를 **조건부로 조립해 외부 스크립트에 넘기는** 코드는 ① 해시테이블 스플래팅만 쓰고 ② 그 블록을 **가짜 대상으로 실제 실행**해 본다. "파싱이 통과했다"는 호출이 맞았다는 증거가 아니고, Windows 전용 스크립트는 CI에서 그 단계가 돌기 전까지 이 종류의 오류가 조용히 남는다.
