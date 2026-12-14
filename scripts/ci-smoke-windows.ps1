@@ -534,6 +534,58 @@ function Invoke-StaticChecks {
         Assert-True -Condition ($LASTEXITCODE -eq 0) -Message ("the VM guest gate refuses, asserts and forwards as designed, and is one text in three scripts (gate test exit " + $LASTEXITCODE + ")") | Out-Null
     }
 
+    # 1b2. The run-e2e helpers that only a VM would notice (BlackWall issue #8).
+    #      `run-e2e.ps1` runs on a throwaway VM guest only, so two defects in its helpers stayed
+    #      invisible to CI: Windows PowerShell 5.1 unrolled a one-element ARP array (`.Count` was
+    #      `$null` on a machine with one product) and an ACL failure printed a bare boolean. The
+    #      harness extracts the helpers from the script itself, seeds a throwaway HKCU key and
+    #      builds real folders with real DACLs (an inheriting one - the VM's state -, a hardened
+    #      one and one where Users holds Modify). Nothing is installed or started.
+    #
+    #      It is run **twice**: under `powershell.exe` (5.1, where the array defect exists) and
+    #      under the current host (pwsh 7). A helper that only passes in one of them is not fixed.
+    $helperTest = Join-Path $vmTestDir "Test-RunE2eHelpers.ps1"
+    if (-not (Test-Path $helperTest)) {
+        Write-Failure "scripts/vm-test/Test-RunE2eHelpers.ps1 is missing: the run-e2e helpers that issue #8 fixed would be unverified"
+    } else {
+        $hosts = @()
+        $windowsPowerShell = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+        if (Test-Path $windowsPowerShell) { $hosts += @{ Label = "5.1"; Exe = $windowsPowerShell } }
+        else { Write-Summary "[smoke] WARNING: Windows PowerShell 5.1 has no powershell.exe on this runner; the 5.1-only array defect cannot be re-run here" }
+        $hosts += @{ Label = "pwsh"; Exe = "" }
+
+        foreach ($hostSpec in $hosts) {
+            $helperOutput = ""
+            if ([string]::IsNullOrWhiteSpace($hostSpec.Exe)) {
+                $helperOutput = (& $helperTest -RepoRoot $repoRoot 2>&1 | Out-String)
+                $helperExit = $LASTEXITCODE
+            } else {
+                # Out-of-process so the test really runs in 5.1: `& powershell.exe -File ...` is
+                # the only way to execute a Windows PowerShell-only defect.
+                $argumentLine = ConvertTo-ArgumentLine @("-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", $helperTest, "-RepoRoot", $repoRoot)
+                $helperLine = Join-Path $artifactsDir ("run-e2e-helpers-" + $hostSpec.Label + "-" + $stamp + ".log")
+                $helperChild = Start-Process -FilePath $hostSpec.Exe -ArgumentList $argumentLine -PassThru -NoNewWindow -RedirectStandardOutput $helperLine -RedirectStandardError ($helperLine + ".err")
+                if ($null -eq $helperChild) {
+                    $helperExit = 99
+                    $helperOutput = "could not start " + $hostSpec.Exe
+                } else {
+                    if (-not $helperChild.WaitForExit(180000)) {
+                        Stop-Process -Id $helperChild.Id -Force -ErrorAction SilentlyContinue
+                        $helperExit = 98
+                    } else {
+                        $helperExit = $helperChild.ExitCode
+                    }
+                    if (Test-Path $helperLine) { $helperOutput = (Get-Content -Path $helperLine -Raw -ErrorAction SilentlyContinue) }
+                    if ($null -eq $helperOutput) { $helperOutput = "" }
+                }
+            }
+            foreach ($helperTextLine in ($helperOutput -split "`r?`n")) {
+                if (-not [string]::IsNullOrWhiteSpace($helperTextLine)) { Write-Summary ("[smoke] | [" + $hostSpec.Label + "] " + $helperTextLine) }
+            }
+            Assert-True -Condition ($helperExit -eq 0) -Message ("the run-e2e helpers keep the ARP array and name the ACL entry that fails, under " + $hostSpec.Label + " (helper test exit " + $helperExit + ")") | Out-Null
+        }
+    }
+
     # 1c. The PE import audit must itself be able to fail (BlackWall issue #6). A verifier that
     #     cannot fail is not a verifier: the self-test writes small synthetic PE images (a clean
     #     one, VCRUNTIME140.dll, MSVCP140.dll, api-ms-win-crt-*, ucrtbase.dll, a delay-load-only
@@ -674,6 +726,157 @@ function Invoke-StaticChecks {
         Assert-True -Condition ($wxsCode -match '<ComponentGroupRef Id="StartMenuComponents" />') -Message "a feature installs the Start-menu component group" | Out-Null
     }
 
+}
+
+function Invoke-IdleMemoryProbe {
+    # Issue #7, request 4: what an idle service actually costs, measured on this runner.
+    #
+    # The VM reported 20.21 MB Working Set against an 18 MB budget and 5.31 MB *Private* for the
+    # same build, which says most of the Working Set is not the service's own memory: Working Set
+    # counts every resident page, including the file-backed image pages of a statically linked
+    # (+crt-static, issue #6) executable, and those are shared and reclaimable. "Private" in Task
+    # Manager is commit charge, which is neither of those. So this probe samples three numbers for
+    # one idle console service:
+    #
+    #   * Working Set          (Get-Process WorkingSet64)      - resident, shared included,
+    #   * Working Set - Private (performance counter)           - resident and nobody else's,
+    #   * Private Bytes        (Get-Process PrivateMemorySize64)- committed, whether resident or not,
+    #
+    # plus the executable's size, so "the image pages are the baseline" is a number instead of a
+    # guess. Nothing is installed and nothing is frozen: this is a `--console` run against a
+    # throwaway folder, in the same mode the E2E's idle measurement uses.
+    param([int]$IdleSeconds = 12, [int]$Samples = 5)
+
+    $probeRoot = Join-Path $env:TEMP ("BlackWallMemoryProbe_" + $stamp)
+    Remove-DirectoryWithRetry -Path $probeRoot
+    $watchDir = Join-Path $probeRoot "watch"
+    $dataRoot = Join-Path $probeRoot "BlackWall"
+    $quarantineDir = Join-Path $dataRoot "Quarantine"
+    New-Item -ItemType Directory -Path $watchDir -Force | Out-Null
+    New-Item -ItemType Directory -Path $quarantineDir -Force | Out-Null
+    $probeOut = Join-Path $artifactsDir ("idle-memory-" + $stamp + ".log")
+    $probeErr = $probeOut + ".err"
+
+    # The same features the installed service runs (ETW, WFP, the decoy watchdog, the canaries):
+    # switching them off would measure a program nobody ships. No log file, so every line of the
+    # log is on stdout where this function can read it.
+    $probeArgs = @(
+        "--console",
+        "--watch-dir", $watchDir,
+        "--quarantine-dir", $quarantineDir,
+        "--intel-dir", (Join-Path $dataRoot "Intel"),
+        "--allowlist-file", (Join-Path $dataRoot "allowlist.json"),
+        "--max-seconds", [string]($IdleSeconds + 60),
+        "--no-log-file"
+    )
+    $probe = Start-Process -FilePath $svcExe -ArgumentList (ConvertTo-ArgumentLine $probeArgs) -PassThru -NoNewWindow -RedirectStandardOutput $probeOut -RedirectStandardError $probeErr
+    if ($null -eq $probe) {
+        Write-Failure "the idle memory probe could not start blackwall-svc.exe"
+        return
+    }
+    try {
+        # Wait for `ready`, then let it sit: the point is the steady state, not start-up.
+        $deadline = (Get-Date).AddSeconds(45)
+        $ready = $false
+        while ((Get-Date) -lt $deadline) {
+            if ($probe.HasExited) { break }
+            if (Test-Path $probeOut) {
+                $text = Get-Content -Path $probeOut -Raw -ErrorAction SilentlyContinue
+                if ($null -ne $text -and $text.Contains('msg="ready"')) { $ready = $true; break }
+            }
+            Start-Sleep -Milliseconds 250
+        }
+        if (-not $ready) {
+            Write-Summary ("[smoke] idle memory probe: the service never became ready (exit=" + $probe.HasExited + ")")
+            Show-LogTail -Path $probeErr -Lines 20
+            Write-Failure "the idle memory probe needs a running service"
+            return
+        }
+        $bootedAt = (Get-Date)
+        Start-Sleep -Seconds $IdleSeconds
+
+        $wsMax = 0.0
+        $wsPrivateMax = 0.0
+        $privateMax = 0.0
+        $privateWsMeasured = $false
+        for ($i = 1; $i -le $Samples; $i++) {
+            if ($probe.HasExited) { break }
+            try {
+                $probe.Refresh()
+                $wsMb = [math]::Round($probe.WorkingSet64 / 1MB, 2)
+                $privateMb = [math]::Round($probe.PrivateMemorySize64 / 1MB, 2)
+                if ($wsMb -gt $wsMax) { $wsMax = $wsMb }
+                if ($privateMb -gt $privateMax) { $privateMax = $privateMb }
+            } catch {
+                Write-Summary ("[smoke] idle memory probe: sample " + $i + " failed: " + $_.Exception.Message)
+            }
+            # "Working Set - Private" is the only counter that separates the process's own resident
+            # pages from the shared image pages in the total Working Set. It is optional: a runner
+            # with the performance counters disabled still gets the other two numbers.
+            try {
+                $counter = Get-Counter ("\Process(blackwall-svc)\Working Set - Private") -MaxSamples 1 -ErrorAction Stop
+                $value = [double]$counter.CounterSamples[0].CookedValue
+                $valueMb = [math]::Round($value / 1MB, 2)
+                if ($valueMb -gt $wsPrivateMax) { $wsPrivateMax = $valueMb }
+                $privateWsMeasured = $true
+            } catch {
+                # Not fatal: reported as "n/a" below.
+            }
+            Start-Sleep -Seconds 2
+        }
+
+        $privateWsValue = $null
+        if ($privateWsMeasured) { $privateWsValue = $wsPrivateMax }
+        $exeBytes = 0
+        if (Test-Path $svcExe) { $exeBytes = (Get-Item -Path $svcExe).Length }
+        $imageMb = [math]::Round($exeBytes / 1MB, 2)
+        $sharedMb = [math]::Round($wsMax - $wsPrivateMax, 2)
+        if (-not $privateWsMeasured) { $sharedMb = 0.0 }
+
+        $privateWsText = "n/a"
+        if ($privateWsMeasured) { $privateWsText = [string]$wsPrivateMax + " MB" }
+        Write-Summary ("[smoke] idle memory probe: exe=" + $imageMb + " MB on disk, working set=" + $wsMax + " MB (max of " + $Samples + " samples), working set private=" + $privateWsText + ", private bytes(commit)=" + $privateMax + " MB, shared/image in the working set=" + $sharedMb + " MB, after " + $IdleSeconds + " s idle")
+        $document = [ordered]@{
+            measured_at = (Get-Date).ToString("o")
+            idle_seconds = $IdleSeconds
+            samples = $Samples
+            exe_bytes = $exeBytes
+            exe_mb = $imageMb
+            working_set_mb = $wsMax
+            working_set_private_mb = $privateWsValue
+            private_bytes_mb = $privateMax
+            shared_image_mb = $sharedMb
+            feature_flags = ($probeArgs -join " ")
+            booted_at = $bootedAt.ToString("o")
+        }
+        $jsonPath = Join-Path $artifactsDir ("idle-memory-" + $stamp + ".json")
+        try {
+            ($document | ConvertTo-Json) | Set-Content -Path $jsonPath -Encoding UTF8
+            Write-Summary ("[smoke] idle memory probe: wrote " + $jsonPath)
+        } catch {
+            Write-Summary ("[smoke] idle memory probe: could not write the JSON artifact: " + $_.Exception.Message)
+        }
+
+        # Bounds that only catch a regression, not a budget decision: the numbers above are what a
+        # budget is set from, and a service that suddenly commits 40 MB or occupies 60 MB is a
+        # defect whatever the budget says. The product budget itself lives in
+        # scripts/vm-test/run-e2e.ps1 and is checked there against the same three numbers.
+        Assert-True -Condition ($wsMax -gt 0 -and $wsMax -lt 60) -Message ("the idle service occupies less than 60 MB of working set (" + $wsMax + " MB)") | Out-Null
+        Assert-True -Condition ($privateMax -gt 0 -and $privateMax -lt 32) -Message ("the idle service commits less than 32 MB of private bytes (" + $privateMax + " MB)") | Out-Null
+        if ($privateWsMeasured) {
+            Assert-True -Condition ($wsPrivateMax -lt 24) -Message ("the idle service's own resident pages stay under 24 MB (" + $wsPrivateMax + " MB)") | Out-Null
+        }
+    } finally {
+        if (-not $probe.HasExited) {
+            try { Stop-Process -Id $probe.Id -Force -ErrorAction SilentlyContinue } catch { }
+            Start-Sleep -Milliseconds 500
+        }
+        $leftover = @(Get-Process -Name "blackwall-wd-*" -ErrorAction SilentlyContinue)
+        foreach ($decoy in $leftover) {
+            try { Stop-Process -Id $decoy.Id -Force -ErrorAction SilentlyContinue } catch { }
+        }
+        Remove-DirectoryWithRetry -Path $probeRoot
+    }
 }
 
 function Invoke-MsiBuild {
@@ -1055,6 +1258,41 @@ function Invoke-MsiUnpackCheck {
         if ($lockRows.Count -gt 0) { Write-Summary ("[smoke] MSI ACL row: object=" + $lockRows[0].$objectColumn + " user=" + $lockRows[0].User + " attributes=" + $lockRows[0].Attributes + " permission=" + $lockRows[0].Permission + " table=" + $lockRows[0].Table) }
     }
 
+    # Issue #8: the package must *protect* the data folders' DACL, not only write entries into
+    # it. The `.wxs` audit proves the source declares the action; this proves the action and its
+    # sequence row survived `wix build` - a custom action that is not scheduled runs never, and
+    # the folders would keep inheriting `(A;CIID;DCLCRPCR;;;BU)` from `C:\ProgramData`.
+    #
+    # Type 18 is "run an installed file with arguments"; the deferred flag (1024) and the
+    # no-impersonate flag (2048) are part of the type word, which is why it is read as a number.
+    try {
+        $customActions = @(Read-MsiTable -MsiPath $MsiPath -Table "CustomAction" -Columns @("Action", "Type", "Source", "Target"))
+        $hardenRows = @($customActions | Where-Object { $_.Action -eq "HardenDataFolderAcl" })
+        Write-Summary ("[smoke] MSI custom actions: count=" + $customActions.Count + " harden=" + $hardenRows.Count)
+        Assert-True -Condition ($hardenRows.Count -eq 1) -Message ("the package starts blackwall-svc --harden-data-acl once (found " + $hardenRows.Count + " CustomAction row(s))") | Out-Null
+        if ($hardenRows.Count -eq 1) {
+            $typeValue = 0
+            try { $typeValue = [int]$hardenRows[0].Type } catch { $typeValue = 0 }
+            Write-Summary ("[smoke] MSI harden action: type=" + $typeValue + " target=" + $hardenRows[0].Target)
+            # 18 = exe from a File row; 1024 = deferred; 2048 = no impersonation; 64 = the
+            # package's configured directory is not used (the File row names the exe).
+            $expected = 18 -bor 1024 -bor 2048 -bor 64
+            Assert-True -Condition (($typeValue -band 1024) -ne 0) -Message ("the data folder ACL action is deferred (it needs the execute sequence's SYSTEM token): type " + $typeValue) | Out-Null
+            Assert-True -Condition (($typeValue -band 2048) -ne 0) -Message ("the data folder ACL action does not impersonate (taking ownership needs SYSTEM): type " + $typeValue) | Out-Null
+            Assert-True -Condition ($hardenRows[0].Target -match "--harden-data-acl") -Message ("the action calls the one implementation (target '" + $hardenRows[0].Target + "')") | Out-Null
+            Write-Summary ("[smoke] MSI harden action type check: expected bits " + $expected + " (informational)")
+        }
+        $sequence = @(Read-MsiTable -MsiPath $MsiPath -Table "InstallExecuteSequence" -Columns @("Action", "Condition", "Sequence"))
+        $scheduled = @($sequence | Where-Object { $_.Action -eq "HardenDataFolderAcl" })
+        Assert-True -Condition ($scheduled.Count -eq 1) -Message ("the data folder ACL action is in InstallExecuteSequence (found " + $scheduled.Count + " row(s))") | Out-Null
+        if ($scheduled.Count -eq 1) {
+            Write-Summary ("[smoke] MSI harden sequence: sequence=" + $scheduled[0].Sequence + " condition='" + $scheduled[0].Condition + "'")
+            Assert-True -Condition ($scheduled[0].Condition -match "NOT REMOVE") -Message ("the action never runs on uninstall (condition '" + $scheduled[0].Condition + "')") | Out-Null
+        }
+    } catch {
+        Assert-True -Condition $false -Message ("the MSI carries the data folder ACL custom action (" + $_.Exception.Message + ")") | Out-Null
+    }
+
     # Hardening wave 14: the Start-menu shortcut inside the package. The `.wxs` audit proves the
     # source; this reads the table the Windows Installer will process, so a component that lost
     # its shortcut (or one that targets the service) fails here instead of on the user's PC.
@@ -1417,6 +1655,9 @@ try {
     # 0d-2. The program (MSI) update pipeline against a local release folder: key generation,
     #      manifest signing, the verification order, staging, and the three refusals.
     Invoke-AppUpdateCheck -MsiPath $script:msiPath
+
+    # 0d-3. Issue #7 request 4: the numbers a memory budget has to be set from, measured here.
+    Invoke-IdleMemoryProbe
 
     # 0e. Hardening wave 17: who is allowed to answer the pipe.
     #
