@@ -276,6 +276,15 @@ impl TamperEvent {
 pub const TAMPER_FILE: &str = "allowlist_tamper.json";
 /// Newest records the ledger keeps (an attacker must not be able to grow it without bound).
 pub const MAX_TAMPER_RECORDS: usize = 16;
+/// Largest tamper ledger a reader will load.
+///
+/// Sixteen records of a path and two digests are about six kilobytes; a mebibyte is two orders
+/// of magnitude of headroom. Before this ceiling the ledger was read with `read_artifact_text`
+/// and no size check at all, so a file somebody replaced with a huge one was loaded into the
+/// service's memory (once per tamper event) and into `--doctor`'s. The document is evidence,
+/// so **an oversized one is refused, never truncated** — and it is preserved before the next
+/// event writes beside it (KH-135's rule, applied to the ledger).
+pub const MAX_TAMPER_BYTES: u64 = 1024 * 1024;
 /// How long `--doctor` keeps reporting a past edit as a warning.
 ///
 /// A hand edit from last month is history; one from last week is the thing the user is asking
@@ -325,7 +334,8 @@ pub fn load_tamper_ledger(allowlist_file: &Path) -> (TamperLedger, Vec<String>) 
     if !path.exists() {
         return (TamperLedger::default(), Vec::new());
     }
-    let artifact = match blackwall_core::robust::read_artifact_text(&path) {
+    let artifact = match blackwall_core::robust::read_artifact_text_limited(&path, MAX_TAMPER_BYTES)
+    {
         Ok(artifact) => artifact,
         Err(err) => {
             return (
@@ -365,7 +375,15 @@ pub fn record_tamper_events(allowlist_file: &Path, events: &[TamperEvent]) -> Re
     let _lock =
         blackwall_core::atomic::DirLock::acquire(&path, TAMPER_LOCK_BUDGET, LOCK_STALE_AFTER)
             .unwrap_or_default();
-    let mut ledger = load_tamper_ledger(allowlist_file).0;
+    let (existing, notes) = load_tamper_ledger(allowlist_file);
+    let mut ledger = existing;
+    // A ledger this build cannot read (damaged, or larger than the ceiling) is the record of an
+    // earlier unauthorised edit. Writing a new event over it would destroy the only copy of
+    // that record — so it is moved aside first, exactly as the doctor treats a corrupt
+    // `allowlist.json`: a copy is kept, never deleted.
+    if !notes.is_empty() {
+        preserve_unreadable(&path);
+    }
     ledger.version = 1;
     ledger.events.extend(events.iter().cloned());
     if ledger.events.len() > MAX_TAMPER_RECORDS {
@@ -376,6 +394,36 @@ pub fn record_tamper_events(allowlist_file: &Path, events: &[TamperEvent]) -> Re
         .map_err(|err| format!("serialise tamper ledger: {err}"))?;
     blackwall_core::atomic::replace(&path, &body)
         .map_err(|err| format!("write {}: {err}", path.display()))
+}
+
+/// Renames an unreadable ledger to `allowlist_tamper.json.corrupt-<stamp>` (best effort).
+///
+/// Best effort on purpose: the caller is in the middle of protecting the machine and is about
+/// to write a valid ledger. A rename that fails (a lock, a read-only folder) must not stop
+/// that write — the evidence is worth keeping, not worth failing over.
+fn preserve_unreadable(path: &Path) {
+    if !path.exists() {
+        return;
+    }
+    let suffix = now_ms();
+    for attempt in 0..8u32 {
+        let name = format!(
+            "{TAMPER_FILE}.corrupt-{suffix}{}",
+            if attempt == 0 {
+                String::new()
+            } else {
+                format!("-{attempt}")
+            }
+        );
+        let target = path.with_file_name(name);
+        if target.exists() {
+            continue;
+        }
+        if std::fs::rename(path, &target).is_ok() {
+            return;
+        }
+        break;
+    }
 }
 
 /// What the service can truthfully say about a digest mismatch, and what the user can do.
@@ -2913,6 +2961,136 @@ mod tests {
         assert!(ledger.events.is_empty());
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(notes[0].contains("allowlist_tamper.json"), "{notes:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_damaged_ledger_is_kept_before_the_next_event_writes_beside_it() {
+        // The ledger is the *only* record of who edited `allowlist.json`; a damaged one was
+        // silently replaced by the next event (hardening wave 20), which destroyed the
+        // evidence at the moment it became interesting.
+        let dir = temp_dir("tamper-preserved");
+        let list = dir.join("allowlist.json");
+        let damaged = b"{\"version\":1,\"events\":[{\"kind\":\"added\"".to_vec();
+        std::fs::write(tamper_path(&list), &damaged).expect("write");
+
+        let event = TamperEvent {
+            kind: TamperKind::Added,
+            image_path: r"C:\Apps\planted.exe".to_string(),
+            recorded_sha256: None,
+            found_sha256: None,
+            reverted: false,
+            at_ms: 42,
+        };
+        record_tamper_events(&list, &[event]).expect("record over a damaged ledger");
+
+        let kept: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .expect("dir")
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().contains(".corrupt-"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        assert_eq!(kept.len(), 1, "the damaged document is kept: {kept:?}");
+        assert_eq!(
+            std::fs::read(&kept[0]).expect("read"),
+            damaged,
+            "byte for byte"
+        );
+
+        let (ledger, notes) = load_tamper_ledger(&list);
+        assert!(notes.is_empty(), "a valid ledger now: {notes:?}");
+        assert_eq!(ledger.events.len(), 1);
+        assert_eq!(ledger.events[0].at_ms, 42);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_oversized_ledger_is_refused_before_it_is_read_and_kept_too() {
+        let dir = temp_dir("tamper-oversized");
+        let list = dir.join("allowlist.json");
+        std::fs::write(
+            tamper_path(&list),
+            vec![b'x'; (MAX_TAMPER_BYTES + 8) as usize],
+        )
+        .expect("write");
+        let (ledger, notes) = load_tamper_ledger(&list);
+        assert!(ledger.events.is_empty());
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].contains("larger than the") || notes[0].contains("grew to"),
+            "the note says it was refused for size, not parsed: {notes:?}"
+        );
+
+        let event = TamperEvent {
+            kind: TamperKind::Modified,
+            image_path: r"C:\Apps\swapped.exe".to_string(),
+            recorded_sha256: Some("a".repeat(64)),
+            found_sha256: Some("b".repeat(64)),
+            reverted: true,
+            at_ms: 7,
+        };
+        record_tamper_events(&list, &[event]).expect("record");
+        let (ledger, notes) = load_tamper_ledger(&list);
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(ledger.events.len(), 1);
+        let kept = std::fs::read_dir(&dir)
+            .expect("dir")
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().contains(".corrupt-"))
+                    .unwrap_or(false)
+            })
+            .count();
+        assert_eq!(kept, 1, "the oversized document is preserved, not deleted");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_rotation_keeps_the_newest_and_starts_from_a_damaged_head() {
+        // A hand-edited ledger can hold more than the cap and in any order; the rotation must
+        // keep the newest `MAX_TAMPER_RECORDS` and never grow the file without bound.
+        let dir = temp_dir("tamper-rotate");
+        let list = dir.join("allowlist.json");
+        let mut ledger = TamperLedger {
+            version: 1,
+            events: (0..40u64)
+                .map(|index| TamperEvent {
+                    kind: TamperKind::Modified,
+                    image_path: format!(r"C:\Apps\old{index}.exe"),
+                    recorded_sha256: None,
+                    found_sha256: None,
+                    reverted: false,
+                    at_ms: index,
+                })
+                .collect(),
+        };
+        std::fs::write(
+            tamper_path(&list),
+            serde_json::to_vec_pretty(&ledger).expect("json"),
+        )
+        .expect("write");
+
+        let newest = TamperEvent {
+            kind: TamperKind::Added,
+            image_path: r"C:\Apps\newest.exe".to_string(),
+            recorded_sha256: None,
+            found_sha256: None,
+            reverted: false,
+            at_ms: 100,
+        };
+        record_tamper_events(&list, &[newest]).expect("record");
+        ledger = load_tamper_ledger(&list).0;
+        assert_eq!(ledger.events.len(), MAX_TAMPER_RECORDS);
+        assert_eq!(ledger.events.last().expect("newest").at_ms, 100);
+        assert_eq!(
+            ledger.events.first().expect("oldest kept").at_ms,
+            25,
+            "41 events in, 16 kept: the oldest 25 are the ones that go"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }

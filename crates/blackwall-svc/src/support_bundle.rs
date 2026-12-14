@@ -20,6 +20,7 @@
 //! | `incidents.json` | the newest incidents: who was frozen, the score breakdown, the key **count** | `<quarantine>\<epoch>_<pid>\incident.json` |
 //! | `allowlist.json` | the user's allowlist as metadata (path, digest, date) | `allowlist.json` |
 //! | `allowlist-tamper.json` | the edits of that file this service did not make (wave 19) | `allowlist_tamper.json` |
+//! | `ipc-lanes.json` | who answered each IPC lane and whether the answer came, per cycle (wave 20) | `<data>\ipc-lanes.json` |
 //!
 //! Four rules make the folder safe to hand over:
 //!
@@ -64,7 +65,10 @@ use crate::scm_hardening;
 /// * `2` — adds `intel-state.json`, `crash-state.json`, `host-isolation.json`,
 ///   `recover-checkpoint.json`, `rules-applied.json` and `logs/highlights.json` (wave 16), so a
 ///   reader can tell a bundle that says "no degraded marker" from one that never looked.
-pub const BUNDLE_SCHEMA_VERSION: u32 = 2;
+/// * `3` — adds `ipc-lanes.json` (wave 20): who answered each IPC lane, and whether the answer
+///   came, over the last cycles the service audited. Without it a bundle cannot explain "the
+///   tray could not reach the service" on a machine where the live pipe now looks fine.
+pub const BUNDLE_SCHEMA_VERSION: u32 = 3;
 /// Folder name prefix; the rest is a UTC `YYYYMMDD-HHMMSS` stamp.
 pub const BUNDLE_PREFIX: &str = "blackwall-support-";
 /// The file that explains the rest of the folder.
@@ -95,6 +99,8 @@ pub const ISOLATION_FILE: &str = "host-isolation.json";
 pub const RECOVER_CHECKPOINT_FILE: &str = "recover-checkpoint.json";
 /// Index of the diagnostic markers found in the whole log, not just its tail.
 pub const LOG_HIGHLIGHTS_FILE: &str = "logs/highlights.json";
+/// The service's own audit of both IPC lanes (`ipc-lanes.json`).
+pub const IPC_LANES_FILE: &str = "ipc-lanes.json";
 /// Placeholder written over any secret-looking field.
 pub const REDACTED: &str = "**redacted**";
 /// Upper bound on the bytes read from one log file.
@@ -170,6 +176,16 @@ pub const DIAGNOSTIC_MARKERS: &[&str] = &[
     "ipc_pipe_dual_service",
     "ipc_pipe_holder_unknown",
     "ipc_status_trimmed",
+    // Hardening wave 20: the runtime audit of both lanes. `ipc_pipe_squatted` appears here a
+    // second time in its runtime form (`detected=runtime`), and the four lane states are the
+    // ones that leave no other trace: a name nobody serves, a lane that accepts and says
+    // nothing, an answer nobody could attribute, and the recovery back to this product.
+    "ipc_lane_audit",
+    "ipc_lane_vacant",
+    "ipc_lane_unresponsive",
+    "ipc_lane_unverified",
+    "ipc_lane_busy",
+    "ipc_lane_recovered",
 ];
 /// Field names whose string values are never exported.
 ///
@@ -500,6 +516,17 @@ pub fn collect(sources: &SupportSources, now_ms: u64) -> Result<BundleReport, St
         &directory,
         ALLOWLIST_TAMPER_FILE,
         "unauthorized allowlist edits",
+        &mut report,
+    );
+
+    // 6c. The service's own IPC lane audit (wave 20). The doctor report above reads it too,
+    //     but the raw record carries the cycles, the served counts and the last stranger —
+    //     the three things a reader needs when the live probe now looks clean.
+    collect_json_copy(
+        &crate::pipe_audit::path_in(&sources.data_dir),
+        &directory,
+        IPC_LANES_FILE,
+        "IPC lane audit record",
         &mut report,
     );
 

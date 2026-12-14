@@ -124,6 +124,30 @@ pub struct CliOptions {
     /// `ipc_pipe_squatted` line; this flag is how a user (and the Windows CI smoke) asks the
     /// same question without a running service, and how the doctor's `ipc-pipe` check reads it.
     pub pipe_selfcheck: bool,
+    /// Audit both IPC lanes once, as the service does every minute, then exit
+    /// (`--ipc-lane-audit [--json] [--out <PATH>]`).
+    ///
+    /// Wave 18 asked the kernel once, at start-up, whether the pipe name was still ours.
+    /// A service runs for weeks after that, so wave 20 asks the *client's* question on a
+    /// timer: connect to each lane, learn which process answers, send a status request and
+    /// decode the reply. This flag runs exactly one of those cycles and writes the same
+    /// `ipc-lanes.json` record the service keeps — the one-shot and the loop cannot disagree.
+    pub ipc_lane_audit: bool,
+    /// Measure `fit_status_frame` on a snapshot of this many frozen records, then exit
+    /// (`--status-frame-load <N>`).
+    ///
+    /// Hardening wave 18 taught a status reply that exceeds the 1 MiB frame budget to shrink
+    /// itself instead of claiming `protected:false`, and wave 20 has to answer the question
+    /// that followed: **at what scale does that actually happen?** The service's own cap on
+    /// frozen records is 512, so the honest way to find out is to measure the function at the
+    /// cap and far past it — with a synthetic snapshot, which the report says out loud.
+    pub status_frame_load: Option<usize>,
+    /// With `--status-frame-load`: characters in each synthetic path (default 260).
+    ///
+    /// Two different paths blow the frame budget — many records with ordinary paths, or a few
+    /// with the longest path Windows allows — and wave 18 shortens paths before dropping
+    /// records, so the measurement is only complete when both are run.
+    pub frame_path_chars: Option<usize>,
     /// Build a diagnostic support bundle in this folder and exit
     /// (`--support-bundle <DIR> [--json]`).
     ///
@@ -248,6 +272,9 @@ impl Default for CliOptions {
             allowlist_check: None,
             allowlist_remove: None,
             pipe_selfcheck: false,
+            ipc_lane_audit: false,
+            status_frame_load: None,
+            frame_path_chars: None,
             support_bundle: None,
             service_hardening: false,
             service_hardening_verify: false,
@@ -280,6 +307,8 @@ USAGE:
     blackwall-svc --recover <INCIDENT_DIR> [--dry-run] [OPTIONS]
     blackwall-svc --doctor [--json] [--no-repair] [--out <PATH>]
     blackwall-svc --pipe-selfcheck [--json] [--out <PATH>]
+    blackwall-svc --ipc-lane-audit [--json] [--out <PATH>] [--intel-dir <DIR>]
+    blackwall-svc --status-frame-load <N> [--json] [--out <PATH>]
     blackwall-svc --support-bundle <DIR> [--json]
     blackwall-svc --decoy-heal-check <DIR> [--json]
     blackwall-svc --exclusion-check <IMAGE> [--json]
@@ -343,7 +372,17 @@ OPTIONS:
                              right now (clear | ours | service | impostor | unknown). Exit 0 when
                              nothing else holds them, 3 when somebody else does, 4 when the
                              platform could not be asked.
+    --ipc-lane-audit         Ask both IPC lanes the client's question once (who answers, and does
+                             the answer come) and record it in ipc-lanes.json, exactly as the
+                             running service does every minute. Exit 0 when this product serves
+                             and answers both lanes, 3 when another program answers, 5 when no
+                             one does, 4 when the platform could not be asked.
     --doctor                 Self-diagnostics: 16 checks with PASS/WARN/FAIL and a hint.
+    --status-frame-load N    Measure the status-reply frame budget on a synthetic snapshot of N
+                             frozen records (the real cap is 512): bytes before and after
+                             `fit_status_frame`, how many records it had to drop, whether the
+                             fitted frame still decodes and still says protected=true.
+    --frame-path-chars N     With --status-frame-load: characters per synthetic path (default 260).
     --support-bundle DIR     Write a diagnostic bundle (doctor, SCM, logs, incidents, allowlist
                              metadata) into DIR\\blackwall-support-<stamp>. No dump, no AES key,
                              no links followed, and nothing repaired.
@@ -518,6 +557,21 @@ where
                     Some(PathBuf::from(take_value(&flag, inline, &mut iter)?));
             }
             "--pipe-selfcheck" => options.pipe_selfcheck = true,
+            "--ipc-lane-audit" => options.ipc_lane_audit = true,
+            "--status-frame-load" => {
+                let value = take_value(&flag, inline, &mut iter)?;
+                let count = value.parse::<usize>().map_err(|_| {
+                    format!("--status-frame-load needs a record count, got `{value}`")
+                })?;
+                options.status_frame_load = Some(count);
+            }
+            "--frame-path-chars" => {
+                let value = take_value(&flag, inline, &mut iter)?;
+                let chars = value.parse::<usize>().map_err(|_| {
+                    format!("--frame-path-chars needs a character count, got `{value}`")
+                })?;
+                options.frame_path_chars = Some(chars);
+            }
             "--support-bundle" => {
                 options.support_bundle = Some(PathBuf::from(take_value(&flag, inline, &mut iter)?));
             }

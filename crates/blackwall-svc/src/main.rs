@@ -46,6 +46,7 @@ mod instance;
 mod intel;
 mod isolation;
 mod logging;
+mod pipe_audit;
 mod pipe_probe;
 mod pipe_server;
 mod preflight;
@@ -94,6 +95,9 @@ const EXIT_CONFIG: u8 = 2;
 const EXIT_PIPE_SQUATTED: u8 = 3;
 /// `--pipe-selfcheck`: no lane could be probed (no named pipes on this platform).
 const EXIT_PIPE_UNCHECKED: u8 = 4;
+/// `--ipc-lane-audit`: no lane answered this product (nobody serves it, or it accepted and
+/// said nothing).
+const EXIT_IPC_LANE_UNSERVED: u8 = 5;
 
 /// `--intel-rules-check <INTEL_DIR>`: load the installed rule bundle the way a start-up does.
 ///
@@ -399,6 +403,337 @@ fn pipe_selfcheck(json_output: bool, out: Option<&Path>) -> u8 {
     }
 }
 
+/// `--ipc-lane-audit`: ask both lanes the client's question once, and record it.
+///
+/// This is the same [`pipe_audit::cycle`] the service runs every minute — not a copy of its
+/// logic — so a green line here and `ipc_pipe_squatted` in a service log cannot disagree. It
+/// exists for the two readers who cannot wait a minute: the Windows smoke (which has to prove
+/// the audit on a real runner) and a user whose tray cannot reach the service.
+///
+/// Exit codes, as a contract with the smoke:
+///
+/// * `0` — this product serves and answers both lanes,
+/// * `3` — another program answered a lane (`EXIT_PIPE_SQUATTED`, the tray's own refusal code),
+/// * `5` — no lane answered this product (nobody serves it, or it accepted and said nothing),
+/// * `4` — the platform could not be asked (there are no named pipes here), never `0`.
+fn ipc_lane_audit(data_dir: &Path, json_output: bool, out: Option<&Path>) -> u8 {
+    let path = pipe_audit::path_in(data_dir);
+    let (file, notices) =
+        pipe_audit::cycle(&path, pipe_audit::now_ms(), 1, &pipe_audit::real_samples);
+
+    let squatted = file
+        .lanes
+        .iter()
+        .filter(|record| {
+            record
+                .verdict_word()
+                .is_some_and(|verdict| verdict.is_impostor())
+        })
+        .count();
+    let unchecked = file
+        .lanes
+        .iter()
+        .filter(|record| record.verdict == "unchecked")
+        .count();
+    let unserved = file
+        .lanes
+        .iter()
+        .filter(|record| {
+            record
+                .verdict_word()
+                .is_some_and(|verdict| verdict.is_unreachable())
+        })
+        .count();
+    let code = if squatted > 0 {
+        EXIT_PIPE_SQUATTED
+    } else if !file.lanes.is_empty() && unchecked == file.lanes.len() {
+        EXIT_PIPE_UNCHECKED
+    } else if unserved > 0 {
+        EXIT_IPC_LANE_UNSERVED
+    } else {
+        0
+    };
+
+    let words: Vec<String> = notices.iter().map(notice_word).collect();
+    let text = if json_output {
+        let mut document = serde_json::to_value(&file).unwrap_or_else(|_| serde_json::json!({}));
+        if let Some(object) = document.as_object_mut() {
+            object.insert("notices".to_string(), serde_json::json!(words));
+            object.insert(
+                "record".to_string(),
+                serde_json::json!(path.display().to_string()),
+            );
+        }
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&document).unwrap_or_default()
+        )
+    } else {
+        let mut document = format!(
+            "ipc-lane-audit record={} updated_ms={} interval_s={} cycles={}\n",
+            path.display(),
+            file.updated_ms,
+            file.interval_s,
+            file.cycles
+        );
+        for record in &file.lanes {
+            document.push_str(&format!(
+                "lane {} pipe={} verdict={} served={}/{} cycles={}",
+                record.lane,
+                record.pipe,
+                record.verdict,
+                record.served,
+                record.samples,
+                record.cycles
+            ));
+            if let Some(pid) = record.holder_pid {
+                document.push_str(&format!(
+                    " holder_pid={} holder_image={} holder_elevated={}",
+                    pid,
+                    record.holder_image.clone().unwrap_or_default(),
+                    match record.holder_elevated {
+                        Some(true) => "true",
+                        Some(false) => "false",
+                        None => "unknown",
+                    }
+                ));
+            }
+            if let Some(squat_ms) = record.last_squat_ms {
+                document.push_str(&format!(" last_squat_ms={squat_ms}"));
+            }
+            document.push_str(&format!(
+                " detail={}\n",
+                record.detail.replace(['\r', '\n'], " ")
+            ));
+        }
+        document.push_str(&format!(
+            "result squatted={} unserved={} unchecked={} notices={:?}\n",
+            squatted, unserved, unchecked, words
+        ));
+        document
+    };
+
+    match out {
+        Some(target) => match crate::doctor::write_report(target, &text) {
+            Ok(()) => code,
+            Err(err) => {
+                eprintln!(
+                    "ipc_lane_audit_out_failed path={} error={err}",
+                    target.display()
+                );
+                code.max(EXIT_CONFIG)
+            }
+        },
+        None => {
+            print!("{text}");
+            code
+        }
+    }
+}
+
+/// One word for a [`pipe_audit::Notice`], for `--ipc-lane-audit`'s report and the smoke log.
+fn notice_word(notice: &pipe_audit::Notice) -> String {
+    match notice {
+        pipe_audit::Notice::Squatted { lane, cycles, .. } => format!("squatted:{lane}:{cycles}"),
+        pipe_audit::Notice::Vacant { lane, cycles } => format!("vacant:{lane}:{cycles}"),
+        pipe_audit::Notice::Silent { lane, cycles, .. } => format!("silent:{lane}:{cycles}"),
+        pipe_audit::Notice::Unverified { lane, cycles } => format!("unverified:{lane}:{cycles}"),
+        pipe_audit::Notice::Busy { lane, cycles } => format!("busy:{lane}:{cycles}"),
+        pipe_audit::Notice::Unchecked { lane, cycles, .. } => format!("unchecked:{lane}:{cycles}"),
+        pipe_audit::Notice::Recovered {
+            lane, after_cycles, ..
+        } => format!("recovered:{lane}:{after_cycles}"),
+    }
+}
+
+/// What one `--status-frame-load` run measured.
+///
+/// Every field is measured, none is estimated: `unfitted_bytes` is what the unfitted reply
+/// would have been (from [`blackwall_core::ipc::IpcError::FrameTooLarge`] or the real
+/// serialisation), `fitted_bytes` is the frame that would have gone on the wire, and `dropped`
+/// is the number the tray reads as `frozen_truncated`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FrameLoadReport {
+    records: usize,
+    path_chars: usize,
+    cap: usize,
+    unfitted_bytes: usize,
+    fitted_bytes: usize,
+    dropped: usize,
+    decoded: bool,
+    protected: bool,
+    truncated_field: u32,
+    elapsed_ms: u128,
+}
+
+impl FrameLoadReport {
+    /// `true` when the fitted reply is a whole, decodable, honest frame under the budget.
+    fn is_honest(&self) -> bool {
+        self.decoded
+            && self.protected
+            && self.fitted_bytes
+                <= blackwall_core::ipc::FRAME_HEADER_LEN + blackwall_core::ipc::MAX_FRAME_BYTES
+            && self.dropped == self.truncated_field as usize
+    }
+}
+
+/// Builds a synthetic status snapshot and runs the reply through `fit_status_frame`.
+///
+/// The snapshot is **synthetic**: no process is frozen by this call, and the report says so.
+/// It exists because the alternative — freezing thousands of real processes on a runner — is
+/// not a test anybody should run, and because the question ("does the trim say how much it
+/// dropped, and does the shield survive it?") is a property of the function, not of the
+/// machine.
+fn measure_status_frame_load(records: usize, path_chars: usize) -> FrameLoadReport {
+    use blackwall_core::ipc::{fit_status_frame, IpcMessage};
+
+    let snapshot = load_snapshot(records, path_chars);
+    let unfitted_bytes = match IpcMessage::Status(snapshot.clone()).to_frame() {
+        Ok(frame) => frame.len(),
+        Err(blackwall_core::ipc::IpcError::FrameTooLarge { size, .. }) => size,
+        Err(_) => 0,
+    };
+
+    let started = std::time::Instant::now();
+    let (frame, dropped) = match fit_status_frame(&snapshot) {
+        Ok(fitted) => fitted,
+        // A frame that cannot be made to fit even empty is a failure of the guard itself; the
+        // report says so instead of pretending.
+        Err(_) => (Vec::new(), u32::MAX),
+    };
+    let elapsed_ms = started.elapsed().as_millis();
+
+    let mut decoded = false;
+    let mut protected = false;
+    let mut truncated_field = 0u32;
+    if !frame.is_empty() {
+        if let Ok(Some((IpcMessage::Status(fitted), _))) = IpcMessage::from_frame(&frame) {
+            decoded = true;
+            protected = fitted.protected;
+            truncated_field = fitted.frozen_truncated;
+        }
+    }
+
+    FrameLoadReport {
+        records,
+        path_chars,
+        cap: runtime::MAX_FROZEN_RECORDS,
+        unfitted_bytes,
+        fitted_bytes: frame.len(),
+        dropped: dropped as usize,
+        decoded,
+        protected,
+        truncated_field,
+        elapsed_ms,
+    }
+}
+
+/// The synthetic snapshot [`measure_status_frame_load`] fits into one frame.
+///
+/// Path length is a parameter because the two ways to blow the budget are different: many
+/// records with short paths (a mass freeze), or few records with absurd paths (a deep folder
+/// tree). Wave 18 shortens paths before dropping records, so both exist.
+fn load_snapshot(records: usize, path_chars: usize) -> blackwall_core::ipc::StatusSnapshot {
+    use blackwall_core::ipc::{FrozenProcess, StatusSnapshot};
+
+    let filler = "d".repeat(path_chars.saturating_sub(24));
+    StatusSnapshot {
+        protocol_version: blackwall_core::ipc::PROTOCOL_VERSION,
+        service_version: env!("CARGO_PKG_VERSION").to_string(),
+        protected: true,
+        host_isolated: false,
+        uptime_secs: 86_400,
+        frozen_processes: (0..records)
+            .map(|index| FrozenProcess {
+                pid: 1_000 + index as u32,
+                group_id: u64::from(index as u32),
+                image_path: format!(r"C:\{filler}\sim-{index}.exe"),
+                score: 100,
+                frozen_at_ms: 1_000 + index as u64,
+                dump_path: Some(format!(r"C:\{filler}\dumps\sim-{index}.bin")),
+            })
+            .collect(),
+        active_alerts: 0,
+        watched_directories: (0..8)
+            .map(|index| format!(r"D:\{filler}\protected-{index}"))
+            .collect(),
+        captured_at_ms: 0,
+        frozen_truncated: 0,
+    }
+}
+
+/// `--status-frame-load <N>`: the frame budget measured at the product's own caps.
+///
+/// Exit `0` when the fitted reply is whole, decodable, still says `protected=true` and reports
+/// exactly as many dropped records as it left out; `1` otherwise. A measurement that cannot
+/// answer is a failure of the guard, not a curiosity.
+fn status_frame_load(
+    records: usize,
+    path_chars: usize,
+    json_output: bool,
+    out: Option<&Path>,
+) -> u8 {
+    let report = measure_status_frame_load(records, path_chars);
+    let code = if report.is_honest() { 0 } else { 1 };
+    let text = if json_output {
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "synthetic": true,
+                "note": "no process is frozen by this measurement; the snapshot is invented",
+                "records": report.records,
+                "record_cap": report.cap,
+                "path_chars": report.path_chars,
+                "budget_bytes": blackwall_core::ipc::MAX_FRAME_BYTES,
+                "unfitted_bytes": report.unfitted_bytes,
+                "fitted_bytes": report.fitted_bytes,
+                "dropped": report.dropped,
+                "frozen_truncated": report.truncated_field,
+                "decoded": report.decoded,
+                "protected": report.protected,
+                "honest": report.is_honest(),
+                "elapsed_ms": report.elapsed_ms,
+            }))
+            .unwrap_or_default()
+        )
+    } else {
+        format!(
+            "status-frame-load synthetic=true records={} record_cap={} path_chars={} \
+             budget_bytes={} unfitted_bytes={} fitted_bytes={} dropped={} frozen_truncated={} \
+             decoded={} protected={} elapsed_ms={} result={}\n",
+            report.records,
+            report.cap,
+            report.path_chars,
+            blackwall_core::ipc::MAX_FRAME_BYTES,
+            report.unfitted_bytes,
+            report.fitted_bytes,
+            report.dropped,
+            report.truncated_field,
+            report.decoded,
+            report.protected,
+            report.elapsed_ms,
+            if report.is_honest() { "PASS" } else { "FAIL" }
+        )
+    };
+
+    match out {
+        Some(target) => match crate::doctor::write_report(target, &text) {
+            Ok(()) => code,
+            Err(err) => {
+                eprintln!(
+                    "status_frame_load_out_failed path={} error={err}",
+                    target.display()
+                );
+                EXIT_CONFIG
+            }
+        },
+        None => {
+            print!("{text}");
+            code
+        }
+    }
+}
+
 /// `--allowlist-remove <PATH>`: drop one path's decision from the allowlist file.
 ///
 /// The logic lives in [`crate::allowlist::remove_from_file`] so it is the same parser,
@@ -670,6 +1005,28 @@ fn main() -> ExitCode {
     // without a running service.
     if options.pipe_selfcheck {
         return ExitCode::from(pipe_selfcheck(options.json, options.out.as_deref()));
+    }
+
+    // One-shot: one audit cycle of both IPC lanes (hardening wave 20). The same function the
+    // service loop calls, so the tool cannot pass while the service fails.
+    if options.ipc_lane_audit {
+        let data_dir = config::data_dir_from(&options);
+        return ExitCode::from(ipc_lane_audit(
+            &data_dir,
+            options.json,
+            options.out.as_deref(),
+        ));
+    }
+
+    // One-shot: how big a status reply really gets, and what the 1 MiB budget does to it
+    // (hardening wave 20).
+    if let Some(records) = options.status_frame_load {
+        return ExitCode::from(status_frame_load(
+            records,
+            options.frame_path_chars.unwrap_or(260),
+            options.json,
+            options.out.as_deref(),
+        ));
     }
 
     // One-shot: one folder that says what this machine thinks (hardening wave 8).
@@ -1272,6 +1629,14 @@ pub(crate) fn run_service_loop(
         }
     };
 
+    // 5a. The lanes are re-asked every minute (hardening wave 20). Wave 18 asked the kernel
+    //     once, at start-up; a service runs for weeks after that, and in that time the name
+    //     can be taken, go vacant or stop answering. The audit is the *client's* question
+    //     (who answers, and does the answer come) asked from inside, and its record is what
+    //     `--doctor` reads days later.
+    let lane_audit_path = pipe_audit::path_in(&config::data_dir_from(options));
+    let mut lane_audit_cycles = 0u64;
+
     logger.info(
         "ready",
         &[
@@ -1324,6 +1689,9 @@ pub(crate) fn run_service_loop(
     // without being scored (KH-078).
     let mut decoy_guard = decoy_guard::DecoyGuard::new();
     let mut last_decoy_heal = Instant::now();
+    // The first lane audit waits for the pool to arm its instances (`FIRST_DELAY_S`), the rest
+    // run every `INTERVAL_S`.
+    let mut last_lane_audit = Instant::now();
     let mut decoy_heals = 0u64;
     let mut etw_canary_writes = 0u64;
     let mut etw_attributed = 0u64;
@@ -1516,6 +1884,40 @@ pub(crate) fn run_service_loop(
                         spawner: decoy_spawner.as_ref(),
                     },
                     now,
+                );
+            }
+        }
+
+        // Lane audit (hardening wave 20): the same cycle `--ipc-lane-audit` runs once.
+        if last_lane_audit.elapsed() >= Duration::from_secs(pipe_audit::FIRST_DELAY_S)
+            && (lane_audit_cycles == 0
+                || last_lane_audit.elapsed() >= Duration::from_secs(pipe_audit::INTERVAL_S))
+        {
+            last_lane_audit = Instant::now();
+            lane_audit_cycles += 1;
+            let (file, notices) = pipe_audit::cycle(
+                &lane_audit_path,
+                pipe_audit::now_ms(),
+                lane_audit_cycles,
+                &pipe_audit::real_samples,
+            );
+            pipe_audit::log_notices(&logger, &notices);
+            if lane_audit_cycles == 1 {
+                logger.info(
+                    "ipc_lane_audit",
+                    &[
+                        ("record", lane_audit_path.display().to_string()),
+                        ("interval_s", pipe_audit::INTERVAL_S.to_string()),
+                        ("samples", pipe_audit::SAMPLES.to_string()),
+                        (
+                            "lanes",
+                            file.lanes
+                                .iter()
+                                .map(|record| format!("{}=", record.lane) + &record.verdict)
+                                .collect::<Vec<_>>()
+                                .join(","),
+                        ),
+                    ],
                 );
             }
         }
@@ -2164,6 +2566,63 @@ pub fn executable_dir() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_status_reply_fits_at_the_product_own_record_cap_with_normal_paths() {
+        // 512 records is `MAX_FROZEN_RECORDS`: the most the runtime will ever put in one
+        // snapshot. The measured reply is ~311 KB, a third of the budget, so `frozen_truncated`
+        // is a guard for a future cap rather than a state this product can reach today.
+        let report = measure_status_frame_load(runtime::MAX_FROZEN_RECORDS, 260);
+        assert!(report.is_honest(), "{report:?}");
+        assert_eq!(report.dropped, 0, "{report:?}");
+        assert_eq!(report.truncated_field, 0);
+        assert!(
+            report.fitted_bytes < blackwall_core::ipc::MAX_FRAME_BYTES / 2,
+            "the normal case is not close to the budget: {report:?}"
+        );
+    }
+
+    #[test]
+    fn even_the_longest_windows_path_at_the_cap_keeps_every_record() {
+        // The worst realistic case: 32,767 characters per path (the Windows maximum). 33 MB of
+        // raw paths become an 836 KB reply, and **no record is dropped** because wave 18
+        // shortens paths before it drops records. This is the boundary the wave was asked to
+        // measure: the drop path is not reached from the product's own state.
+        let report = measure_status_frame_load(runtime::MAX_FROZEN_RECORDS, 32_767);
+        assert!(report.is_honest(), "{report:?}");
+        assert_eq!(
+            report.dropped, 0,
+            "paths were shortened, not dropped: {report:?}"
+        );
+        assert!(
+            report.unfitted_bytes > 10 * report.fitted_bytes,
+            "the shortening is what did the work: {report:?}"
+        );
+        assert!(
+            report.fitted_bytes < blackwall_core::ipc::MAX_FRAME_BYTES,
+            "still inside the budget: {report:?}"
+        );
+    }
+
+    #[test]
+    fn just_past_the_cap_the_reply_drops_records_counts_them_and_stays_protected() {
+        // 4x the cap: this cannot happen today, and the point of measuring it is that the
+        // guard is correct when it does — the tray must hear "10 records left out", and the
+        // shield must not turn into "not protected" because the list got long.
+        let report = measure_status_frame_load(4 * runtime::MAX_FROZEN_RECORDS, 260);
+        assert!(report.is_honest(), "{report:?}");
+        assert!(report.dropped > 0, "{report:?}");
+        assert_eq!(
+            report.dropped, report.truncated_field as usize,
+            "the count the tray reads is the count that was left out"
+        );
+        assert!(report.protected, "protection is a fact, not a size");
+        assert!(
+            report.fitted_bytes
+                <= blackwall_core::ipc::FRAME_HEADER_LEN + blackwall_core::ipc::MAX_FRAME_BYTES,
+            "{report:?}"
+        );
+    }
 
     #[test]
     fn now_ms_moves_forward() {

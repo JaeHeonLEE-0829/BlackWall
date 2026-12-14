@@ -1334,6 +1334,50 @@ Set-Content -LiteralPath $CountPath -Value ("done " + [string]$served) -Encoding
             }
         }
 
+        # (a2) Hardening wave 20: the runtime audit. Wave 18 asked the kernel once, at start-up;
+        #      this asks the *client's* question — connect, learn who answers, ask for the
+        #      status, read the reply — which is what the service now repeats every minute and
+        #      records in `ipc-lanes.json`. Asked here while the impostor still holds the
+        #      control lane, so the three answers are all in one document: the squatted lane is
+        #      named with the stranger's pid, the empty lane is vacant, and the exit code says
+        #      a stranger is in a position to answer the tray.
+        $squatAuditRun = Invoke-Svc -SvcArgs @(
+            "--ipc-lane-audit", "--json",
+            "--intel-dir", (Join-Path $squatDir "intel")
+        ) -Label "ipc-lane-audit-squatted"
+        Write-Summary ("[smoke] --ipc-lane-audit while squatted: exit=" + $squatAuditRun.ExitCode + " | " + ($squatAuditRun.Output -replace "`r?`n", " "))
+        Assert-True -Condition ($squatAuditRun.ExitCode -eq 3) -Message ("--ipc-lane-audit exits 3 when a stranger answers a lane (got " + $squatAuditRun.ExitCode + ")") | Out-Null
+        $squatAuditDocument = ConvertFrom-JsonDocument -Text $squatAuditRun.Output
+        Assert-True -Condition ($null -ne $squatAuditDocument) -Message "--ipc-lane-audit --json prints a JSON document" | Out-Null
+        if ($null -ne $squatAuditDocument) {
+            foreach ($laneRow in @(Get-JsonField -Document $squatAuditDocument -Name "lanes")) {
+                $laneName = [string](Get-JsonField -Document $laneRow -Name "lane")
+                $laneVerdict = [string](Get-JsonField -Document $laneRow -Name "verdict")
+                $laneServed = [int](Get-JsonField -Document $laneRow -Name "served")
+                $laneHolder = [int](Get-JsonField -Document $laneRow -Name "holder_pid")
+                Write-Summary ("[smoke] ipc-lane-audit " + $laneName + ": verdict=" + $laneVerdict + " served=" + $laneServed + " holder_pid=" + $laneHolder)
+                if ($laneName -eq "control") {
+                    Assert-True -Condition ($laneVerdict -eq "impostor") -Message ("the held lane is a verdict about a stranger, not about silence (got '" + $laneVerdict + "')") | Out-Null
+                    if ($null -ne $impostorProc) {
+                        Assert-True -Condition ($laneHolder -eq $impostorProc.Id) -Message ("the audit names the stranger's pid (" + $laneHolder + " vs " + $impostorProc.Id + ")") | Out-Null
+                    }
+                }
+                if ($laneName -eq "main") {
+                    Assert-True -Condition ($laneVerdict -eq "vacant") -Message ("a lane nobody serves is reported as vacant (got '" + $laneVerdict + "')") | Out-Null
+                }
+            }
+            $squatAuditNotices = @(Get-JsonField -Document $squatAuditDocument -Name "notices")
+            Assert-True -Condition ($squatAuditNotices.Count -ge 1) -Message ("the one-shot reports the same notice the service would log (" + ($squatAuditNotices -join ",") + ")") | Out-Null
+        }
+        $squatAuditRecord = Join-Path $squatDir "ipc-lanes.json"
+        Assert-True -Condition (Test-Path $squatAuditRecord) -Message ("the audit writes its record where --doctor will look for it (" + $squatAuditRecord + ")") | Out-Null
+        if (Test-Path $squatAuditRecord) {
+            $squatAuditFile = Get-Content -LiteralPath $squatAuditRecord -Raw | ConvertFrom-Json
+            $squatAuditLanes = @(Get-JsonField -Document $squatAuditFile -Name "lanes")
+            Assert-True -Condition ($squatAuditLanes.Count -eq 2) -Message ("the record describes both lanes (got " + $squatAuditLanes.Count + ")") | Out-Null
+            Assert-True -Condition ((Get-Content -LiteralPath $squatAuditRecord -Raw).Contains("impostor")) -Message "the record keeps the stranger for the doctor and the support bundle" | Out-Null
+        }
+
         # (b) The doctor reports the same fact as its `ipc-pipe` check.
         $squatDoctorRun = Invoke-Svc -SvcArgs @(
             "--doctor", "--json", "--no-repair",
@@ -1357,6 +1401,10 @@ Set-Content -LiteralPath $CountPath -Value ("done " + [string]$served) -Encoding
             Assert-True -Condition ($squatPipeStatus -eq "FAIL") -Message ("the doctor fails ipc-pipe while somebody holds a lane (got '" + $squatPipeStatus + "')") | Out-Null
             Assert-True -Condition ($squatPipeDetail.Contains("another program")) -Message ("the doctor says another program serves the lane: " + $squatPipeDetail) | Out-Null
             Assert-True -Condition ($squatPipeDetail.Contains("main: nothing holds")) -Message ("the doctor still reports the free lane as free: " + $squatPipeDetail) | Out-Null
+            # Hardening wave 20: the same check also reads the service's own audit record, so a
+            # stranger that answered a minute ago and left is still visible here.
+            Assert-True -Condition ($squatPipeDetail.Contains("audit:")) -Message ("the pipe check reports the runtime audit too: " + $squatPipeDetail) | Out-Null
+            Assert-True -Condition ($squatPipeDetail.Contains("answering the control lane at runtime")) -Message ("the audit record names the lane a stranger answered: " + $squatPipeDetail) | Out-Null
         }
 
         # (c) A service started now logs the squatter and serves the free lane.
@@ -1422,6 +1470,55 @@ Set-Content -LiteralPath $CountPath -Value ("done " + [string]$served) -Encoding
     }
     # The real service, once it is up, must pass the same check: every later probe that says
     # `lane=control` also says `server=installed` (10c-E below asserts it).
+
+    # 0g. Hardening wave 20: the 1 MiB status-reply budget, measured.
+    #
+    #     Wave 18 taught a status reply that does not fit one frame to shrink itself instead of
+    #     telling the tray `protected:false`, and counted what it left out (`frozen_truncated`).
+    #     The question that followed is a measurement, not an opinion: at what scale does that
+    #     happen? The runtime caps the frozen list at 512 records, so the answer is measured
+    #     three ways — at the cap with ordinary paths, at the cap with the longest path Windows
+    #     allows, and four times past the cap (where the guard has to work). The snapshot is
+    #     synthetic and the report says so; nothing is frozen by this block.
+    $frameCapRun = Invoke-Svc -SvcArgs @("--status-frame-load", "512", "--json") -Label "status-frame-load-cap"
+    Write-Summary ("[smoke] --status-frame-load 512: exit=" + $frameCapRun.ExitCode + " | " + ($frameCapRun.Output -replace "`r?`n", " "))
+    Assert-True -Condition ($frameCapRun.ExitCode -eq 0) -Message ("the reply fits one frame at the product's own cap (got " + $frameCapRun.ExitCode + ")") | Out-Null
+    $frameCapDocument = ConvertFrom-JsonDocument -Text $frameCapRun.Output
+    if ($null -ne $frameCapDocument) {
+        $capDropped = [int](Get-JsonField -Document $frameCapDocument -Name "dropped")
+        $capFitted = [int](Get-JsonField -Document $frameCapDocument -Name "fitted_bytes")
+        $capBudget = [int](Get-JsonField -Document $frameCapDocument -Name "budget_bytes")
+        $capProtected = Get-JsonField -Document $frameCapDocument -Name "protected"
+        Assert-True -Condition ($capDropped -eq 0) -Message ("no record is dropped at the cap (got " + $capDropped + ")") | Out-Null
+        Assert-True -Condition ($capFitted -lt $capBudget) -Message ("the reply is inside the budget (" + $capFitted + " of " + $capBudget + ")") | Out-Null
+        Assert-True -Condition ($capProtected -eq $true) -Message "the fitted reply still says protected=true" | Out-Null
+    }
+    $frameLongRun = Invoke-Svc -SvcArgs @("--status-frame-load", "512", "--frame-path-chars", "32767", "--json") -Label "status-frame-load-long-path"
+    $frameLongDocument = ConvertFrom-JsonDocument -Text $frameLongRun.Output
+    Write-Summary ("[smoke] --status-frame-load 512 paths=32767: exit=" + $frameLongRun.ExitCode)
+    if ($null -ne $frameLongDocument) {
+        $longDropped = [int](Get-JsonField -Document $frameLongDocument -Name "dropped")
+        $longUnfitted = [int](Get-JsonField -Document $frameLongDocument -Name "unfitted_bytes")
+        $longFitted = [int](Get-JsonField -Document $frameLongDocument -Name "fitted_bytes")
+        Write-Summary ("[smoke]   unfitted=" + $longUnfitted + " fitted=" + $longFitted + " dropped=" + $longDropped)
+        Assert-True -Condition ($frameLongRun.ExitCode -eq 0) -Message "the longest paths fit after shortening" | Out-Null
+        Assert-True -Condition ($longDropped -eq 0) -Message ("paths are shortened before records are dropped (got " + $longDropped + " dropped)") | Out-Null
+        Assert-True -Condition ($longUnfitted -gt (10 * $longFitted)) -Message ("the shortening is what made it fit (" + $longUnfitted + " -> " + $longFitted + ")") | Out-Null
+    }
+    $frameOverRun = Invoke-Svc -SvcArgs @("--status-frame-load", "2048", "--json") -Label "status-frame-load-over-cap"
+    $frameOverDocument = ConvertFrom-JsonDocument -Text $frameOverRun.Output
+    Write-Summary ("[smoke] --status-frame-load 2048: exit=" + $frameOverRun.ExitCode + " | " + ($frameOverRun.Output -replace "`r?`n", " "))
+    Assert-True -Condition ($frameOverRun.ExitCode -eq 0) -Message "the guard produces a whole reply past the cap" | Out-Null
+    if ($null -ne $frameOverDocument) {
+        $overDropped = [int](Get-JsonField -Document $frameOverDocument -Name "dropped")
+        $overTruncated = [int](Get-JsonField -Document $frameOverDocument -Name "frozen_truncated")
+        $overProtected = Get-JsonField -Document $frameOverDocument -Name "protected"
+        $overDecoded = Get-JsonField -Document $frameOverDocument -Name "decoded"
+        Assert-True -Condition ($overDropped -gt 0) -Message ("records are dropped past the cap (got " + $overDropped + ")") | Out-Null
+        Assert-True -Condition ($overDropped -eq $overTruncated) -Message ("the count the tray reads is the count that was left out (" + $overDropped + " vs " + $overTruncated + ")") | Out-Null
+        Assert-True -Condition ($overProtected -eq $true) -Message "protection is not a function of list length" | Out-Null
+        Assert-True -Condition ($overDecoded -eq $true) -Message "the trimmed reply is still a decodable status frame" | Out-Null
+    }
 
     # 1. Fresh sandbox and quarantine directory.
     Remove-DirectoryWithRetry -Path $SandboxDir
@@ -1519,6 +1616,61 @@ Set-Content -LiteralPath $CountPath -Value ("done " + [string]$served) -Encoding
         }
         $liveSquatted = Get-JsonField -Document $liveSelfcheckDocument -Name "squatted"
         Assert-True -Condition ($liveSquatted -eq 0) -Message ("nothing is squatted while the service serves both lanes (got " + $liveSquatted + ")") | Out-Null
+    }
+
+    # 3a-2. Hardening wave 20: the running service audits its own lanes. Two facts: the service
+    #      wrote the record ten seconds after start (on its own loop, not because a test asked),
+    #      and one on-demand cycle agrees with it — both lanes answered by this product, every
+    #      sample answered, and no stranger anywhere in the record.
+    $auditLogDeadline = (Get-Date).AddSeconds(40)
+    $auditLogText = ""
+    while ((Get-Date) -lt $auditLogDeadline) {
+        if (Test-Path $svcLog) {
+            $auditLogText = Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue
+            if ($null -ne $auditLogText -and $auditLogText.Contains('msg="ipc_lane_audit"')) { break }
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    if ($null -eq $auditLogText) { $auditLogText = "" }
+    foreach ($auditLine in ($auditLogText -split "`r?`n")) {
+        if ($auditLine.Contains("ipc_lane")) {
+            Write-Summary ("[smoke] | " + $auditLine)
+        }
+    }
+    Assert-True -Condition ($auditLogText.Contains('msg="ipc_lane_audit"')) -Message "the running service audits its own IPC lanes (ipc_lane_audit)" | Out-Null
+    Assert-True -Condition (-not $auditLogText.Contains('msg="ipc_pipe_squatted"')) -Message "the runtime audit finds no stranger on either lane" | Out-Null
+    $serviceAuditRecord = Join-Path $env:ProgramData "BlackWall\ipc-lanes.json"
+    Assert-True -Condition (Test-Path $serviceAuditRecord) -Message ("the running service keeps its lane record at " + $serviceAuditRecord) | Out-Null
+    $liveAuditRun = Invoke-Svc -SvcArgs @("--ipc-lane-audit", "--json") -Label "ipc-lane-audit-live"
+    Write-Summary ("[smoke] --ipc-lane-audit with the service up: exit=" + $liveAuditRun.ExitCode + " | " + ($liveAuditRun.Output -replace "`r?`n", " "))
+    Assert-True -Condition ($liveAuditRun.ExitCode -eq 0) -Message ("--ipc-lane-audit exits 0 when this product serves and answers both lanes (got " + $liveAuditRun.ExitCode + ")") | Out-Null
+    $liveAuditDocument = ConvertFrom-JsonDocument -Text $liveAuditRun.Output
+    if ($null -ne $liveAuditDocument) {
+        foreach ($laneRow in @(Get-JsonField -Document $liveAuditDocument -Name "lanes")) {
+            $laneName = [string](Get-JsonField -Document $laneRow -Name "lane")
+            $laneVerdict = [string](Get-JsonField -Document $laneRow -Name "verdict")
+            $laneServed = [int](Get-JsonField -Document $laneRow -Name "served")
+            $laneSamples = [int](Get-JsonField -Document $laneRow -Name "samples")
+            $laneHolder = [int](Get-JsonField -Document $laneRow -Name "holder_pid")
+            Write-Summary ("[smoke] ipc-lane-audit " + $laneName + ": verdict=" + $laneVerdict + " served=" + $laneServed + "/" + $laneSamples + " holder_pid=" + $laneHolder)
+            Assert-True -Condition ($laneVerdict -eq "ours") -Message ("the " + $laneName + " lane is answered by this product (got '" + $laneVerdict + "')") | Out-Null
+            Assert-True -Condition ($laneServed -ge 1) -Message ("the " + $laneName + " lane really answered a status request (" + $laneServed + " of " + $laneSamples + ")") | Out-Null
+            Assert-True -Condition ($laneHolder -eq $script:svcProcess.Id) -Message ("the audit names the running service's pid on the " + $laneName + " lane (" + $laneHolder + " vs " + $script:svcProcess.Id + ")") | Out-Null
+        }
+    }
+    $liveDoctorRun = Invoke-Svc -SvcArgs @("--doctor", "--json", "--no-repair") -Label "doctor-audit-live"
+    $liveDoctorDocument = ConvertFrom-JsonDocument -Text $liveDoctorRun.Output
+    if ($null -ne $liveDoctorDocument) {
+        foreach ($check in @(Get-JsonField -Document $liveDoctorDocument -Name "checks")) {
+            if ([string](Get-JsonField -Document $check -Name "id") -eq "ipc-pipe") {
+                $livePipeStatus = [string](Get-JsonField -Document $check -Name "status")
+                $livePipeDetail = [string](Get-JsonField -Document $check -Name "detail")
+                Write-Summary ("[smoke] doctor ipc-pipe (live audit): " + $livePipeStatus + " " + $livePipeDetail)
+                Assert-True -Condition ($livePipeStatus -eq "PASS" or $livePipeStatus -eq "WARN") -Message ("a healthy lane audit does not fail the pipe check (got '" + $livePipeStatus + "')") | Out-Null
+                Assert-True -Condition ($livePipeDetail.Contains("audit:")) -Message ("the pipe check reads the service's own audit: " + $livePipeDetail) | Out-Null
+                Assert-True -Condition (-not $livePipeDetail.Contains("answering the")) -Message ("no lane is reported as answered by a stranger: " + $livePipeDetail) | Out-Null
+            }
+        }
     }
 
     # 3b. Phase 2 telemetry: the kernel ETW session and the decoy watchdogs.
@@ -5261,7 +5413,7 @@ finally {
 
     if ($script:failures -eq 0) {
         Write-Summary ("[smoke] packaging: driver staged in the MSI=" + $script:msiDriverStaged + " msi_bytes=" + $script:msiBytes + " driver_dir=" + $script:driverStagingDir)
-        Write-Summary "[smoke] RESULT: PASS - canary detection, suspension, dump, key recovery, the AES recovery assistant (dry run + byte-identical files), the extreme-condition recovery resilience (BOM, 0-byte and truncated key files, a file held open by another program, Korean/spaced names), the sixteen doctor checks (the IPC pipe-ownership and allowlist-integrity checks included), the offline feed-sync fallback, the WFP emergency escape (--unisolate deleting another process's filters and the live service reconciling), the retention/disk guard (--prune-only) including 0-byte and read-only quarantine artifacts, the single-instance guards for service and tray, the installer upgrade/uninstall audit, the ProgramData ACL (18 PermissionEx rows in the source and in the built MSI), kernel ETW attribution, the decoy watchdog freeze, the three-tab dashboard view model (protection cards, threat banner, timeline, recovery wizard, doctor tab), the recovery selection (--recover-only), the resumable recovery batch (--resume twice, a deleted output redone, a truncated checkpoint survived, JSONL progress on stderr), the free-space gate (a real GetDiskFreeSpaceExW plan and a rehearsed full disk refusing with exit 5 before writing a byte), the shell-restart recovery of both tray icons (TaskbarCreated re-add, folded broadcast, storm, balloon repair), the firewall-engine check and the escape hatch reporting BFE state, the doctor cleaning a stale isolation and leaving a locked database alone, the MSI unpacked content (both binaries byte-identical to the release build, the driver staged, no user data), the installer close handshake (WM_CLOSE stops the tray loop), the three --on-conflict policies (numbered neighbour, skip, no third copy on a rerun), the wizard's on-conflict choice reaching the service, the crash-history ledger and its FAIL/WARN/PASS doctor check, the allowlist edited by something other than the service (an added entry reported, a re-bound digest put back, a removal not mistaken for tampering, the tamper record and the doctor's sixteenth check), the read-only and empty decoys repaired in place, and the tray IPC actions (resume/terminate/host isolation) verified"
+        Write-Summary "[smoke] RESULT: PASS - canary detection, suspension, dump, key recovery, the AES recovery assistant (dry run + byte-identical files), the extreme-condition recovery resilience (BOM, 0-byte and truncated key files, a file held open by another program, Korean/spaced names), the sixteen doctor checks (the IPC pipe-ownership and allowlist-integrity checks included), the offline feed-sync fallback, the WFP emergency escape (--unisolate deleting another process's filters and the live service reconciling), the retention/disk guard (--prune-only) including 0-byte and read-only quarantine artifacts, the single-instance guards for service and tray, the installer upgrade/uninstall audit, the ProgramData ACL (18 PermissionEx rows in the source and in the built MSI), kernel ETW attribution, the decoy watchdog freeze, the three-tab dashboard view model (protection cards, threat banner, timeline, recovery wizard, doctor tab), the recovery selection (--recover-only), the resumable recovery batch (--resume twice, a deleted output redone, a truncated checkpoint survived, JSONL progress on stderr), the free-space gate (a real GetDiskFreeSpaceExW plan and a rehearsed full disk refusing with exit 5 before writing a byte), the shell-restart recovery of both tray icons (TaskbarCreated re-add, folded broadcast, storm, balloon repair), the firewall-engine check and the escape hatch reporting BFE state, the doctor cleaning a stale isolation and leaving a locked database alone, the MSI unpacked content (both binaries byte-identical to the release build, the driver staged, no user data), the installer close handshake (WM_CLOSE stops the tray loop), the three --on-conflict policies (numbered neighbour, skip, no third copy on a rerun), the wizard's on-conflict choice reaching the service, the crash-history ledger and its FAIL/WARN/PASS doctor check, the allowlist edited by something other than the service (an added entry reported, a re-bound digest put back, a removal not mistaken for tampering, the tamper record and the doctor's sixteenth check), the read-only and empty decoys repaired in place, the runtime audit of both IPC lanes (a stranger and a vacant lane named in ipc-lanes.json, the doctor reading it, the running service auditing itself), the status-reply budget measured at the product's own cap and four times past it, and the tray IPC actions (resume/terminate/host isolation) verified"
     } else {
         Write-Summary ("[smoke] RESULT: FAIL - " + $script:failures + " assertion(s) failed")
     }

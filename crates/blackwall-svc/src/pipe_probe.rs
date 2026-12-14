@@ -169,6 +169,73 @@ pub fn classify(our_pid: u32, our_image: Option<&Path>, holder: &PipeHolder) -> 
     LaneState::Impostor
 }
 
+/// What one client connection to a lane learned (hardening wave 20).
+///
+/// This is the *client's* question, asked from inside the service once a minute: not "is the
+/// name still mine" (that is [`claim`], asked once at start-up) but "when somebody knocks,
+/// who answers, and does the answer come". The three failures it can see are the three ways a
+/// running service loses its IPC without noticing:
+///
+/// * [`Sample::Vacant`] — nobody holds the name (the pool stopped arming instances, and the
+///   next program to ask can be the tray's only server),
+/// * [`Sample::Answered`] with a holder that is not this product — a second server on a name
+///   that already has one, which the kernel may hand a connection to at any time,
+/// * [`Sample::Silent`] — an instance accepted the connection and never replied, which from
+///   the tray's side is a service that has stopped answering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Sample {
+    /// The lane answered with a complete status reply, and this is who answered.
+    Answered(PipeHolder),
+    /// A pipe existed and accepted the connection, but no complete reply arrived in the budget.
+    Silent(PipeHolder),
+    /// No instance of the name existed: nobody serves this lane.
+    Vacant,
+    /// Every instance was connected to somebody else.
+    Busy,
+    /// The probe itself could not run (not Windows, or a create that failed for another
+    /// reason).
+    Failed(String),
+}
+
+impl Sample {
+    /// The holder, when the sample learned one.
+    pub fn holder(&self) -> Option<&PipeHolder> {
+        match self {
+            Sample::Answered(holder) | Sample::Silent(holder) => Some(holder),
+            _ => None,
+        }
+    }
+
+    /// Stable word used by `--ipc-lane-audit` and the smoke test.
+    pub fn word(&self) -> &'static str {
+        match self {
+            Sample::Answered(_) => "answered",
+            Sample::Silent(_) => "silent",
+            Sample::Vacant => "vacant",
+            Sample::Busy => "busy",
+            Sample::Failed(_) => "failed",
+        }
+    }
+}
+
+/// One client's attempt to be answered by `name` (hardening wave 20).
+///
+/// `budget` is the whole cost of a lane that accepts but does not answer: the audit runs on the
+/// service's own detection loop, so an unreachable lane must not stall it for seconds. Off
+/// Windows there are no named pipes and the answer is [`Sample::Failed`] — never a silent
+/// "fine".
+pub fn sample(name: &str, budget: std::time::Duration) -> Sample {
+    #[cfg(windows)]
+    {
+        imp::sample(name, budget)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (name, budget);
+        Sample::Failed("named pipes are a Windows feature; nothing was sampled".to_string())
+    }
+}
+
 /// The result of asking the kernel whether a name is still free.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Claim {
@@ -416,20 +483,20 @@ mod imp {
         TOKEN_ELEVATION, TOKEN_QUERY,
     };
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES,
+        CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES,
         FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE,
         OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
     };
     use windows::Win32::System::Pipes::{
-        CreateNamedPipeW, GetNamedPipeServerProcessId, NAMED_PIPE_MODE, PIPE_READMODE_BYTE,
-        PIPE_TYPE_BYTE, PIPE_WAIT,
+        CreateNamedPipeW, GetNamedPipeServerProcessId, PeekNamedPipe, NAMED_PIPE_MODE,
+        PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
     use windows::Win32::System::Threading::{
         OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
-    use super::{classify, our_image, Claim, LaneState, PipeHolder};
+    use super::{classify, our_image, Claim, LaneState, PipeHolder, Sample};
     use crate::pipe_server::PIPE_BUFFER_BYTES;
 
     /// SDDL revision 1.
@@ -576,8 +643,7 @@ mod imp {
     }
 
     /// Asks the OS which process serves `name`, by connecting to it as a client.
-    ///
-    /// `Ok(None)` means the name is not held (any more). `Err` means the name *is* held and
+    ///    /// `Ok(None)` means the name is not held (any more). `Err` means the name *is* held and
     /// the identity could not be read — which is an answer, not a failure: refusing to report
     /// it would leave the user with no line in the log at all.
     pub fn identify(name: &str) -> Result<Option<PipeHolder>, String> {
@@ -619,6 +685,145 @@ mod imp {
             }
         }
         Err(last)
+    }
+
+    /// One sample: connect, learn who answers, ask for the status, read the reply.
+    ///
+    /// The order matters. The identity is read **before** the request is written, because a
+    /// sample whose answer is discarded (a stranger's snapshot) must still leave the evidence
+    /// that names the stranger. And a lane that was entered but never replied is [`Sample::Silent`]
+    /// rather than [`Sample::Vacant`]: something is there, and the tray's own read would hang.
+    pub fn sample(name: &str, budget: std::time::Duration) -> Sample {
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut last = String::from("no attempt was made");
+        let mut busy = false;
+        let mut opened: Option<OwnedHandle> = None;
+        for attempt in 0..10 {
+            // SAFETY: NUL-terminated name, plain Win32 arguments, no attribute structure.
+            let handle = unsafe {
+                CreateFileW(
+                    PCWSTR(wide.as_ptr()),
+                    (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0,
+                    FILE_SHARE_NONE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    None,
+                )
+            };
+            match handle {
+                Ok(handle) => {
+                    opened = Some(OwnedHandle(handle));
+                    break;
+                }
+                Err(err) => {
+                    // SAFETY: reads the thread-local last error for the failed call.
+                    let code = unsafe { GetLastError() };
+                    if code == ERROR_FILE_NOT_FOUND {
+                        return Sample::Vacant;
+                    }
+                    busy = code == ERROR_PIPE_BUSY;
+                    last = format!("CreateFileW({name}): {err}");
+                    if !busy || attempt == 9 {
+                        break;
+                    }
+                    // Every instance is serving somebody. A few milliseconds is enough for a
+                    // pool that is merely busy, and short enough not to stall the loop.
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+        }
+        let Some(handle) = opened else {
+            return if busy {
+                Sample::Busy
+            } else {
+                Sample::Failed(last)
+            };
+        };
+
+        // SAFETY: `handle` is a connected client handle owned by this scope.
+        let holder = unsafe { identify_handle(handle.0) };
+        if ask_status(handle.0, budget) {
+            Sample::Answered(holder)
+        } else {
+            Sample::Silent(holder)
+        }
+    }
+
+    /// Writes one status query and waits, **bounded**, for a complete status reply.
+    ///
+    /// The question is the tray's own health check ("any well-formed status request works as a
+    /// read"), so a lane that answers this answers the tray. A partial frame, a malformed one
+    /// or a different message kind is *not* an answer: the audit must not report a lane as
+    /// healthy because something wrote bytes into it.
+    fn ask_status(handle: HANDLE, budget: std::time::Duration) -> bool {
+        use blackwall_core::ipc::{IpcMessage, StatusSnapshot};
+
+        let query = IpcMessage::Status(StatusSnapshot {
+            protocol_version: blackwall_core::ipc::PROTOCOL_VERSION,
+            service_version: env!("CARGO_PKG_VERSION").to_string(),
+            protected: false,
+            host_isolated: false,
+            uptime_secs: 0,
+            frozen_processes: Vec::new(),
+            active_alerts: 0,
+            watched_directories: Vec::new(),
+            captured_at_ms: 0,
+            frozen_truncated: 0,
+        });
+        let Ok(frame) = query.to_frame() else {
+            return false;
+        };
+        let mut written: u32 = 0;
+        // SAFETY: our own frame buffer, written into the connected pipe.
+        if unsafe { WriteFile(handle, Some(&frame), Some(&mut written), None) }.is_err() {
+            return false;
+        }
+        if written as usize != frame.len() {
+            return false;
+        }
+
+        let mut reader = blackwall_core::ipc::FrameReader::new();
+        let mut chunk = vec![0u8; 8 * 1024];
+        let deadline = std::time::Instant::now() + budget;
+        loop {
+            match reader.try_decode() {
+                Ok(Some(IpcMessage::Status(_))) => return true,
+                Ok(Some(_)) => return false,
+                Ok(None) => {}
+                Err(_) => return false,
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            let mut available: u32 = 0;
+            // SAFETY: the handle is a connected pipe; `available` is a valid out-parameter.
+            if unsafe { PeekNamedPipe(handle, None, 0, None, Some(&mut available), None) }.is_err()
+            {
+                return false;
+            }
+            if available == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                continue;
+            }
+            let wanted = reader
+                .missing()
+                .min(chunk.len())
+                .max(1)
+                .min(available as usize);
+            let mut read: u32 = 0;
+            // SAFETY: the slice is inside `chunk` and `read` is a valid out-parameter.
+            match unsafe { ReadFile(handle, Some(&mut chunk[..wanted]), Some(&mut read), None) } {
+                Ok(()) => {}
+                Err(_) => return false,
+            }
+            if read == 0 {
+                return false;
+            }
+            if reader.push(&chunk[..read as usize]).is_err() {
+                return false;
+            }
+        }
     }
 
     /// The identity of the server behind a connected client handle.

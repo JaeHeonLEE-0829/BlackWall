@@ -17,7 +17,7 @@
 //! | `startup-lock` | does another BlackWall service hold this data folder? |
 //! | `intel-rules` | is the installed YARA rule bundle the one actually compiled, and can it self-heal? |
 //! | `service-recovery` | does the SCM still hold the five-step restart ladder, and can the doctor re-apply it? |
-//! | `ipc-pipe` | who holds `\\.\pipe\BlackWallIPC` and `\\.\pipe\BlackWallIPCControl` right now — this product, nobody, or somebody else? |
+//! | `ipc-pipe` | who holds `\\.\pipe\BlackWallIPC` and `\\.\pipe\BlackWallIPCControl` right now — this product, nobody, or somebody else? — and what the service's own minute-by-minute audit recorded (wave 20) |
 //! | `allowlist-integrity` | was `allowlist.json` edited by something that is not this service? |
 //!
 //! Two design rules make this honest:
@@ -545,6 +545,11 @@ fn check_firewall_engine(env: &DoctorEnv) -> CheckResult {
 /// FAIL is not "protection stopped": detection, freezing, dumps and WFP isolation never use
 /// the pipe. It is "the window onto protection is being impersonated", which is exactly what
 /// a user must be told about rather than shown a green shield over.
+///
+/// Hardening wave 20 adds a second source to the same check: the record the service writes
+/// every minute ([`audit_view`]). A stranger that answered at 03:00 and left before this run
+/// leaves nothing for a live probe to find, and it is exactly the thing the user is asking
+/// about when they say "the tray would not talk to the service last night".
 fn check_ipc_pipe(env: &DoctorEnv) -> CheckResult {
     const ID: &str = "ipc-pipe";
     const TITLE: &str = "IPC pipe ownership";
@@ -569,6 +574,17 @@ fn check_ipc_pipe(env: &DoctorEnv) -> CheckResult {
         }
     }
 
+    // Hardening wave 20: the live claim above is one question asked now. The service asks the
+    // client's question every minute and records the answers, so the same check also reads
+    // that record — the only way a stranger that answered at 03:00 and left before this run
+    // is still visible here.
+    let (audit_status, audit_detail) = audit_view(&env.data_dir, &probes, now_ms());
+    worst = worst.max(audit_status);
+    parts.push(audit_detail);
+    if remediation.is_none() && audit_status != CheckStatus::Pass {
+        remediation = Some(AUDIT_HINT);
+    }
+
     let detail = parts.join("; ");
     let mut result = match worst {
         CheckStatus::Pass => CheckResult::pass(ID, TITLE, detail),
@@ -579,6 +595,160 @@ fn check_ipc_pipe(env: &DoctorEnv) -> CheckResult {
         result = result.with_remediation(hint);
     }
     result
+}
+
+/// What to do when the *audit* found the problem rather than the live probe.
+const AUDIT_HINT: &str = "the service's own audit is in `ipc-lanes.json` in the data folder; \
+                          `blackwall-svc --ipc-lane-audit` asks the same question again, and \
+                          `blackwall-svc --support-bundle <DIR>` collects the record with the log";
+
+/// How a lane audit record is read by the doctor (hardening wave 20).
+///
+/// Three facts decide it, in this order:
+///
+/// * **freshness** — a record older than three intervals (and a two-minute grace, for a slow
+///   or suspended service) is not evidence about *now*;
+/// * **an impostor** — fresh is `FAIL` (a stranger is answering this lane as the doctor runs),
+///   stale is `WARN` for [`crate::pipe_audit::SQUAT_MEMORY_MS`] (it happened, and the lanes
+///   are ours again);
+/// * **an unreachable lane** — fresh `vacant`/`silent`/`unverified` is `WARN`: the tray cannot
+///   show or control protection through it, which is what the live probe would also say, but
+///   a record that disagrees with a live `service` answer is itself the news.
+///
+/// A missing record is not a complaint (a service that started a minute ago has not written
+/// one yet); a **damaged** record is a `WARN`, because "I could not read the record" and
+/// "there is no record" are different answers (KH-140).
+pub(crate) fn audit_view(
+    data_dir: &Path,
+    live: &[crate::pipe_probe::LaneProbe],
+    now: u64,
+) -> (CheckStatus, String) {
+    use crate::pipe_audit::{self, Verdict};
+
+    let path = pipe_audit::path_in(data_dir);
+    let (file, notes) = pipe_audit::load(&path);
+    let Some(file) = file else {
+        if notes.is_empty() {
+            return (
+                CheckStatus::Pass,
+                "audit: no runtime record yet (the service writes one a minute after it starts)"
+                    .to_string(),
+            );
+        }
+        return (
+            CheckStatus::Warn,
+            format!(
+                "audit: the runtime record could not be read ({})",
+                notes.join("; ")
+            ),
+        );
+    };
+
+    let interval_ms = file.interval_s.max(1) * 1_000;
+    let age = now.saturating_sub(file.updated_ms);
+    let fresh = age <= interval_ms * 3 + 120_000;
+    let live_serves_a_lane = live.iter().any(|probe| probe.state.is_service());
+
+    let mut status = CheckStatus::Pass;
+    let mut problems: Vec<String> = Vec::new();
+    let mut summary: Vec<String> = Vec::new();
+
+    for record in &file.lanes {
+        let verdict = record.verdict_word();
+        summary.push(format!(
+            "{}={} {}/{}",
+            record.lane, record.verdict, record.served, record.samples
+        ));
+        match verdict {
+            Some(Verdict::Impostor) if fresh => {
+                status = CheckStatus::Fail;
+                problems.push(format!(
+                    "the service recorded {} answering the {} lane at runtime ({} cycle(s), seen {})",
+                    record
+                        .holder_image
+                        .clone()
+                        .unwrap_or_else(|| "another program".to_string()),
+                    record.lane,
+                    record.cycles,
+                    describe_age(age)
+                ));
+            }
+            _ => {
+                // A stranger that answered and left: the verdict is ours again, the record of
+                // the sighting is not. This is the sentence a support engineer needs for "why
+                // did the tray stop answering yesterday at three in the morning".
+                let seen = record
+                    .last_squat_ms
+                    .map(|squat| now.saturating_sub(squat))
+                    .filter(|seen| *seen <= pipe_audit::SQUAT_MEMORY_MS);
+                if let Some(seen) = seen {
+                    status = status.max(CheckStatus::Warn);
+                    problems.push(format!(
+                        "another program ({}) answered the {} lane {}; that lane is ours now, \
+                         so check whether that program is still installed",
+                        record.last_squat_image.clone().unwrap_or_else(|| record
+                            .last_squat_pid
+                            .map(|pid| format!("pid {pid}"))
+                            .unwrap_or_else(|| "unidentified".to_string())),
+                        record.lane,
+                        describe_age(seen)
+                    ));
+                }
+                match verdict {
+                    Some(verdict) if verdict.is_unreachable() && fresh => {
+                        status = status.max(CheckStatus::Warn);
+                        problems.push(format!(
+                            "the service's own check found the {} lane {} ({} served, {} cycle(s), {})",
+                            record.lane,
+                            verdict.name(),
+                            record.served,
+                            record.cycles,
+                            describe_age(age)
+                        ));
+                    }
+                    Some(Verdict::Unverified) if fresh => {
+                        status = status.max(CheckStatus::Warn);
+                        problems.push(format!(
+                            "the service's own check could not name the process behind the {} \
+                             lane ({} cycle(s), {})",
+                            record.lane,
+                            record.cycles,
+                            describe_age(age)
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // A record that is too old to be about now, while the live probe sees this product on a
+    // lane, means the audit itself stopped running: a suspended service, or a service too old
+    // to audit at all (a wave-19 build upgraded in place).
+    if !fresh && live_serves_a_lane && problems.is_empty() {
+        status = status.max(CheckStatus::Warn);
+        problems.push(format!(
+            "the service has not audited its lanes since {} (the live probe still sees it on a \
+             lane)",
+            describe_age(age)
+        ));
+    }
+
+    let mut detail = format!(
+        "audit: {} ({} cycle(s), {}{})",
+        summary.join(", "),
+        file.cycles,
+        describe_age(age),
+        if file.interval_s == 0 {
+            String::new()
+        } else {
+            format!(", every {} s", file.interval_s)
+        }
+    );
+    if !problems.is_empty() {
+        detail = format!("{} — {}", problems.join("; "), detail);
+    }
+    (status, detail)
 }
 
 /// The verdict for one lane, as status + sentence + hint.
@@ -3910,6 +4080,170 @@ mod tests {
             assert_eq!(check.status, CheckStatus::Warn);
             assert!(check.detail.contains("not evaluated"), "{}", check.detail);
         }
+        std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
+    }
+
+    /// Writes an `ipc-lanes.json` record for the audit tests.
+    fn write_lane_audit(
+        env: &DoctorEnv,
+        updated_ms: u64,
+        lanes: &[(&str, &str, u32, u32, u32)],
+        squat: Option<(u64, u32, &str)>,
+    ) {
+        use crate::pipe_audit::{AuditFile, LaneRecord};
+        let file = AuditFile {
+            schema_version: 1,
+            updated_ms,
+            interval_s: 60,
+            cycles: 12,
+            lanes: lanes
+                .iter()
+                .map(|(lane, verdict, served, samples, cycles)| LaneRecord {
+                    lane: lane.to_string(),
+                    pipe: format!(r"\\.\pipe\BlackWall{lane}"),
+                    verdict: verdict.to_string(),
+                    served: *served,
+                    samples: *samples,
+                    cycles: *cycles,
+                    since_ms: updated_ms.saturating_sub(60_000),
+                    holder_pid: (*verdict == "impostor").then_some(5151),
+                    holder_image: (*verdict == "impostor")
+                        .then(|| r"C:\Temp\grantadmin.exe".to_string()),
+                    holder_elevated: (*verdict == "impostor").then_some(false),
+                    last_squat_ms: squat.map(|(at, _, _)| at),
+                    last_squat_pid: squat.map(|(_, pid, _)| pid),
+                    last_squat_image: squat.map(|(_, _, image)| image.to_string()),
+                    detail: String::new(),
+                })
+                .collect(),
+        };
+        let path = crate::pipe_audit::path_in(&env.data_dir);
+        std::fs::write(&path, serde_json::to_vec_pretty(&file).expect("json"))
+            .expect("audit record");
+    }
+
+    #[test]
+    fn a_fresh_audit_that_saw_a_squatted_lane_is_a_failure_on_its_own() {
+        // The live probe may find the lanes ours (the stranger answered a minute ago and is
+        // gone); the record is what makes the difference visible.
+        let env = healthy_env("audit-squat");
+        write_lane_audit(
+            &env,
+            1_000_000,
+            &[("main", "ours", 3, 3, 12), ("control", "impostor", 2, 3, 4)],
+            Some((1_000_000, 5151, r"C:\Temp\grantadmin.exe")),
+        );
+        let (status, detail) = audit_view(&env.data_dir, &[], 1_030_000);
+        assert_eq!(status, CheckStatus::Fail, "{detail}");
+        assert!(
+            detail.contains("answering the control lane at runtime"),
+            "{detail}"
+        );
+        assert!(detail.contains("grantadmin.exe"), "{detail}");
+        assert!(detail.contains("main=ours 3/3"), "{detail}");
+        std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
+    }
+
+    #[test]
+    fn a_stranger_that_left_is_remembered_as_a_warning_with_its_age() {
+        let env = healthy_env("audit-squat-left");
+        // The record is old, and the lanes are ours again: the squat is history, not a state.
+        write_lane_audit(
+            &env,
+            1_000_000,
+            &[("main", "ours", 3, 3, 40), ("control", "ours", 3, 3, 40)],
+            Some((1_000_000, 5151, r"C:\Temp\grantadmin.exe")),
+        );
+        let (status, detail) = audit_view(&env.data_dir, &[], 1_000_000 + 60 * 60 * 1_000);
+        assert_eq!(status, CheckStatus::Warn, "{detail}");
+        assert!(detail.contains("1 hour(s) ago"), "{detail}");
+        assert!(detail.contains("grantadmin.exe"), "{detail}");
+
+        // Older than the memory window: the record keeps it, the doctor stops repeating it.
+        let (status, detail) = audit_view(
+            &env.data_dir,
+            &[],
+            1_000_000 + crate::pipe_audit::SQUAT_MEMORY_MS + 60_000,
+        );
+        assert_eq!(status, CheckStatus::Pass, "{detail}");
+        std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
+    }
+
+    #[test]
+    fn a_record_that_stopped_while_the_service_still_serves_is_a_warning() {
+        let env = healthy_env("audit-stale");
+        write_lane_audit(
+            &env,
+            1_000_000,
+            &[("main", "ours", 3, 3, 40), ("control", "ours", 3, 3, 40)],
+            None,
+        );
+        let live = vec![pipe_probe("main", crate::pipe_probe::LaneState::Service)];
+        let (status, detail) = audit_view(&env.data_dir, &live, 1_000_000 + 10 * 60 * 1_000);
+        assert_eq!(status, CheckStatus::Warn, "{detail}");
+        assert!(
+            detail.contains("has not audited its lanes since 10 minute(s) ago"),
+            "{detail}"
+        );
+
+        // The same stale record with no service on any lane is the ordinary "the service is
+        // not running" case the live probe already reported; it is not a second complaint.
+        let (status, _) = audit_view(
+            &env.data_dir,
+            &[pipe_probe("main", crate::pipe_probe::LaneState::Clear)],
+            1_000_000 + 10 * 60 * 1_000,
+        );
+        assert_eq!(status, CheckStatus::Pass);
+        std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
+    }
+
+    #[test]
+    fn a_vacant_lane_in_the_record_is_a_warning_and_a_missing_record_is_not() {
+        let env = healthy_env("audit-vacant");
+        let (status, detail) = audit_view(&env.data_dir, &[], 1_000_000);
+        assert_eq!(status, CheckStatus::Pass, "{detail}");
+        assert!(detail.contains("no runtime record yet"), "{detail}");
+
+        write_lane_audit(
+            &env,
+            1_000_000,
+            &[("main", "vacant", 0, 3, 3), ("control", "ours", 3, 3, 12)],
+            None,
+        );
+        let (status, detail) = audit_view(&env.data_dir, &[], 1_030_000);
+        assert_eq!(status, CheckStatus::Warn, "{detail}");
+        assert!(detail.contains("main lane vacant"), "{detail}");
+        assert!(detail.contains("0 served"), "{detail}");
+        std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
+    }
+
+    #[test]
+    fn a_damaged_record_is_reported_rather_than_read_as_absent() {
+        let env = healthy_env("audit-damaged");
+        let path = crate::pipe_audit::path_in(&env.data_dir);
+        std::fs::write(&path, b"{\"schema_version\":1,").expect("write");
+        let (status, detail) = audit_view(&env.data_dir, &[], 1_000_000);
+        assert_eq!(status, CheckStatus::Warn, "{detail}");
+        assert!(detail.contains("could not be read"), "{detail}");
+        std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
+    }
+
+    #[test]
+    fn a_healthy_record_names_both_lanes_and_passes() {
+        let env = healthy_env("audit-healthy");
+        write_lane_audit(
+            &env,
+            1_000_000,
+            &[("main", "ours", 3, 3, 12), ("control", "ours", 3, 3, 12)],
+            None,
+        );
+        let (status, detail) = audit_view(&env.data_dir, &[], 1_030_000);
+        assert_eq!(status, CheckStatus::Pass, "{detail}");
+        assert!(
+            detail.starts_with("audit: main=ours 3/3, control=ours 3/3"),
+            "{detail}"
+        );
+        assert!(detail.contains("every 60 s"), "{detail}");
         std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
     }
 
