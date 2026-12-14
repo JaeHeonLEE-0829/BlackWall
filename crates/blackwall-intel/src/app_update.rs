@@ -1279,13 +1279,34 @@ mod tests {
         };
         let package = updater.fetch_and_stage(&found).expect("stage");
         package.verify().expect("still intact");
-        // A swap that a filesystem without share modes would allow.
         let path = package.path().to_path_buf();
-        std::fs::write(&path, vec![0u8; msi.len()]).expect("overwrite");
-        assert!(matches!(
-            package.verify().expect_err("must notice"),
-            IntelError::HashMismatch { .. }
-        ));
+        let overwrite = std::fs::write(&path, vec![0u8; msi.len()]);
+
+        // Two layers, and each host proves the one it has:
+        //
+        // * Windows refuses the second writer outright, because the package is held with
+        //   `FILE_SHARE_READ` only — that is the guarantee the installer relies on, and a
+        //   test that could overwrite here would mean the lock is not in place;
+        // * elsewhere (no share modes on this filesystem) the swap succeeds, which is exactly
+        //   why `verify()` re-hashes the path immediately before the installer is started.
+        #[cfg(windows)]
+        {
+            assert!(
+                overwrite.is_err(),
+                "the held package must not be writable by another writer"
+            );
+            package
+                .verify()
+                .expect("the held package is still the verified one");
+        }
+        #[cfg(not(windows))]
+        {
+            overwrite.expect("overwrite");
+            assert!(matches!(
+                package.verify().expect_err("must notice"),
+                IntelError::HashMismatch { .. }
+            ));
+        }
     }
 
     #[test]

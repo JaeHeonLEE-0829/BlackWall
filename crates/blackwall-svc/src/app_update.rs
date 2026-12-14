@@ -1925,11 +1925,18 @@ mod tests {
             fs.get(&blackwall_intel::HttpRequest::get("https://x/y")),
             Ok(response) if response.status == 404
         ));
-        // A URL uses the TLS transport; on Linux it reports itself unavailable rather than
-        // pretending, which is the documented behaviour.
-        let tls = transport_for(BASE);
-        let answer = tls.get(&blackwall_intel::HttpRequest::get(BASE));
-        assert!(answer.is_err() || cfg!(windows));
+        // A URL uses the TLS transport. On a host without it the transport reports itself
+        // unavailable rather than pretending; on Windows this test must NOT issue the request,
+        // because a unit test that reaches github makes the suite depend on the network.
+        #[cfg(not(windows))]
+        {
+            let tls = transport_for(BASE);
+            assert!(tls.get(&blackwall_intel::HttpRequest::get(BASE)).is_err());
+        }
+        #[cfg(windows)]
+        {
+            assert!(blackwall_intel::transport::TlsHttpTransport::is_supported());
+        }
     }
 
     #[test]
