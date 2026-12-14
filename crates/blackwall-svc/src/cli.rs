@@ -343,7 +343,7 @@ OPTIONS:
                              right now (clear | ours | service | impostor | unknown). Exit 0 when
                              nothing else holds them, 3 when somebody else does, 4 when the
                              platform could not be asked.
-    --doctor                 Self-diagnostics: 15 checks with PASS/WARN/FAIL and a hint.
+    --doctor                 Self-diagnostics: 16 checks with PASS/WARN/FAIL and a hint.
     --support-bundle DIR     Write a diagnostic bundle (doctor, SCM, logs, incidents, allowlist
                              metadata) into DIR\\blackwall-support-<stamp>. No dump, no AES key,
                              no links followed, and nothing repaired.
