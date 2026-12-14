@@ -65,7 +65,12 @@ pub const POLICY_BYTES: usize =
 /// Size of the `BW_POLICY` fixed fields, in bytes.
 pub const POLICY_HEADER_BYTES: usize = 24;
 /// Size of the `BW_POLICY_ACK` reply, in bytes.
-pub const POLICY_ACK_BYTES: usize = 24;
+///
+/// Grown from 24 to 32 by issue #10, which appended `SelfProtectStatus`; the first 24 bytes
+/// are unchanged, so [`POLICY_ACK_LEGACY_BYTES`] is still a readable answer.
+pub const POLICY_ACK_BYTES: usize = 32;
+/// Size of the pre-#10 `BW_POLICY_ACK` (no `SelfProtectStatus`), still accepted.
+pub const POLICY_ACK_LEGACY_BYTES: usize = 24;
 /// Size of `FILTER_MESSAGE_HEADER` / `FILTER_REPLY_HEADER` on x64, in bytes.
 pub const FLT_HEADER_BYTES: usize = 16;
 /// Size of one `FilterReplyMessage` frame: the header plus a [`Verdict`].
@@ -288,27 +293,47 @@ pub struct PolicyAck {
     /// Bit 2: process handle rights are stripped. Bit 3: thread handle rights are
     /// stripped as well.
     pub flags: u32,
+    /// `NTSTATUS` of the driver's `ObRegisterCallbacks`, the call the two self-protection
+    /// flags are derived from (0 = `STATUS_SUCCESS`, the callbacks are live).
+    ///
+    /// `None` when the driver predates the field (a 24-byte acknowledgement), which is not
+    /// the same statement as `Some(0)`: unknown versus known-good. Issue #10 asked for this
+    /// value because a failed registration used to be visible only to a kernel debugger.
+    pub self_protect_status: Option<u32>,
 }
 
 impl PolicyAck {
     /// Decodes the driver's `BW_POLICY_ACK`.
+    ///
+    /// Two sizes are accepted and nothing else: the current 32-byte layout and the pre-#10
+    /// 24-byte one, which is the same fields without `SelfProtectStatus`. Any other `Size`
+    /// is a layout this build does not know, so it is rejected rather than guessed at.
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
-        if bytes.len() < POLICY_ACK_BYTES {
+        if bytes.len() < POLICY_ACK_LEGACY_BYTES {
             return Err(DecodeError::TooShort);
         }
         let size = get_u32(bytes, 0);
-        if size as usize != POLICY_ACK_BYTES {
+        if size as usize != POLICY_ACK_BYTES && size as usize != POLICY_ACK_LEGACY_BYTES {
             return Err(DecodeError::BadSize(size));
+        }
+        if bytes.len() < size as usize {
+            return Err(DecodeError::TooShort);
         }
         let version = get_u32(bytes, 4);
         if version != PROTOCOL_VERSION {
             return Err(DecodeError::BadVersion(version));
         }
+        let self_protect_status = if size as usize >= POLICY_ACK_BYTES {
+            Some(get_u32(bytes, 24))
+        } else {
+            None
+        };
         Ok(Self {
             status: get_u32(bytes, 8),
             active_patterns: get_u32(bytes, 12),
             active_pids: get_u32(bytes, 16),
             flags: get_u32(bytes, 20),
+            self_protect_status,
         })
     }
 
@@ -330,6 +355,19 @@ impl PolicyAck {
     /// `true` when the kernel also strips thread handle rights on protected PIDs.
     pub fn thread_protected(&self) -> bool {
         self.flags & ACK_FLAG_THREAD_PROTECTED != 0
+    }
+
+    /// `NTSTATUS` of the driver's `ObRegisterCallbacks`, when the driver reports it.
+    pub fn self_protect_status(&self) -> Option<u32> {
+        self.self_protect_status
+    }
+
+    /// `self_protect_status=0x%08X` for a log field, or `unknown` for a pre-#10 driver.
+    pub fn self_protect_status_text(&self) -> String {
+        match self.self_protect_status {
+            Some(status) => format!("0x{status:08X}"),
+            None => "unknown".to_string(),
+        }
     }
 }
 
@@ -577,6 +615,8 @@ pub struct FltPortHandle {
     worker: Option<std::thread::JoinHandle<()>>,
     /// `BW_POLICY_ACK.Flags` as acknowledged when the policy was installed.
     kernel_flags: u32,
+    /// `BW_POLICY_ACK.SelfProtectStatus` as acknowledged, `None` for a pre-#10 driver.
+    kernel_self_protect_status: Option<u32>,
 }
 
 impl FltPortHandle {
@@ -588,6 +628,19 @@ impl FltPortHandle {
     /// `true` when the kernel acknowledged stripping thread handle rights too.
     pub fn thread_protected(&self) -> bool {
         self.kernel_flags & ACK_FLAG_THREAD_PROTECTED != 0
+    }
+
+    /// `NTSTATUS` of the driver's `ObRegisterCallbacks` (`None` = the driver does not say).
+    pub fn self_protect_status(&self) -> Option<u32> {
+        self.kernel_self_protect_status
+    }
+
+    /// `self_protect_status=0x%08X` value for the connection log line.
+    pub fn self_protect_status_text(&self) -> String {
+        match self.kernel_self_protect_status {
+            Some(status) => format!("0x{status:08X}"),
+            None => "unknown".to_string(),
+        }
     }
 
     /// Queue the detection loop drains.
@@ -804,6 +857,7 @@ pub fn start(
         queue,
         worker: Some(worker),
         kernel_flags: ack.flags,
+        kernel_self_protect_status: ack.self_protect_status(),
     })
 }
 
@@ -901,7 +955,10 @@ mod platform {
                 )
             };
             result.map_err(|error| PortError::Os(error.code().0 as i64))?;
-            if (returned as usize) < POLICY_ACK_BYTES {
+            // A pre-#10 driver fills only the 24 bytes it knows (blackwall_comm.c copies what
+            // fits and reports the length), so both sizes are a complete answer here; the
+            // decoder rejects anything else.
+            if (returned as usize) < super::POLICY_ACK_LEGACY_BYTES {
                 return Err(PortError::Protocol(super::DecodeError::TooShort));
             }
             PolicyAck::decode(&output).map_err(PortError::Protocol)
@@ -1087,6 +1144,7 @@ impl FilterPort for MockPort {
             active_patterns: request.patterns.len() as u32,
             active_pids: request.protected_pids.len() as u32,
             flags: 0b11,
+            self_protect_status: Some(0xC000_0022),
         })
     }
 
@@ -1164,7 +1222,8 @@ mod tests {
         assert_eq!(VERDICT_BYTES, 16);
         assert_eq!(POLICY_HEADER_BYTES, 24);
         assert_eq!(POLICY_BYTES, 24 + 4 * 32 * 2 + 16 * 4);
-        assert_eq!(POLICY_ACK_BYTES, 24);
+        assert_eq!(POLICY_ACK_BYTES, 32);
+        assert_eq!(POLICY_ACK_LEGACY_BYTES, 24);
         assert_eq!(FLT_HEADER_BYTES, 16);
         assert_eq!(REPLY_BYTES, 32);
     }
@@ -1420,6 +1479,9 @@ mod tests {
         bytes[12..16].copy_from_slice(&1u32.to_le_bytes());
         bytes[16..20].copy_from_slice(&1u32.to_le_bytes());
         bytes[20..24].copy_from_slice(&3u32.to_le_bytes());
+        // Issue #10: STATUS_ACCESS_DENIED from ObRegisterCallbacks (the VM run's value, as a
+        // sample) is readable without a kernel debugger.
+        bytes[24..28].copy_from_slice(&0xC000_0022u32.to_le_bytes());
         let ack = PolicyAck::decode(&bytes).expect("ack");
         assert!(ack.is_ok());
         assert!(ack.enforcing());
@@ -1427,14 +1489,19 @@ mod tests {
         // Flags 0x3 = enforcing + create blocking, without self-protection.
         assert!(!ack.self_protected());
         assert!(!ack.thread_protected());
+        assert_eq!(ack.self_protect_status(), Some(0xC000_0022));
+        assert_eq!(ack.self_protect_status_text(), "0xC0000022");
 
         // 0xD = enforcing + process protection + thread protection (Phase 3 M2).
         let mut protected = bytes;
         protected[20..24].copy_from_slice(&(0xDu32).to_le_bytes());
+        protected[24..28].copy_from_slice(&0u32.to_le_bytes());
         let ack = PolicyAck::decode(&protected).expect("ack");
         assert!(ack.enforcing());
         assert!(ack.self_protected());
         assert!(ack.thread_protected());
+        assert_eq!(ack.self_protect_status(), Some(0));
+        assert_eq!(ack.self_protect_status_text(), "0x00000000");
 
         // Process protection without thread protection is a partial driver (M1).
         let mut process_only = bytes;
@@ -1452,6 +1519,39 @@ mod tests {
         assert_eq!(PolicyAck::decode(&foreign), Err(DecodeError::BadVersion(9)));
         assert_eq!(
             PolicyAck::decode(&bytes[..POLICY_ACK_BYTES - 1]),
+            Err(DecodeError::TooShort)
+        );
+    }
+
+    #[test]
+    fn a_pre_issue_10_acknowledgement_is_read_without_its_status() {
+        // A driver built before the field existed answers 24 bytes. The flags are still
+        // meaningful (self-protection failed), so the answer is accepted and the status is
+        // reported as unknown - never as 0, which would read as "registered, all good".
+        let mut legacy = [0u8; POLICY_ACK_LEGACY_BYTES];
+        legacy[0..4].copy_from_slice(&(POLICY_ACK_LEGACY_BYTES as u32).to_le_bytes());
+        legacy[4..8].copy_from_slice(&PROTOCOL_VERSION.to_le_bytes());
+        legacy[12..16].copy_from_slice(&1u32.to_le_bytes());
+        legacy[16..20].copy_from_slice(&1u32.to_le_bytes());
+        legacy[20..24].copy_from_slice(&3u32.to_le_bytes());
+        let ack = PolicyAck::decode(&legacy).expect("legacy ack");
+        assert!(ack.is_ok() && ack.enforcing());
+        assert!(!ack.self_protected());
+        assert_eq!(ack.self_protect_status(), None);
+        assert_eq!(ack.self_protect_status_text(), "unknown");
+
+        // A size that is neither layout is not guessed at.
+        let mut between = [0u8; POLICY_ACK_BYTES];
+        between[0..4].copy_from_slice(&28u32.to_le_bytes());
+        between[4..8].copy_from_slice(&PROTOCOL_VERSION.to_le_bytes());
+        assert_eq!(PolicyAck::decode(&between), Err(DecodeError::BadSize(28)));
+
+        // Size says 32 but only 24 bytes arrived: the message was truncated in transit.
+        let mut truncated = [0u8; POLICY_ACK_BYTES];
+        truncated[0..4].copy_from_slice(&(POLICY_ACK_BYTES as u32).to_le_bytes());
+        truncated[4..8].copy_from_slice(&PROTOCOL_VERSION.to_le_bytes());
+        assert_eq!(
+            PolicyAck::decode(&truncated[..POLICY_ACK_LEGACY_BYTES]),
             Err(DecodeError::TooShort)
         );
     }

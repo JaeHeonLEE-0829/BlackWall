@@ -52,7 +52,8 @@
 /* BW_EVENT.Flags */
 #define BW_EVENT_FLAG_PATH_TRUNCATED 0x1u
 
-/* BW_POLICY_ACK.Flags */
+/* BW_POLICY_ACK.Flags (bit 2 and 3 are only set when the matching call succeeded; see
+   BW_POLICY_ACK.SelfProtectStatus for the value that decided it) */
 #define BW_ACK_FLAG_ENFORCING        0x1u
 #define BW_ACK_FLAG_BLOCKS_CREATE    0x2u
 #define BW_ACK_FLAG_SELF_PROTECTED   0x4u
@@ -162,13 +163,26 @@ typedef struct _BW_POLICY {
   BW_POLICY_ACK - the driver's answer to BW_POLICY (FilterSendMessage output).
 
     offset  size  field
-    0       4     Size            sizeof(BW_POLICY_ACK) = 24
+    0       4     Size            sizeof(BW_POLICY_ACK) = 32
     4       4     ProtocolVersion
     8       4     Status          BW_STATUS_*
     12      4     ActivePatterns
     16      4     ActivePids
     20      4     Flags           BW_ACK_FLAG_*
-  -- total 24 bytes
+    24      4     SelfProtectStatus  NTSTATUS of ObRegisterCallbacks
+  -- total 32 bytes
+
+  `SelfProtectStatus` is the value the layer that the flags summarise was built from:
+  STATUS_SUCCESS (0) means the process/thread callbacks are live, anything else is the
+  NTSTATUS of the call that failed (STATUS_ACCESS_DENIED 0xC0000022, STATUS_ALREADY_COMMITTED
+  / altitude already owned 0xC0000024, ...). BlackWall issue #10: without the value in the
+  acknowledgement the failure was only visible to a kernel debugger through BW_TRACE, so a
+  VM run could say self_protected=false but never why.
+
+  Layout compatibility: the first 24 bytes are the pre-#10 acknowledgement, unchanged and
+  at the same offsets, so a service can still read an older driver's answer (it then has no
+  SelfProtectStatus and says so) and an older service reading this one sees the same fields
+  it knew. `Size` is what tells the two apart; the service accepts exactly 24 or 32.
 --------------------------------------------------------------------------------*/
 typedef struct _BW_POLICY_ACK {
     ULONG Size;
@@ -177,7 +191,15 @@ typedef struct _BW_POLICY_ACK {
     ULONG ActivePatterns;
     ULONG ActivePids;
     ULONG Flags;
+    ULONG SelfProtectStatus;
 } BW_POLICY_ACK, *PBW_POLICY_ACK;
+
+/* The pre-#10 acknowledgement: bytes 0..24 of the struct above, same field order. A caller
+   whose output buffer is only this long still gets a truthful answer (BwMessageNotify copies
+   what fits and sets Size to the number of bytes it wrote), it just cannot say why the
+   self-protection flags are off. */
+#define BW_POLICY_ACK_LEGACY_BYTES 24u
+C_ASSERT(BW_POLICY_ACK_LEGACY_BYTES == FIELD_OFFSET(BW_POLICY_ACK, SelfProtectStatus));
 
 /*--------------------------------------------------------------------------------
   Layout guards. A change to any size above must be made on both sides at once.
@@ -200,7 +222,9 @@ C_ASSERT(sizeof(BW_POLICY) == BW_POLICY_BYTES);
 C_ASSERT(FIELD_OFFSET(BW_POLICY, Patterns) == BW_POLICY_HEADER_BYTES);
 C_ASSERT(FIELD_OFFSET(BW_POLICY, ProtectedPids) == (BW_POLICY_HEADER_BYTES + BW_POLICY_PATTERN_BYTES));
 
-C_ASSERT(sizeof(BW_POLICY_ACK) == 24);
+C_ASSERT(sizeof(BW_POLICY_ACK) == 32);
+C_ASSERT(FIELD_OFFSET(BW_POLICY_ACK, Flags) == 20);
+C_ASSERT(FIELD_OFFSET(BW_POLICY_ACK, SelfProtectStatus) == 24);
 C_ASSERT(FIELD_OFFSET(BW_REPLY_PACKET, Verdict) == sizeof(FILTER_REPLY_HEADER));
 
 #endif /* BLACKWALL_PROTOCOL_H */

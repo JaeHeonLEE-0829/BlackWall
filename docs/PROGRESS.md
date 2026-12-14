@@ -62,8 +62,8 @@ Tier 1(Linux) · Tier 2(`windows-latest`)는 컴파일·단위 테스트·스모
 | **드라이버 로드**(`bcdedit /set testsigning on` + 재부팅 + `fltmc load`) | Windows 11 VM | `[PENDING_WINDOWS_HOST_VERIFY]` |
 | **프리-라이트 차단 실동작**(카나리 바이트 불변 + `flt_canary_blocked` + 동결) | Windows 11 VM (`driver-verify.ps1`) | `[PENDING_WINDOWS_HOST_VERIFY]` |
 | **응답 레이아웃**: `FltSendMessage` 응답이 헤더 포함 32B인지 본문만 16B인지(추적에 `verdict arrived without FILTER_REPLY_HEADER` 문장의 유무) | Windows 11 VM (`driver-verify.ps1` + DebugView/WinDbg) | `[PENDING_WINDOWS_HOST_VERIFY]` (양쪽 수용·오프셋 고정은 단위 테스트, KH-155) |
-| **`ObRegisterCallbacks`로 `taskkill /F` 차단**, `sc stop`은 정상 | Windows 11 VM (`driver-verify.ps1`) | `[PENDING_WINDOWS_HOST_VERIFY]` |
-| **스레드 핸들 권한 strip**(`SuspendThread` → 오류 5) | Windows 11 VM (`driver-verify.ps1`의 스레드 프로브) | `[PENDING_WINDOWS_HOST_VERIFY]` |
+| **`ObRegisterCallbacks`로 `taskkill /F` 차단**, `sc stop`은 정상 | Windows 11 VM (`driver-verify.ps1`) | **VM 실측(2026-12-14, run 49278253136)에서 실패** — `self_protected=false thread_protected=false`였고 `taskkill /F`가 `exit=0`으로 서비스(PID 6960)를 종료했다. 같은 실행에서 드라이버 로드·고도 370030 부착·쓰기 전 차단은 동작했다. `ObRegisterCallbacks`가 실패한 것으로 읽히지만 그 NTSTATUS는 커널 디버거의 `BW_TRACE`에만 남아 있었다 → 이제 ACK의 `SelfProtectStatus`가 `self_protect_status=0x…`로 서비스 로그에 실리므로(이슈 #10), **고친 `driver-verify.ps1`로 VM 재측정 대기** `[PENDING_WINDOWS_HOST_VERIFY]` |
+| **스레드 핸들 권한 strip**(`SuspendThread` → 오류 5) | Windows 11 VM (`driver-verify.ps1`의 스레드 프로브) | `[PENDING_WINDOWS_HOST_VERIFY]` — 같은 실행의 PASS는 서비스가 이미 `taskkill`로 끝난 뒤의 빈 표본이었으므로 근거가 아니다(이슈 #9-6: 스크립트는 이제 이 경우 SKIP으로 남긴다) |
 | **SCM 종료**: `sc stop` 중 `STOP_PENDING` 체크포인트 진행, 시스템 종료 시 `PRESHUTDOWN` 수용, 플러시 중 강제 종료 시 `missing=[…]` | Windows 11 VM (`sc queryex` + 이벤트 뷰어 + 서비스 로그) | `[PENDING_WINDOWS_HOST_VERIFY]` (수용·순서·예산은 단위/CI) |
 | **풍선 실제 표시·클릭 → 해당 탭** | Windows 11 VM (집중 지원/알림 끄기 포함) | `[PENDING_WINDOWS_HOST_VERIFY]` (라우팅·레이아웃 파싱은 단위/CI) |
 | **디코이 자가 치유 실기**: Defender 검역 후 `decoy_healed`, MsMpEng/OneDrive 미동결 | Windows 11 VM | `[PENDING_WINDOWS_HOST_VERIFY]` (정책·제외 표는 단위/CI) |

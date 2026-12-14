@@ -1621,20 +1621,31 @@ pub(crate) fn run_service_loop(
                 // The ACK bits are the only proof that the kernel layer is active:
                 // a driver that predates the thread callback acknowledges the policy
                 // without them, and the operator should be able to see that in the log.
-                logger.info(
-                    "flt_port_connected",
-                    &[
-                        ("port", flt_port::PORT_NAME.to_string()),
-                        ("patterns", request.patterns.join(",")),
-                        (
-                            "timeout_ms",
-                            flt_port::DEFAULT_VERDICT_TIMEOUT_MS.to_string(),
-                        ),
-                        ("mode", "pre_write_block".to_string()),
-                        ("self_protected", bridge.self_protected().to_string()),
-                        ("thread_protected", bridge.thread_protected().to_string()),
-                    ],
-                );
+                //
+                // Issue #10: the VM run said self_protected=false thread_protected=false and
+                // `taskkill /F` then killed the service, but the reason (the NTSTATUS from
+                // ObRegisterCallbacks) was only visible to a kernel debugger. The driver now
+                // puts it in the acknowledgement, and a connection that is missing either
+                // layer is logged at warn - an operator reading `info` lines should not have
+                // to know which two fields to look for.
+                let protected = bridge.self_protected() && bridge.thread_protected();
+                let fields = [
+                    ("port", flt_port::PORT_NAME.to_string()),
+                    ("patterns", request.patterns.join(",")),
+                    (
+                        "timeout_ms",
+                        flt_port::DEFAULT_VERDICT_TIMEOUT_MS.to_string(),
+                    ),
+                    ("mode", "pre_write_block".to_string()),
+                    ("self_protected", bridge.self_protected().to_string()),
+                    ("thread_protected", bridge.thread_protected().to_string()),
+                    ("self_protect_status", bridge.self_protect_status_text()),
+                ];
+                if protected {
+                    logger.info("flt_port_connected", &fields);
+                } else {
+                    logger.warn("flt_port_connected", &fields);
+                }
                 flt_bridge = Some(bridge);
             }
             Err(err) => logger.warn(

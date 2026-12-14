@@ -156,6 +156,11 @@ NTSTATUS BwPolicyApply(_In_ const BW_POLICY *Request, _Out_ BW_POLICY_ACK *Ack)
     Ack->Size = sizeof(*Ack);
     Ack->ProtocolVersion = BW_PROTOCOL_VERSION;
     Ack->Status = BW_STATUS_OK;
+    /* BlackWall issue #10: the acknowledgement carries the NTSTATUS of the self-protection
+       registration, so a failed ObRegisterCallbacks can be diagnosed from the service log
+       (self_protect_status=0x...) without a kernel debugger. It is filled before the
+       validation below, because a rejected policy still has to describe this layer. */
+    Ack->SelfProtectStatus = (ULONG)g_Bw.SelfProtectStatus;
 
     if (Request->Size != sizeof(BW_POLICY) || Request->ProtectedPidCount > BW_MAX_PROTECTED_PIDS) {
         Ack->Status = (Request->Size != sizeof(BW_POLICY)) ? BW_STATUS_BAD_LAYOUT : BW_STATUS_TOO_MANY_PIDS;

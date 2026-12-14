@@ -182,10 +182,21 @@ NTSTATUS BwMessageNotify(
 
     if (NT_SUCCESS(status)) {
         status = BwPolicyApply(request, &ack);
-        if (NT_SUCCESS(status) && OutputBuffer != NULL && OutputBufferLength >= sizeof(BW_POLICY_ACK)) {
+        if (NT_SUCCESS(status) && OutputBuffer != NULL && OutputBufferLength >= BW_POLICY_ACK_LEGACY_BYTES) {
+            /* Copy what fits. A 24-byte caller (a service built before issue #10) gets the
+               legacy prefix with Size=24 and simply cannot read SelfProtectStatus; a 32-byte
+               caller gets the whole answer. Writing sizeof(ack) unconditionally would make a
+               short buffer an error and lose the enforcement flags too. */
+            BW_POLICY_ACK reply = ack;
+            ULONG bytes = (ULONG)sizeof(reply);
+
+            if (OutputBufferLength < bytes) {
+                bytes = OutputBufferLength;
+            }
+            reply.Size = bytes;
             __try {
-                RtlCopyMemory(OutputBuffer, &ack, sizeof(ack));
-                *ReturnOutputBufferLength = sizeof(ack);
+                RtlCopyMemory(OutputBuffer, &reply, bytes);
+                *ReturnOutputBufferLength = bytes;
             } __except (EXCEPTION_EXECUTE_HANDLER) {
                 status = STATUS_INVALID_USER_BUFFER;
             }
