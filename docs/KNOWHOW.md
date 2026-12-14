@@ -167,6 +167,11 @@
 | [KH-145](#kh-145-매분-덮어쓰는-기록은-지금만-말한다--상한-있는-이력을-남기고-손상분은-보존하라) | 매분 덮어쓰는 기록은 "지금"만 말한다 — 상한 있는 이력을 남기고 손상분은 보존하라 | `crates/blackwall-svc/src/pipe_audit.rs`(`SquatEvent`, `note_squat`, `preserve_unreadable`), `doctor.rs`(`audit_view`), `main.rs`(`--ipc-lane-audit`) | `#ipc` `#hardening` | 2026-12-14 |
 | [KH-146](#kh-146-벽시계가-뒤로-가면-10초-창은-영원히-열려-있다--saturating_sub은-미래를-만료시키지-못한다) | 벽시계가 뒤로 가면 10초 창은 영원히 열려 있다 — `saturating_sub`은 미래를 만료시키지 못한다 | `crates/blackwall-core/src/scorer.rs`(`observe_clock`, `CLOCK_REWIND_TOLERANCE_MS`), `runtime.rs`(`StateStats`), `main.rs`(`scorer_clock_rewind`) | `#rust` `#security` `#hardening` | 2026-12-14 |
 | [KH-147](#kh-147-있다와-되돌릴-수-있다는-다르다--마지막-정상-본은-컴파일해-보고-임시-폴더로-복사하라) | "있다"와 "되돌릴 수 있다"는 다르다 — 마지막 정상 본은 컴파일해 보고 임시 폴더로 복사하라 | `crates/blackwall-intel/src/updater.rs`(`ensure_last_known_good`, `GoodCopy`, `inspect_rule_set`), `doctor.rs`(`check_intel_rules`) | `#updater` `#hardening` | 2026-12-14 |
+| [KH-148](#kh-148-천장은-호출자가-아니라-리더가-가져야-한다--상태-파일-여섯-개를-한-함수로-모은-이유) | 천장은 호출자가 아니라 리더가 가져야 한다 — 상태 파일 여섯 개를 한 함수로 모은 이유 | `crates/blackwall-core/src/robust.rs`(`read_artifact_text`, `preserve_aside`), `crash.rs`, `blackwall-svc/src/isolation.rs` | `#rust` `#hardening` | 2026-12-14 |
+| [KH-149](#kh-149-상태-파일-하나가-서비스를-패닉시킬-수-있다--카운터와-미래-시각을-믿지-마라) | 상태 파일 하나가 서비스를 패닉시킬 수 있다 — 카운터와 미래 시각을 믿지 마라 | `crates/blackwall-core/src/crash.rs`(`sanitize`, `MAX_COUNTER`, `LEDGER_CLOCK_TOLERANCE_MS`) | `#rust` `#security` `#hardening` | 2026-12-14 |
+| [KH-150](#kh-150-readdirectorychangesw는-두-가지-방식으로-조용히-실패한다--0바이트-성공은-오버플로다) | `ReadDirectoryChangesW`는 두 가지 방식으로 조용히 실패한다 — 0바이트 성공은 오버플로다 | `crates/blackwall-svc/src/watcher.rs`(`classify_completion`, `WatchHealth`, `rearm_delay_ms`) | `#windows-api` `#security` `#hardening` | 2026-12-14 |
+| [KH-151](#kh-151-읽을-수-없는-마커는-없음이-아니다--세-가지-답으로-말하라) | 읽을 수 없는 마커는 "없음"이 아니다 — 세 가지 답으로 말하라 | `crates/blackwall-svc/src/intel.rs`(`DegradedMarker`, `inspect_degraded_marker`), `doctor.rs`(`with_unreadable_marker_note`) | `#rust` `#hardening` | 2026-12-14 |
+| [KH-152](#kh-152-복구-위저드의-작업량은-키-파일-하나가-정한다--읽을-때-세어라) | 복구 위저드의 작업량은 키 파일 하나가 정한다 — 읽을 때 세어라 | `crates/blackwall-core/src/recover.rs`(`load_candidates`, `MAX_LOADED_CANDIDATES`) | `#security` `#performance` `#hardening` | 2026-12-14 |
 
 ---
 
@@ -2184,3 +2189,67 @@
   - 닥터는 `active.is_ok() && good.is_err()`이면 `--repair`에서 같은 함수를 부르고, 상세 문장은 `last known good=present but does not compile (…)`, 조치 문장은 "replaced the last known good copy at … (it did not compile, so a bad update could not have rolled back); the broken copy was kept at …"가 된다.
   - 테스트 3건 신규(+기존 1건 갱신): 잘린 `.good`은 `state.good.is_err()`로 드러나고 복구 뒤 **실제로 롤백이 된다**(활성 번들을 망가뜨려 `source=last_good` 확인) / 반쪽 `.good`(rules.yar만, applied.json 없음)도 복구되어 전체 번들이 돌아온다 / 동작하는 사본은 두 번째 호출에서 `changed()==false`.
 - **재발 방지 주의사항**: "백업/사본이 있으면 치유된다"고 말하는 코드를 다시 볼 때 ① 검사가 **존재**인가 **기능**인가 ② 기능 검사가 실패했을 때 **고치는 경로**가 있는가(없으면 그 실패는 영원하다) ③ 사본 만들기가 **원자적인가**(임시 이름 + rename) ④ 고칠 때 원본을 **보존**하는가 ⑤ "없음"과 "있지만 작동 안 함"이 로그·닥터·요약에서 **다른 문장**인가를 확인하십시오.
+
+### [KH-148] 천장은 호출자가 아니라 리더가 가져야 한다 — 상태 파일 여섯 개를 한 함수로 모은 이유
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `crates/blackwall-core/src/robust.rs`(`read_artifact_text`, `read_artifact_text_limited`, `preserve_aside`), `crates/blackwall-core/src/crash.rs`, `crates/blackwall-core/src/decoy.rs`, `crates/blackwall-svc/src/isolation.rs`, `crates/blackwall-svc/src/allowlist.rs`, `crates/blackwall-svc/src/pipe_audit.rs`
+- **태그**: `#rust` `#hardening`
+- **상황 / 증상**: Wave 18은 대시보드의 `incident.json`에, Wave 21은 `allowlist.json`과 변조 원장에 읽기 천장을 두었다. 그런데 **같은 폴더의 나머지 상태 파일**은 여전히 `read_artifact_text`/`fs::read`/`read_to_string`으로 **통째로** 읽혔다: `crash_state.json`(서비스 기동마다 · 닥터), `host_isolation.json`(기동마다), `watchdogs/registry.json`, `key_candidates.json`(복구 위저드), `recover_checkpoint.json`, `intel_degraded.json`. 넷은 서비스 자신의 데이터 폴더, 둘은 격리 폴더 안이므로 **SYSTEM으로 도는 무엇이든**(설치 관리자, 반쯤 죽은 라이터, 남겨진 도구) 그 자리에 4 GiB 파일을 놓을 수 있고, 25 MB 유휴 예산을 약속한 프로세스가 그것을 메모리에 올렸다. 근본 원인은 함수가 아니라 **규율**이었다: 천장을 호출자가 기억해야 하는 구조에서는 새 호출자가 생길 때마다 빠진다.
+- **검증된 해결책**:
+  - `read_artifact_text(path)`가 **스스로** `MAX_ARTIFACT_BYTES`(4 MiB)를 적용한다(`read_artifact_text_limited`에 위임). 상한 초과는 `io::ErrorKind::InvalidData` + 두 숫자를 담은 문장으로 돌아오고, 남은 상한이 더 좁은 호출자(`allowlist` 4 MiB·변조 원장 1 MiB·`ipc-lanes` 256 KiB·`intel_degraded` 64 KiB)만 `*_limited`를 직접 쓴다. **상한 없는 변형은 이제 없다.**
+  - `robust::preserve_aside(path, kind)`가 `<파일명>.<kind>-<stamp>` 규칙·충돌 접미사·best-effort 재시도를 한 곳에서 제공한다. 세 벌로 흩어져 있던 구현(allowlist, pipe_audit, doctor)이 이 함수를 부르고, 이번 웨이브에서 **크래시 원장·격리 마커**도 같은 규칙을 얻었다.
+  - 보존 시점은 **쓰기(또는 삭제) 직전**: 크래시 원장은 `load_at`이 "무엇으로 보존할지"만 기억하고 첫 `save(&mut self)`가 옆으로 옮긴 뒤 새 문서를 쓴다(`preserved()`로 경로 공개, 기동 로그 `crash_state_preserved`). 닥터의 격리 수리는 마커를 **지우기 전에** 옮긴다 — 제품에서 "읽지 못한 파일을 지우는" 유일한 경로였다.
+  - 0바이트 파일은 보존하지 않고, 파싱 실패·상한 초과·"다른 프로그램의 문서"는 보존한다. 비용은 rename 한 번이고, 잃는 것은 없다.
+- **재발 방지 주의사항**: 새 상태 파일을 읽을 때 ① 상한이 **리더 안에** 있는가 ② 그 파일을 **다시 쓰는** 코드가 있다면 읽기 실패 시 원본을 **어디로 옮기는가** ③ 읽기 실패의 **종류**(없음/권한/너무 큼/손상)가 로그·닥터에서 **다른 문장**인가 ④ 보존이 읽기 명령(`--doctor --no-repair`)의 부작용이 되지 않았는가(쓰기 시점에만)를 확인하십시오.
+
+### [KH-149] 상태 파일 하나가 서비스를 패닉시킬 수 있다 — 카운터와 미래 시각을 믿지 마라
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `crates/blackwall-core/src/crash.rs`(`CrashState::sanitize`, `clamp_counter`, `clamp_future`, `bump`, `MAX_COUNTER`, `LEDGER_CLOCK_TOLERANCE_MS`, `CrashLedger::load_at`/`save`)
+- **태그**: `#rust` `#security` `#hardening`
+- **상황 / 증상**: `crash_state.json`은 SYSTEM/Administrators만 쓸 수 있지만 **쓰이는 파일**이고, 서비스는 그것을 기동마다 읽는다. 세 가지가 그대로 위험했다. ① `unclean_total += 1` 같은 **평범한 덧셈**: 파일이 `u64::MAX`를 담고 있으면 디버그 빌드(그리고 `cargo test`)는 **패닉**("attempt to add with overflow"), 릴리스 빌드는 0으로 **되감긴다** — 하나는 장부 때문에 생긴 보호 중단, 다른 하나는 "몇 번 죽었나"에 대한 거짓말 ② `unclean_within`이 `now.saturating_sub(at)`으로 재는데, **미래** 시각은 "0 ms 전"이 되어 10분 창 안에 **영원히** 들어 있다 → 시계가 한 번 앞으로 갔다가(잘못된 CMOS·RTC가 낡은 VM 재개·NTP 보정) 돌아오면 닥터의 크래시 루프가 **끝나지 않는다**(KH-146과 같은 교훈이 두 번째 파일에 그대로 있었다) ③ 읽기가 통째여서 4 GiB 파일이 그대로 메모리에 올라왔다(KH-148).
+- **검증된 해결책**:
+  - `CrashState::sanitize(now_ms)`가 로드 직후 한 번: `now + 2초`보다 미래인 이벤트는 **버리고**(이유 기록), 세 단일 시각(`crash_loop_at_ms`·`last_unclean_start_ms`·`last_clean_shutdown_ms`)도 같은 기준으로 지우며, 정렬을 정상화한다(`last_event()`가 "직전 실행"을 읽는 자리라 순서가 곧 의미다).
+  - 카운터는 `MAX_COUNTER`(10억)로 클램프하고, 증가는 `bump()`(= `saturating_add(1).min(MAX_COUNTER)`)로만 한다. 2초 이내의 미래 시각은 "시계를 두 번 읽은 사이의 쓰기"로 보고 그대로 둔다(테스트로 경계 고정).
+  - 상한 초과·파싱 실패 파일은 첫 `save`가 `.oversize-*`/`.corrupt-*`로 보존한다(KH-143/144의 규칙을 원장에 적용).
+  - 테스트 6건 신규: 포화 카운터가 기동을 패닉시키지 않는다 / 미래 이벤트가 사라져 유령 루프가 안 생긴다(같은 파일을 sanitize 없이 읽으면 루프가 된다는 대조 포함) / 미래 루프 알람은 지워지고 2초 이내는 남는다 / 4 MiB+1 원장은 거부되고 보존된다 / 손상 원장이 보존된다 / BOM 원장은 조용히 읽힌다.
+- **재발 방지 주의사항**: 파일에서 온 숫자로 ① **덧셈**을 하기 전에 상한이 있는가 ② **시간 차**를 낼 때 미래를 고려했는가(`saturating_sub`은 미래를 0으로 만든다) ③ 그 파일을 **다시 쓰는 경로**가 원본을 보존하는가 ④ "장부 때문에 보호가 멈추지 않는다"(KH-060)를 **패닉 없는 코드**로 지키고 있는가(주석이 아니라 테스트로).
+
+### [KH-150] `ReadDirectoryChangesW`는 두 가지 방식으로 조용히 실패한다 — 0바이트 성공은 오버플로다
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/watcher.rs`(`classify_completion`, `WatchCompletion`, `WatchHealth`, `rearm_delay_ms`, `sleep_interruptible`, `open_directory`), `crates/blackwall-svc/src/support_bundle.rs`(`DIAGNOSTIC_MARKERS`)
+- **태그**: `#windows-api` `#security` `#hardening`
+- **상황 / 증상**: 워처 스레드는 동기 `ReadDirectoryChangesW`를 부르고 결과를 `if result.is_err() || bytes == 0 { sleep(50ms); continue }`로 처리했다. 두 경우 모두 **"아무 일 없었다"**로 접혔는데, 실제 의미는 정반대다. ① **버퍼 오버플로**: 문서화된 동작은 "버퍼가 넘치면 전체 버퍼를 버리고 성공으로 끝나며 `lpBytesReturned`는 0" — 즉 그 창의 변경 알림은 **사라졌는데** 로그도 카운터도 없다. 카나리 감시의 근거가 바로 그 알림이다(무결성 폴은 남지만 **PID 귀속**이 사라진다) ② **핸들 상실**: 폴더가 지워지거나 볼륨이 사라지면 호출이 실패한다. 그런데 루프는 **죽은 핸들로 계속 기다릴 뿐** 다시 열지 않으므로, 카나리 감시는 프로세스 수명 내내 꺼진 채 어떤 로그에도 흔적이 없다. "초록불인데 감시가 없다"는 이 제품에서 가장 나쁜 실패다.
+- **검증된 해결책**:
+  - `classify_completion(ok, bytes)`가 `Notified(n)` / `Overflow` / `Lost`로 **세 갈래**를 낸다(플랫폼 독립, 단위 테스트로 모든 분기 고정).
+  - `Overflow` → `watch_overflow` 경고(1분 스로틀, `overflows=` 누적) + "무결성 폴은 계속 돈다"를 문장에 명시. 20줄/초가 8 MiB 회전 로그를 지우지 않게 하기 위한 스로틀이다.
+  - `Lost` → `watch_lost`(에피소드당 1줄), 핸들을 버리고 `250 ms → 5 s` 백오프로 **스스로 재무장**. 첫 재개 실패는 `watch_rearm_failed`(이유: 없음 vs 권한거부는 사용자에게 다른 답), 성공은 `watch_rearmed`(`away_ms=`).
+  - 대기는 50 ms 단위로 끊겨 `sc stop`이 5초를 기다리지 않는다(`sleep_interruptible`, 테스트로 고정). 세 마커 모두 `DIAGNOSTIC_MARKERS`에 등록되어 지원 번들의 색인이 된다(KH-140).
+  - 스모크 20(d)가 실제로 폴더를 지우고 다시 만들어 `watch_lost` → `watch_rearmed`를 확인한다(실행 중 서비스 대상).
+- **재발 방지 주의사항**: Windows 대기 API를 다룰 때 ① **성공 + 0바이트**가 무엇을 뜻하는지 문서로 확인했는가 ② 실패 후 **다시 무장**하는 경로가 있는가(없으면 그 실패는 영구적이다) ③ 상태 전이가 **로그·카운터**로 남는가(에피소드당 1줄 + 스로틀) ④ 종료 요청이 백오프를 **끊을 수 있는가** ⑤ 폴링으로 대체된 감시의 **정확도 손실**(여기서는 PID 귀속)을 문장으로 말하는가.
+
+### [KH-151] 읽을 수 없는 마커는 "없음"이 아니다 — 세 가지 답으로 말하라
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/intel.rs`(`DegradedMarker`, `inspect_degraded_marker`, `MAX_DEGRADED_MARKER_BYTES`), `crates/blackwall-svc/src/doctor.rs`(`with_unreadable_marker_note`, `check_intel_db`)
+- **태그**: `#rust` `#hardening`
+- **상황 / 증상**: `intel_degraded.json`은 "지금 서비스가 IOC 저장소 **없이** 보호 중"이라고 말하는 마커다. 닥터는 `read_to_string(..).ok()?` → `Option`으로 읽었으므로 **파일이 없음**과 **읽을 수 없음**(64 KiB를 넘는 쓰레기, 다른 프로그램의 JSON, 상한 밖 크기)이 같은 `None`이었다. 결과적으로 ① 서비스가 저하 모드인데 마커가 손상돼 있으면 `intel-db` 검사가 **PASS** ② 4 GiB로 바뀐 마커도 조용히 무시됐다. Wave 15의 규칙("저하 상태는 초록불이면 안 된다")이 마커 자체의 손상 앞에서 무너진 자리다.
+- **검증된 해결책**:
+  - `DegradedMarker { Missing, Degraded(Degraded), Unreadable(String) }`와 `inspect_degraded_marker`: `metadata()`로 **읽기 전에** 64 KiB 상한을 보고, 초과면 "the marker is N bytes, larger than …" 문장으로 `Unreadable`. JSON/버전 불일치도 `Unreadable`. 기존 `read_degraded_marker() -> Option<Degraded>`는 상태만 원하는 호출자를 위해 남긴다.
+  - 닥터는 `Unreadable`이면 상태를 **PASS→WARN으로만** 올리고(FAIL은 내리지 않는다) "이 검사는 지금 서비스가 저하 모드인지 말할 수 없다"는 문장 + "서비스 재시작(건강한 기동이 마커를 지운다)" 조치를 붙인다. **저하를 지어내지는 않는다** — 판단 불가라고 말한다.
+  - 기존 테스트(`an_unreadable_degraded_marker_changes_nothing_about_a_sound_database`)의 판단을 **의도적으로 뒤집어** 개명·갱신했다: "읽을 수 없는 마커는 상태의 증거가 아니다"(여전히 참)와 "그래도 PASS라고 답하지 않는다"(새 규칙)를 함께 고정.
+- **재발 방지 주의사항**: 마커/플래그 파일을 읽을 때 ① `Option`으로 접기 전에 **"없음"과 "읽을 수 없음"이 다른 사용자 문장**인지 ② 읽을 수 없을 때 상태를 **올리기만** 하는가(모르는 것을 FAIL로 만들지, PASS로 덮지) ③ 크기 상한이 **읽기 전에** 있는가.
+
+### [KH-152] 복구 위저드의 작업량은 키 파일 하나가 정한다 — 읽을 때 세어라
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `crates/blackwall-core/src/recover.rs`(`load_candidates`, `MAX_LOADED_CANDIDATES`, `KEY_CANDIDATES_WRITTEN_MAX`), `crates/blackwall-svc/src/artifacts.rs`(`MAX_KEY_CANDIDATES`)
+- **태그**: `#security` `#performance` `#hardening`
+- **상황 / 증상**: `key_candidates.json`의 후보 키는 **스캔한 모든 파일**에 시도된다(기본 상한 4,096파일). 서비스는 한 사건에 최대 **32개**만 쓰는데, 리더는 개수를 세지 않았다. 4 MiB 상한 안에서도 수만 개 키가 들어가므로(키 하나 ≈ 60바이트), 손상되거나 다른 도구가 만든 파일 하나가 **사건 중에 여는** 복구 위저드를 "끝나지 않는 진행 표시줄"로 만들 수 있었다.
+- **검증된 해결책**:
+  - `MAX_LOADED_CANDIDATES = 256`(제품이 쓰는 32의 8배 — 손으로 고친 파일의 여유)로 `.take()`하고, 초과분은 **버렸다고 말한다**("N candidates is more than this wizard will try (256), so the first 256 were kept — a file this product wrote holds at most 32").
+  - 두 상수가 **어긋나지 않도록** 서비스 쪽에 컴파일 타임 assert를 두었다(`artifacts.rs`: `MAX_KEY_CANDIDATES == KEY_CANDIDATES_WRITTEN_MAX`, `MAX_LOADED >= 8×`).
+  - 테스트: 296개 키 문서 → 256개 로드 + 경고 2건(초과 사실·실제 개수).
+- **재발 방지 주의사항**: 파일이 **작업량**을 정하는 경로(키 × 파일, 항목 × 재시도)를 볼 때 ① 리더가 **개수를 세는가** ② 그 상한이 **제품이 쓰는 값**과 문서로 연결돼 있는가(한쪽만 바꾸면 경고가 쏟아진다) ③ 초과를 **조용히 자르지 않고** 말하는가.
