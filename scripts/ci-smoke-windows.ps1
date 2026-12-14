@@ -5563,6 +5563,7 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
             "--console",
             "--watch-dir", $wave22Watch,
             "--quarantine-dir", $wave22Quarantine,
+            "--intel-dir", $wave22Intel,
             "--allowlist-file", (Join-Path $wave22Dir "allowlist.json"),
             "--log-file", $wave22Log,
             "--no-canary",
@@ -5637,19 +5638,14 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
         # (e) A ledger that cannot be trusted about *time* or *counts*. `now - at` saturates, so a
         #     stamp in the future reads as "0 ms ago" forever; `+= 1` on a counter at `u64::MAX`
         #     panics a debug build. Both are a file a state folder must survive.
-        $wave22Crafted = @'
-{
-  "schema_version": 1,
-  "events": [
-    {"at_ms": 1700000000000, "kind": "start"},
-    {"at_ms": 1750000000000, "kind": "unclean_exit"}
-  ],
-  "starts_total": 18446744073709551615,
-  "unclean_total": 18446744073709551615,
-  "clean_total": 18446744073709551615,
-  "crash_loop_at_ms": 1850000000000
-}
-'@
+        $wave22NowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        $wave22YearMs = [int64]31536000000
+        $wave22Crafted = '{"schema_version":1,"events":[' +
+            '{"at_ms":' + ($wave22NowMs - 7200000) + ',"kind":"start"},' +
+            '{"at_ms":' + ($wave22NowMs + $wave22YearMs) + ',"kind":"unclean_exit"}],' +
+            '"starts_total":18446744073709551615,"unclean_total":18446744073709551615,' +
+            '"clean_total":18446744073709551615,' +
+            '"crash_loop_at_ms":' + ($wave22NowMs + (10 * $wave22YearMs)) + '}'
         Set-Content -LiteralPath $wave22State -Value $wave22Crafted -Encoding ASCII
         $wave22FutureDoctor = Invoke-Svc -SvcArgs @(
             "--doctor", "--json", "--no-repair",
@@ -5670,8 +5666,10 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
             }
             Write-Summary ("[smoke] doctor crash-loop (future stamps): " + $wave22FutureStatus + " " + $wave22FutureDetail)
             Assert-True -Condition ($wave22FutureStatus -eq "WARN") -Message ("a ledger from a clock that moved is repaired, not a failure (got '" + $wave22FutureStatus + "')") | Out-Null
-            Assert-True -Condition ($wave22FutureDetail.Contains("future")) -Message ("the dropped stamp is named: " + $wave22FutureDetail) | Out-Null
+            Assert-True -Condition ($wave22FutureDetail.Contains("stamped in the future")) -Message ("the dropped event is named: " + $wave22FutureDetail) | Out-Null
+            Assert-True -Condition ($wave22FutureDetail.Contains("ahead of the clock")) -Message ("the future loop alarm is named: " + $wave22FutureDetail) | Out-Null
             Assert-True -Condition ($wave22FutureDetail.Contains("1000000000")) -Message ("a counter past the ceiling is clamped, not carried: " + $wave22FutureDetail) | Out-Null
+            Assert-True -Condition ($wave22FutureDetail.Contains("last_event=start")) -Message ("the event from the future is gone, not read as the newest one: " + $wave22FutureDetail) | Out-Null
         }
 
         # (f) `key_candidates.json` is what decides how long the recovery wizard works: every key
