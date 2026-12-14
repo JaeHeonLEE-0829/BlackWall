@@ -68,6 +68,8 @@ pub enum NotificationKind {
     ProtectionLost,
     /// A `--doctor` run ended in a failure.
     DoctorFailed,
+    /// A newer BlackWall is published (the program update, issue #5).
+    AppUpdateAvailable,
 }
 
 impl NotificationKind {
@@ -78,6 +80,7 @@ impl NotificationKind {
             Self::IsolationCleared => "isolation_cleared",
             Self::ProtectionLost => "protection_lost",
             Self::DoctorFailed => "doctor_failed",
+            Self::AppUpdateAvailable => "app_update_available",
         }
     }
 }
@@ -93,6 +96,9 @@ impl NotificationKind {
         match self {
             Self::ThreatFrozen | Self::IsolationCleared => TargetTab::Overview,
             Self::ProtectionLost | Self::DoctorFailed => TargetTab::Doctor,
+            // The install row lives in the tray menu, not in a tab; the overview is the screen
+            // that says what version is running, which is the closest thing to an answer.
+            Self::AppUpdateAvailable => TargetTab::Overview,
         }
     }
 }
@@ -355,6 +361,8 @@ pub struct NotificationCenter {
     was_isolated: Option<bool>,
     /// The protection flag seen on the previous poll.
     was_protected: Option<bool>,
+    /// Version whose update balloon was already shown (one balloon per release).
+    announced_update: Option<String>,
     /// Everything this center ever dispatched (tests and `--notify-selftest`).
     shown: Vec<Notification>,
 }
@@ -374,6 +382,7 @@ impl NotificationCenter {
             order: Vec::new(),
             was_isolated: None,
             was_protected: None,
+            announced_update: None,
             shown: Vec::new(),
         }
     }
@@ -410,6 +419,30 @@ impl NotificationCenter {
     /// amber shield.
     pub fn observe(&mut self, state: &TrayState, now: Instant) -> Vec<Notification> {
         let mut due = Vec::new();
+
+        // 0. A newer program version. Deliberately *before* the connection gate: the file the
+        //    service writes outlives it, and an upgrade in progress is the one moment the
+        //    service is not answering at all.
+        if let Some(update) = state.app_update.as_ref() {
+            let already = self.announced_update.as_deref();
+            if update.wants_notification(already) {
+                if let Some(release) = update.available.as_ref() {
+                    let driver = if release.driver_changed {
+                        " 커널 드라이버가 바뀌는 릴리즈입니다. VM 확인 뒤 직접 설치해 주십시오."
+                    } else {
+                        " 트레이 메뉴의 [새 버전 … 설치]에서 설치할 수 있습니다."
+                    };
+                    self.announced_update = Some(release.version.clone());
+                    due.push(Notification::new(
+                        NotificationKind::AppUpdateAvailable,
+                        Level::Info,
+                        format!("새 버전 {}이 있습니다", release.version),
+                        format!("현재 {}.{driver}", update.current_version),
+                    ));
+                }
+            }
+        }
+
         let Some(status) = state.status.as_ref().filter(|_| state.connected) else {
             return due;
         };
@@ -1030,6 +1063,52 @@ pub fn selftest_lines() -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_version_is_announced_once_with_its_driver_flag() {
+        let mut update = blackwall_core::upgrade::AppUpdateState::idle(
+            blackwall_core::upgrade::AppUpdatePolicy::Notify,
+            "0.1.0",
+            1_800_000_000_000,
+        );
+        update.phase = blackwall_core::upgrade::AppUpdatePhase::Available;
+        update.available = Some(blackwall_core::upgrade::AvailableRelease {
+            version: "0.2.0".to_string(),
+            driver_changed: true,
+            msi_size: 1,
+            published_at: 0,
+            notes: None,
+        });
+        let state = TrayState::disconnected("test").with_app_update(Some(update));
+        let mut center = NotificationCenter::default();
+        let now = Instant::now();
+
+        // The service is not answering — which is exactly the moment an upgrade exists.
+        let first = center.observe(&state, now);
+        let balloon = first
+            .iter()
+            .find(|note| note.kind == NotificationKind::AppUpdateAvailable)
+            .expect("an update balloon");
+        assert_eq!(balloon.level, Level::Info);
+        assert_eq!(balloon.title, "새 버전 0.2.0이 있습니다");
+        assert!(balloon.body.contains("드라이버"), "{}", balloon.body);
+
+        // The same release is not announced a second time.
+        let again = center.observe(&state, now + Duration::from_secs(5));
+        assert!(again
+            .iter()
+            .all(|note| note.kind != NotificationKind::AppUpdateAvailable));
+        assert_eq!(
+            NotificationKind::AppUpdateAvailable.name(),
+            "app_update_available"
+        );
+        assert_eq!(
+            NotificationKind::AppUpdateAvailable.target_tab(),
+            TargetTab::Overview
+        );
+    }
+
     /// Serialises the tests that touch the process-wide balloon state.
     ///
     /// `LAST_SHOWN` / `PENDING_TABS` are one global pair, and almost every test here reads or
@@ -1046,7 +1125,6 @@ mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
-    use super::*;
     use blackwall_core::ipc::{FrozenProcess, StatusSnapshot};
 
     fn frozen(pid: u32, at: u64) -> FrozenProcess {

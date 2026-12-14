@@ -11,6 +11,7 @@
 //! | [`abusech`] | Abuse.ch 2-Tier sync (keyless snapshot + optional DPAPI-protected `Auth-Key`) |
 //! | [`transport`] | The tiny HTTP abstraction the sync and updater run on (mockable, no TLS) |
 //! | [`updater`] | GitHub Releases ETag + SHA-256 + Ed25519 verification, staging dry-run, atomic swap |
+//! | [`app_update`] | Signed program (MSI) update: manifest → Ed25519 → size → SHA-256 → version, staged and held open |
 //!
 //! Everything except the DPAPI key store builds and is exercised on Linux *and* Windows:
 //! that is why the crate keeps its C dependency to the bundled SQLite amalgamation and
@@ -35,6 +36,7 @@
 #![deny(unsafe_code)]
 
 pub mod abusech;
+pub mod app_update;
 pub mod bloom;
 pub mod db;
 pub mod scanner;
@@ -47,6 +49,12 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 pub use abusech::{AbuseChClient, AuthKey, FeedSnapshot, SecretStore, Tier1Report};
+pub use app_update::{
+    app_trust_key, app_trust_key_optional, pubkey_from_text, safe_msi_name, seed_from_hex,
+    sign_manifest, AppCheckOutcome, AppManifest, AppRelease, AppUpdater, StagedPackage,
+    APP_MANIFEST_NAME, APP_SIGNATURE_NAME, APP_STAGING_SUBDIR, MAX_APP_MANIFEST_BYTES,
+    MAX_APP_MSI_BYTES,
+};
 pub use bloom::BloomFilter;
 pub use db::{
     digest_hex, HashIoc, IncidentRecord, NetworkIoc, NewIncident, SyncMeta, ThreatDb, DB_FILE_NAME,

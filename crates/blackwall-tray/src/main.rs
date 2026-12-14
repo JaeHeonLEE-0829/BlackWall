@@ -92,6 +92,9 @@ fn main() -> ExitCode {
         Command::DoctorFromOut(path) => print_doctor_from_out(&mut report, path),
         Command::AllowlistRemove(image) => print_allowlist_remove(&mut report, image),
         Command::PrintNotify => print_notify(&mut report),
+        Command::PrintAppUpdate => print_app_update(&mut report, None),
+        Command::PrintAppUpdateFrom(dir) => print_app_update(&mut report, Some(dir)),
+        Command::SetAppUpdatePolicy(policy) => print_set_app_update_policy(&mut report, *policy),
         Command::NotifySelftest => print_notify_selftest(&mut report),
         Command::ReconnectSelftest => print_reconnect_selftest(&mut report),
         Command::TaskbarSelftest => print_taskbar_selftest(&mut report),
@@ -695,7 +698,172 @@ fn live_state() -> TrayState {
         Ok(status) => state.apply_status(status),
         Err(message) => state.apply_error(message),
     }
-    state
+    state.with_app_update(read_app_update())
+}
+
+/// The program-update state the service wrote (`%ProgramData%\BlackWall\app_update.json`).
+///
+/// One small read per poll. It cannot come from the IPC status reply: the interesting moments
+/// (an announced release, an upgrade that just failed) are exactly the ones where the service
+/// is not answering.
+fn read_app_update() -> Option<blackwall_core::upgrade::AppUpdateState> {
+    read_app_update_from(&paths::service_data_root())
+}
+
+/// [`read_app_update`] for an explicit data directory (the smoke test's sandbox).
+fn read_app_update_from(root: &std::path::Path) -> Option<blackwall_core::upgrade::AppUpdateState> {
+    let path = root.join(blackwall_core::upgrade::STATE_FILE);
+    blackwall_core::upgrade::AppUpdateState::read(&path)
+}
+
+/// Runs `blackwall-svc <args>` through UAC (`ShellExecuteExW runas`) and waits.
+///
+/// The tray is never elevated itself; the one-shot child is, and only for the length of one
+/// command. Shared by the policy change and the "install the new version" menu row.
+fn run_elevated_svc(args: Vec<String>) -> Result<elevate::ElevationOutcome, String> {
+    let svc = std::env::current_exe()
+        .map_err(|error| format!("cannot find this executable: {error}"))?
+        .parent()
+        .map(|dir| dir.join("blackwall-svc.exe"))
+        .ok_or_else(|| "cannot locate blackwall-svc.exe".to_string())?;
+    Ok(elevate::run_elevated(&svc, &args, elevate::timeout()))
+}
+
+/// The tray menu's "[새 버전 … 설치]" row: verify, stage and install, elevated.
+///
+/// Returns the sentence the tray shows as its last result. The decisions that matter are not
+/// made here — the service's policy file, the signed manifest and the verifier decide — this
+/// only carries the user's answer to them.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn app_update_install(version: Option<&str>) -> String {
+    let args = vec![
+        "--app-update-check".to_string(),
+        "--app-update-apply".to_string(),
+    ];
+    match run_elevated_svc(args) {
+        Ok(outcome) => {
+            // The proof is not the exit code (the child installs and exits), it is what the
+            // service wrote down: a hand-off in force or a recorded failure.
+            let state = read_app_update();
+            match state {
+                Some(state)
+                    if matches!(
+                        state.phase,
+                        blackwall_core::upgrade::AppUpdatePhase::Applying
+                    ) =>
+                {
+                    format!(
+                        "update: {} 설치를 시작했습니다 ({})",
+                        state
+                            .available
+                            .as_ref()
+                            .map(|release| release.version.clone())
+                            .or_else(|| version.map(str::to_string))
+                            .unwrap_or_else(|| "새 버전".to_string()),
+                        match &outcome {
+                            elevate::ElevationOutcome::Finished { .. } => "권한 상승 완료",
+                            elevate::ElevationOutcome::TimedOut { .. } =>
+                                "권한 상승 대기 시간 초과",
+                            elevate::ElevationOutcome::Declined => "권한 상승 취소",
+                            elevate::ElevationOutcome::Failed(_) => "권한 상승 실패",
+                        }
+                    )
+                }
+                Some(state) => format!("update: {}", state.headline_ko()),
+                None => "update: 서비스 상태를 읽지 못했습니다".to_string(),
+            }
+        }
+        Err(detail) => format!("update: {detail}"),
+    }
+}
+
+/// `--print-app-update`: the state, the policy, and whether a balloon is due.
+fn print_app_update(report: &mut String, data_dir: Option<&std::path::Path>) -> ExitCode {
+    let root = match data_dir {
+        Some(dir) => dir.to_path_buf(),
+        None => paths::service_data_root(),
+    };
+    let policy_file = root.join(blackwall_core::upgrade::POLICY_FILE);
+    let loaded = blackwall_core::upgrade::load_policy(&policy_file);
+    let state = read_app_update_from(&root);
+    report.push_str(&format!(
+        "app_update data_dir={} policy={} policy_problem={}\n",
+        root.display(),
+        loaded.policy,
+        loaded.problem.as_deref().unwrap_or("-")
+    ));
+    let Some(state) = state else {
+        report.push_str("app_update state=missing note none\n");
+        return ExitCode::SUCCESS;
+    };
+    report.push_str(&format!(
+        "app_update phase={} current={} latest={} driver_changed={} detail={}\n",
+        state.phase.name(),
+        state.current_version,
+        state
+            .available
+            .as_ref()
+            .map(|release| release.version.as_str())
+            .unwrap_or("-"),
+        state
+            .available
+            .as_ref()
+            .map(|release| release.driver_changed.to_string())
+            .unwrap_or_else(|| "-".to_string()),
+        state.detail.as_deref().unwrap_or("-")
+    ));
+    report.push_str(&format!("app_update headline={}\n", state.headline_ko()));
+    // The balloon decision, without a notification area: the same `wants_notification` the
+    // live tray uses, observed on a fresh center so this command is deterministic.
+    let tray = TrayState::disconnected("print").with_app_update(Some(state));
+    let mut center = notify::NotificationCenter::default();
+    let delivered = center.poll(&tray, std::time::Instant::now(), &notify::NullSink);
+    report.push_str(&notify::describe_history(&center));
+    report.push_str(&format!(
+        "app_update label={} balloons={delivered}\n",
+        tray.update_label_ko().unwrap_or_else(|| "-".to_string())
+    ));
+    ExitCode::SUCCESS
+}
+
+/// `--app-update-policy`: writes the policy through the elevated one-shot.
+///
+/// The tray is an ordinary user process and the policy file lives inside the installer's ACL,
+/// so this is a UAC prompt by design (`elevate::run_elevated`, like the allowlist removal).
+fn print_set_app_update_policy(
+    report: &mut String,
+    policy: blackwall_core::upgrade::AppUpdatePolicy,
+) -> ExitCode {
+    let outcome = match run_elevated_svc(vec![
+        "--app-update-policy".to_string(),
+        policy.name().to_string(),
+    ]) {
+        Ok(outcome) => outcome,
+        Err(detail) => {
+            report.push_str(&format!("app_update policy=failed detail={detail}\n"));
+            return ExitCode::from(EXIT_UNAVAILABLE);
+        }
+    };
+    let path = paths::service_data_root().join(blackwall_core::upgrade::POLICY_FILE);
+    let loaded = blackwall_core::upgrade::load_policy(&path);
+    let applied = loaded.policy == policy;
+    let elevation = match &outcome {
+        elevate::ElevationOutcome::Finished { exit_code, .. } => {
+            format!("finished exit={exit_code}")
+        }
+        elevate::ElevationOutcome::Declined => "declined".to_string(),
+        elevate::ElevationOutcome::TimedOut { .. } => "timed_out".to_string(),
+        elevate::ElevationOutcome::Failed(detail) => format!("failed detail={detail}"),
+    };
+    report.push_str(&format!(
+        "app_update policy={} wanted={} applied={} elevation={elevation}\n",
+        loaded.policy, policy, applied
+    ));
+    if applied {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(EXIT_REFUSED)
+    }
 }
 
 /// Reads the status snapshot, retrying a few times.
@@ -742,7 +910,7 @@ fn live_state_checked() -> Result<TrayState, String> {
     let mut state = TrayState::disconnected("service not queried");
     let status = fetch_status()?;
     state.apply_status(status);
-    Ok(state)
+    Ok(state.with_app_update(read_app_update()))
 }
 
 fn send(action: &UserAction) -> Result<ActionReply, String> {

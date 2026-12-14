@@ -129,6 +129,14 @@ pub fn run() -> ExitCode {
                     }
                     last_poll = Instant::now() - POLL_INTERVAL;
                 }
+                // The user answered a `notify` announcement. Installing means writing
+                // Program Files and starting `msiexec`, so it goes through the elevated
+                // one-shot exactly like the policy change does.
+                Command::AppUpdateInstall { version } => {
+                    let outcome = crate::app_update_install(Some(version.as_str()));
+                    last_result = Some(outcome);
+                    state.last_result = last_result.clone();
+                }
                 command => {
                     if let Some(action) = command.to_user_action() {
                         let outcome = describe_reply(action.name(), crate::send(&action));

@@ -183,6 +183,10 @@
 | [KH-161](#kh-161-게이트가-세-스크립트에-있으면-게이트도-셋이다--복제냐-공용-파일이냐는-호출-경로가-정하고-복제면-같은-텍스트를-테스트로-고정하라) | 게이트가 세 스크립트에 있으면 게이트도 셋이다 — 복제냐 공용 파일이냐는 호출 경로가 정하고, 복제면 "같은 텍스트"를 테스트로 고정하라 | `scripts/vm-test/run-e2e.ps1`, `scripts/vm-test/driver-verify.ps1`, `driver/sign-driver.ps1`, `scripts/vm-test/Test-VmGuestGate.ps1` | `#tooling` `#vm-test` `#security` | 2026-12-14 |
 | [KH-162](#kh-162-powershell-7의-iswindows는-자동-변수다--대입은-즉시-오류-그리고-lastexitcode는-정상-종료한-스크립트가-갱신하지-않는다) | PowerShell 7의 `$IsWindows`는 자동 변수다 — 대입은 즉시 오류, 그리고 `$LASTEXITCODE`는 정상 종료한 스크립트가 갱신하지 않는다 | `scripts/vm-test/run-e2e.ps1`, `scripts/vm-test/Test-VmGuestGate.ps1` | `#tooling` `#powershell` | 2026-12-14 |
 | [KH-163](#kh-163-러너에서-실행된다는-배포-조건의-증거가-아니다--릴리스-실행-파일의-임포트-테이블을-ci가-읽어라) | "러너에서 실행된다"는 배포 조건의 증거가 아니다 — 릴리스 실행 파일의 임포트 테이블을 CI가 읽어라 | `.cargo/config.toml`, `scripts/pe-import-audit.ps1`, `scripts/ci-smoke-windows.ps1` | `#tooling` `#rust` `#windows-api` | 2026-12-14 |
+| [KH-164](#kh-164-프로그램msi-자동-업데이트의-검증-순서와-fstransport의-평범한-폴더-지원) | 프로그램(MSI) 자동 업데이트의 검증 순서와 `FsTransport`의 "평범한 폴더" 지원 | `blackwall-intel`, `blackwall-svc` | `#updater` `#security` | 2026-12-14 |
+| [KH-165](#kh-165-검증과-설치-사이의-틈을-배타-핸들로-닫는다) | 검증과 설치 사이의 틈을 배타 핸들로 닫는다 | `blackwall-intel`, `blackwall-svc` | `#updater` `#windows-api` | 2026-12-14 |
+| [KH-166](#kh-166-서비스가-자기-자신을-교체할-때-scm워치독자가보호와-싸우지-않게-하는-hand-off) | 서비스가 자기 자신을 교체할 때 SCM·워치독·자가보호와 싸우지 않게 하는 hand-off | `blackwall-core`, `blackwall-svc` | `#updater` `#windows-api` `#security` | 2026-12-14 |
+| [KH-167](#kh-167-ed25519-공개키를-빌드에-넣는-방법과-자리표시자미설정-구분--수작업-최소화) | Ed25519 공개키를 빌드에 넣는 방법과 자리표시자(미설정) 구분 · 수작업 최소화 | `blackwall-intel`, `scripts/setup-app-update-key.ps1` | `#updater` `#tooling` | 2026-12-14 |
 
 ---
 
@@ -2420,3 +2424,58 @@
   - **검사가 실제로 실패하는지 증명**: `-SelfTest`가 **합성 PE 이미지**(정상, `VCRUNTIME140.dll`, `MSVCP140.dll`, `api-ms-win-crt-*`, `ucrtbase.dll`, 지연 로드 전용, PE32, 없는 파일, PE가 아닌 파일)를 임시 폴더에 만들고 15개 판정을 단언한다. 아무것도 실행·설치하지 않는다. 스모크 `Invoke-StaticChecks`의 `1c`가 이 self-test의 exit 0을 단언하므로, 파서가 조용히 "항상 통과"로 퇴화하면 CI가 빨간불이 된다.
   - **실측 대조**: 수정 전 CI 아티팩트(`a894c7b`의 `blackwall-windows-artifacts`)의 세 실행 파일에 이 검사를 돌려 **FAIL 6건**(각 파일의 `VCRUNTIME140.dll` + 6종 `api-ms-win-crt-*`)을 재현했다 — 이슈의 진단이 맞다는 것을 코드가 스스로 말한다. 수정 뒤에는 같은 검사가 PASS여야 한다.
 - **재발 방지 주의사항**: ① "러너에서 실행/설치된다"를 배포 조건의 증거로 쓰지 마라. 러너 이미지는 사용자 PC보다 **더 많은 것이 설치된** 환경이다. ② 배포물의 성질(의존 DLL, 서명, 아키텍처, 매니페스트)은 **산출물을 읽어서** 검사하라 — 빌드 설정 파일은 무시될 수 있다(`RUSTFLAGS`). ③ 검사기에는 **자기 자신을 실패시켜 보는 테스트**를 함께 넣어라. ④ 예외 목록은 "허용 목록"보다 "거부 목록 + NOTE"가 안전하다. ⑤ `dumpbin` 같은 외부 도구는 보조로만 쓰고, 판정을 그것에 의존시키지 마라(PATH에 없거나 버전에 따라 출력 형식이 다르다).
+### [KH-164] 프로그램(MSI) 자동 업데이트의 검증 순서와 `FsTransport`의 "평범한 폴더" 지원
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `crates/blackwall-intel/src/app_update.rs`, `crates/blackwall-intel/src/transport.rs`, `crates/blackwall-svc/src/app_update.rs`
+- **상황 / 증상**: 룰셋 업데이터는 이미 "매니페스트 크기 → Ed25519 → 번들 크기 → SHA-256 → 버전" 순서를 지키지만, **프로그램 자체(MSI)** 를 바꾸는 경로는 없었다(이슈 #5). 그리고 `--app-update-url <폴더>`로 네트워크 없는 VM에서 전 과정을 돌리려 하자 첫 확인이 `HTTP 404`로 죽었다.
+- **원인**: ① `FsTransport::publish`는 URL 문자열을 파일명으로 정규화한 `<sanitized-url>.body`를 쓴다(테스트용 미러). 사용자가 만든 **평범한 릴리즈 폴더**(`blackwall-app-manifest.json`, `.sig`, `.msi`)에는 그런 파일이 없다. ② 경로 마지막 요소를 그대로 쓰면 `..`·`:`·`\`가 섞인 URL이 루트 밖을 가리킬 수 있다.
+- **검증된 해결책**:
+  - `FsTransport::get`이 **먼저** `<root>/<URL 마지막 요소>` 실제 파일을 찾고, 없으면 기존 `.body` 미러로 폴백한다. `.etag` 사이드카가 있으면 `If-None-Match`도 그대로 동작한다(GitHub Releases와 같은 의미).
+  - 마지막 요소가 비었거나 `.`/`..`/`:`/`\`를 포함하거나 `.`으로 시작하면 **404**로 답한다(루트 밖을 이름 붙일 수 없다). `candidate.parent() == root` 검사를 함께 둔다.
+  - 프로그램 매니페스트는 `driver_changed`에 **기본값을 두지 않는다**(serde에서 필드 누락 = 파싱 실패). "필드가 없으면 false"로 읽으면 드라이버가 바뀐 릴리즈가 `auto`에서 자동 설치된다 — 이 파일에서 가장 위험한 기본값이다.
+  - ETag는 **모든 검증을 통과한 뒤에만** 캐시한다(거부한 응답을 "봤다"고 기억하면 영원히 304만 받는다 — KH의 wave 9 교훈을 프로그램 경로에도 그대로 적용).
+  - `AppUpdater::check_with(conditional)` — 주기 확인은 조건부(304 = 싸다), **행동할 확인**(사용자가 설치를 누름, `--app-update-check`)은 무조건부. 304가 "설치할 것이 없다"로 읽히면 안 된다.
+- **재발 방지 주의사항**: ① "로컬 폴더 = 릴리즈 서버"를 약속하는 기능은 **사람이 만든 파일 이름**으로 읽어야 한다(정규화 키는 테스트 내부 형식). ② 서명 대상(매니페스트 원문 바이트)과 검증 대상(같은 바이트)이 같아야 하며, 파싱 후 재직렬화한 값을 검증하면 안 된다.
+
+### [KH-165] 검증과 설치 사이의 틈을 배타 핸들로 닫는다
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `crates/blackwall-intel/src/app_update.rs`(`StagedPackage`, `open_locked`), `crates/blackwall-svc/src/app_update.rs`(`AppUpdateService::apply`)
+- **상황 / 증상**: MSI를 검증한 뒤 `msiexec /i <path>`를 띄우기까지 사이에 파일이 바뀌면, 검증한 것과 설치되는 것이 달라진다(TOCTOU). SYSTEM 권한 서비스가 설치를 실행하므로 이 틈은 곧 권한 상승 경로다.
+- **원인**: 경로로 검증하고 경로로 실행하면 두 순간 사이의 파일 정체성을 아무도 보장하지 않는다. `%ProgramData%`의 ACL은 **폴더**를 지킬 뿐 파일 교체 시도를 막지 않는다.
+- **검증된 해결책**:
+  - 스테이징 파일을 `FILE_SHARE_READ`**만**으로 연 핸들을 `StagedPackage`가 **업데이트가 끝날 때까지** 들고 있는다 → 다른 프로세스(관리자 포함)는 그 파일을 쓰기·이름변경·삭제할 수 없다. 설치는 읽기만 하므로 `msiexec`은 정상 동작한다.
+  - 설치 **직전에 경로를 다시 해시**한다(`StagedPackage::verify`). 핸들은 Windows에서 교체를 막고, 공유 모드를 무시하는 파일시스템(다른 볼륨·네트워크 경로)에서는 재해시가 잡는다. 두 겹인 이유가 이것이다.
+  - 실패 시 스테이징 디렉터리를 **지운다** — 반쯤 쓰인 패키지가 다음 실행에서 "스테이징됨"으로 오해되지 않도록.
+- **재발 방지 주의사항**: ① "검증했다"와 "그 파일을 실행한다"는 다른 주장이다. 실행 직전 재검증 + 배타 핸들을 함께 써라. ② 핸들을 잡은 채로 `verify()`가 **경로**를 읽어야 한다(핸들만 읽으면 교체를 못 본다). ③ `FILE_SHARE_READ`만 주면 우리 자신도 쓰기 핸들을 다시 열 수 없으니, 쓰기는 열기 전에 끝내고 `sync_all`까지 마쳐라.
+
+### [KH-166] 서비스가 자기 자신을 교체할 때 SCM·워치독·자가보호와 싸우지 않게 하는 hand-off
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `crates/blackwall-core/src/upgrade.rs`, `crates/blackwall-svc/src/app_update.rs`, `crates/blackwall-svc/src/runtime.rs`(`exclusion_for`), `crates/blackwall-svc/src/main.rs`(`handle_watchdog_events`), `installer/BlackWall.wxs`
+- **상황 / 증상**: MSI 업그레이드는 `ServiceControl Stop="both"`로 **서비스를 멈춘 뒤** 바이너리를 바꾼다. 그 순간 ① 디코이 워치독은 "서비스가 죽었다 + 방금 뜬 새 프로세스(`msiexec.exe`)"를 보고 공격으로 오인해 동결할 수 있고, ② SCM 실패 사다리는 서비스를 5초 뒤 다시 띄워 MSI가 바꾸려는 파일을 잡을 수 있고, ③ 카나리 자가치유는 설치가 만지는 폴더에 파일을 다시 쓴다.
+- **원인**: 세 하위 시스템 모두 "서비스의 죽음"을 **자기 신호**로만 해석한다. 업그레이드는 그 죽음이 **정상**이라는 사실을 그들만 모른다.
+- **검증된 해결책**:
+  - 서비스가 `msiexec`를 띄우기 **전에** `%ProgramData%\BlackWall\app-upgrade.json` hand-off를 쓴다(`preparing` → `installing` + launcher PID). ACL은 MSI가 부여한 그대로(SYSTEM/Administrators full, Users 읽기)라 사용자는 쓸 수 없다.
+  - **신뢰 범위를 좁힌다**: ① 시간 한정(20분 창, 2분 시계 오차 허용 — 미래 시각 마커는 위조로 보고 무시), ② 이름 한정(`msiexec.exe` 하나만, PID가 아니라 **이름**으로 — PID 재사용을 상속하지 않도록), ③ 상태 구분(`preparing`은 재시작을 막지 않는다: 마커를 쓰고 설치를 띄우기 전에 죽으면 그건 진짜 크래시다 → `installing`만 `suppresses_restart`).
+  - 깨진/이상한 마커는 `Unusable`로 읽어 **없는 것으로 취급**하고 감사 로그에 남긴다(자가보호를 끄는 파일은 공격자가 가장 쓰고 싶은 파일이다).
+  - `ExclusionTable`은 그대로 두고 `Runtime::exclusion_for`가 **msiexec 이름일 때만** 마커를 읽어 `Exclusion::UpgradeInstaller`(`excluded_upgrade_installer`)를 돌려준다 — 평범한 이벤트에서는 파일 I/O 0회, 정적 제외 목록은 변하지 않는다.
+  - 워치독은 죽은 디코이 이벤트를 **여전히 로그**로 남기되(`watchdog_kill_suppressed_upgrade`), 귀속·동결·응답만 보류하고 디코이는 다시 띄운다.
+  - 설치 실패 대비: 서비스가 `msiexec` 직전에 **분리된 감시 프로세스**(`--app-update-watch`)를 띄운다. SCM 실패 사다리는 **정상 종료**에는 발동하지 않으므로(설치가 서비스를 정상 정지시킨다) 설치가 실패하면 아무도 보호를 되살리지 않는다. 감시자는 창이 지나도 상태가 `installed`가 아니면 `failed`를 기록하고 `sc start`로 보호를 되돌린다. **창 안에서는 절대 손대지 않는다**(그게 설치를 깨는 유일한 동작이다).
+  - 다음 기동에서 `reconcile_startup`: 마커의 `to_version`이 실행 버전이면 `app_upgrade_installed`(성공), 아니면 `app_upgrade_incomplete`(기존 버전 유지·실패 기록). 추측이 아니라 **버전 비교**로 판정한다.
+- **재발 방지 주의사항**: ① 자가보호 예외를 만들 때는 "무엇을·얼마 동안·어떤 상태에서" 세 가지를 모두 좁혀라. ② 종료 코드 0의 "정상 정지"는 SCM 사다리를 타지 않는다 — 그 빈틈을 감시 프로세스로 메워야 한다. ③ 설치 도중 서비스를 **다시 시작하지 마라**. 파일 잠금 충돌의 원인은 거의 항상 이것이다.
+
+### [KH-167] Ed25519 공개키를 빌드에 넣는 방법과 자리표시자(미설정) 구분 · 수작업 최소화
+
+- **작성일**: 2026-12-14
+- **관련 크레이트/파일**: `crates/blackwall-intel/app_update_pubkey.txt`, `crates/blackwall-intel/src/app_update.rs`(`pubkey_from_text`, `app_trust_key`), `crates/blackwall-svc/src/app_update.rs`(`generate_key_pair`, `sign_manifest_file`, `verify_signature`), `scripts/setup-app-update-key.ps1`, `docs/release-workflow-template.yml`
+- **상황 / 증상**: 프로그램 업데이트 키는 **바이너리에 박혀** 있어야 하는데(서명 검증의 신뢰 뿌리), 소유자는 아직 키를 만들지 않았다. 코드 상수로 두면 키를 바꿀 때마다 Rust를 고쳐야 하고, 키가 없을 때 "확인은 하지만 절대 성공할 수 없는" 상태를 구분할 방법도 필요했다.
+- **원인**: 공개키는 빌드 산출물의 일부이고, 개인키는 절대 저장소에 들어가면 안 된다. 그리고 "키가 비어 있음"과 "키가 잘못됨"은 운영자가 취할 행동이 다르다(전자는 설정 안내, 후자는 파일 손상).
+- **검증된 해결책**:
+  - 공개키는 `include_str!("../app_update_pubkey.txt")`로 빌드에 들어간다. 파일에는 `#` 주석과 값 한 줄만 있고, **32바이트 0(hex 64자)** 을 **자리표시자**로 정의해 `app_trust_key()`가 `MissingTrustKey`를 돌려준다. 서비스는 `app_update_no_trust_key`를 남기고 아무 요청도 하지 않는다(확인하는 척이 가장 나쁘다).
+  - 키 생성·서명·검증을 **같은 Rust 코드**로 제공한다: `blackwall-svc --app-update-keygen`, `--app-update-sign`, `--app-update-verify`. 스크립트에 두 번째 구현을 두면 "서명이 검증되지 않는다"가 시작된다. 서명 대상은 **매니페스트 원문 바이트**(재직렬화 금지).
+  - 소유자 수작업은 `scripts/setup-app-update-key.ps1` 하나로 접었다: 키 쌍 생성 → 공개키 파일에 기록 → GitHub Environment(`app-update-signing` + 필수 검토자) 생성 → `gh secret set`(stdin으로 넣어 프로세스 목록에도 안 남음). 그 뒤는 워크플로 파일 복사 + 커밋 + 태그뿐이다.
+  - 릴리즈 워크플로는 **Environment의 필수 검토자**가 붙은 secret으로만 서명하고, 서명 뒤 `--app-update-verify`로 **그 빌드의 공개키**로 검증해 실패하면 릴리즈를 만들지 않는다(공개키 커밋을 잊은 상태로 배포되는 것을 막는 마지막 문).
+  - 서비스 쪽에는 `--app-update-public-key`(신뢰 키 주입)를 두어 **VM E2E가 일회용 키 쌍으로 전 과정**을 돌 수 있게 했다(제품 키는 그대로 자리표시자).
+- **재발 방지 주의사항**: ① 신뢰 뿌리를 파일 하나로 두면 교체가 "1줄 커밋"이 된다 — 대신 **자리표시자를 명시적으로 거부**하라. ② 개인키는 `RUNNER_TEMP`에 쓰고 `finally`에서 지운다(로그·아티팩트·저장소 어디에도 남기지 않는다). ③ PowerShell 스크립트는 ASCII로 쓴다(PowerShell 5.1이 BOM 없는 파일을 ANSI로 읽는다 — KH-004).

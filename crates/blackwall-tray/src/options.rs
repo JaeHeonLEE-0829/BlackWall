@@ -84,6 +84,17 @@ pub enum Command {
     DoctorFromOut(PathBuf),
     /// Observe the live state once and print the notifications it would raise (`--print-notify`).
     PrintNotify,
+    /// Print the program-update state the service wrote (`--print-app-update`).
+    ///
+    /// Read-only and network-free: it reads `%ProgramData%\BlackWall\app_update.json` and the
+    /// policy file, says whether a balloon is due, and exits. The Windows smoke test drives it
+    /// because the tray's balloon needs a notification area that a CI runner does not have.
+    PrintAppUpdate,
+    /// Change the program-update policy through the elevated one-shot (`--app-update-policy`).
+    SetAppUpdatePolicy(blackwall_core::upgrade::AppUpdatePolicy),
+    /// With `--print-app-update`: read the state from this data directory instead of
+    /// `%ProgramData%\BlackWall` (the Windows smoke test points it at a sandbox).
+    PrintAppUpdateFrom(std::path::PathBuf),
     /// Print the scripted notification sequence with its rate-limiting decisions
     /// (`--notify-selftest`; deterministic, so the smoke test can assert it).
     NotifySelftest,
@@ -159,6 +170,8 @@ USAGE:
     blackwall-tray --doctor-from-out <P> Print the view model of an elevated --doctor --out file
     blackwall-tray --allowlist-remove <P> Drop PATH's approval from allowlist.json (UAC when needed)
     blackwall-tray --print-notify        Print the balloon notifications this moment would raise
+    blackwall-tray --print-app-update    Print the program-update state and policy (no network)
+    blackwall-tray --app-update-policy P Set the program-update policy (off|notify|auto) via UAC
     blackwall-tray --notify-selftest     Print the scripted notification sequence (rate limiting)
     blackwall-tray --reconnect-selftest  Print the scripted service reconnect sequence
     blackwall-tray --taskbar-selftest    Print the scripted shell-restart recovery sequence
@@ -254,6 +267,38 @@ where
                 )?;
             }
             "--print-notify" => set_once(&mut command, Command::PrintNotify, &flag)?,
+            "--print-app-update" => match command.take() {
+                // Order-independent with `--app-update-data-dir`.
+                None => command = Some(Command::PrintAppUpdate),
+                Some(Command::PrintAppUpdateFrom(path)) => {
+                    command = Some(Command::PrintAppUpdateFrom(path))
+                }
+                Some(_) => {
+                    return Err(format!("{flag} cannot be combined with another command"));
+                }
+            },
+            "--app-update-data-dir" => {
+                // Modifies the read command rather than being one: it exists so a test (or a
+                // support engineer) can point `--print-app-update` at a sandbox instead of
+                // %ProgramData%\BlackWall.
+                let path = std::path::PathBuf::from(take_value(&flag, inline, &mut iter)?);
+                match command.take() {
+                    None | Some(Command::PrintAppUpdate) => {
+                        command = Some(Command::PrintAppUpdateFrom(path))
+                    }
+                    Some(_) => {
+                        return Err(format!("{flag} only goes with --print-app-update"));
+                    }
+                }
+            }
+            "--app-update-policy" => {
+                let value = take_value(&flag, inline, &mut iter)?;
+                let policy =
+                    blackwall_core::upgrade::AppUpdatePolicy::parse(&value).ok_or_else(|| {
+                        format!("--app-update-policy expects off | notify | auto (got '{value}')")
+                    })?;
+                set_once(&mut command, Command::SetAppUpdatePolicy(policy), &flag)?;
+            }
             "--notify-selftest" => set_once(&mut command, Command::NotifySelftest, &flag)?,
             "--reconnect-selftest" => set_once(&mut command, Command::ReconnectSelftest, &flag)?,
             "--taskbar-selftest" => set_once(&mut command, Command::TaskbarSelftest, &flag)?,
@@ -712,6 +757,37 @@ mod tests {
         assert!(parse_args(&["--status", "--out"]).is_err(), "needs a path");
         assert!(parse_args(&["--status", "--out", "  "]).is_err());
         assert!(parse_args(&["--help", "--out", "x"]).is_ok());
+    }
+
+    #[test]
+    fn the_program_update_dumps_are_parsed_in_either_order() {
+        assert_eq!(
+            parse_args(&["--print-app-update"]).expect("parse").command,
+            Command::PrintAppUpdate
+        );
+        let with_dir = parse_args(&["--print-app-update", "--app-update-data-dir", "/tmp/bw"])
+            .expect("parse")
+            .command;
+        assert_eq!(
+            with_dir,
+            Command::PrintAppUpdateFrom(std::path::PathBuf::from("/tmp/bw"))
+        );
+        // ...and the other way round.
+        let reversed = parse_args(&["--app-update-data-dir", "/tmp/bw", "--print-app-update"])
+            .expect("parse")
+            .command;
+        assert_eq!(
+            reversed,
+            Command::PrintAppUpdateFrom(std::path::PathBuf::from("/tmp/bw"))
+        );
+        assert!(parse_args(&["--app-update-data-dir", "/tmp/bw", "--print-menu"]).is_err());
+        assert_eq!(
+            parse_args(&["--app-update-policy", "auto"])
+                .expect("parse")
+                .command,
+            Command::SetAppUpdatePolicy(blackwall_core::upgrade::AppUpdatePolicy::Auto)
+        );
+        assert!(parse_args(&["--app-update-policy", "sometimes"]).is_err());
     }
 
     #[test]

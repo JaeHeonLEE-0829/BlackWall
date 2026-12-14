@@ -18,6 +18,7 @@
 #![allow(dead_code)]
 
 use blackwall_core::ipc::{FrozenProcess, StatusSnapshot, UserAction};
+use blackwall_core::upgrade::{AppUpdateState, AvailableRelease};
 
 /// Shield colour of the tray icon (TDD 3.4.A).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,6 +111,12 @@ pub struct TrayState {
     pub last_error: Option<String>,
     /// Human-readable result of the last user action (`resume:4242:ok`).
     pub last_result: Option<String>,
+    /// Program (MSI) update state, as the service last wrote it (`app_update.json`).
+    ///
+    /// Read from a file rather than from the status reply on purpose: the tray shows the
+    /// update while the service is *down* — which is exactly what an upgrade in progress
+    /// looks like — and a status reply cannot say anything then.
+    pub app_update: Option<AppUpdateState>,
 }
 
 impl TrayState {
@@ -120,7 +127,45 @@ impl TrayState {
             status: None,
             last_error: Some(error.into()),
             last_result: None,
+            app_update: None,
         }
+    }
+
+    /// Attaches the program-update state the tray read from disk.
+    pub fn with_app_update(mut self, update: Option<AppUpdateState>) -> Self {
+        self.app_update = update;
+        self
+    }
+
+    /// The release the user could install right now, if any.
+    ///
+    /// `Applying` is excluded: the installer is already running and the row would be a second
+    /// press on a button that has been pressed.
+    pub fn update_available(&self) -> Option<&AvailableRelease> {
+        let update = self.app_update.as_ref()?;
+        if matches!(
+            update.phase,
+            blackwall_core::upgrade::AppUpdatePhase::Applying
+        ) {
+            return None;
+        }
+        update.available.as_ref()
+    }
+
+    /// Menu/tray label for the update, in Korean, when there is one.
+    pub fn update_label_ko(&self) -> Option<String> {
+        let release = self.update_available()?;
+        let driver = if release.driver_changed {
+            " · 드라이버 변경"
+        } else {
+            ""
+        };
+        Some(format!("[새 버전 {} 설치]{driver}", release.version))
+    }
+
+    /// One line for the status area: the update headline, or `None`.
+    pub fn update_line_ko(&self) -> Option<String> {
+        self.app_update.as_ref().map(|update| update.headline_ko())
     }
 
     /// Records a successful poll.
@@ -231,6 +276,9 @@ pub const ID_HOST_TOGGLE: &str = "host_toggle";
 /// Id of the quit row.
 /// Stable id of the "[보호 상태 열기]" row (on-demand dashboard).
 pub const ID_OPEN_DASHBOARD: &str = "open_dashboard";
+
+/// Id of the "install the new version" row (only present when one is available).
+pub const ID_APP_UPDATE: &str = "app_update";
 
 pub const ID_QUIT: &str = "quit";
 
@@ -379,6 +427,21 @@ pub fn build_menu(state: &TrayState) -> MenuModel {
         enabled: state.connected,
         separator_before: true,
     });
+    // Present only while a newer release is known: a permanent row that usually says
+    // "no update" is a row a user learns to ignore.
+    if let Some(label) = state.update_label_ko() {
+        let version = state
+            .update_available()
+            .map(|release| release.version.clone())
+            .unwrap_or_default();
+        items.push(MenuItemModel {
+            id: ID_APP_UPDATE.to_string(),
+            label,
+            enabled: !version.is_empty(),
+            separator_before: true,
+        });
+    }
+
     items.push(MenuItemModel {
         id: ID_QUIT.to_string(),
         label: "[종료]".to_string(),
@@ -409,6 +472,11 @@ pub enum Command {
     },
     /// Open the on-demand dashboard window (dropped when it closes).
     OpenDashboard,
+    /// Install the newer version the service announced (`notify` policy, user's answer).
+    AppUpdateInstall {
+        /// Version the row showed (empty when unknown).
+        version: String,
+    },
     /// Exit the tray (the service keeps protecting).
     Quit,
     /// A display-only row or an unknown id: nothing to do.
@@ -435,7 +503,13 @@ impl Command {
             } else {
                 UserAction::HostUnisolate
             }),
-            Command::OpenDashboard | Command::Quit | Command::Ignored => None,
+            Command::OpenDashboard
+            | Command::Quit
+            | Command::Ignored
+            // Not an IPC action: the tray runs the elevated one-shot `blackwall-svc
+            // --app-update-check --app-update-apply`, because installing needs a token that
+            // can write Program Files and start `msiexec`.
+            | Command::AppUpdateInstall { .. } => None,
         }
     }
 }
@@ -467,6 +541,12 @@ pub fn command_for(id: &str, state: &TrayState) -> Command {
             None => Command::Ignored,
         },
         ID_OPEN_DASHBOARD => Command::OpenDashboard,
+        ID_APP_UPDATE => Command::AppUpdateInstall {
+            version: state
+                .update_available()
+                .map(|release| release.version.clone())
+                .unwrap_or_default(),
+        },
         ID_HOST_TOGGLE => Command::SetHostIsolation {
             isolate: !state.host_isolated(),
         },
@@ -490,6 +570,66 @@ pub(crate) fn image_name(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn update_state(version: &str, driver_changed: bool, applying: bool) -> AppUpdateState {
+        let mut state = AppUpdateState::idle(
+            blackwall_core::upgrade::AppUpdatePolicy::Notify,
+            "0.1.0",
+            1_800_000_000_000,
+        );
+        state.phase = if applying {
+            blackwall_core::upgrade::AppUpdatePhase::Applying
+        } else {
+            blackwall_core::upgrade::AppUpdatePhase::Available
+        };
+        state.available = Some(AvailableRelease {
+            version: version.to_string(),
+            driver_changed,
+            msi_size: 31_000_000,
+            published_at: 1_799_999_000,
+            notes: None,
+        });
+        state
+    }
+
+    #[test]
+    fn the_update_row_appears_only_while_a_release_is_waiting() {
+        let mut state = TrayState::disconnected("test");
+        assert!(state.update_label_ko().is_none());
+        assert!(build_menu(&state).item(ID_APP_UPDATE).is_none());
+
+        state = state.with_app_update(Some(update_state("0.2.0", false, false)));
+        assert_eq!(
+            state.update_label_ko().as_deref(),
+            Some("[새 버전 0.2.0 설치]")
+        );
+        let menu = build_menu(&state);
+        let row = menu.item(ID_APP_UPDATE).expect("update row");
+        assert!(row.enabled);
+        assert_eq!(row.label, "[새 버전 0.2.0 설치]");
+        assert_eq!(
+            command_for(ID_APP_UPDATE, &state),
+            Command::AppUpdateInstall {
+                version: "0.2.0".to_string()
+            }
+        );
+        // The row is not an IPC action: installing needs elevation, not a pipe message.
+        assert!(command_for(ID_APP_UPDATE, &state)
+            .to_user_action()
+            .is_none());
+
+        // A driver change says so, because it is installed by hand.
+        state = state.with_app_update(Some(update_state("0.3.0", true, false)));
+        assert_eq!(
+            state.update_label_ko().as_deref(),
+            Some("[새 버전 0.3.0 설치] · 드라이버 변경")
+        );
+
+        // While the installer runs there is nothing to press.
+        state = state.with_app_update(Some(update_state("0.3.0", false, true)));
+        assert!(state.update_available().is_none());
+        assert!(build_menu(&state).item(ID_APP_UPDATE).is_none());
+    }
 
     fn frozen(pid: u32, score: u32) -> FrozenProcess {
         FrozenProcess {

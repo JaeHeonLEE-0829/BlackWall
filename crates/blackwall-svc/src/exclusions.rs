@@ -47,6 +47,13 @@ pub enum Exclusion {
     CloudSync,
     /// BlackWall's own service or tray.
     SelfImage,
+    /// `msiexec.exe` in the middle of *our own* upgrade.
+    ///
+    /// Not part of [`ExclusionTable::classify`]: this one is true only while an upgrade
+    /// hand-off is in force (`blackwall_core::upgrade`), which the table cannot know. The
+    /// runtime asks for it separately, so a build without an upgrade in flight behaves
+    /// exactly as before.
+    UpgradeInstaller,
 }
 
 impl Exclusion {
@@ -57,6 +64,7 @@ impl Exclusion {
             Self::SecurityProduct => "excluded_security_product",
             Self::CloudSync => "excluded_cloud_sync",
             Self::SelfImage => "excluded_blackwall_image",
+            Self::UpgradeInstaller => "excluded_upgrade_installer",
         }
     }
 }
@@ -250,6 +258,26 @@ fn is_system_root(normalized: &str) -> bool {
     parts.next().is_some_and(|second| second == "windows") || normalized.starts_with("windows/")
 }
 
+/// Names of the Windows Installer's front end.
+///
+/// `msiexec.exe` is how BlackWall installs its own new version, and the MSI stops the service
+/// it is replacing. That makes the installer the one legitimate process that appears exactly
+/// when BlackWall is dying — the shape of an attack — so it is handled by the upgrade hand-off
+/// rather than by a permanent exclusion.
+const INSTALLER_IMAGES: &[&str] = &["msiexec.exe"];
+
+/// `true` when `image` is the Windows Installer running from a system root.
+///
+/// The directory check is the same anti-spoof rule as everywhere else in this table:
+/// `C:\Users\Public\msiexec.exe` is not the installer.
+pub fn is_installer_image(image: &Path) -> bool {
+    let normalized = normalize(image);
+    let Some(name) = normalized.rsplit('/').next() else {
+        return false;
+    };
+    INSTALLER_IMAGES.contains(&name) && is_system_root(&normalized)
+}
+
 /// `true` when the path is inside Defender's or another AV vendor's install folder.
 fn is_security_root(normalized: &str) -> bool {
     normalized.contains("/windows defender/")
@@ -294,6 +322,25 @@ pub fn looks_normalized(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_installer_is_recognised_only_from_a_system_root() {
+        assert!(is_installer_image(Path::new(
+            r"C:\Windows\System32\msiexec.exe"
+        )));
+        assert!(!is_installer_image(Path::new("msiexec.exe")));
+        // A payload that borrows the name outside the system root is not the installer.
+        assert!(!is_installer_image(Path::new(
+            r"C:\Users\Public\msiexec.exe"
+        )));
+        assert!(!is_installer_image(Path::new(
+            r"C:\Windows\System32\cmd.exe"
+        )));
+        assert_eq!(
+            Exclusion::UpgradeInstaller.reason(),
+            "excluded_upgrade_installer"
+        );
+    }
 
     fn table() -> ExclusionTable {
         ExclusionTable::with_own_dir(PathBuf::from(r"C:\Program Files\BlackWall"))

@@ -1,0 +1,15 @@
+# BlackWall 프로그램 업데이트 신뢰 키 (Ed25519 공개키)
+#
+# 이 파일은 `crates/blackwall-intel/app_update_pubkey.txt` 이고, 빌드할 때 바이너리에
+# 그대로 들어갑니다(`include_str!`). 룰셋 업데이트 키와는 **별도**의 키입니다
+# (소유자 결정 2026-12-14). 여기 들어 있는 키만이 프로그램(MSI) 매니페스트에 서명할 수
+# 있고, 서명이 맞지 않는 릴리즈는 설치되지 않습니다.
+#
+# 값을 채우는 방법은 docs/RELEASE_SETUP.md 를 보십시오. 요약하면
+#   powershell -ExecutionPolicy Bypass -File scripts/setup-app-update-key.ps1
+# 한 번이면 이 파일이 채워지고, GitHub Environment secret 도 함께 등록됩니다.
+#
+# 아래 0 은 "아직 설정되지 않음"을 뜻하는 자리표시자입니다. 이 상태에서는 서비스가
+# 프로그램 자동 업데이트를 거부하고 로그에 app_update_no_trust_key 를 남깁니다
+# (키가 없는데 확인하는 척하는 것이 가장 나쁜 결과이기 때문입니다).
+0000000000000000000000000000000000000000000000000000000000000000

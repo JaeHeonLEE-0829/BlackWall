@@ -49,6 +49,30 @@ pub fn per_user_root_from(local_app_data: Option<&Path>, temp: &Path) -> PathBuf
     root.join(APP_DIR)
 }
 
+/// `%ProgramData%\BlackWall` — the service's data folder, which the tray only ever **reads**.
+///
+/// The installer gives SYSTEM and Administrators full control and `Users` read-only, so the
+/// program-update state and the policy file are readable here and writable only through the
+/// elevated one-shot (`blackwall-svc --app-update-policy …`). That is the same boundary the
+/// allowlist lives behind, and the reason a policy change from the tray is a UAC prompt.
+pub fn service_data_root() -> PathBuf {
+    service_data_root_from(
+        std::env::var_os("ProgramData")
+            .map(PathBuf::from)
+            .as_deref(),
+        &std::env::temp_dir(),
+    )
+}
+
+/// [`service_data_root`] with the environment passed in (tests).
+pub fn service_data_root_from(program_data: Option<&Path>, temp: &Path) -> PathBuf {
+    let root = program_data
+        .filter(|path| !path.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| temp.to_path_buf());
+    root.join(APP_DIR)
+}
+
 /// `…\BlackWall\Recovered` — the parent of one folder per incident.
 pub fn recovered_root() -> PathBuf {
     per_user_root().join("Recovered")

@@ -168,6 +168,23 @@ pub trait HttpTransport: Send + Sync {
     fn get(&self, request: &HttpRequest) -> Result<HttpResponse, IntelError>;
 }
 
+/// Lets a caller pass one transport behind a reference or a box.
+///
+/// The program updater chooses its transport at run time (`TLS` for a release URL, a folder
+/// for an offline VM), which means `Box<dyn HttpTransport>` at the seam; without these two
+/// impls every caller would need its own enum or a generic wrapper.
+impl<T: HttpTransport + ?Sized> HttpTransport for &T {
+    fn get(&self, request: &HttpRequest) -> Result<HttpResponse, IntelError> {
+        (**self).get(request)
+    }
+}
+
+impl<T: HttpTransport + ?Sized> HttpTransport for Box<T> {
+    fn get(&self, request: &HttpRequest) -> Result<HttpResponse, IntelError> {
+        (**self).get(request)
+    }
+}
+
 /// Replays canned responses and records every request it saw.
 ///
 /// Used by every unit test of the sync and updater; also the seam a future TLS transport
@@ -225,6 +242,17 @@ impl HttpTransport for MockTransport {
 /// This is what makes the updater's check → fetch → verify → stage → swap pipeline
 /// exercisable end to end in a test or a CI job without a network, and it keeps the exact
 /// ETag/`304` semantics the GitHub Releases API uses.
+///
+/// Two layouts are served, because two callers need different things:
+///
+/// * **a real folder** — `url`'s last path segment names a file in `root`
+///   (`…/blackwall-app-manifest.json` → `<root>/blackwall-app-manifest.json`). This is what
+///   `blackwall-svc --app-update-url C:\Releases\0.2.0` points at: a directory somebody
+///   filled with the assets a release would carry, which is the whole point of an offline VM
+///   check. An optional `<file>.etag` sidecar supplies the `ETag`.
+/// * **a published mirror** — [`FsTransport::publish`] writes `<sanitized-url>.body`, which is
+///   how the unit tests lay out a release without inventing file names. A real file with the
+///   same last segment wins, so a test can mix both.
 #[derive(Debug, Clone)]
 pub struct FsTransport {
     root: PathBuf,
@@ -257,6 +285,32 @@ impl FsTransport {
         Ok(())
     }
 
+    /// The plain file a URL names (`<root>/<last segment>`), when the name is safe.
+    ///
+    /// The last segment is the only part used, and `..`, `/`, `:` and an empty name are
+    /// refused: a URL is attacker-controlled the moment a mirror answers, and
+    /// `…/../../Windows/System32/evil.dll` must not be able to name a file outside `root`.
+    fn plain_path(&self, url: &str) -> Option<PathBuf> {
+        let last = url.rsplit('/').next()?;
+        if last.is_empty()
+            || last == "."
+            || last == ".."
+            || last.contains('\\')
+            || last.contains(':')
+            || last.starts_with('.')
+        {
+            return None;
+        }
+        let candidate = self.root.join(last);
+        (candidate.parent() == Some(self.root.as_path())).then_some(candidate)
+    }
+
+    /// The `ETag` sidecar of a plain file (`<file>.etag`), when it exists.
+    fn plain_etag(&self, plain: &Path) -> Option<String> {
+        let name = plain.file_name()?.to_string_lossy().to_string();
+        std::fs::read_to_string(self.root.join(format!("{name}.etag"))).ok()
+    }
+
     fn paths(&self, url: &str) -> (PathBuf, PathBuf) {
         let mut name = String::with_capacity(url.len());
         for character in url.chars() {
@@ -274,6 +328,21 @@ impl FsTransport {
 
 impl HttpTransport for FsTransport {
     fn get(&self, request: &HttpRequest) -> Result<HttpResponse, IntelError> {
+        if let Some(plain) = self.plain_path(&request.url) {
+            if plain.is_file() {
+                let etag = self.plain_etag(&plain);
+                if let (Some(cached), Some(current)) = (&request.if_none_match, &etag) {
+                    if cached == current {
+                        return Ok(HttpResponse::not_modified(Some(current)));
+                    }
+                }
+                return Ok(HttpResponse {
+                    status: 200,
+                    etag,
+                    body: std::fs::read(&plain)?,
+                });
+            }
+        }
         let (body_path, etag_path) = self.paths(&request.url);
         if !body_path.is_file() {
             return Ok(HttpResponse {
@@ -382,6 +451,49 @@ mod tests {
             .get(&HttpRequest::get("https://example.test/x"))
             .expect_err("must fail");
         assert!(matches!(err, IntelError::Transport(_)));
+    }
+
+    #[test]
+    fn fs_transport_serves_a_plain_release_folder() {
+        let dir = std::env::temp_dir().join(format!(
+            "bw_transport_plain_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(dir.join("blackwall-app-manifest.json"), b"{\"schema\":1}").expect("write");
+        std::fs::write(dir.join("blackwall-app-manifest.json.etag"), b"\"r1\"").expect("etag");
+        let transport = FsTransport::new(&dir);
+
+        // The last segment of the URL names the file: a folder somebody filled with release
+        // assets, which is what `--app-update-url <DIR>` points at.
+        let url = format!("{}/blackwall-app-manifest.json", dir.display());
+        let fresh = transport.get(&HttpRequest::get(url.clone())).expect("get");
+        assert_eq!(fresh.status, 200);
+        assert_eq!(fresh.text(), "{\"schema\":1}");
+        assert_eq!(fresh.etag.as_deref(), Some("\"r1\""));
+
+        let cached = transport
+            .get(&HttpRequest::get(url.clone()).with_etag(Some("\"r1\"")))
+            .expect("get");
+        assert!(cached.is_not_modified());
+
+        // A name that tries to leave the folder is not served at all.
+        let escaped = transport
+            .get(&HttpRequest::get(format!(
+                "{}/../etc/passwd",
+                dir.display()
+            )))
+            .expect("get");
+        assert_eq!(escaped.status, 404);
+
+        let missing = transport
+            .get(&HttpRequest::get(format!("{}/nope.msi", dir.display())))
+            .expect("get");
+        assert_eq!(missing.status, 404);
     }
 
     #[test]

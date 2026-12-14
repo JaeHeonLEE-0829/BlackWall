@@ -1078,6 +1078,145 @@ function Invoke-MsiUnpackCheck {
     Remove-DirectoryWithRetry -Path $unpackRoot
 }
 
+function Invoke-AppUpdateCheck {
+    # The program (MSI) auto-update pipeline, end to end, on Windows, with no network.
+    #
+    # The full verification order is what this proves, in the order the product ships it:
+    # manifest size cap -> Ed25519 over the manifest bytes (a *program* key, separate from the
+    # rule-set key) -> MSI size cap -> SHA-256 -> strictly greater version. A local folder is
+    # the release server (`FsTransport`), which is the same path an offline VM uses.
+    #
+    # What is NOT proven here is the install itself: `--app-update-apply` would stop and
+    # replace the running product, which this runner is not allowed to do (the owner's VM
+    # does that, `[PENDING_WINDOWS_HOST_VERIFY]`). Everything up to the staged, verified
+    # package is proven, and the negatives prove the refusal leaves nothing behind.
+    param([string]$MsiPath)
+
+    Write-Summary "[smoke] ---- program update (signed manifest, staging, refusals) ----"
+    $root = Join-Path $artifactsDir ("app-update-" + $stamp)
+    $releaseDir = Join-Path $root "release"
+    $dataDir = Join-Path $root "data"
+    $keysDir = Join-Path $root "keys"
+    New-Item -ItemType Directory -Force -Path $releaseDir, $dataDir, $keysDir | Out-Null
+
+    # 1. A throw-away signing key pair. The compiled-in key in this build is deliberately the
+    #    placeholder, so the run supplies its own with --app-update-public-key.
+    $keygen = Invoke-Svc -SvcArgs @("--app-update-keygen", $keysDir) -Label "app-update-keygen"
+    Assert-True -Condition ($keygen.ExitCode -eq 0) -Message ("keygen exits 0 (exit " + $keygen.ExitCode + ", " + $keygen.Output.Trim() + ")") | Out-Null
+    $publicKey = ""
+    foreach ($line in ($keygen.Output -split "`n")) {
+        if ($line -match "public_key=([0-9a-fA-F]{64})") { $publicKey = $Matches[1] }
+    }
+    Assert-True -Condition ($publicKey.Length -eq 64) -Message ("keygen printed a 32-byte hex public key (" + $publicKey + ")") | Out-Null
+    $seedFile = Join-Path $keysDir "app-update-signing-key.seed"
+    Assert-True -Condition (Test-Path $seedFile) -Message ("the seed file exists (" + $seedFile + ")") | Out-Null
+    if ($publicKey.Length -ne 64) { return }
+
+    # 2. A release: the MSI this run actually built, under the name the manifest expects.
+    $msiName = "BlackWall-Setup-x64.msi"
+    $releaseMsi = Join-Path $releaseDir $msiName
+    Copy-Item -LiteralPath $MsiPath -Destination $releaseMsi -Force
+    $msiHash = (Get-FileHash -LiteralPath $releaseMsi -Algorithm SHA256).Hash.ToLower()
+    $msiSize = (Get-Item -LiteralPath $releaseMsi).Length
+    $manifestPath = Join-Path $releaseDir "blackwall-app-manifest.json"
+    $publishedAt = [int][double]::Parse((Get-Date -UFormat "%s"))
+    $manifest = [ordered]@{
+        schema      = 1
+        version     = "9.9.9"
+        msi_filename = $msiName
+        msi_sha256  = $msiHash
+        msi_size    = $msiSize
+        driver_changed = $false
+        published_at = $publishedAt
+        notes       = "ci smoke"
+    }
+    $manifestJson = $manifest | ConvertTo-Json -Depth 4
+    Set-Content -LiteralPath $manifestPath -Value $manifestJson -Encoding UTF8 -NoNewline
+
+    # 3. Sign it with the seed and verify the signature independently.
+    $signed = Invoke-Svc -SvcArgs @("--app-update-sign", $manifestPath, "--app-update-sign-key", $seedFile) -Label "app-update-sign"
+    Assert-True -Condition ($signed.ExitCode -eq 0) -Message ("signing the manifest exits 0 (exit " + $signed.ExitCode + ")") | Out-Null
+    $signaturePath = $manifestPath + ".sig"
+    Assert-True -Condition (Test-Path $signaturePath) -Message "the detached .sig sits beside the manifest" | Out-Null
+    $verified = Invoke-Svc -SvcArgs @("--app-update-verify", $manifestPath, "--app-update-public-key", $publicKey) -Label "app-update-verify"
+    Assert-True -Condition ($verified.ExitCode -eq 0) -Message ("verify exits 0 (exit " + $verified.ExitCode + ")") | Out-Null
+
+    # 4. The check: manifest -> signature -> size -> hash -> version -> staging.
+    $check = Invoke-Svc -SvcArgs @("--app-update-check", "--app-update-url", $releaseDir, "--app-update-public-key", $publicKey, "--app-update-data-dir", $dataDir, "--json") -Label "app-update-check"
+    Assert-True -Condition ($check.ExitCode -eq 0) -Message ("a signed newer release is accepted (exit " + $check.ExitCode + ", " + $check.Output.Trim() + ")") | Out-Null
+    Assert-True -Condition ($check.Output.Contains("staged version=9.9.9")) -Message ("the release is staged: " + $check.Output.Trim()) | Out-Null
+    $staged = Join-Path $dataDir ("Staging\app\9.9.9\" + $msiName)
+    Assert-True -Condition (Test-Path $staged) -Message ("the package landed in the SYSTEM-only staging folder (" + $staged + ")") | Out-Null
+    if (Test-Path $staged) {
+        $stagedHash = (Get-FileHash -LiteralPath $staged -Algorithm SHA256).Hash.ToLower()
+        Assert-True -Condition ($stagedHash -eq $msiHash) -Message "the staged package is byte-identical to the release" | Out-Null
+    }
+    $statePath = Join-Path $dataDir "app_update.json"
+    Assert-True -Condition (Test-Path $statePath) -Message "the state document the tray reads was written" | Out-Null
+    $auditPath = Join-Path $dataDir "logs\app-update.log"
+    Assert-True -Condition (Test-Path $auditPath) -Message "the upgrade audit log was written" | Out-Null
+
+    # 5. Refusal: a tampered package (same length, one byte changed) is rejected and the
+    #    staging folder for that release is removed again.
+    $tamperedRelease = Join-Path $root "release-tampered"
+    Copy-Item -LiteralPath $releaseDir -Destination $tamperedRelease -Recurse -Force
+    $tamperedMsi = Join-Path $tamperedRelease $msiName
+    $bytes = [System.IO.File]::ReadAllBytes($tamperedMsi)
+    $bytes[1024] = $bytes[1024] -bxor 0xFF
+    [System.IO.File]::WriteAllBytes($tamperedMsi, $bytes)
+    Set-Content -LiteralPath (Join-Path $tamperedRelease "app-manifest.etag") -Value "" -ErrorAction SilentlyContinue
+    $tamperedData = Join-Path $root "data-tampered"
+    New-Item -ItemType Directory -Force -Path $tamperedData | Out-Null
+    $tampered = Invoke-Svc -SvcArgs @("--app-update-check", "--app-update-url", $tamperedRelease, "--app-update-public-key", $publicKey, "--app-update-data-dir", $tamperedData) -Label "app-update-tampered"
+    Assert-True -Condition ($tampered.ExitCode -ne 0) -Message ("a tampered MSI is refused (exit " + $tampered.ExitCode + ")") | Out-Null
+    Assert-True -Condition ($tampered.Output.Contains("hash")) -Message ("the refusal names the digest: " + $tampered.Output.Trim()) | Out-Null
+    Assert-True -Condition (-not (Test-Path (Join-Path $tamperedData "Staging\app\9.9.9"))) -Message "nothing from the refused release is left staged" | Out-Null
+    Assert-True -Condition (-not (Test-Path (Join-Path $tamperedData "app-upgrade.json"))) -Message "a refusal writes no upgrade hand-off" | Out-Null
+
+    # 6. Refusal: a manifest signed by somebody else's key.
+    $foreignKeys = Join-Path $root "keys-foreign"
+    New-Item -ItemType Directory -Force -Path $foreignKeys | Out-Null
+    Invoke-Svc -SvcArgs @("--app-update-keygen", $foreignKeys) -Label "app-update-keygen-foreign" | Out-Null
+    $foreignSign = Invoke-Svc -SvcArgs @("--app-update-sign", (Join-Path $tamperedRelease "blackwall-app-manifest.json"), "--app-update-sign-key", (Join-Path $foreignKeys "app-update-signing-key.seed")) -Label "app-update-sign-foreign"
+    Assert-True -Condition ($foreignSign.ExitCode -eq 0) -Message "the foreign key signed the manifest" | Out-Null
+    $foreignData = Join-Path $root "data-foreign"
+    New-Item -ItemType Directory -Force -Path $foreignData | Out-Null
+    # The manifest is honest in this copy; only the signature is the wrong key's.
+    $foreignRelease = Join-Path $root "release-foreign"
+    Copy-Item -LiteralPath $releaseDir -Destination $foreignRelease -Recurse -Force
+    Copy-Item -LiteralPath ((Join-Path $tamperedRelease "blackwall-app-manifest.json.sig")) -Destination (Join-Path $foreignRelease "blackwall-app-manifest.json.sig") -Force
+    $foreign = Invoke-Svc -SvcArgs @("--app-update-check", "--app-update-url", $foreignRelease, "--app-update-public-key", $publicKey, "--app-update-data-dir", $foreignData) -Label "app-update-foreign"
+    Assert-True -Condition ($foreign.ExitCode -ne 0) -Message ("a manifest signed by another key is refused (exit " + $foreign.ExitCode + ")") | Out-Null
+    Assert-True -Condition ($foreign.Output.Contains("signature")) -Message ("the refusal names the signature: " + $foreign.Output.Trim()) | Out-Null
+
+    # 7. Refusal: a lower version (a signed rollback is still a rollback).
+    $olderRelease = Join-Path $root "release-older"
+    Copy-Item -LiteralPath $releaseDir -Destination $olderRelease -Recurse -Force
+    $olderManifestPath = Join-Path $olderRelease "blackwall-app-manifest.json"
+    $older = Get-Content -LiteralPath $olderManifestPath -Raw | ConvertFrom-Json
+    $older.version = "0.0.1"
+    $olderJson = $older | ConvertTo-Json -Depth 4
+    Set-Content -LiteralPath $olderManifestPath -Value $olderJson -Encoding UTF8 -NoNewline
+    Invoke-Svc -SvcArgs @("--app-update-sign", $olderManifestPath, "--app-update-sign-key", $seedFile) -Label "app-update-sign-older" | Out-Null
+    $olderData = Join-Path $root "data-older"
+    New-Item -ItemType Directory -Force -Path $olderData | Out-Null
+    $rollback = Invoke-Svc -SvcArgs @("--app-update-check", "--app-update-url", $olderRelease, "--app-update-public-key", $publicKey, "--app-update-data-dir", $olderData) -Label "app-update-older"
+    Assert-True -Condition ($rollback.ExitCode -eq 0) -Message ("an older signed release is not an error (exit " + $rollback.ExitCode + ")") | Out-Null
+    Assert-True -Condition ($rollback.Output.Contains("up_to_date")) -Message ("...it is reported as up_to_date: " + $rollback.Output.Trim()) | Out-Null
+    Assert-True -Condition (-not (Test-Path (Join-Path $olderData "Staging\app\0.0.1"))) -Message "a downgrade is never downloaded" | Out-Null
+
+    # 8. The policy file and the tray's read-only view of it.
+    $policy = Invoke-Svc -SvcArgs @("--app-update-policy", "auto", "--app-update-data-dir", $dataDir) -Label "app-update-policy"
+    Assert-True -Condition ($policy.ExitCode -eq 0) -Message ("the policy is written (exit " + $policy.ExitCode + ")") | Out-Null
+    $policyText = Get-Content -LiteralPath (Join-Path $dataDir "app_update_policy.json") -Raw
+    Assert-True -Condition ($policyText.Contains("auto")) -Message ("the policy file says auto: " + $policyText.Trim()) | Out-Null
+    $trayView = Invoke-Tray -TrayArgs @("--print-app-update", "--app-update-data-dir", $dataDir)
+    Assert-True -Condition ($trayView.Output.Contains("policy=auto")) -Message ("the tray reads the policy back: " + $trayView.Output.Trim()) | Out-Null
+    Assert-True -Condition ($trayView.Output.Contains("latest=9.9.9")) -Message "the tray sees the release the service staged" | Out-Null
+
+    Write-Summary ("[smoke] program update: key=" + $publicKey.Substring(0, 8) + "... msi_bytes=" + $msiSize + " staged=" + $staged)
+}
+
 function Invoke-DriverBuild {
     # Phase 3: compile `blackwall_flt.sys` so the kernel sources are not shipped
     # unverified. `windows-latest` (Windows Server 2025) intentionally does not carry
@@ -1272,6 +1411,10 @@ try {
     # 0d. The installer's *content*, read out of the real MSI: a package that compiles but
     #     ships nothing useful is the failure `wix build` cannot see.
     Invoke-MsiUnpackCheck -MsiPath $script:msiPath -DriverDir $script:driverStagingDir
+
+    # 0d-2. The program (MSI) update pipeline against a local release folder: key generation,
+    #      manifest signing, the verification order, staging, and the three refusals.
+    Invoke-AppUpdateCheck -MsiPath $script:msiPath
 
     # 0e. Hardening wave 17: who is allowed to answer the pipe.
     #

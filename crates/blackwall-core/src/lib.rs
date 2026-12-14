@@ -25,6 +25,7 @@
 //! | [`recover`] | Pure-Rust AES decryption, the `BWLK` container and the extracted-key recovery assistant |
 //! | [`robust`] | Reading damaged artifacts: BOM/UTF-16, empty or truncated JSON, key salvage, I/O messages |
 //! | [`singleton`] | One process per role: stale-lock reclamation, PID reuse, unwritable-folder fallback |
+//! | [`upgrade`] | Program-update policy, the upgrade hand-off marker and the state file the tray reads |
 //! | [`space`] | Free-space forecast before a recovery writes a single byte |
 //! | [`retention`] | Bounded logs/quarantine/backups, log rotation and the low-disk dump cap |
 //! | [`traits`] | `ProcessControl`, `NetworkIsolator`, `FsWatcher` abstractions + mocks |
@@ -49,6 +50,7 @@ pub mod scorer;
 pub mod singleton;
 pub mod space;
 pub mod traits;
+pub mod upgrade;
 
 pub use canary::{CanaryKind, CanaryPosition, CanarySpec};
 pub use decoy::{DecoyRecord, KillAttemptReport, RegistryFile};
@@ -74,6 +76,11 @@ pub use space::{SpaceForecast, SpacePolicy, SpaceProbe, SpaceVerdict, UnknownSpa
 pub use traits::{
     CallLog, DumpReport, FileAction, FileEvent, FsWatcher, NetworkIsolator, OsError,
     ProcessControl, ProcessGroupId, ProcessId,
+};
+pub use upgrade::{
+    active_handoff, AppUpdatePhase, AppUpdatePolicy, AppUpdateState, ApplyDecision,
+    AvailableRelease, HandoffRead, HandoffState, NotifyReason, StagedRelease, UpgradeHandoff,
+    HANDOFF_WINDOW_MS, MSIEXEC_IMAGE,
 };
 
 /// Version of the `blackwall-core` crate (from `Cargo.toml`).

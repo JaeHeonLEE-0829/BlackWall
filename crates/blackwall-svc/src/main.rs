@@ -27,6 +27,7 @@
 
 mod action_service;
 mod allowlist;
+mod app_update;
 mod artifacts;
 mod authz;
 mod canary_deploy;
@@ -1097,6 +1098,12 @@ fn main() -> ExitCode {
         return ExitCode::from(run_feed_sync_only(&options));
     }
 
+    // Program (MSI) update one-shots (issue #5): check/stage, key generation, signing,
+    // verification, and the post-install supervisor. They never start the protection loop.
+    if let Some(code) = app_update::run_cli(&options) {
+        return ExitCode::from(code);
+    }
+
     // A decoy watchdog process: no detection, no files, no network. It exists so that an
     // attacker who goes after BlackWall has something harmless to kill (TDD 3.1).
     if options.decoy {
@@ -1520,6 +1527,34 @@ pub(crate) fn run_service_loop(
     }
     runtime.set_intel(intel.clone());
 
+    // 3d. Program (MSI) auto-update (issue #5). Two things happen here and nowhere else:
+    //     the hand-off left by a previous upgrade is reconciled, and the runtime is told where
+    //     that marker lives so the installer is not mistaken for an attacker while it runs.
+    let app_update_paths = app_update::AppUpdatePaths::new(config::data_dir_from(options));
+    let app_updates = app_update::AppUpdateService::new(
+        app_update_paths.clone(),
+        options
+            .app_update_url
+            .clone()
+            .unwrap_or_else(|| app_update::DEFAULT_RELEASE_BASE.to_string()),
+        options.app_update_policy,
+        Duration::from_secs(
+            options
+                .app_update_interval_secs
+                .unwrap_or(app_update::DEFAULT_CHECK_INTERVAL_SECS),
+        ),
+    );
+    runtime.set_upgrade_marker(app_update_paths.handoff());
+    let reconciled = app_updates.reconcile_startup(now_ms(), &logger);
+    logger.info(
+        "app_update_reconciled",
+        &[
+            ("state", reconciled.summary()),
+            ("policy", app_updates.policy().to_string()),
+            ("handoff", app_update_paths.handoff().display().to_string()),
+        ],
+    );
+
     let started = Instant::now();
     let state = Arc::new(
         ServiceState::new(runtime, logger.clone(), config.watch_dirs.clone(), started)
@@ -1742,6 +1777,9 @@ pub(crate) fn run_service_loop(
     // A service that runs for weeks must show a flat memory line, and a swapped binary at an
     // allowlisted path must reach the log rather than only the counter (hardening wave 6).
     let mut last_state_caps = Instant::now();
+    // Program update: the first check waits a minute so a start-up never blocks on a network
+    // timeout; after that the policy's interval decides.
+    let mut next_app_update = Instant::now() + Duration::from_secs(60);
 
     while !stop.load(Ordering::SeqCst) {
         if let Some(max_seconds) = config.max_seconds {
@@ -1926,6 +1964,7 @@ pub(crate) fn run_service_loop(
                         state: &state,
                         logger: &logger,
                         spawner: decoy_spawner.as_ref(),
+                        upgrade_marker: Some(app_update_paths.handoff().as_path()),
                     },
                     now,
                 );
@@ -1963,6 +2002,34 @@ pub(crate) fn run_service_loop(
                         ),
                     ],
                 );
+            }
+        }
+
+        // Program (MSI) auto-update. `PerPolicy` means: `auto` stages and starts the
+        // installer, `notify` only writes the state the tray announces, `off` does nothing.
+        if app_updates.policy().checks() && Instant::now() >= next_app_update {
+            next_app_update = Instant::now() + app_updates.interval();
+            let outcome = app_updates.cycle(
+                now_ms(),
+                app_update::ApplyMode::PerPolicy,
+                &app_update::MsiexecLauncher::new(),
+                &logger,
+            );
+            logger.info("app_update_cycle", &[("outcome", outcome.summary())]);
+            if outcome.wants_stop() {
+                // The installer is running and will stop this service itself. Starting the
+                // supervisor *before* the clean shutdown gives it a process that outlives us
+                // and can restart protection if the install never finishes.
+                match app_update::spawn_supervisor(app_update_paths.data_dir.as_path()) {
+                    Ok(pid) => {
+                        logger.info("app_update_supervisor_started", &[("pid", pid.to_string())])
+                    }
+                    Err(detail) => {
+                        logger.warn("app_update_supervisor_failed", &[("detail", detail)])
+                    }
+                }
+                stop_reason = "app_update_install";
+                break;
             }
         }
 
@@ -2338,6 +2405,8 @@ struct WatchdogContext<'a> {
     state: &'a Service,
     logger: &'a Arc<Logger>,
     spawner: Option<&'a watchdog::PlatformDecoySpawner>,
+    /// Upgrade hand-off marker: while it is in force, a dead decoy is the installer's doing.
+    upgrade_marker: Option<&'a std::path::Path>,
 }
 
 /// Acts on the decoys that died without being asked to.
@@ -2353,6 +2422,7 @@ fn handle_watchdog_events(
         state,
         logger,
         spawner,
+        upgrade_marker,
     } = *context;
     for event in events {
         let WatchdogEvent::Killed {
@@ -2367,6 +2437,28 @@ fn handle_watchdog_events(
                 ("image", decoy.image.display().to_string()),
             ],
         );
+
+        // An upgrade in flight explains this death: `msiexec` stops the service, the decoys
+        // go with it, and a fresh `msiexec.exe` would otherwise be the perfect suspect
+        // (KH-023's rule is that a *wrong* guess freezes an innocent program — and here the
+        // innocent program is the installer that is replacing BlackWall). The event is still
+        // logged above; only the attribution and the response are withheld.
+        if let Some(marker) = upgrade_marker {
+            if let Some(handoff) = blackwall_core::upgrade::active_handoff(marker, now) {
+                logger.warn(
+                    "watchdog_kill_suppressed_upgrade",
+                    &[
+                        ("decoy_id", decoy.id.to_string()),
+                        ("decoy_pid", decoy.pid.to_string()),
+                        ("handoff", handoff.describe()),
+                    ],
+                );
+                if let Some(spawner) = spawner {
+                    spawn_decoy(spawner, supervisor, decoy.id, logger);
+                }
+                continue;
+            }
+        }
 
         match attributor.attribute(&decoy, detected_at_ms) {
             KillAttribution::Unique(pid) => {

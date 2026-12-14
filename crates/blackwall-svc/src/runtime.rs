@@ -375,6 +375,12 @@ pub struct Runtime<C: ProcessControl, N: NetworkIsolator> {
     /// Bounds how often the two weak signals (high-entropy write, rename burst) may be
     /// scored: archive work and archive unpacking must never add up to a freeze (KH-091).
     weak: WeakSignalGuard,
+    /// Path of the upgrade hand-off marker, when the program updater is in use.
+    ///
+    /// Read only when the candidate image is `msiexec.exe`, so the file is not touched on any
+    /// ordinary canary event; when an upgrade is in flight it turns the installer into an
+    /// `excluded_upgrade_installer` instead of a suspect (`blackwall_core::upgrade`).
+    upgrade_marker: Option<PathBuf>,
 }
 
 impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
@@ -417,6 +423,32 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
             ignored: 0,
             exclusions: ExclusionTable::for_this_process(),
             weak: WeakSignalGuard::new(),
+            upgrade_marker: None,
+        }
+    }
+
+    /// Tells the runtime where the upgrade hand-off marker lives.
+    pub fn set_upgrade_marker(&mut self, marker: impl Into<PathBuf>) {
+        self.upgrade_marker = Some(marker.into());
+    }
+
+    /// The never-freeze decision for `image`, including the upgrade installer.
+    ///
+    /// The hand-off is consulted after the static table and only for the installer's name: an
+    /// upgrade excuses exactly one program, and only while its marker is in force.
+    fn exclusion_for(&self, image: &Path, now_ms: u64) -> Option<crate::exclusions::Exclusion> {
+        if let Some(exclusion) = self.exclusions.classify(image) {
+            return Some(exclusion);
+        }
+        let marker = self.upgrade_marker.as_ref()?;
+        if !crate::exclusions::is_installer_image(image) {
+            return None;
+        }
+        let handoff = blackwall_core::upgrade::active_handoff(marker, now_ms)?;
+        if handoff.exempts_image(image, now_ms) {
+            Some(crate::exclusions::Exclusion::UpgradeInstaller)
+        } else {
+            None
         }
     }
 
@@ -529,7 +561,7 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
         // The OS, the anti-virus, a cloud-sync client or BlackWall itself touching a decoy is
         // not an attack: those programs read and replace files for a living, and a
         // catalog-signed binary can look unsigned to the Authenticode fast path (KH-077).
-        if let Some(exclusion) = self.exclusions.classify(&image_path) {
+        if let Some(exclusion) = self.exclusion_for(&image_path, now_ms) {
             return EventVerdict::Ignored(exclusion.reason());
         }
 
@@ -628,7 +660,7 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
         if root.image_path.as_os_str().is_empty() {
             root.image_path = image.to_path_buf();
         }
-        if let Some(exclusion) = self.exclusions.classify(&root.image_path) {
+        if let Some(exclusion) = self.exclusion_for(&root.image_path, now_ms) {
             return EventVerdict::Ignored(exclusion.reason());
         }
 
@@ -682,7 +714,7 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
         if let Some(reason) = self.filter.skip_reason(pid, image) {
             return EventVerdict::Ignored(reason);
         }
-        if let Some(exclusion) = self.exclusions.classify(image) {
+        if let Some(exclusion) = self.exclusion_for(image, now_ms) {
             return EventVerdict::Ignored(exclusion.reason());
         }
 
@@ -1608,6 +1640,69 @@ mod tests {
 
         assert_eq!(runtime.frozen_records().len(), 1);
         assert_eq!(runtime.alerts().len(), 1);
+    }
+
+    #[test]
+    fn the_installer_is_not_frozen_while_our_own_upgrade_runs() {
+        // The MSI stops the service it is replacing, which is the shape of an attack: a fresh
+        // process touches files while BlackWall dies. The upgrade hand-off is what tells the
+        // two apart, and this is the test that keeps that true.
+        let log = CallLog::new();
+        let control = MockProcessControl::with_log(log.clone());
+        control.tree.borrow_mut().push(ProcessInfo::root(
+            9001,
+            r"C:\Windows\System32\msiexec.exe",
+            1,
+        ));
+        let isolator = MockNetworkIsolator::with_log(log.clone());
+        let mut runtime_without_marker = runtime(control, isolator);
+
+        let dir = quarantine_root("upgrade_window");
+        let marker = dir.join(blackwall_core::upgrade::HANDOFF_FILE);
+        let handoff = blackwall_core::upgrade::UpgradeHandoff::preparing(
+            "0.1.0",
+            "0.2.0",
+            Path::new("C:/ProgramData/BlackWall/Staging/app/0.2.0/BlackWall.msi"),
+            &"ab".repeat(32),
+            1_000,
+        )
+        .with_launcher_pid(9001);
+        handoff.write(&marker).expect("hand-off marker");
+
+        // Without the marker the installer is just another suspect.
+        assert!(
+            matches!(
+                runtime_without_marker.on_file_event(&canary_event(9001), 1_000),
+                EventVerdict::Frozen(_)
+            ),
+            "an unrelated msiexec must still be frozen"
+        );
+
+        // With it, the same event is explained.
+        let log = CallLog::new();
+        let control = MockProcessControl::with_log(log.clone());
+        control.tree.borrow_mut().push(ProcessInfo::root(
+            9001,
+            r"C:\Windows\System32\msiexec.exe",
+            1,
+        ));
+        let isolator = MockNetworkIsolator::with_log(log.clone());
+        let mut runtime = runtime(control, isolator);
+        runtime.set_upgrade_marker(&marker);
+        assert_eq!(
+            runtime.on_file_event(&canary_event(9001), 1_000),
+            EventVerdict::Ignored("excluded_upgrade_installer")
+        );
+        assert!(log.calls().is_empty(), "nothing may be suspended");
+
+        // Past the window the exemption is gone again.
+        assert!(matches!(
+            runtime.on_file_event(
+                &canary_event(9001),
+                1_000 + blackwall_core::upgrade::HANDOFF_WINDOW_MS + 1
+            ),
+            EventVerdict::Frozen(_)
+        ));
     }
 
     #[test]

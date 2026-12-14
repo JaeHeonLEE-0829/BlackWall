@@ -14,6 +14,7 @@
 use std::path::PathBuf;
 
 use blackwall_core::recover::ConflictPolicy;
+use blackwall_core::upgrade::AppUpdatePolicy;
 
 /// Parsed command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -214,6 +215,37 @@ pub struct CliOptions {
     pub out: Option<PathBuf>,
     /// Run one abuse.ch Tier 1 sync at start-up (service mode does this by default).
     pub feed_sync: bool,
+    /// Program (MSI) update: run one check/stage pass and exit (`--app-update-check`).
+    pub app_update_check: bool,
+    /// With `--app-update-check`: actually start the installer (the user's answer).
+    pub app_update_apply: bool,
+    /// Release base for the program update: a URL or a folder (an offline VM).
+    pub app_update_url: Option<String>,
+    /// Overrides the policy file for this run (`off` / `notify` / `auto`).
+    pub app_update_policy: Option<AppUpdatePolicy>,
+    /// Data directory the program update uses (default: the service's data directory).
+    pub app_update_data_dir: Option<PathBuf>,
+    /// How often the running service checks for a new program version.
+    pub app_update_interval_secs: Option<u64>,
+    /// Generate an Ed25519 signing key pair into this folder (`--app-update-keygen`).
+    pub app_update_keygen: Option<PathBuf>,
+    /// Sign this manifest file (`--app-update-sign`).
+    pub app_update_sign: Option<PathBuf>,
+    /// Seed file used by `--app-update-sign`.
+    pub app_update_sign_key: Option<PathBuf>,
+    /// Write the signature here (default: `<manifest>.sig`).
+    pub app_update_sign_out: Option<PathBuf>,
+    /// Verify this manifest's signature (`--app-update-verify`).
+    pub app_update_verify: Option<PathBuf>,
+    /// Signature file used by `--app-update-verify` (default: `<manifest>.sig`).
+    pub app_update_signature: Option<PathBuf>,
+    /// Public key used by `--app-update-verify` (default: the compiled-in one).
+    pub app_update_public_key: Option<String>,
+    /// TEST HOOK: start this program instead of `msiexec` when applying an update.
+    pub app_update_launcher: Option<PathBuf>,
+    /// Wait for an in-flight upgrade and restart the service if it never finished
+    /// (`--app-update-watch`, started by the service before the installer).
+    pub app_update_watch: bool,
     /// Run one Tier 1 sync and exit (no service loop).
     pub feed_sync_only: bool,
     /// Override the Tier 1 feed URL (mirrors, offline bundles, smoke tests).
@@ -292,6 +324,21 @@ impl Default for CliOptions {
             feed_sync_url: None,
             feed_sync_timeout_ms: 10_000,
             feed_sync_attempts: 3,
+            app_update_check: false,
+            app_update_apply: false,
+            app_update_url: None,
+            app_update_policy: None,
+            app_update_data_dir: None,
+            app_update_interval_secs: None,
+            app_update_keygen: None,
+            app_update_sign: None,
+            app_update_sign_key: None,
+            app_update_sign_out: None,
+            app_update_verify: None,
+            app_update_signature: None,
+            app_update_public_key: None,
+            app_update_launcher: None,
+            app_update_watch: false,
             help: false,
         }
     }
@@ -316,6 +363,11 @@ USAGE:
     blackwall-svc --unisolate [--dry-run] [--json] [--quarantine-dir <DIR>]
     blackwall-svc --prune-only [--json] [--quarantine-dir <DIR>]
     blackwall-svc --sync-feed-only [--sync-feed-url <URL>]
+    blackwall-svc --app-update-check [--app-update-url <URL|DIR>] [--app-update-apply]
+    blackwall-svc --app-update-keygen <DIR>
+    blackwall-svc --app-update-sign <MANIFEST> --app-update-sign-key <SEED_FILE>
+    blackwall-svc --app-update-verify <MANIFEST> [--app-update-signature <SIG>]
+    blackwall-svc --app-update-watch [--app-update-data-dir <DIR>]
 
 OPTIONS:
     --console                Run in the foreground (development / E2E / CI).
@@ -395,6 +447,30 @@ OPTIONS:
     --exclusion-check IMAGE  Would this process image be excluded from freezing? (OS/AV/sync/self)
     --allowlist-check IMAGE  What does the allowlist (--allowlist-file) say about IMAGE?
                              (verified / no digest / hash mismatch / unverified / not listed)
+    --app-update-check       Verify (and stage) the latest program release and report it.
+                             The verification order is manifest size, Ed25519 (program key),
+                             MSI size, SHA-256, then a strictly greater version.
+    --app-update-apply       With --app-update-check: start the installer (the user's answer
+                             to a 'notify' announcement). Requires an elevated command prompt.
+    --app-update-url <BASE>  Release base: an https URL (GitHub Releases) or a folder that
+                             holds the manifest, its .sig and the MSI (an offline VM).
+    --app-update-policy <P>  off | notify | auto (notify is the default and the safe one).
+    --app-update-data-dir <DIR>
+                             Data directory for staging/state (default: the service's).
+    --app-update-interval-secs <N>
+                             How often a running service checks (default 21600 = 6 h).
+    --app-update-keygen <DIR>
+                             Generate the Ed25519 signing key pair (seed + public key) in DIR.
+    --app-update-sign <MANIFEST>
+                             Sign MANIFEST with --app-update-sign-key (hex 32-byte seed) and
+                             write <MANIFEST>.sig (or --app-update-sign-out).
+    --app-update-verify <MANIFEST>
+                             Verify MANIFEST against its .sig and the compiled-in public key
+                             (or --app-update-public-key <HEX>).
+    --app-update-watch       Wait for an in-flight upgrade; restart the service if it never
+                             finished (the service starts this before the installer runs).
+    --app-update-launcher <EXE>
+                             TEST HOOK: run EXE <msi> instead of msiexec (VM E2E only).
     --allowlist-remove PATH  Remove PATH's decision from the allowlist (--allowlist-file) and
                              report it. The file is read tolerantly (BOM/UTF-16) and replaced
                              atomically; a damaged file is never overwritten.
@@ -445,6 +521,58 @@ where
         };
 
         match flag.as_str() {
+            "--app-update-check" => options.app_update_check = true,
+            "--app-update-apply" => options.app_update_apply = true,
+            "--app-update-watch" => options.app_update_watch = true,
+            "--app-update-url" => {
+                options.app_update_url = Some(take_value(&flag, inline, &mut iter)?);
+            }
+            "--app-update-policy" => {
+                let value = take_value(&flag, inline, &mut iter)?;
+                options.app_update_policy =
+                    Some(AppUpdatePolicy::parse(&value).ok_or_else(|| {
+                        format!("--app-update-policy expects off | notify | auto (got '{value}')")
+                    })?);
+            }
+            "--app-update-data-dir" => {
+                options.app_update_data_dir =
+                    Some(PathBuf::from(take_value(&flag, inline, &mut iter)?));
+            }
+            "--app-update-interval-secs" => {
+                let value = parse_number(&flag, inline, &mut iter)?;
+                options.app_update_interval_secs = Some(value);
+            }
+            "--app-update-keygen" => {
+                options.app_update_keygen =
+                    Some(PathBuf::from(take_value(&flag, inline, &mut iter)?));
+            }
+            "--app-update-sign" => {
+                options.app_update_sign =
+                    Some(PathBuf::from(take_value(&flag, inline, &mut iter)?));
+            }
+            "--app-update-sign-key" => {
+                options.app_update_sign_key =
+                    Some(PathBuf::from(take_value(&flag, inline, &mut iter)?));
+            }
+            "--app-update-sign-out" => {
+                options.app_update_sign_out =
+                    Some(PathBuf::from(take_value(&flag, inline, &mut iter)?));
+            }
+            "--app-update-verify" => {
+                options.app_update_verify =
+                    Some(PathBuf::from(take_value(&flag, inline, &mut iter)?));
+            }
+            "--app-update-signature" => {
+                options.app_update_signature =
+                    Some(PathBuf::from(take_value(&flag, inline, &mut iter)?));
+            }
+            "--app-update-public-key" => {
+                options.app_update_public_key = Some(take_value(&flag, inline, &mut iter)?);
+            }
+            "--app-update-launcher" => {
+                options.app_update_launcher =
+                    Some(PathBuf::from(take_value(&flag, inline, &mut iter)?));
+            }
             "--console" => options.console = true,
             "--service" => options.service = true,
             "--help" | "-h" => options.help = true,

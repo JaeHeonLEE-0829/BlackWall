@@ -12,6 +12,10 @@ blackwall-intel = { path = "../blackwall-intel" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+# Program (MSI) update signing helpers (`--app-update-keygen`, `--app-update-sign`): the same
+# Ed25519 crate the verifier uses, plus an OS-entropy source for the one key generation.
+ed25519-dalek = { workspace = true, features = ["rand_core"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true }
