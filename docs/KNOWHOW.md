@@ -191,6 +191,13 @@
 | [KH-169](#kh-169-powershell-51에서-start-process--passthru의-exitcode는-waitforexit-뒤에-빈다--살아-있을-때-handle을-열어라) | PowerShell 5.1에서 `Start-Process -PassThru`의 `ExitCode`는 `WaitForExit` 뒤에 빈다 — 살아 있을 때 `Handle`을 열어라 | `scripts/vm-test/run-e2e.ps1`(`Invoke-Tray`, `Invoke-Msi`, 서비스·시뮬레이터 시작) | `#tooling` `#powershell` `#vm-test` | 2026-12-14 |
 | [KH-170](#kh-170-판정이-로그를-보지-않고도-pass가-날-수-있다--따옴표-or-줄바꿈-이미-끝난-프로세스) | 판정이 로그를 보지 않고도 PASS가 날 수 있다 — 따옴표·`-or` 줄바꿈·이미 끝난 프로세스 | `scripts/vm-test/driver-verify.ps1`, `crates/blackwall-svc/src/logging.rs` | `#tooling` `#powershell` `#vm-test` `#kernel` | 2026-12-14 |
 | [KH-171](#kh-171-커널의-실패-이유를-유저모드로-가져오는-가장-싼-방법--ack-끝에-ntstatus를-싣고-앞으로만-늘린다) | 커널의 실패 이유를 유저모드로 가져오는 가장 싼 방법 — ACK 끝에 `NTSTATUS`를 싣고 앞으로만 늘린다 | `driver/blackwall_flt/blackwall_protocol.h`, `blackwall_policy.c`, `blackwall_comm.c`, `crates/blackwall-svc/src/flt_port.rs`, `main.rs` | `#kernel` `#windows-api` `#rust` `#vm-test` | 2026-12-14 |
+| [KH-172](#kh-172-메모리-예산은-working-set-하나로-재지-마라--private-bytesworking-set---private을-함께-읽어라) | 메모리 예산은 Working Set 하나로 재지 마라 — Private Bytes·Working Set - Private을 함께 읽어라 | `scripts/vm-test/run-e2e.ps1`(`Measure-IdleBudget`·`Get-PrivateBytesMb`), `scripts/ci-smoke-windows.ps1`(`Invoke-IdleMemoryProbe`), `docs/TDD.md`(§2 성능 목표), `AGENTS.md`(§3 리소스 예산) | `#memory` `#performance` `#vm-test` | 2026-12-14 |
+| [KH-173](#kh-173-utilpermissionex는-dacl을-교체하지만-보호하지-않는다--상속을-끊는-것은-protected_dacl이고-그-구현은-하나여야-한다) | `util:PermissionEx`는 DACL을 **교체**하지만 **보호**하지 않는다 — 상속을 끊는 것은 `PROTECTED_DACL`이고, 그 구현은 하나여야 한다 | `installer/BlackWall.wxs`(`HardenDataFolderAcl`), `crates/blackwall-svc/src/install_layout.rs`, `crates/blackwall-svc/src/main.rs`(`--harden-data-acl`), `scripts/vm-test/run-e2e.ps1`(`Get-DataFolderAclReport`) | `#security` `#windows-api` `#msi` | 2026-12-14 |
+| [KH-174](#kh-174-windows-powershell-51은-1요소-배열을-풀어-버린다--return-arr와-호출부-를-함께-써라-그리고-51-자식에게-ps7의-psmodulepath를-물려주지-마라) | Windows PowerShell 5.1은 1요소 배열을 풀어 버린다 — `return ,$arr`와 호출부 `@()`를 함께 써라 (그리고 5.1 자식에게 PS7의 `PSModulePath`를 물려주지 마라) | `scripts/vm-test/run-e2e.ps1`(`Get-BlackWallProducts`), `scripts/vm-test/Test-RunE2eHelpers.ps1`, `scripts/ci-smoke-windows.ps1`(5.1·pwsh 두 번 실행) | `#powershell` `#tooling` `#vm-test` | 2026-12-14 |
+| [KH-175](#kh-175-etw-소비자를-강제-종료하면-커널-세션이-남는다----max-seconds로-스스로-끝내게-하라) | ETW 소비자를 강제 종료하면 커널 세션이 남는다 — `--max-seconds`로 스스로 끝내게 하라 | `scripts/ci-smoke-windows.ps1`(`Invoke-IdleMemoryProbe`), `crates/blackwall-svc/src/etw.rs`, `crates/blackwall-svc/src/shutdown.rs` | `#etw` `#windows` `#tooling` | 2026-12-14 |
+| [KH-176](#kh-176-자식-프로세스의-준비는-시간이-아니라-조건으로-기다려라--고정-start-sleep은-러너가-느린-날-거짓-실패를-만든다) | 자식 프로세스의 준비는 시간이 아니라 **조건**으로 기다려라 — 고정 `Start-Sleep`은 러너가 느린 날 거짓 실패를 만든다 | `scripts/ci-smoke-windows.ps1`(파이프 사칭 검사, 잠금 폴더 검사) | `#test` `#tooling` `#powershell` | 2026-12-14 |
+| [KH-177](#kh-177-best-effort-락은-락이-아니다--배타성은-커널에게-맡기고-재읽기-검증으로-상호배제를-대신하지-마라) | best-effort 락은 락이 아니다 — 배타성은 커널에게 맡기고, 재읽기 검증으로 상호배제를 대신하지 마라 | `crates/blackwall-core/src/atomic.rs`(`FileLock`), `crates/blackwall-svc/src/allowlist.rs`(`persist`) | `#concurrency` `#rust` `#test` | 2026-12-15 |
+| [KH-178](#kh-178-테스트는-자기가-시작하지-않은-프로세스를-죽이지-않는다--픽스처-pid에-terminateprocess를-부르면-ci-스텝이-통째로-죽는다) | 테스트는 자기가 시작하지 않은 프로세스를 죽이지 않는다 — 픽스처 PID에 `TerminateProcess`를 부르면 CI 스텝이 통째로 죽는다 | `crates/blackwall-sim/src/watchdog_scenario.rs`(`run_with_killer`), `crates/blackwall-sim/src/scenario.rs` | `#test` `#ci` `#windows-api` | 2026-12-15 |
 
 ---
 
@@ -1989,7 +1996,7 @@
 - **검증된 해결책**:
   - **고유 임시 이름**: `blackwall-core::atomic::replace[_durable]` — `<name>.<pid>-<counter>.tmp` + rename(짧은 재시도, 실패 시 임시 삭제). 같은 프리미티브를 상태 파일 6곳이 함께 쓴다.
   - **3방향 병합**: `base`(이 store가 마지막으로 읽거나 쓴 파일) · `memory`(지금 메모리) · `disk`(지금 파일). 결과는 **disk에 우리 변경만 재생**한 것 — 우리가 지운 것은 disk에 있어도 넣지 않고, 우리가 더한 것만 덧붙인다. 즉 남의 추가는 살고 사용자의 삭제는 이긴다.
-  - **교차 프로세스 잠금**: `DirLock`(디렉터리 존재가 곧 잠금, `create_dir`는 모든 플랫폼에서 원자적). 5초 지난 잠금은 인수, 1.5초 예산이 지나면 **best-effort로 진행**(사용자가 방금 내린 결정을 다른 프로세스가 느리다는 이유로 버리지 않는다).
+  - **교차 프로세스 잠금**: `DirLock`(디렉터리 존재가 곧 잠금, `create_dir`는 모든 플랫폼에서 원자적). 5초 지난 잠금은 인수, 1.5초 예산이 지나면 **best-effort로 진행**(사용자가 방금 내린 결정을 다른 프로세스가 느리다는 이유로 버리지 않는다). → **2026-12-15 교체됨**: 이 best-effort 규칙이 실제 경합에서 결정을 잃어(Windows 러너 2회 재현) 커널의 배타 락 `FileLock`(`flock`/`LockFileEx`)으로 바뀌었다 — `KH-177`.
   - **실행 중 반영**: `refresh_if_changed`가 파일의 `(size, mtime)` 스탬프를 보고 바뀌었으면 병합해 메모리에 반영한다. 호출 지점은 **탐지 fast path**(`evaluate`, 0.5초 스로틀 = `metadata()` 한 번)와 **상태 조회**(`ServiceState::status` — 트레이가 2초마다 부른다). 변경은 `allowlist_reloaded added= removed= entries=`로 남는다.
 - **재발 방지 주의사항**: "사용자의 결정을 담는 파일"을 설계할 때 ① 그 파일에 **몇 개의 프로세스**가 쓰는가(승격 자식·escape hatch·doctor) ② 임시 이름이 **writer마다 다른가** ③ 덮어쓰기가 **읽고-고치고-쓰기**인가(그렇다면 남의 변경을 무엇으로 합칠지 정해야 한다) ④ 변경이 **실행 중인 프로세스에 언제** 도달하는가 ⑤ 그 도달이 **로그로 증명**되는가를 확인하십시오.
 
@@ -2615,3 +2622,33 @@
   - **사건을 기다릴 때도 조건으로**: 로그의 두 줄은 순서가 있고 간격이 있다. 첫 줄을 본 스냅샷에서 두 번째 줄을 찾지 말고, 두 번째 줄이 나타날 때까지(또는 상한까지) 다시 읽는다. 상한은 그 사건의 **내부** 최대 지연(재시도 상한 5초)보다 넉넉히 크게 잡는다.
   - 상한을 넘겼을 때는 **무엇을 기다렸는지**를 문장으로 남긴다(`the impostor holds the control lane name before the probe runs`).
 - **재발 방지 주의사항**: ① 자식 프로세스·로그 줄·파일·파이프를 기다릴 때 `Start-Sleep <상수>`를 쓰지 마라 — 대신 그 대상이 만들어 내는 **관찰 가능한 신호**를 폴링하라. ② 신호가 없는 대상이면 상한을 그 대상의 내부 지연에서 계산해라(추측 금지). ③ 준비 대기를 생략하면 실패가 **엉뚱한 검사**에서 나타난다 — 원인을 찾는 데 가장 오래 걸리는 형태다. ④ 두 번의 실행에서 다른 곳이 터지면 제품이 아니라 하네스의 시간 가정을 먼저 의심하라.
+
+### [KH-177] best-effort 락은 락이 아니다 — 배타성은 커널에게 맡기고, 재읽기 검증으로 상호배제를 대신하지 마라
+
+- **작성일**: 2026-12-15
+- **관련 크레이트/파일**: `crates/blackwall-core/src/atomic.rs`(`FileLock`, `DirLock` 대체), `crates/blackwall-svc/src/allowlist.rs`(`persist`·`PERSIST_ATTEMPTS`·`serialise_file`), 테스트 `writers_that_overlap_keep_every_decision`·`a_storm_of_overlapping_writers_loses_no_decision`
+- **상황 / 증상**: `allowlist.json`의 read-merge-write가 겹칠 때 결정 하나가 사라졌다. Windows 러너에서 2026-12-14에 두 번 재현(`writers_that_overlap_keep_every_decision`, 6스레드 중 `app4.exe` 유실)됐고, 리눅스에서는 같은 코드가 1218 테스트 내내 통과했다. 재실행하면 초록이 되는, 전형적인 간헐 실패다.
+- **원인**:
+  - **락이 조언이었다**: wave 17의 `DirLock`은 디렉터리 존재가 곧 잠금이었지만, 1.5초 예산 안에 못 잡으면 **그냥 쓰도록** 되어 있었다("사용자가 방금 내린 결정을 다른 프로세스가 느리다는 이유로 버리지 않는다"). 즉 배타성이 *정상 경로에서만* 성립했다.
+  - **인수 규칙이 살아 있는 보유자를 이겼다**: 잠금 디렉터리의 mtime이 5초보다 오래되면 인수했는데, Windows 타이머 틱·느린 볼륨·백신 스캔이 겹치면 살아 있는 writer의 임계 구역이 5초를 넘길 수 있다. 그 순간 두 writer가 동시에 "내가 잡았다"고 믿는다.
+  - **스탬프가 틱에 묶였다**: 변경 감지를 `(len, mtime)`으로 했으므로 같은 크기 본문 두 개가 같은 틱에 쓰이면 두 파일이 **구분되지 않는다**. 그래서 "내가 읽은 뒤 바뀌었나"라는 재확인이 거짓으로 통과했다.
+- **검증된 해결책**:
+  - **커널의 배타 락으로 교체**: `std::fs::File::try_lock`(Rust 1.89+, 유닉스 `flock`, 윈도우 `LockFileEx`)을 `<target>.lock` 파일에 잡는다. 프로세스가 어떻게 끝나든 OS가 풀어 주므로 **staleness 규칙이 필요 없고**, 두 번째 writer는 실제로 기다린다. `flock`은 *open file description*에 붙으므로 같은 프로세스의 다른 핸들끼리도 충돌한다(같은 이유로 POSIX 레코드 락 `fcntl`은 쓰면 안 된다 — 그건 프로세스 단위라 같은 프로세스 안에서 충돌하지 않는다). `#![forbid(unsafe_code)]`와 무의존성을 유지하려면 표준 라이브러리 구현을 쓰는 것이 가장 좋다.
+  - **예산은 남긴다**: 보호가 멈추면 안 되므로 획득은 `budget`까지만 기다리고 실패를 `Ok(None)`으로 알린다. 대신 그 경로에는 ① rename 전 **바이트 비교**, ② write 후 **재읽기 검증**을 두고, 시도 횟수를 3→5로 늘렸다(시도마다 락을 다시 잡는다).
+  - **재읽기 검증이 상호배제를 대신하지 못한다는 것을 실측했다**: 락을 강제로 실패시킨 상태에서 8 writer × 6 결정을 돌리면 두 가드가 모두 있어도 유실이 발생한다. 다른 writer가 **우리 재읽기 뒤에** 자기 본문을 rename하면, 그 뒤에 읽어서는 존재를 알 수 없기 때문이다. 즉 "결정이 절대 유실되지 않는다"는 주장의 근거는 락(상호배제)뿐이고, 가드는 락을 못 잡은 예외 경로의 창을 줄이는 장치다. 이 구분을 코드 주석에 문장으로 남겼다.
+  - **락 파일은 데이터 폴더에 남는다**: `<data>\allowlist.json.lock`(0바이트)이 허용 목록 옆에 생긴다. 지우지 않는 것이 규칙이다(지우면 다음 opener와 경쟁한다). 보존 기간 정리(`retention`)는 격리·백업 폴더만 보므로 이 파일을 건드리지 않는다.
+  - **적대적 보유자에 대한 상한**: 데이터 폴더 ACL이 Users 읽기 전용이라 표준 사용자 프로세스도 락 파일을 열 수 있다. 그래도 지연 상한은 예산(1.5초)이고 그 뒤에는 가드로 **진행**하므로, 최악은 "결정 기록이 1.5초 늦다"이지 "기록되지 않는다"가 아니다. 보유자의 신원을 확인하는 일은 락의 일이 아니다 — 그건 IPC 레인에서 이미 하고 있다(KH-132).
+  - **스트레스 테스트를 결정적으로**: 각 writer가 *매 write마다* store를 새로 load해서(항상 stale base) 남의 rename과 교차하게 만들고, 8×6=48개 결정이 전부 남고 중복이 없으며 `.tmp` 잔여물이 없는지 한 번에 본다. 예전 코드는 이 테스트에서 결정적으로 실패하고, 새 코드에서는 결정적으로 통과한다.
+- **재발 방지 주의사항**: ① "락"이라 부르려면 **실패했을 때 쓰지 않는** 락이어야 한다 — 실패 시 진행하는 락은 최적화일 뿐이다. ② 변경 감지를 `(len, mtime)`으로 하지 마라(같은 틱·같은 크기를 구분 못 한다). 본문 비교는 싸다. ③ 재읽기 검증은 **그 시점까지**를 증명할 뿐 다음 writer를 막지 못한다 — CAS가 없는 파일 시스템에서 유실 방지의 유일한 근거는 상호배제다. ④ 락 파일은 남겨라(지우면 다음 opener와 경쟁한다). ⑤ 예전 디렉터리 락이 남긴 `<file>.lock` 디렉터리는 "보유된 락"이 아니므로 지우고 진행해야 업그레이드가 파일을 막지 않는다.
+
+### [KH-178] 테스트는 자기가 시작하지 않은 프로세스를 죽이지 않는다 — 픽스처 PID에 `TerminateProcess`를 부르면 CI 스텝이 통째로 죽는다
+
+- **작성일**: 2026-12-15
+- **관련 크레이트/파일**: `crates/blackwall-sim/src/watchdog_scenario.rs`(`run_with_killer`, `run`, `terminate`), 테스트 `the_report_is_on_disk_before_anything_is_killed`·`a_kill_that_fails_is_reported_and_leaves_the_report_in_place`, `crates/blackwall-sim/src/scenario.rs`(테스트 정리 `cleanup`)
+- **상황 / 증상**: `cargo test --workspace`가 `blackwall-sim` 테스트 바이너리에서 **`test result` 줄 없이 exit 1**로 끝났다(2026-12-14, Run 49230376324 1회차, 재실행은 PASS). 28개 중 25개만 `ok`가 찍혔고, 남은 3개(`run_attack` 테스트 2개 + `the_report_is_written_before_the_kill_is_attempted`)가 진행 중인 시점에 프로세스가 사라졌다. 실패한 테스트 이름도, 패닉 문장도, `error: test failed` 줄도 없었다. 처음에는 백신 휴리스틱(고엔트로피 페이로드·모조 키 스케줄)으로 의심했지만 아니었다.
+- **원인**: 그 테스트가 픽스처의 PID(4321)에 **실제 Win32 `TerminateProcess`**를 호출했다. 러너에서 4321은 살아 있는 남의 프로세스(스텝의 PowerShell 호스트일 수 있다)이고, 그것을 죽이면 **스텝이 exit 1로 끊긴다** — libtest의 출력 버퍼는 아직 끝나지 않은 테스트와 함께 사라지므로 "전부 ok였는데 결과 줄이 없다"는 모양이 된다. `cargo test`는 자기 자식이 죽은 걸 보고하지 못한 채 상위가 먼저 죽는다.
+- **검증된 해결책**:
+  - **죽이는 함수를 주입**한다: `run_with_killer(registry, report_dir, now_ms, out, &kill)`가 본체이고 `run(...)`은 `&terminate`를 넘긴다. 테스트는 기록기 클로저를 넘겨 **아무 프로세스도 건드리지 않고** 순서를 검증한다 — 클로저가 호출되는 *그 시점에* 보고서 디렉터리를 읽어 "이미 1건이 있고, 그 보고서가 지금 죽이려는 PID를 지목한다"를 단언한다(사후 검사보다 엄격하다).
+  - 실패 경로도 테스트한다: kill이 오류를 돌려주면 그 이유가 반환되고 **보고서는 디스크에 남는다**(서비스는 디코이가 사라진 순간 그 보고서를 읽는다).
+  - **테스트가 만든 자원은 테스트가 닫는다**: 시나리오 테스트는 디코이 핸들을 쥔 채 `remove_dir_all`을 불렀고, Windows는 열린 파일을 지우지 못하므로 매 실행마다 `%TEMP%`에 12 KiB 고엔트로피 파일과 `.locked` 컨테이너가 남았다(다음 실행의 스캐너가 주울 쓰레기). 핸들을 먼저 비우고 지운다.
+- **재발 방지 주의사항**: ① PID는 **소유권 증명이 아니다** — 테스트 픽스처의 PID로 프로세스 API를 부르지 마라. 부를 수밖에 없다면 함수를 주입해 테스트가 기록만 하게 하라. ② "테스트 결과 줄이 없이 exit 1"은 제품 실패가 아니라 **프로세스 수준 중단**의 신호다(외부 kill·abort). 그때는 출력이 잘린 지점에서 *진행 중이던 테스트*를 지목하라 — 마지막 `ok` 다음의 것이 범인이다. ③ 남의 PID를 만질 수 있는 테스트는 CI에서 간헐적으로만 터지고 원인 추적에 가장 오래 걸린다. ④ Windows에서 열린 파일은 지워지지 않는다 — 온도 폴더를 쓰는 테스트는 핸들 먼저 닫고 지워라.
