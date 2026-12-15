@@ -475,6 +475,17 @@ mod tests {
     use super::*;
     use blackwall_core::key_scanner::find_schedules;
 
+    /// Closes the decoy handles, then removes the sandbox.
+    ///
+    /// The handles have to go first: Windows cannot delete a file that is still open, so the
+    /// old `remove_dir_all(..)` silently left a 12 KiB high-entropy file and a `.locked`
+    /// container behind in `%TEMP%` on every run — litter, and something for a scanner to find
+    /// later in a folder this project does not own.
+    fn cleanup(dir: &Path, keep_open: &mut Vec<File>) {
+        keep_open.clear();
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     #[test]
     fn planted_key_is_recoverable_from_its_own_memory_image() {
         let planted = PlantedKey::plant();
@@ -578,7 +589,7 @@ mod tests {
             2,
             "sandbox must contain only the encrypted decoy and its twin: {files:?}"
         );
-        std::fs::remove_dir_all(&dir).ok();
+        cleanup(&dir, &mut keep_open);
     }
 
     #[test]
@@ -657,6 +668,6 @@ mod tests {
             blackwall_core::canary::generate_content(specs[0])
         );
         assert_eq!(sha256_hex(&decrypted.plaintext), target.plaintext_sha256);
-        std::fs::remove_dir_all(&dir).ok();
+        cleanup(&dir, &mut keep_open);
     }
 }

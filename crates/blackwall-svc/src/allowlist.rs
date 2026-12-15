@@ -412,8 +412,7 @@ pub fn record_tamper_events(allowlist_file: &Path, events: &[TamperEvent]) -> Re
     }
     let path = tamper_path(allowlist_file);
     let _lock =
-        blackwall_core::atomic::DirLock::acquire(&path, TAMPER_LOCK_BUDGET, LOCK_STALE_AFTER)
-            .unwrap_or_default();
+        blackwall_core::atomic::FileLock::acquire(&path, TAMPER_LOCK_BUDGET).unwrap_or_default();
     let (existing, notes) = load_tamper_ledger(allowlist_file);
     let mut ledger = existing;
     // A ledger this build cannot read (damaged, or larger than the ceiling) is the record of an
@@ -1075,21 +1074,29 @@ impl AllowlistStore {
     /// elevated `blackwall-svc --allowlist-remove` drops one **from the file**; the next
     /// `[오탐: 재개]` used to rewrite the whole file from memory and undo the removal.
     ///
-    /// The read-merge-write runs under a cross-process lock ([`DirLock`]), because two
-    /// writers that both read and then both write still lose one change. When the lock cannot
-    /// be had inside its budget the write proceeds anyway: a decision the user just made must
-    /// not be dropped because another process was slow, and the merge alone already prevents
-    /// the blind overwrite.
+    /// The read-merge-write runs under the **kernel's own** exclusive lock on the file
+    /// (`blackwall_core::atomic::FileLock`: `flock` on Unix, `LockFileEx` on Windows), so a
+    /// writer that overlaps ours waits instead of racing. That is what closed
+    /// `writers_that_overlap_keep_every_decision` (Windows runner, twice on 2026-12-14): the
+    /// wave-17 directory lock was advisory in practice — a writer that spent its 1.5 s budget
+    /// wrote anyway, and the staleness rule could hand a live writer's lock to a second one.
+    ///
+    /// The wait is still bounded, because a decision the user just made must not be dropped
+    /// because another process is wedged. So the write keeps two guards of its own for the
+    /// unlocked path, and both compare the file's **bytes**: two same-size bodies written
+    /// inside one Windows timer tick carry the same `(len, mtime)` stamp, which is exactly how
+    /// the old check missed the writer that slipped in.
+    ///
+    /// Those guards shorten the window; they do not close it, and this is measured rather than
+    /// argued: with the lock forced to fail (2026-12-15), eight overlapping writers still lost
+    /// decisions with both guards in place, because a writer can rename its body *after* our
+    /// read-back and nothing we can read afterwards tells us it existed. Mutual exclusion is
+    /// the only thing that makes "no decision is ever lost" a proof, so the lock is the fix and
+    /// the guards are what is left when a holder is wedged.
     pub fn persist(&self) -> Result<(), String> {
         let Some(path) = self.path.as_ref() else {
             return Ok(());
         };
-
-        // Best effort: `None` means another writer held it for our whole budget, or the
-        // folder refused a lock directory at all. The merge below still prevents a blind
-        // overwrite in that case.
-        let guard = blackwall_core::atomic::DirLock::acquire(path, LOCK_BUDGET, LOCK_STALE_AFTER)
-            .unwrap_or_default();
 
         let memory = self
             .entries
@@ -1105,7 +1112,17 @@ impl AllowlistStore {
         let mut changes: Vec<TamperChange> = Vec::new();
         let mut written: Result<(), String> = Ok(());
         for attempt in 0..PERSIST_ATTEMPTS {
-            let before = read_stamp(path);
+            // Per attempt, so a writer that could not have the lock inside its budget still
+            // makes its decision durable instead of giving up. `None` means another writer held
+            // it for the whole budget (or the folder refused a lock file); the merge and the
+            // two guards below are what keep the decision then. The guard is dropped at the end
+            // of the iteration, before the tamper ledger (which has a lock of its own) is
+            // touched — waiting twice inside one critical section is what turned six
+            // overlapping approvals into a queue on a slow disk.
+            let _guard =
+                blackwall_core::atomic::FileLock::acquire(path, LOCK_BUDGET).unwrap_or_default();
+            // The body as it was before our read: **bytes**, not the `(len, mtime)` stamp.
+            let before = std::fs::read(path).ok();
             // A file that cannot be read is not merged against (nothing to merge with): the
             // session's decisions are written as they are, which is what the store did before
             // this wave and what keeps a damaged file from silently emptying the allowlist.
@@ -1143,32 +1160,53 @@ impl AllowlistStore {
                 None => (memory.clone(), Vec::new()),
             };
             changes = found;
-            // Somebody wrote between our read and our write. The lock is best effort, so this
-            // is where a writer that did not get it would otherwise drop the other side's
-            // decision; merging again against the newer file costs one `metadata()`.
-            if attempt + 1 < PERSIST_ATTEMPTS && read_stamp(path) != before {
+            // Guard 1: somebody wrote between our read and now — reachable only when the lock
+            // was not ours. Merge again against the newer body, which costs one read.
+            if std::fs::read(path).ok() != before {
+                if attempt + 1 < PERSIST_ATTEMPTS {
+                    std::thread::sleep(PERSIST_PAUSE);
+                }
                 continue;
             }
-            written = write_file(path, &merged);
-            if written.is_ok() {
-                if let Ok(mut entries) = self.entries.write() {
-                    *entries = merged.clone();
+            let body = match serialise_file(&merged) {
+                Ok(body) => body,
+                Err(err) => {
+                    written = Err(err);
+                    break;
                 }
-                if let Ok(mut baseline) = self.baseline.write() {
-                    *baseline = merged;
+            };
+            if let Err(err) = blackwall_core::atomic::replace(path, &body) {
+                written = Err(format!("write {}: {err}", path.display()));
+                break;
+            }
+            // Guard 2: read our own write back. Our merge is a decision only while it is the
+            // body on disk; if a writer that never saw it renamed its own merge in between, the
+            // next pass merges on top of *that* (its entries are in the file, so nothing of
+            // theirs is dropped) and writes again. When the attempts run out the write is
+            // reported as a failure rather than as success: the caller keeps the decision in
+            // memory and can say that it is not on disk, which is the truthful answer.
+            if std::fs::read(path).ok().as_deref() != Some(body.as_slice()) {
+                if attempt + 1 < PERSIST_ATTEMPTS {
+                    std::thread::sleep(PERSIST_PAUSE);
+                    continue;
                 }
-                if let Ok(mut stamp) = self.stamp.lock() {
-                    *stamp = read_stamp(path);
-                }
+                written = Err(format!(
+                    "{}: another writer replaced the file while this decision was being written",
+                    path.display()
+                ));
+                break;
+            }
+            if let Ok(mut entries) = self.entries.write() {
+                *entries = merged.clone();
+            }
+            if let Ok(mut baseline) = self.baseline.write() {
+                *baseline = merged;
+            }
+            if let Ok(mut stamp) = self.stamp.lock() {
+                *stamp = read_stamp(path);
             }
             break;
         }
-        // The lock is released *before* the tamper ledger is touched. That ledger has a lock
-        // of its own, and doing a second read-modify-write inside this one turned a queue of
-        // writers into a queue of writers each waiting twice: on a slow disk six overlapping
-        // approvals outlived the 1.5 s budget, one proceeded unlocked, and a decision was lost
-        // (`writers_that_overlap_keep_every_decision`, Windows runner, 2026-12-14).
-        drop(guard);
         // An external edit found while writing is an event too (wave 19): a hand edit that
         // lands just before a user press would otherwise be merged in silently and only
         // surface at the next read.
@@ -1316,8 +1354,8 @@ impl AllowlistStore {
         _now_ms: u64,
         already: &[TamperChange],
     ) -> (bool, Vec<TamperChange>) {
-        let _lock = blackwall_core::atomic::DirLock::acquire(path, LOCK_BUDGET, LOCK_STALE_AFTER)
-            .unwrap_or_default();
+        let _lock =
+            blackwall_core::atomic::FileLock::acquire(path, LOCK_BUDGET).unwrap_or_default();
         let Ok((latest, _)) = read_file(path) else {
             // The file cannot be read at all: leave it exactly as it is (a damaged document is
             // the doctor's job, not this path's), and keep the in-memory decisions.
@@ -1432,17 +1470,23 @@ impl ReloadReport {
 pub const REFRESH_INTERVAL_MS: u64 = 500;
 
 /// How long a writer waits for another process's allowlist lock.
-const LOCK_BUDGET: std::time::Duration = std::time::Duration::from_millis(1500);
-/// How old a lock directory may be before it is taken over (a killed writer).
-const LOCK_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// How many times a write re-merges when the file changed while it was being read.
 ///
-/// The cross-process lock is best effort by design (a decision the user just made must not be
-/// dropped because another process was slow), so the unlocked path needs its own guard: a
-/// write that would overwrite a change it never saw merges again against the newer file. Three
-/// attempts is enough for the contention this file sees (a click, a removal, a doctor run).
-const PERSIST_ATTEMPTS: usize = 3;
+/// The lock itself is the kernel's (see [`blackwall_core::atomic::FileLock`]), so this budget
+/// only bounds a *wedged* holder: ordinary contention is a read and one small write, and the
+/// wait is a real wait rather than a poll that ends in an unlocked write.
+const LOCK_BUDGET: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// How many times a write re-merges when the file changed around it.
+///
+/// The lock is bounded by design (a decision the user just made must not be dropped because
+/// another process was slow), so a writer that could not have it verifies its own body instead:
+/// it re-merges when the file changed under it, and again when its write is not what it reads
+/// back. Five attempts is far more than the contention this file sees (a click, a removal, a
+/// doctor run) and still bounded.
+const PERSIST_ATTEMPTS: usize = 5;
+
+/// Pause before re-merging, so two writers that collided do not collide again at once.
+const PERSIST_PAUSE: std::time::Duration = std::time::Duration::from_millis(4);
 
 /// How long the tamper ledger's own lock is waited for.
 ///
@@ -1598,14 +1642,23 @@ impl TamperChange {
 /// ([`blackwall_core::atomic::replace`]) — the name used to be the fixed `<file>.json.tmp`,
 /// which two writers share, and a shared temporary is a way to install a truncated file.
 fn write_file(path: &Path, entries: &[AllowlistEntry]) -> Result<(), String> {
+    let body = serialise_file(entries)?;
+    blackwall_core::atomic::replace(path, &body)
+        .map_err(|err| format!("write {}: {err}", path.display()))
+}
+
+/// The exact bytes [`write_file`] puts on disk.
+///
+/// Split out because a write that has to be **verified** (see
+/// [`AllowlistStore::persist`]) compares the file against what it wrote, and re-serialising
+/// afterwards would compare against a document that may have changed shape rather than the one
+/// the file is holding.
+fn serialise_file(entries: &[AllowlistEntry]) -> Result<Vec<u8>, String> {
     let document = AllowlistFile {
         version: FORMAT_VERSION,
         entries: entries.to_vec(),
     };
-    let body = serde_json::to_vec_pretty(&document)
-        .map_err(|err| format!("serialise allowlist: {err}"))?;
-    blackwall_core::atomic::replace(path, &body)
-        .map_err(|err| format!("write {}: {err}", path.display()))
+    serde_json::to_vec_pretty(&document).map_err(|err| format!("serialise allowlist: {err}"))
 }
 
 /// What `--allowlist-remove` did.
@@ -1655,8 +1708,7 @@ pub fn remove_from_file(path: &Path, image: &Path) -> Result<RemovalOutcome, Str
     // Serialise against the running service (hardening wave 17). It rewrites the file after a
     // `[오탐: 재개]`, and a read-modify-write that overlaps ours would lose one of the two
     // changes — either the removal the user just made, or an approval they just gave.
-    let _lock = blackwall_core::atomic::DirLock::acquire(path, LOCK_BUDGET, LOCK_STALE_AFTER)
-        .unwrap_or_default();
+    let _lock = blackwall_core::atomic::FileLock::acquire(path, LOCK_BUDGET).unwrap_or_default();
 
     let file_existed = path.is_file();
     let (entries, notes) = if file_existed {
@@ -2781,6 +2833,113 @@ mod tests {
     }
 
     #[test]
+    fn a_storm_of_overlapping_writers_loses_no_decision() {
+        // The deterministic form of the failure this wave closes. Six overlapping writers were
+        // enough for the wave-17 directory lock to lose `app4.exe` twice on the Windows runner
+        // (2026-12-14): the lock was advisory, the stamp was `(len, mtime)`, and two same-size
+        // bodies in one timer tick looked identical. Here eight writers each re-read the file
+        // while the others rename theirs — the read-modify-write window is crossed dozens of
+        // times — and with the kernel's lock held across that window nothing may go missing.
+        let dir = temp_dir("storm");
+        let list = dir.join("allowlist.json");
+        write_file(&list, &[]).expect("seed");
+
+        const WRITERS: usize = 8;
+        const PER_WRITER: usize = 6;
+        let mut expected: Vec<PathBuf> = Vec::new();
+        for writer in 0..WRITERS {
+            for round in 0..PER_WRITER {
+                expected.push(image(
+                    &dir,
+                    &format!("w{writer}-{round}.exe"),
+                    format!("body {writer}-{round}").as_bytes(),
+                ));
+            }
+        }
+
+        let mut handles = Vec::new();
+        for writer in 0..WRITERS {
+            let list = list.clone();
+            let mine: Vec<PathBuf> =
+                expected[writer * PER_WRITER..(writer + 1) * PER_WRITER].to_vec();
+            handles.push(std::thread::spawn(move || {
+                // One store per decision, so every write starts from a *stale* base: that is
+                // what makes each pass a read-modify-write across another writer's rename.
+                for (round, path) in mine.iter().enumerate() {
+                    let store = AllowlistStore::load(Some(list.clone()));
+                    store
+                        .add(plain_entry(path, 1_000 + round as u64))
+                        .expect("add");
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("writer");
+        }
+
+        let listed = listed_paths(&list);
+        let missing: Vec<&PathBuf> = expected
+            .iter()
+            .filter(|path| !listed.contains(&normalise_str(&path.display().to_string())))
+            .collect();
+        assert!(missing.is_empty(), "{} lost: {missing:?}", missing.len());
+        assert_eq!(listed.len(), expected.len(), "and nothing was duplicated");
+        let temporaries: Vec<String> = std::fs::read_dir(&dir)
+            .expect("dir")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(
+            temporaries.is_empty(),
+            "no temporary is left behind: {temporaries:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_removal_during_a_storm_of_adds_is_not_resurrected() {
+        // The other half of the overlap: an add and a removal of the *same* path in flight at
+        // once. Whichever order the two land in, the file must end up as one readable document
+        // and the removal must not be undone by a merge that never saw it — the rule wave 19
+        // chose ("a removal wins") holds under contention too.
+        let dir = temp_dir("storm-remove");
+        let list = dir.join("allowlist.json");
+        let doomed = image(&dir, "doomed.exe", b"doomed");
+        write_file(&list, &[plain_entry(&doomed, 1)]).expect("seed");
+
+        let mut handles = Vec::new();
+        {
+            let list = list.clone();
+            let target = doomed.clone();
+            handles.push(std::thread::spawn(move || {
+                remove_from_file(&list, &target).expect("remove");
+            }));
+        }
+        for round in 0..4 {
+            let list = list.clone();
+            let path = image(&dir, &format!("fresh{round}.exe"), b"fresh");
+            handles.push(std::thread::spawn(move || {
+                let store = AllowlistStore::load(Some(list));
+                store
+                    .add(plain_entry(&path, 10 + round as u64))
+                    .expect("add");
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("writer");
+        }
+
+        let listed = listed_paths(&list);
+        assert!(
+            !listed.contains(&normalise_str(&doomed.display().to_string())),
+            "the removal stands after the storm: {listed:?}"
+        );
+        assert_eq!(listed.len(), 4, "and every add is there: {listed:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn a_damaged_file_is_not_merged_against_so_the_session_keeps_its_decisions() {
         let dir = temp_dir("damaged-write");
         let list = dir.join("allowlist.json");
@@ -3251,12 +3410,18 @@ mod tests {
             .expect_err("a file that cannot be read is not rewritten");
         assert!(error.contains("larger than the"), "{error}");
         assert_eq!(std::fs::read(&path).expect("read"), huge, "untouched");
-        let leftovers = std::fs::read_dir(&dir)
+        // The lock file is not litter: it is the thing the kernel locks, and it stays beside
+        // the file it protects (removing it would race with the next writer). Everything else
+        // must be untouched.
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
             .expect("dir")
             .filter_map(|entry| entry.ok())
-            .count();
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| !name.ends_with(".lock"))
+            .collect();
         assert_eq!(
-            leftovers, 1,
+            leftovers,
+            vec!["allowlist.json".to_string()],
             "nothing was moved aside for a read-only command"
         );
         std::fs::remove_dir_all(&dir).ok();

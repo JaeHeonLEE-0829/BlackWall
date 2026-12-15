@@ -11,6 +11,10 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 
+# `atomic::FileLock` is the OS's own exclusive file lock, through `std::fs::File::try_lock`
+# (`flock` on Unix, `LockFileEx` on Windows, stable since Rust 1.89) — so this crate stays
+# dependency free and keeps `#![forbid(unsafe_code)]`.
+
 [lib]
 name = "blackwall_core"
 path = "src/lib.rs"

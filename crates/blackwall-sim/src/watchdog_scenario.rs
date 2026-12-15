@@ -64,6 +64,22 @@ pub fn run(
     now_ms: u64,
     out: &mut dyn std::io::Write,
 ) -> Result<AttemptOutcome, String> {
+    run_with_killer(registry_path, report_dir, now_ms, out, &terminate)
+}
+
+/// [`run`] with the kill injected.
+///
+/// The kill is a parameter for one reason: a test must be able to prove *what* this function
+/// does without ending a process it did not start. `run` passes [`terminate`], the binary's
+/// only implementation; the tests pass a recorder, which is also how they check the ordering
+/// that matters (the attempt report is on disk **before** anything is killed).
+pub fn run_with_killer(
+    registry_path: &Path,
+    report_dir: &Path,
+    now_ms: u64,
+    out: &mut dyn std::io::Write,
+    kill: &dyn Fn(u32) -> Result<(), String>,
+) -> Result<AttemptOutcome, String> {
     let registry = decoy::read_registry(registry_path)?;
     let registry_dir = registry_path
         .parent()
@@ -91,7 +107,7 @@ pub fn run(
     )
     .map_err(|err| err.to_string())?;
 
-    terminate(decoy.pid)?;
+    kill(decoy.pid)?;
 
     writeln!(
         out,
@@ -231,7 +247,12 @@ mod tests {
     }
 
     #[test]
-    fn the_report_is_written_before_the_kill_is_attempted() {
+    fn the_report_is_on_disk_before_anything_is_killed() {
+        // The kill is injected, not performed. It used to call Win32 `TerminateProcess` on the
+        // PID written in a fixture, and on the Windows runner PID 4321 is *somebody else's*
+        // process: `cargo test --workspace` died there with exit code 1 and no `test result`
+        // line, twice blamed on the antivirus (docs/PROGRESS.md, item ⑪). A test may only ever
+        // end a process it started, which for this assertion is none.
         let dir = temp_dir("report");
         let decoy_dir = dir.join("BlackWall").join("watchdogs");
         std::fs::create_dir_all(&decoy_dir).expect("decoy dir");
@@ -241,19 +262,69 @@ mod tests {
 
         let report_dir = dir.join("attempts");
         let mut out = Vec::new();
-        // On Linux the kill itself is refused (Windows-only), but the report must already be
-        // on disk: the service needs it the moment the decoy disappears.
-        let _ = run(&registry_path, &report_dir, 5_000, &mut out);
+        let killed = std::cell::Cell::new(None);
+        let kill = |pid: u32| -> Result<(), String> {
+            // Read the report at the moment the kill is attempted, not afterwards: that is the
+            // ordering the service depends on (it reads the report the instant the decoy goes).
+            let reports: Vec<PathBuf> = std::fs::read_dir(&report_dir)
+                .expect("report dir")
+                .flatten()
+                .map(|entry| entry.path())
+                .collect();
+            assert_eq!(reports.len(), 1, "the report is written first: {reports:?}");
+            let report = decoy::read_kill_report(&reports[0]).expect("read report");
+            assert_eq!(
+                report.decoy_pid, pid,
+                "the report names the decoy being killed"
+            );
+            assert_eq!(report.killer_pid, std::process::id());
+            assert_eq!(report.at_ms, 5_000);
+            killed.set(Some(pid));
+            Ok(())
+        };
+        let outcome = run_with_killer(&registry_path, &report_dir, 5_000, &mut out, &kill)
+            .expect("the attempt runs");
+        assert_eq!(
+            killed.get(),
+            Some(4321),
+            "the eligible decoy was the target"
+        );
+        assert_eq!(outcome.decoy.pid, 4321);
+        assert!(
+            outcome.report_path.is_file(),
+            "and the report is still there"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_kill_that_fails_is_reported_and_leaves_the_report_in_place() {
+        // A decoy that cannot be ended (already gone, denied) must not swallow the attempt: the
+        // report stays on disk so the service still learns who tried, and the caller gets the
+        // reason rather than a silent success.
+        let dir = temp_dir("kill-failed");
+        let decoy_dir = dir.join("BlackWall").join("watchdogs");
+        std::fs::create_dir_all(&decoy_dir).expect("decoy dir");
+        let registry_path = decoy_dir.join("registry.json");
+        decoy::write_registry(
+            &registry_path,
+            &[record(1, 4322, decoy_dir.join("blackwall-wd-1.exe"))],
+            1_000,
+        )
+        .expect("write");
+
+        let report_dir = dir.join("attempts");
+        let mut out = Vec::new();
+        let kill = |_pid: u32| -> Result<(), String> { Err("OpenProcess(4322): denied".into()) };
+        let err = run_with_killer(&registry_path, &report_dir, 6_000, &mut out, &kill)
+            .expect_err("the failure is returned");
+        assert!(err.contains("denied"), "{err}");
         let reports: Vec<PathBuf> = std::fs::read_dir(&report_dir)
             .expect("report dir")
             .flatten()
             .map(|entry| entry.path())
             .collect();
-        assert_eq!(reports.len(), 1, "one attempt report: {reports:?}");
-        let report = decoy::read_kill_report(&reports[0]).expect("read report");
-        assert_eq!(report.decoy_pid, 4321);
-        assert_eq!(report.killer_pid, std::process::id());
-        assert_eq!(report.at_ms, 5_000);
+        assert_eq!(reports.len(), 1, "the attempt report survives: {reports:?}");
         std::fs::remove_dir_all(&dir).ok();
     }
 }
