@@ -175,21 +175,28 @@ function Invoke-NativeCaptured {
     # error anywhere else still stops the script. The caller judges `ExitCode` and `Output`
     # rather than an exception, and gets both even when the program's only output is stderr.
     #
+    # `-NamedArguments` is for another PowerShell script with named parameters: a hashtable keeps
+    # an array value (`-Names @('a', 'b')`) intact, where an array splat spreads it over
+    # positional parameters - measured in CI as "A positional parameter cannot be found that
+    # accepts argument 'System.Object[]'". Native programs always use `-Arguments`.
+    #
     # This text is identical in every script that carries it (`driver-verify.ps1`,
     # `run-e2e.ps1`, `ci-smoke-windows.ps1`), and `Test-NativeCapture.ps1` runs the copy found in
     # them - the same rule as the VM guest gate (issue #4), so one fix is every fix.
     param(
         [Parameter(Mandatory = $true)][string]$FilePath,
-        # [object[]], not [string[]]: one element may itself be an array, which is how a
-        # `-Names a b c` parameter of another PowerShell script travels through the splat
-        # intact instead of arriving as three positional arguments.
-        [object[]]$Arguments = @()
+        [object[]]$Arguments = @(),
+        [hashtable]$NamedArguments = @{}
     )
     $previous = $ErrorActionPreference
     $exitCode = $null
     try {
         $ErrorActionPreference = "Continue"
-        $merged = (& $FilePath @Arguments 2>&1 | Out-String)
+        if ($NamedArguments.Count -gt 0) {
+            $merged = (& $FilePath @NamedArguments 2>&1 | Out-String)
+        } else {
+            $merged = (& $FilePath @Arguments 2>&1 | Out-String)
+        }
         $exitCode = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $previous
@@ -1756,7 +1763,7 @@ try {
     if (-not (Test-Path $peAudit)) {
         Write-Failure "scripts/pe-import-audit.ps1 is missing: the release binaries' runtime imports are unaudited"
     } else {
-        $peAuditCaptured = Invoke-NativeCaptured -FilePath $peAudit -Arguments @("-BinDir", $binDir, "-Names", @("blackwall-svc.exe", "blackwall-tray.exe", "blackwall-sim.exe"), "-ArtifactsDir", $artifactsDir)
+        $peAuditCaptured = Invoke-NativeCaptured -FilePath $peAudit -NamedArguments @{ BinDir = $binDir; Names = @("blackwall-svc.exe", "blackwall-tray.exe", "blackwall-sim.exe"); ArtifactsDir = $artifactsDir }
         $peAuditOutput = $peAuditCaptured.Output
         foreach ($peLine in ($peAuditOutput -split "`r?`n")) {
             if (-not [string]::IsNullOrWhiteSpace($peLine)) { Write-Summary ("[smoke] " + $peLine) }
@@ -2407,7 +2414,7 @@ Set-Content -LiteralPath $CountPath -Value ("done " + [string]$served) -Encoding
             }
             $decoyAudit = Join-Path $scriptRoot "pe-import-audit.ps1"
             if ((Test-Path $decoyImagePath) -and (Test-Path $decoyAudit)) {
-                $decoyAuditCaptured = Invoke-NativeCaptured -FilePath $decoyAudit -Arguments @("-BinDir", (Split-Path -Parent $decoyImagePath), "-Names", @((Split-Path -Leaf $decoyImagePath)))
+                $decoyAuditCaptured = Invoke-NativeCaptured -FilePath $decoyAudit -NamedArguments @{ BinDir = (Split-Path -Parent $decoyImagePath); Names = @((Split-Path -Leaf $decoyImagePath)) }
                 $decoyAuditOutput = $decoyAuditCaptured.Output
                 foreach ($decoyLine in ($decoyAuditOutput -split "`r?`n")) {
                     if (-not [string]::IsNullOrWhiteSpace($decoyLine)) { Write-Summary ("[smoke] | " + $decoyLine) }

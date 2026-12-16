@@ -221,21 +221,28 @@ function Invoke-NativeCaptured {
     # error anywhere else still stops the script. The caller judges `ExitCode` and `Output`
     # rather than an exception, and gets both even when the program's only output is stderr.
     #
+    # `-NamedArguments` is for another PowerShell script with named parameters: a hashtable keeps
+    # an array value (`-Names @('a', 'b')`) intact, where an array splat spreads it over
+    # positional parameters - measured in CI as "A positional parameter cannot be found that
+    # accepts argument 'System.Object[]'". Native programs always use `-Arguments`.
+    #
     # This text is identical in every script that carries it (`driver-verify.ps1`,
     # `run-e2e.ps1`, `ci-smoke-windows.ps1`), and `Test-NativeCapture.ps1` runs the copy found in
     # them - the same rule as the VM guest gate (issue #4), so one fix is every fix.
     param(
         [Parameter(Mandatory = $true)][string]$FilePath,
-        # [object[]], not [string[]]: one element may itself be an array, which is how a
-        # `-Names a b c` parameter of another PowerShell script travels through the splat
-        # intact instead of arriving as three positional arguments.
-        [object[]]$Arguments = @()
+        [object[]]$Arguments = @(),
+        [hashtable]$NamedArguments = @{}
     )
     $previous = $ErrorActionPreference
     $exitCode = $null
     try {
         $ErrorActionPreference = "Continue"
-        $merged = (& $FilePath @Arguments 2>&1 | Out-String)
+        if ($NamedArguments.Count -gt 0) {
+            $merged = (& $FilePath @NamedArguments 2>&1 | Out-String)
+        } else {
+            $merged = (& $FilePath @Arguments 2>&1 | Out-String)
+        }
         $exitCode = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $previous

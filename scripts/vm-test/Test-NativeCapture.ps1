@@ -107,10 +107,14 @@ function Get-MatchCount {
 
 function Invoke-Case {
     # One call through the helper, with the exception recorded instead of thrown.
-    param([string]$FilePath, [object[]]$Arguments = @())
+    param([string]$FilePath, [object[]]$Arguments = @(), [hashtable]$NamedArguments = @{})
     $result = @{ Threw = $false; Output = ""; ExitCode = $null; Message = "" }
     try {
-        $captured = Invoke-NativeCaptured -FilePath $FilePath -Arguments $Arguments
+        if ($NamedArguments.Count -gt 0) {
+            $captured = Invoke-NativeCaptured -FilePath $FilePath -NamedArguments $NamedArguments
+        } else {
+            $captured = Invoke-NativeCaptured -FilePath $FilePath -Arguments $Arguments
+        }
         $result.Output = [string]$captured.Output
         $result.ExitCode = $captured.ExitCode
     } catch {
@@ -253,8 +257,8 @@ Write-Output ("names=" + ($Names -join "|"))
 exit 0
 '@
 Set-Content -Path $probeScript -Value $probeSource -Encoding utf8
-$probe = Invoke-Case -FilePath $probeScript -Arguments @("-Tag", "probe", "-Names", @("alpha", "beta", "gamma"))
-Add-Result ((($probe.ExitCode) -eq 0) -and ($probe.Output -match "count=3") -and ($probe.Output -match "names=alpha\|beta\|gamma")) "an array argument reaches another PowerShell script intact" (Describe-Case -Case $probe) | Out-Null
+$probe = Invoke-Case -FilePath $probeScript -NamedArguments @{ Tag = "probe"; Names = @("alpha", "beta", "gamma") }
+Add-Result ((($probe.ExitCode) -eq 0) -and ($probe.Output -match "count=3") -and ($probe.Output -match "names=alpha\|beta\|gamma")) "an array argument reaches another PowerShell script intact (-NamedArguments)" (Describe-Case -Case $probe) | Out-Null
 
 # ---------------------------------------------------------------- 5. the call sites
 
