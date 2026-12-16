@@ -14,7 +14,8 @@
 #   2. writes the public key into            crates/blackwall-intel/app_update_pubkey.txt
 #   3. creates the GitHub environment        app-update-signing + a required reviewer,
 #                                            deployable from v* tags only
-#   4. stores the seed as the secret         APP_UPDATE_SIGNING_KEY (never printed)
+#   4. stores the seed as the secret         APP_UPDATE_SIGNING_KEY (never printed; the
+#                                            seed file is handed to `gh` byte for byte)
 #
 # The seed is the 32-byte private scalar; PKCS#8 DER for Ed25519 ends with exactly those 32
 # bytes (the 16-byte prefix is fixed: 302e020100300506032b657004220420), and the SPKI DER
@@ -175,7 +176,14 @@ if (-not $WhatIf) {
     }
 }
 
-$seedFile = Join-Path $KeyDir "app-update-signing-key.seed"
+# The environment name goes into API paths and, in step 4, onto a cmd.exe command line, so
+# it is held to the characters that need no quoting anywhere.
+if ($Environment -notmatch '^[A-Za-z0-9._-]+$') {
+    Fail ("-Environment may hold only letters, digits, '.', '_' and '-': " + $Environment)
+}
+
+$seedFileName = "app-update-signing-key.seed"
+$seedFile = Join-Path $KeyDir $seedFileName
 if ((Test-Path $seedFile) -and -not $Rotate) {
     Fail ("a key already exists at " + $seedFile + " - use -Rotate to replace it")
 }
@@ -311,9 +319,45 @@ if ($WhatIf) {
     Write-Step "would store the seed (never printed) in the environment secret"
 } else {
     if ($seed.Length -ne 64) { Fail ("the seed is not 64 hex characters: " + $seedFile) }
-    # `gh secret set` reads the value from stdin, so it never appears in the process list.
-    $seed | & gh secret set APP_UPDATE_SIGNING_KEY --env $Environment
-    if ($LASTEXITCODE -ne 0) { Fail "storing the secret failed" }
+    # The secret has to be exactly the 64 hex characters, byte for byte, so it is never piped
+    # from PowerShell. `$seed | gh secret set ...` is what this script did until v0.1.0:
+    # Windows PowerShell 5.1 encodes a string it pipes to a native program with
+    # $OutputEncoding, and under console code page 65001 that puts a UTF-8 BOM in front of
+    # it. The secret then held BOM + seed; neither the workflow's Trim() nor the signer's
+    # trim() removes a BOM, and the release failed at "Sign the manifest" with "is not a
+    # 32-byte hex Ed25519 seed" although the key on disk was right.
+    #
+    # cmd.exe's `<` gives `gh` the seed file itself as its standard input, so the bytes that
+    # arrive are the bytes on disk, whatever the code page. The value still never appears on
+    # a command line or in the process list.
+    $seedBytes = [System.IO.File]::ReadAllBytes($seedFile)
+    if ($seedBytes.Length -ne 64) {
+        Fail ("the seed file is not exactly 64 bytes (" + $seedBytes.Length + "): " + $seedFile)
+    }
+    foreach ($byte in $seedBytes) {
+        $isDigit = ($byte -ge 0x30 -and $byte -le 0x39)
+        $isLower = ($byte -ge 0x61 -and $byte -le 0x66)
+        $isUpper = ($byte -ge 0x41 -and $byte -le 0x46)
+        if (-not ($isDigit -or $isLower -or $isUpper)) {
+            Fail ("the seed file holds a byte that is not a hex digit: " + $seedFile)
+        }
+    }
+    Remove-Variable seedBytes -ErrorAction SilentlyContinue
+    # No quotes on the cmd.exe line (PowerShell 5.1 mangles nested quotes for native programs):
+    # the repository and environment names are checked to need none, and the seed file is
+    # named relative to its own folder. `--repo` is explicit because the folder changes.
+    if ($repo -notmatch '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$') {
+        Fail ("unexpected repository name from gh: " + $repo)
+    }
+    $stored = 1
+    Push-Location -LiteralPath $KeyDir
+    try {
+        & cmd.exe /d /c ("gh secret set APP_UPDATE_SIGNING_KEY --env " + $Environment + " --repo " + $repo + " < " + $seedFileName)
+        $stored = $LASTEXITCODE
+    } finally {
+        Pop-Location
+    }
+    if ($stored -ne 0) { Fail "storing the secret failed" }
     Remove-Variable seed -ErrorAction SilentlyContinue
     Write-Step "secret stored"
 }
