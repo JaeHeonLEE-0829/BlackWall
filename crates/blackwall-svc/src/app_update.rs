@@ -45,7 +45,8 @@ use blackwall_core::upgrade::{
     HandoffRead, HandoffState, StagedRelease, UpgradeHandoff, HANDOFF_WINDOW_MS,
 };
 use blackwall_intel::app_update::{
-    app_trust_key, seed_from_hex, sign_manifest, AppCheckOutcome, AppUpdater, StagedPackage,
+    app_trust_key, seed_from_hex, sign_manifest, AppCheckOutcome, AppRelease, AppUpdater,
+    StagedPackage,
 };
 use blackwall_intel::transport::TlsHttpTransport;
 use blackwall_intel::{FsTransport, HttpTransport, IntelError};
@@ -523,7 +524,22 @@ impl AppUpdateService {
         };
 
         let updater = self.updater(trust);
-        let conditional = mode == ApplyMode::PerPolicy;
+        let mut conditional = mode == ApplyMode::PerPolicy;
+        // The remembered ETag says "the periodic check has nothing left to do for this
+        // release", and that was decided under the policy the state file records. Under
+        // another policy (or with no record at all) the same release has to be decided again:
+        // a release announced under `notify` is exactly the one `auto` should now install.
+        // Forgetting it here, rather than asking unconditionally once, keeps that true when
+        // this very check fails and rewrites the state under the new policy.
+        if conditional && self.state().map(|state| state.policy()) != Some(policy) {
+            if let Err(error) = updater.forget() {
+                logger.warn(
+                    "app_update_etag_unremovable",
+                    &[("detail", error.to_string())],
+                );
+                conditional = false;
+            }
+        }
         let outcome = match updater.check_with(conditional) {
             Ok(outcome) => outcome,
             Err(error) => {
@@ -597,6 +613,9 @@ impl AppUpdateService {
                 ),
                 now_ms,
             );
+            // Announced under this policy: nothing is left for the periodic check until the
+            // manifest or the policy changes. The state file above carries the policy.
+            self.remember(&updater, &release, logger);
             return CycleOutcome::Announced {
                 version: manifest.version.clone(),
                 reason,
@@ -653,6 +672,10 @@ impl AppUpdateService {
             Ok(pid) => {
                 state.phase = AppUpdatePhase::Applying;
                 self.write_state(&state, logger);
+                // The installer is running: this release is not started a second time by a
+                // periodic check, whether the install lands or not (a failed install is the
+                // user's to retry with "지금 설치", which always asks unconditionally).
+                self.remember(&updater, &release, logger);
                 CycleOutcome::InstallerStarted {
                     version: package.version().to_string(),
                     pid,
@@ -662,6 +685,24 @@ impl AppUpdateService {
                 self.fail(logger, detail.clone(), policy, now_ms);
                 CycleOutcome::Failed { detail }
             }
+        }
+    }
+
+    /// Marks the release as dealt with, so the next periodic check can be a cheap `304`.
+    ///
+    /// Failing to write the ETag is a log line, not an error: the only cost is that the next
+    /// periodic check fetches the manifest in full and decides the same release again.
+    fn remember(
+        &self,
+        updater: &AppUpdater<Box<dyn HttpTransport>>,
+        release: &AppRelease,
+        logger: &Logger,
+    ) {
+        if let Err(error) = updater.remember(release) {
+            logger.warn(
+                "app_update_etag_unwritable",
+                &[("detail", error.to_string())],
+            );
         }
     }
 
@@ -1857,7 +1898,7 @@ mod tests {
     fn a_second_check_with_the_cached_etag_is_not_modified() {
         let fixture = Fixture::new("etag", AppUpdatePolicy::Notify);
         fixture.publish("0.2.0", false, &msi_bytes(0x41));
-        // A periodic check is conditional and caches the ETag after it succeeds.
+        // A periodic check is conditional and remembers the ETag once the release is announced.
         assert!(matches!(
             fixture.cycle(ApplyMode::PerPolicy, &RecordingLauncher::new()),
             CycleOutcome::Announced { .. }
@@ -1871,6 +1912,147 @@ mod tests {
             fixture.cycle(ApplyMode::StageOnly, &RecordingLauncher::new()),
             CycleOutcome::Staged { .. }
         ));
+    }
+
+    #[test]
+    fn a_release_announced_under_notify_is_installed_once_the_policy_is_auto() {
+        // The VM run of 0.1.0 -> 0.1.1: announced under the default `notify`, then the policy
+        // file was set to `auto` and the service restarted. The periodic check must decide
+        // the known release again under the new policy instead of answering `not_modified`.
+        let fixture = Fixture::new("notify_then_auto", AppUpdatePolicy::Notify);
+        let msi = msi_bytes(0x41);
+        fixture.publish("0.2.0", false, &msi);
+        assert!(matches!(
+            fixture.cycle(ApplyMode::PerPolicy, &RecordingLauncher::new()),
+            CycleOutcome::Announced { .. }
+        ));
+
+        // The same data directory under the new policy, as after `--app-update-policy auto`.
+        let service = service_with_trust(&fixture.dir, Some(AppUpdatePolicy::Auto));
+        let launcher = RecordingLauncher::new();
+        let outcome = service.cycle(now_ms(), ApplyMode::PerPolicy, &launcher, &logger());
+        assert!(
+            matches!(outcome, CycleOutcome::InstallerStarted { ref version, .. } if version == "0.2.0"),
+            "{outcome:?}"
+        );
+        assert_eq!(launcher.calls().len(), 1);
+        let state = service.state().expect("state");
+        assert_eq!(state.policy(), AppUpdatePolicy::Auto);
+        assert_eq!(state.phase, AppUpdatePhase::Applying);
+        // The installer was started for this release: the next periodic check is quiet.
+        assert_eq!(
+            service.cycle(now_ms(), ApplyMode::PerPolicy, &launcher, &logger()),
+            CycleOutcome::NotModified
+        );
+        assert_eq!(launcher.calls().len(), 1);
+    }
+
+    #[test]
+    fn a_failed_check_after_a_policy_change_does_not_hide_the_known_release() {
+        // notify -> auto, and the first check under `auto` cannot reach the release host. The
+        // failure rewrites the state under `auto`; the check after it must still fetch the
+        // manifest rather than trust the ETag that was saved for the `notify` announcement.
+        let fixture = Fixture::new("notify_auto_offline", AppUpdatePolicy::Notify);
+        let msi = msi_bytes(0x41);
+        fixture.publish("0.2.0", false, &msi);
+        assert!(matches!(
+            fixture.cycle(ApplyMode::PerPolicy, &RecordingLauncher::new()),
+            CycleOutcome::Announced { .. }
+        ));
+
+        let server = fixture.dir.join("server");
+        let offline = fixture.dir.join("server-offline");
+        std::fs::rename(&server, &offline).expect("take the release host away");
+        let service = service_with_trust(&fixture.dir, Some(AppUpdatePolicy::Auto));
+        let launcher = RecordingLauncher::new();
+        let outcome = service.cycle(now_ms(), ApplyMode::PerPolicy, &launcher, &logger());
+        assert!(
+            matches!(outcome, CycleOutcome::Failed { .. }),
+            "{outcome:?}"
+        );
+        assert!(launcher.calls().is_empty());
+
+        std::fs::rename(&offline, &server).expect("bring the release host back");
+        let outcome = service.cycle(now_ms(), ApplyMode::PerPolicy, &launcher, &logger());
+        assert!(
+            matches!(outcome, CycleOutcome::InstallerStarted { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(launcher.calls().len(), 1);
+    }
+
+    #[test]
+    fn a_download_that_failed_under_auto_is_tried_again_by_the_next_periodic_check() {
+        let fixture = Fixture::new("auto_stage_retry", AppUpdatePolicy::Auto);
+        let msi = msi_bytes(0x41);
+        fixture.publish("0.2.0", false, &msi);
+        // The package is not on the release host yet (or the download broke off).
+        let transport = FsTransport::new(fixture.dir.join("server"));
+        let base = fixture.dir.join("server").display().to_string();
+        let msi_url = format!("{base}/BlackWall-Setup-x64.msi");
+        transport
+            .publish(&msi_url, None, b"cut short")
+            .expect("publish a broken package");
+        let launcher = RecordingLauncher::new();
+        let outcome = fixture.cycle(ApplyMode::PerPolicy, &launcher);
+        assert!(
+            matches!(outcome, CycleOutcome::Failed { .. }),
+            "{outcome:?}"
+        );
+        assert!(launcher.calls().is_empty());
+        assert_eq!(
+            fixture.service.state().expect("state").phase,
+            AppUpdatePhase::Failed
+        );
+
+        // The package is whole now; nothing else about the release changed (same ETag).
+        transport
+            .publish(&msi_url, None, &msi)
+            .expect("publish the package");
+        let outcome = fixture.cycle(ApplyMode::PerPolicy, &launcher);
+        assert!(
+            matches!(outcome, CycleOutcome::InstallerStarted { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(launcher.calls().len(), 1);
+    }
+
+    #[test]
+    fn a_release_staged_by_the_one_shot_check_is_still_decided_by_the_periodic_check() {
+        // `--app-update-check` stages and never installs. It must not leave the periodic
+        // check believing the release was already dealt with.
+        let fixture = Fixture::new("stage_only_then_auto", AppUpdatePolicy::Auto);
+        fixture.publish("0.2.0", false, &msi_bytes(0x41));
+        let launcher = RecordingLauncher::new();
+        assert!(matches!(
+            fixture.cycle(ApplyMode::StageOnly, &launcher),
+            CycleOutcome::Staged { .. }
+        ));
+        assert!(launcher.calls().is_empty());
+        let outcome = fixture.cycle(ApplyMode::PerPolicy, &launcher);
+        assert!(
+            matches!(outcome, CycleOutcome::InstallerStarted { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(launcher.calls().len(), 1);
+    }
+
+    #[test]
+    fn a_driver_release_announced_under_auto_stays_announced() {
+        // `auto` never installs a release that changes the driver; it is announced once and
+        // the periodic check is quiet after that, exactly as under `notify`.
+        let fixture = Fixture::new("auto_driver_quiet", AppUpdatePolicy::Auto);
+        fixture.publish("0.2.0", true, &msi_bytes(0x41));
+        let launcher = RecordingLauncher::new();
+        assert!(matches!(
+            fixture.cycle(ApplyMode::PerPolicy, &launcher),
+            CycleOutcome::Announced { .. }
+        ));
+        assert_eq!(
+            fixture.cycle(ApplyMode::PerPolicy, &launcher),
+            CycleOutcome::NotModified
+        );
+        assert!(launcher.calls().is_empty());
     }
 
     #[test]

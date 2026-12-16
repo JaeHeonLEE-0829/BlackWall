@@ -71,7 +71,7 @@ pub const MAX_APP_MSI_BYTES: u64 = 256 * 1024 * 1024;
 pub const MIN_APP_MSI_BYTES: u64 = 64 * 1024;
 /// Directory (below the update staging root) the program packages are written into.
 pub const APP_STAGING_SUBDIR: &str = "app";
-/// Cached ETag of the last manifest check.
+/// ETag of the manifest whose release the caller last dealt with ([`AppUpdater::remember`]).
 pub const APP_ETAG_FILE: &str = "app-manifest.etag";
 /// The public key file compiled into every build (`include_str!`).
 pub const PUBKEY_FILE_TEXT: &str = include_str!("../app_update_pubkey.txt");
@@ -432,6 +432,10 @@ impl<T: HttpTransport> AppUpdater<T> {
     /// to *act* on the answer (the user pressed install, or a one-shot `--app-update-check`)
     /// must not be answered `304` and leave the caller with nothing to act on, so it asks
     /// unconditionally.
+    ///
+    /// A check never saves the ETag itself. Finding a newer release is not the same as having
+    /// dealt with it: the caller calls [`Self::remember`] once it has (announced it, or started
+    /// its installer), and until then every conditional check fetches the manifest again.
     pub fn check_with(&self, conditional: bool) -> Result<AppCheckOutcome, IntelError> {
         let base = self.release_base.trim_end_matches('/');
         let cached = std::fs::read_to_string(self.etag_path()).ok();
@@ -488,16 +492,10 @@ impl<T: HttpTransport> AppUpdater<T> {
             });
         }
 
-        // The ETag is cached only after everything above passed: an answer we refused must be
-        // looked at again next time, not remembered as "seen" (the rule-set updater learned
-        // this the hard way, wave 9).
-        if let Some(etag) = &response.etag {
-            if let Some(parent) = self.etag_path().parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(self.etag_path(), etag)?;
-        }
-
+        // The ETag is not cached here. An answer we refused must be looked at again next time
+        // (the rule-set updater learned this the hard way, wave 9), and so must a release that
+        // was found but not dealt with yet: a download that failed, or a policy that changed
+        // before the next check. `remember` is the caller's "nothing left to do for this one".
         Ok(AppCheckOutcome::Available(Box::new(AppRelease {
             msi_url: format!("{base}/{}", manifest.msi_filename),
             signature_url,
@@ -505,6 +503,34 @@ impl<T: HttpTransport> AppUpdater<T> {
             manifest,
             etag: response.etag,
         })))
+    }
+
+    /// Records that `release` needs nothing more from a periodic check: the next conditional
+    /// check is answered `304` until the release host publishes a different manifest.
+    ///
+    /// Call it only after the release was dealt with (announced to the user, or its installer
+    /// started). A release whose host sent no ETag is simply checked in full every time.
+    pub fn remember(&self, release: &AppRelease) -> Result<(), IntelError> {
+        let Some(etag) = &release.etag else {
+            return Ok(());
+        };
+        if let Some(parent) = self.etag_path().parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(self.etag_path(), etag)?;
+        Ok(())
+    }
+
+    /// Drops the remembered ETag, so the next conditional check fetches the manifest in full.
+    ///
+    /// For a caller whose earlier decision about the release no longer holds (the policy it
+    /// was announced under changed).
+    pub fn forget(&self) -> Result<(), IntelError> {
+        match std::fs::remove_file(self.etag_path()) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Steps 3–4 plus staging: download the MSI into a SYSTEM-only folder and hand back a
@@ -1212,11 +1238,12 @@ mod tests {
         let manifest = manifest("0.2.0", false, &msi);
         let transport = release.publish(&manifest, &msi, &SEED);
         let updater = release.updater(transport, "0.1.0");
-        assert!(matches!(
-            updater.check().expect("first check"),
-            AppCheckOutcome::Available(_)
-        ));
-        // The first check cached the ETag; the second one is a 304.
+        let found = match updater.check().expect("first check") {
+            AppCheckOutcome::Available(found) => found,
+            other => panic!("expected available, got {other:?}"),
+        };
+        // The caller dealt with the release; the next check is a 304.
+        updater.remember(&found).expect("remember");
         let outcome = updater.check().expect("second check");
         assert!(
             matches!(outcome, AppCheckOutcome::NotModified { .. }),
@@ -1225,6 +1252,39 @@ mod tests {
         let requests = updater.transport().requests();
         let last = requests.last().expect("a request");
         assert_eq!(last.if_none_match.as_deref(), Some("\"v1\""));
+    }
+
+    #[test]
+    fn a_release_that_was_only_found_is_found_again() {
+        // Finding a release is not dealing with it. Until the caller says so, a conditional
+        // check must come back with the release, not with a 304 that hides it.
+        let release = Release::new("found_twice");
+        let msi = msi_bytes(0x41);
+        let manifest = manifest("0.2.0", false, &msi);
+        let transport = release.publish(&manifest, &msi, &SEED);
+        let updater = release.updater(transport, "0.1.0");
+        assert!(matches!(
+            updater.check().expect("first check"),
+            AppCheckOutcome::Available(_)
+        ));
+        assert!(!release.dir.join("staging/app/app-manifest.etag").exists());
+        let found = match updater.check().expect("second check") {
+            AppCheckOutcome::Available(found) => found,
+            other => panic!("expected available again, got {other:?}"),
+        };
+
+        // Remembered, then forgotten: the release is back.
+        updater.remember(&found).expect("remember");
+        assert!(matches!(
+            updater.check().expect("third check"),
+            AppCheckOutcome::NotModified { .. }
+        ));
+        updater.forget().expect("forget");
+        updater.forget().expect("forgetting twice is not an error");
+        assert!(matches!(
+            updater.check().expect("fourth check"),
+            AppCheckOutcome::Available(_)
+        ));
     }
 
     #[test]
