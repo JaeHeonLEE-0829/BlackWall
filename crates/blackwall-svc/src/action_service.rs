@@ -278,7 +278,12 @@ impl<C: ProcessControl + Send, N: NetworkIsolator + Send> ServiceState<C, N> {
             Ok(runtime) => runtime.allowlist().clone(),
             Err(_) => return,
         };
-        if let Some(report) = allowlist.refresh_if_changed(now_ms) {
+        // The detection fast path reads the file too, and whichever reader gets there first
+        // adopts the edit. What the fast path adopted since the last status read is logged
+        // here, before this read's own report, so the log keeps the order of the edits.
+        let own = allowlist.refresh_if_changed(now_ms);
+        let reports = allowlist.take_reload_notices().into_iter().chain(own);
+        for report in reports {
             let fields = vec![
                 ("entries", report.entries.to_string()),
                 ("added", report.added.to_string()),
