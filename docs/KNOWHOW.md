@@ -201,6 +201,7 @@
 | [KH-179](#kh-179-같은-이름의-etw-세션은-프로세스보다-오래-산다--alreadyexist면-멈추고-한-번만-다시-시작하되-판정이-사유를-읽게-하라) | 같은 이름의 ETW 세션은 프로세스보다 오래 산다 — `AlreadyExist`면 멈추고 **한 번만** 다시 시작하되, 판정이 사유를 읽게 하라 | `crates/blackwall-svc/src/etw.rs`(`start_recovering_stale`), `crates/blackwall-svc/src/main.rs`(`etw_started`), `scripts/vm-test/run-e2e.ps1`, `scripts/ci-smoke-windows.ps1`(logman) | `#etw` `#windows-api` `#tooling` | 2026-12-16 |
 | [KH-180](#kh-180-powershell-목록-반환은-한-모양만--로-정규화하고-return-arr를-겹치지-마라) | PowerShell 목록 반환은 **한 모양만** — `@()`로 정규화하고 `return ,$arr`를 겹치지 마라 | `scripts/vm-test/run-e2e.ps1`(`Get-BlackWallProducts`), `scripts/vm-test/Test-RunE2eHelpers.ps1` | `#powershell` `#tooling` `#vm-test` | 2026-12-16 |
 | [KH-181](#kh-181-없는-매크로-이름의-ifndef-폴백은-0이-되어-기능을-조용히-끈다--wdk-상수는-이름을-확인하고-폴백은-문서-값으로) | 없는 매크로 이름의 `#ifndef` 폴백은 0이 되어 기능을 조용히 끈다 — WDK 상수는 이름을 확인하고, 폴백은 문서 값으로 | `driver/blackwall_flt/blackwall_selfprotect.c`(`ObCallbackRegistrationVersion` → `OB_FLT_REGISTRATION_VERSION`), `scripts/vm-test/driver-verify.ps1` | `#kernel` `#windows-api` `#security` | 2026-12-16 |
+| [KH-182](#kh-182-wix-확장은-버전-없이-추가하지-마라--툴셋과-같은-버전으로-고정해야-wix6101wix0144를-피한다) | WiX 확장은 버전 없이 추가하지 마라 — 툴셋과 같은 버전으로 고정해야 WIX6101/WIX0144를 피한다 | `installer/build-msi.ps1`, `.github/workflows/windows-ci.yml`, `scripts/ci-smoke-windows.ps1` | `#tooling` `#vm-test` | 2026-12-16 |
 
 ---
 
@@ -639,7 +640,7 @@
 - **검증된 해결책**:
   - 공식 v4 스키마(`wixtoolset/web` 저장소의 `src/xsd4/wix.xsd`, `util.xsd`)를 내려받아, 서로의 `xs:import`를 로컬 파일로 고정한 뒤 `lxml`로 `.wxs`를 **스키마 검증**했다. 이 검증이 실제 오류를 미리 잡았다: ① v4 `MajorUpgrade`에 `Schedule` 속성이 없음, ② `Component/@Win64`가 없고 `Bitness="always64"`를 써야 함, ③ `util:ServiceConfig`는 `ResetPeriodInDays`·`RestartServiceDelayInSeconds`를 생략하면 v4에서 빌드 실패(int.MinValue가 최소값 검사를 통과하지 못함, wixtoolset/issues#7150).
   - 크래시 복구는 `ServiceInstall` 안의 `<util:ServiceConfig FirstFailureActionType="restart" SecondFailureActionType="restart" ThirdFailureActionType="restart" RestartServiceDelayInSeconds="5" ResetPeriodInDays="1"/>`로 authoring한다. `sc.exe qfailure`에 `5000`이 찍히고, E2E가 서비스 프로세스를 강제 종료해 SCM이 실제로 다시 띄우는지 확인한다.
-  - 빌드는 `wix build -arch x64 -ext WixToolset.Util.wixext -d SourceDir=target\release -o …`로 수행하고, `installer/build-msi.ps1`이 확장 캐시(`wix extension add -g`)를 먼저 보충한다. `-arch x64`가 `ProgramFiles64Folder`와 64비트 구성 요소를 일치시킨다.
+  - 빌드는 `wix build -arch x64 -ext WixToolset.Util.wixext -d SourceDir=target\release -o …`로 수행하고, `installer/build-msi.ps1`이 확장 캐시를 먼저 보충한다. 확장은 툴셋과 같은 버전으로 고정한다 — `wix --version`에서 읽은 버전으로 `wix extension add -g WixToolset.Util.wixext/<버전>`(예: `WixToolset.Util.wixext/5.0.2`)을 추가한다(버전 없이 추가하면 최신 메이저를 받아 빌드가 WIX6101/WIX0144로 실패한다 → `KH-182`). `-arch x64`가 `ProgramFiles64Folder`와 64비트 구성 요소를 일치시킨다.
   - `MajorUpgrade AllowSameVersionUpgrades="yes"`로 같은 버전 재설치(복구 경로)를 허용하고 다운그레이드는 막는다. `MediaTemplate EmbedCab="yes"`로 단일 `.msi`를 만든다.
   - CI 스모크는 wix v4+가 **있는 경우에만** 실제 빌드를 수행하고, 없으면 `.wxs` XML well-formedness만 검사한다(러너에 WiX가 없으므로 실패시키지 않는다). ICE 검증은 Windows에서 `build-msi.ps1 -Validate`.
 - **재발 방지 주의사항**: `.wxs`를 고칠 때마다 스키마 검증을 먼저 통과시킬 것. 추측으로 고친 WiX 소스는 Windows VM에서 처음 열었을 때 실패하고, 그때는 원인과 증상이 멀리 떨어져 있다.
@@ -2700,4 +2701,18 @@
   - **값을 로그로 노출**: 등록 직전에 `BW_TRACE(… "self-protection registration version 0x%04X altitude %wZ", registration.Version, &altitude)`. CI 컴파일은 이 값이 옳다는 것을 증명하지 못하므로, VM의 `self_protect_status`(KH-171)와 함께 **실제 값**이 보여야 한다.
   - **완료 표기는 VM 뒤에**: CI는 커널 콜백을 실행하지 못한다. `docs/PROGRESS.md`는 `ObRegisterCallbacks` 런타임 성공을 `[PENDING_WINDOWS_HOST_VERIFY]`로 남긴다(빌드 통과 ≠ 등록 성공).
 - **재발 방지 주의사항**: ① `#ifndef` 폴백을 쓸 때 **이름이 실제로 있는지** 문서/헤더로 확인하라 — 추측한 이름은 폴백이 늘 적용되어 "컴파일은 되는데 동작이 다른" 상태를 만든다. ② 폴백 값은 **문서가 말하는 값**이어야 하고, 무효 값(0)이면 `C_ASSERT`로 막아라. ③ 실패를 삼키는 커널 코드는 그 실패를 **유저모드로 올려라**(KH-171의 ACK `SelfProtectStatus`) — 이번에 원인을 10분 만에 특정한 것은 그 필드 덕분이다. ④ 커널 구조체/상수의 정확성은 Tier 2(드라이버 컴파일)와 Tier 3(VM 실행)만 답한다.
+
+---
+
+### [KH-182] WiX 확장은 버전 없이 추가하지 마라 — 툴셋과 같은 버전으로 고정해야 WIX6101/WIX0144를 피한다
+
+- **작성일**: 2026-12-16
+- **관련 크레이트/파일**: `installer/build-msi.ps1`, `.github/workflows/windows-ci.yml`, `scripts/ci-smoke-windows.ps1`
+- **태그**: `#tooling` `#vm-test`
+- **상황 / 증상**: `v0.1.0` 태그의 첫 릴리즈 실행(49753219848)이 "Build the MSI" 단계에서 실패했다. 로그에는 `warning WIX6101 ... WixToolset.Util.wixext/7.0.1 is compatible with WiX v5` 뒤에 `error WIX0144`가 찍혔고, 매니페스트·서명·게시 단계는 건너뛰어져 릴리즈가 만들어지지 않았다. `installer/build-msi.ps1`을 직접 실행하는 CI 단계는 없었고, 같은 러너에서 스모크 스크립트(`scripts/ci-smoke-windows.ps1`)는 통과하고 있었다.
+- **원인**: `installer/build-msi.ps1`이 util 확장을 버전 없이 `wix extension add -g WixToolset.Util.wixext`로 추가해서 최신 메이저 7.0.1이 캐시에 받아졌고, 러너에 설치된 WiX 5.0.2가 이를 읽지 못했다(`wix build`가 확장을 불러오지 못해 WIX0144). 스모크 스크립트는 `WixToolset.Util.wixext/5.0.2`처럼 버전을 붙여 추가하고 있어서 통과했다. 버전 없이 추가하면 툴셋을 올리지 않은 사이 새 메이저가 들어오는 날 빌드가 깨진다.
+- **검증된 해결책**:
+  - `wix --version` 출력(`5.0.2+aa65968c`)에서 `+` 앞부분을 툴셋 버전으로 읽고, `wix extension add -g WixToolset.Util.wixext/<버전>`(예: `WixToolset.Util.wixext/5.0.2`)으로 추가한다. 캐시에 이미 있는지 보는 `wix extension list -g` 검사도 확장 ID와 그 버전을 함께 매칭하고, `wix`가 없을 때의 안내 문구도 버전 붙은 명령으로 적는다.
+  - 릴리즈 워크플로가 쓰는 스크립트는 CI가 **같은 명령**으로 먼저 돌린다: Windows CI의 스모크 앞에 `dotnet tool install --global wix --version 5.*` → `./installer/build-msi.ps1 -Configuration Release -ProductVersion '0.1.0.0'` 단계를 두고, MSI가 없으면 실패시킨다(PR #14, 실행 49756249442). 이 실행에서 `[msi] adding extension WixToolset.Util.wixext/5.0.2`와 `BlackWall-Setup-x64.msi` 4,730,880바이트 생성(MSI RESULT: PASS), 스모크 1,067개 어서션 PASS를 확인했다.
+- **재발 방지 주의사항**: ① 릴리즈 워크플로만 쓰는 스크립트는 CI가 같은 명령으로 한 번은 돌아야 한다 — "CI는 초록인데 릴리즈 첫 실행에서만 깨지는" 간극이 이번 실패를 가능하게 했다. ② WiX 확장은 툴셋의 주 버전과 어긋나면 WIX6101/WIX0144로 끝나므로 `WixToolset.*` 확장은 항상 `wix --version`에서 읽은 버전으로 고정하라. ③ 태그로 도는 워크플로는 **그 태그가 가리키는 커밋**의 스크립트를 쓰므로, 스크립트를 고친 뒤에는 기존 태그를 지우고 머지된 커밋에 다시 푸시해야 릴리즈가 고쳐진 스크립트로 돈다.
 
