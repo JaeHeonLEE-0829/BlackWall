@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use blackwall_core::ipc::{AlertEvent, SignalHit};
 use blackwall_core::key_scanner::{self, AesVariant};
-use blackwall_core::pipeline::{ResponseOutcome, ResponseStep};
+use blackwall_core::pipeline::{ResponseOutcome, ResponseStep, ResponseTimings};
 use blackwall_core::traits::DumpReport;
 
 /// Incident report file name.
@@ -507,8 +507,22 @@ pub struct IncidentDocument {
     pub suspended_pids: Vec<u32>,
     /// Always `false`: the responder never calls `TerminateProcess`.
     pub terminated: bool,
-    /// Detection → undefined-response latency in milliseconds.
+    /// Detection → response latency in milliseconds (the whole responder, dump included).
     pub latency_ms: u64,
+    /// Detection → freeze latency in milliseconds: `NtSuspendProcess` completed.
+    ///
+    /// The TDD's `< 150 ms` criterion, and the number a user cares about: the encryption
+    /// stopped here (issue #17, `KH-185`). `latency_ms` keeps growing after this point — the
+    /// WFP block and the dump do — which is why the two are separate fields. `0` in reports
+    /// written before this field existed.
+    #[serde(default)]
+    pub freeze_latency_ms: u64,
+    /// Per-stage durations, so a slow response says which stage was slow.
+    ///
+    /// Optional and defaulted: the report stays readable by a reader that predates it, and an
+    /// older report still parses (all zeros).
+    #[serde(default, skip_serializing_if = "timings_are_unset")]
+    pub response_timings: ResponseTimings,
     /// Quarantine directory holding this report.
     pub quarantine_dir: String,
     /// Dump summary, when a dump was written.
@@ -695,6 +709,8 @@ pub fn write_quarantine_artifacts_full(
         suspended_pids: outcome.suspended_pids(),
         terminated: false,
         latency_ms,
+        freeze_latency_ms: outcome.timings.freeze_latency_ms,
+        response_timings: outcome.timings,
         quarantine_dir: directory.display().to_string(),
         dump: dump_section,
         key_scan,
@@ -715,6 +731,15 @@ pub fn write_quarantine_artifacts_full(
         candidate_count: candidates.len(),
         truncated,
     })
+}
+
+/// `true` when every stage is zero, i.e. the report predates the per-stage timings.
+///
+/// Serde's `skip_serializing_if` needs a free function; a report without the field is what an
+/// older reader (and an older incident) looks like, so the new field does not appear until it
+/// means something.
+fn timings_are_unset(timings: &ResponseTimings) -> bool {
+    *timings == ResponseTimings::default()
 }
 
 fn dump_section(dump: &DumpReport) -> DumpSection {
@@ -851,6 +876,15 @@ mod tests {
             }),
             quarantine_dir: None,
             errors: Vec::new(),
+            timings: ResponseTimings {
+                tree_expand_ms: 1,
+                suspend_ms: 2,
+                freeze_latency_ms: 3,
+                isolate_ms: 4,
+                quarantine_ms: 0,
+                dump_ms: 6,
+                total_ms: 13,
+            },
         }
     }
 
@@ -925,6 +959,11 @@ mod tests {
         assert!(!incident.terminated);
         assert_eq!(incident.suspended_pids, vec![4242]);
         assert_eq!(incident.latency_ms, 12);
+        // Issue #17: the freeze latency is its own field, and the stages behind it are in the
+        // report so a slow response can say which stage was slow.
+        assert_eq!(incident.freeze_latency_ms, 3);
+        assert_eq!(incident.response_timings.total_ms, 13);
+        assert_eq!(incident.response_timings.dump_ms, 6);
         assert!(incident.key_scan.is_some());
         assert!(incident
             .response_steps

@@ -213,8 +213,26 @@ pub struct DetectionOutcome {
     pub artifacts: Option<ArtifactReport>,
     /// Error raised while writing the artifacts, if any (the response itself succeeded).
     pub artifact_error: Option<String>,
-    /// Detection → response latency in milliseconds.
+    /// Detection → response latency in milliseconds: the whole responder, including the dump.
+    ///
+    /// Kept because it is what the incident report has always carried, but it is **not** the
+    /// TDD's freeze criterion any more — see [`Self::freeze_latency_ms`] (issue #17).
     pub latency_ms: u64,
+    /// Detection → freeze latency in milliseconds: the moment `NtSuspendProcess` returned for
+    /// every process of the tree.
+    ///
+    /// This is the TDD's `< 150 ms` (`freeze latency`, `KH-185`). The program that was
+    /// encrypting has stopped at this point; the WFP block and the RAM dump come after and do
+    /// not delay it.
+    pub freeze_latency_ms: u64,
+    /// Wall-clock gap from the signal that reached the critical band to the responder's first
+    /// instruction, in milliseconds.
+    ///
+    /// The TDD's window starts when the canary was modified (or the score reached its
+    /// threshold), so this is the part of that window the responder cannot see: the fast path,
+    /// the scorer and the alert build. Same clock as the caller's `now_ms`, millisecond
+    /// resolution.
+    pub detect_to_respond_ms: u64,
 }
 
 impl DetectionOutcome {
@@ -875,6 +893,10 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
         let started = std::time::Instant::now();
         let response = self.pipeline.respond(&alert);
         let latency_ms = started.elapsed().as_millis() as u64;
+        // What the few milliseconds before `respond` cost: the wall clock the caller already
+        // uses, so this is the same "how long after the canary changed" a user would count.
+        let detect_to_respond_ms = now_ms.saturating_sub(signal_at_ms);
+        let freeze_latency_ms = response.timings.freeze_latency_ms;
 
         let mut artifacts = None;
         let mut artifact_error = None;
@@ -959,6 +981,8 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
             artifacts,
             artifact_error,
             latency_ms,
+            freeze_latency_ms,
+            detect_to_respond_ms,
         }))
     }
 
@@ -1623,6 +1647,13 @@ mod tests {
         assert_eq!(outcome.alert.score, 100);
         assert!(outcome.response.fully_frozen);
         assert_eq!(outcome.latency_ms, 0);
+        // A mock suspends instantly, so the freeze window is 0 ms as well; what matters is that
+        // it is a separate number taken from the responder rather than the whole pipeline.
+        assert_eq!(
+            outcome.freeze_latency_ms,
+            outcome.response.timings.freeze_latency_ms
+        );
+        assert_eq!(outcome.detect_to_respond_ms, 0);
         assert!(outcome.artifacts.is_some(), "artifacts must be written");
 
         let calls = log.calls();

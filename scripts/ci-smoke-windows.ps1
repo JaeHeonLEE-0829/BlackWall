@@ -2434,10 +2434,19 @@ Set-Content -LiteralPath $CountPath -Value ("done " + [string]$served) -Encoding
         $incidentTerminated = Get-JsonField -Document $incident -Name "terminated"
         $incidentScore = Get-JsonField -Document $incident -Name "score"
         $incidentLatency = Get-JsonField -Document $incident -Name "latency_ms"
+        $incidentFreeze = Get-JsonField -Document $incident -Name "freeze_latency_ms"
+        $incidentTimings = Get-JsonField -Document $incident -Name "response_timings"
         $incidentImage = Get-JsonField -Document $incident -Name "image_path"
         $suspendedPids = Get-JsonField -Document $incident -Name "suspended_pids"
 
-        Write-Summary ("[smoke] incident: pid=" + $incidentPid + " score=" + $incidentScore + " frozen=" + $incidentFrozen + " terminated=" + $incidentTerminated + " latency_ms=" + $incidentLatency)
+        # Issue #17: freeze_latency_ms is the suspend alone (the TDD number); latency_ms also wraps
+        # the WFP block and the dump, so both are printed and a slow dump is not read as a slow
+        # freeze. The per-stage breakdown is printed when the build has it.
+        $timingText = ""
+        if ($null -ne $incidentTimings) {
+            $timingText = " tree_ms=" + (Get-JsonField -Document $incidentTimings -Name "tree_expand_ms") + " suspend_ms=" + (Get-JsonField -Document $incidentTimings -Name "suspend_ms") + " isolate_ms=" + (Get-JsonField -Document $incidentTimings -Name "isolate_ms") + " dump_ms=" + (Get-JsonField -Document $incidentTimings -Name "dump_ms")
+        }
+        Write-Summary ("[smoke] incident: pid=" + $incidentPid + " score=" + $incidentScore + " frozen=" + $incidentFrozen + " terminated=" + $incidentTerminated + " latency_ms=" + $incidentLatency + " freeze_latency_ms=" + $incidentFreeze + $timingText)
         Write-Summary ("[smoke] incident image_path=" + $incidentImage + " suspended_pids=" + ($suspendedPids -join ","))
         Assert-True -Condition ($incidentPid -eq $simPid) -Message ("incident pid matches the simulator pid (" + $simPid + ")") | Out-Null
         Assert-True -Condition ($incidentFrozen -eq $true) -Message "incident reports frozen=true" | Out-Null

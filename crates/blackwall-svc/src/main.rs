@@ -100,6 +100,12 @@ const EXIT_PIPE_UNCHECKED: u8 = 4;
 /// said nothing).
 const EXIT_IPC_LANE_UNSERVED: u8 = 5;
 
+/// How often the `memory` line is written while the service idles.
+///
+/// Five minutes, not the 30 s of `state_caps`: a memory budget is a fact that changes when a
+/// feature loads, not an event stream, and a run of weeks must not spend its 8 MiB log on it.
+const MEMORY_LOG_INTERVAL_S: u64 = 300;
+
 /// `--intel-rules-check <INTEL_DIR>`: load the installed rule bundle the way a start-up does.
 ///
 /// Exit code is 0 whenever the answer is one the caller can read (including "the built-in
@@ -1886,6 +1892,9 @@ pub(crate) fn run_service_loop(
             ),
         ],
     );
+    // What this start-up cost, with every feature already on: the baseline a later number is
+    // compared against (issue #17).
+    log_memory(&logger, "ready");
 
     // 6. Detection loop. The pipe thread shares the runtime through `ServiceState`.
     let mut events = Vec::new();
@@ -1913,6 +1922,8 @@ pub(crate) fn run_service_loop(
     // A service that runs for weeks must show a flat memory line, and a swapped binary at an
     // allowlisted path must reach the log rather than only the counter (hardening wave 6).
     let mut last_state_caps = Instant::now();
+    // The memory line has its own, slower cadence: it is a budget fact, not an event.
+    let mut last_memory = Instant::now();
     // Program update: the first check waits a minute so a start-up never blocks on a network
     // timeout; after that the policy's interval decides.
     let mut next_app_update = Instant::now() + Duration::from_secs(60);
@@ -2192,6 +2203,10 @@ pub(crate) fn run_service_loop(
                 &logger,
             );
             logger.info("app_update_cycle", &[("outcome", outcome.summary())]);
+            // The first cycle is the largest single step this service takes in Working Set: it
+            // maps the TLS stack (winhttp/secur32/crypt32) that was not loaded before (issue
+            // #17, `KH-186`). Saying so here is what lets a memory number be read.
+            log_memory(&logger, "app_update");
             if outcome.wants_stop() {
                 // The installer is running and will stop this service itself. Starting the
                 // supervisor *before* the clean shutdown gives it a process that outlives us
@@ -2244,6 +2259,11 @@ pub(crate) fn run_service_loop(
                     ],
                 );
             }
+        }
+
+        if last_memory.elapsed() >= Duration::from_secs(MEMORY_LOG_INTERVAL_S) {
+            last_memory = Instant::now();
+            log_memory(&logger, "idle");
         }
 
         // Bounded state and the allowlist audit, every 30 s (hardening wave 6).
@@ -2962,6 +2982,14 @@ fn log_detection(logger: &Arc<Logger>, outcome: &DetectionOutcome) {
                     .join(","),
             ),
             ("latency_ms", outcome.latency_ms.to_string()),
+            // Issue #17: the TDD's window ends when the suspend returned, so the log says that
+            // number on its own instead of leaving it to be guessed from the whole response.
+            ("freeze_latency_ms", outcome.freeze_latency_ms.to_string()),
+            (
+                "detect_to_respond_ms",
+                outcome.detect_to_respond_ms.to_string(),
+            ),
+            ("timings", outcome.response.timings.summary()),
         ],
     );
 
@@ -3028,6 +3056,66 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// Logs the service's own memory as the three numbers a budget needs.
+///
+/// The VM reported 20.21 MB of Working Set on 2026-12-14 and 26.95 MB on 2026-12-16 for the
+/// same kind of idle service, and a single number at the end of a run could not say whether the
+/// product had grown or whether more of the same image was simply resident (issue #17,
+/// `KH-186`). So the service says it itself, at the three moments that can move it: `ready`,
+/// after a program-update cycle (the first one maps the TLS stack: winhttp/secur32/crypt32),
+/// and every five minutes. `ws_mb` is every resident page, `ws_private_mb` is the resident part
+/// nobody else owns, and `private_mb` is what was committed.
+fn log_memory(logger: &Arc<Logger>, phase: &str) {
+    let Some((ws, ws_private, private)) = memory_snapshot() else {
+        return;
+    };
+    logger.info(
+        "memory",
+        &[
+            ("phase", phase.to_string()),
+            ("ws_mb", format!("{ws:.2}")),
+            ("ws_private_mb", format!("{ws_private:.2}")),
+            ("private_mb", format!("{private:.2}")),
+        ],
+    );
+}
+
+/// `(working set MiB, working set private MiB, private bytes MiB)` of this process.
+#[cfg(windows)]
+fn memory_snapshot() -> Option<(f64, f64, f64)> {
+    use windows::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
+    };
+    use windows::Win32::System::Threading::GetCurrentProcess;
+
+    let mut counters = PROCESS_MEMORY_COUNTERS_EX2 {
+        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
+        ..Default::default()
+    };
+    // `EX2` extends the `PROCESS_MEMORY_COUNTERS` layout and `cb` tells the API which one it
+    // got, so the cast is the documented way to ask for the extended answer.
+    let asked = unsafe {
+        GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            (&mut counters as *mut PROCESS_MEMORY_COUNTERS_EX2).cast::<PROCESS_MEMORY_COUNTERS>(),
+            counters.cb,
+        )
+    };
+    asked.ok()?;
+    let mib = |bytes: usize| (bytes as f64) / (1024.0 * 1024.0);
+    Some((
+        mib(counters.WorkingSetSize),
+        mib(counters.PrivateWorkingSetSize),
+        mib(counters.PrivateUsage),
+    ))
+}
+
+/// Memory sampling needs `psapi`; the Linux tests have no such thing and no budget to keep.
+#[cfg(not(windows))]
+fn memory_snapshot() -> Option<(f64, f64, f64)> {
+    None
 }
 
 /// Directory of the running executable, used by tooling and the installer.
