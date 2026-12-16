@@ -93,9 +93,7 @@ function Get-ScriptAst {
         # so the token that actually broke the parse is usually in the last few lines reported.
         $report = @()
         foreach ($parseError in $parseErrors) {
-            $lineNumber = $parseError.Extent.StartLineNumber
-            $lineText = [string]$parseError.Extent.StartLineNumber
-            $report += ("line " + $lineNumber + ": " + $parseError.Message)
+            $report += ("line " + $parseError.Extent.StartLineNumber + ": " + $parseError.Message)
         }
         throw ("could not parse " + $Path + " (" + $parseErrors.Count + " error(s)): " + ($report -join " | "))
     }
@@ -115,31 +113,6 @@ function Get-MatchCount {
     return ([regex]::Matches($Text, $Pattern)).Count
 }
 
-function Get-FunctionTextByLines {
-    # The same text the parser would hand out, found without a parser: from the `function <Name> {`
-    # line to the first line that is exactly `}` (a nested block is indented, so the first such
-    # line closes the function). Needed for a carrier the running host cannot parse at all - see
-    # the note on ci-smoke-windows.ps1 in the carrier table.
-    param([string]$Path, [string]$Name)
-    $raw = Get-Content -Path $Path -Raw
-    $newline = "`n"
-    if ($raw -match "`r`n") { $newline = "`r`n" }
-    $lines = @($raw -split "`r?`n")
-    $opener = "function " + $Name + " {"
-    $start = -1
-    for ($index = 0; $index -lt $lines.Count; $index++) {
-        if ($lines[$index] -eq $opener) { $start = $index; break }
-    }
-    if ($start -lt 0) { return "" }
-    $end = -1
-    for ($index = $start + 1; $index -lt $lines.Count; $index++) {
-        if ($lines[$index] -eq "}") { $end = $index; break }
-    }
-    if ($end -lt 0) { return "" }
-    $block = @()
-    for ($index = $start; $index -le $end; $index++) { $block += $lines[$index] }
-    return ($block -join $newline)
-}
 
 function Invoke-Case {
     # One call through the helper, with the exception recorded instead of thrown.
@@ -172,15 +145,10 @@ if (-not (Test-Path $script:workDir)) {
 
 # ---------------------------------------------------------------- 1. one text in every script
 
-# `Required` = this host must be able to parse the file. driver-verify.ps1 and run-e2e.ps1 are
-# the two scripts a VM operator runs under Windows PowerShell 5.1, so a 5.1 parse failure there is
-# a defect. ci-smoke-windows.ps1 runs under pwsh in CI only; its helper text still has to be the
-# same text (it is read line by line when the host cannot parse it), but a 5.1 parse failure of
-# that whole 6,600-line script is a separate finding, not a reason to doubt this fix.
 $carriers = @(
-    @{ Name = "driver-verify.ps1"; Path = (Join-Path $scriptRoot "driver-verify.ps1"); Required = $true },
-    @{ Name = "run-e2e.ps1"; Path = (Join-Path $scriptRoot "run-e2e.ps1"); Required = $true },
-    @{ Name = "ci-smoke-windows.ps1"; Path = (Join-Path (Join-Path $RepoRoot "scripts") "ci-smoke-windows.ps1"); Required = $false }
+    @{ Name = "driver-verify.ps1"; Path = (Join-Path $scriptRoot "driver-verify.ps1") },
+    @{ Name = "run-e2e.ps1"; Path = (Join-Path $scriptRoot "run-e2e.ps1") },
+    @{ Name = "ci-smoke-windows.ps1"; Path = (Join-Path (Join-Path $RepoRoot "scripts") "ci-smoke-windows.ps1") }
 )
 
 $texts = @()
@@ -190,38 +158,15 @@ foreach ($carrier in $carriers) {
         continue
     }
     $ast = $null
-    $parseError = ""
     try {
         $ast = Get-ScriptAst -Path $carrier.Path
     } catch {
-        $parseError = $_.Exception.Message
-    }
-    $text = ""
-    if ($null -ne $ast) {
-        $text = Get-FunctionText -Ast $ast -Name "Invoke-NativeCaptured"
-        Add-Result ($text.Length -gt 0) ("carrier " + $carrier.Name + " defines Invoke-NativeCaptured") ("chars=" + $text.Length) | Out-Null
-    } elseif ($carrier.Required) {
-        Add-Result $false ("carrier " + $carrier.Name + " parses under " + $hostLabel) $parseError | Out-Null
+        Add-Result $false ("carrier " + $carrier.Name + " parses under " + $hostLabel) $_.Exception.Message | Out-Null
         continue
-    } else {
-        Write-Info ("carrier " + $carrier.Name + " does not parse under " + $hostLabel + "; its helper text is read line by line instead (" + $parseError + ")")
-        # Follow-up probe: is the 5.1 parse failure about the file's characters outside ASCII?
-        $asciiPath = Join-Path $script:workDir "carrier-ascii.ps1"
-        $asciiText = [regex]::Replace((Get-Content -Path $carrier.Path -Raw), "[^\x00-\x7F]", "x")
-        Set-Content -Path $asciiPath -Value $asciiText -Encoding utf8
-        $asciiParses = $true
-        try {
-            $null = Get-ScriptAst -Path $asciiPath
-        } catch {
-            $asciiParses = $false
-        }
-        Write-Info ("the same file with every character outside ASCII replaced parses under " + $hostLabel + ": " + $asciiParses)
-        Remove-Item -Path $asciiPath -Force -ErrorAction SilentlyContinue
-        $text = Get-FunctionTextByLines -Path $carrier.Path -Name "Invoke-NativeCaptured"
-        Add-Result ($text.Length -gt 0) ("carrier " + $carrier.Name + " carries the helper text") ("chars=" + $text.Length + " read without the parser") | Out-Null
     }
+    $text = Get-FunctionText -Ast $ast -Name "Invoke-NativeCaptured"
     $definitions = Get-MatchCount -Text (Get-Content -Path $carrier.Path -Raw) -Pattern '(?m)^function Invoke-NativeCaptured \{'
-    Add-Result ($definitions -eq 1) ("carrier " + $carrier.Name + " defines Invoke-NativeCaptured once") ("definitions=" + $definitions) | Out-Null
+    Add-Result (($text.Length -gt 0) -and ($definitions -eq 1)) ("carrier " + $carrier.Name + " defines Invoke-NativeCaptured once") ("definitions=" + $definitions + " chars=" + $text.Length) | Out-Null
     if ($text.Length -gt 0) { $texts += @{ Name = $carrier.Name; Text = ($text -replace "\r\n", "`n") } }
 }
 
@@ -328,7 +273,7 @@ Add-Result ((($probe.ExitCode) -eq 0) -and ($probe.Output -match "count=3") -and
 
 function Test-CallSites {
     # The trap came back once as a single line; this holds every site to the helper.
-    param([string]$Name, [string]$Path, [bool]$Required = $true)
+    param([string]$Name, [string]$Path)
     if (-not (Test-Path $Path)) {
         Add-Result $false ($Name + " is readable") $Path | Out-Null
         return ""
@@ -338,17 +283,10 @@ function Test-CallSites {
     try {
         $ast = Get-ScriptAst -Path $Path
     } catch {
-        if ($Required) {
-            Add-Result $false ($Name + " parses") $_.Exception.Message | Out-Null
-        }
-        $ast = $null
+        Add-Result $false ($Name + " parses") $_.Exception.Message | Out-Null
+        return $raw
     }
-    $helperText = ""
-    if ($null -ne $ast) {
-        $helperText = Get-FunctionText -Ast $ast -Name "Invoke-NativeCaptured"
-    } else {
-        $helperText = Get-FunctionTextByLines -Path $Path -Name "Invoke-NativeCaptured"
-    }
+    $helperText = Get-FunctionText -Ast $ast -Name "Invoke-NativeCaptured"
     $rest = $raw
     if ($helperText.Length -gt 0) { $rest = $raw.Replace($helperText, "") }
     $left = Get-MatchCount -Text $rest -Pattern '(?m)^[ \t]*[^#\r\n]*&\s[^\r\n]*2>&1'
@@ -358,7 +296,7 @@ function Test-CallSites {
 
 $driverText = Test-CallSites -Name "driver-verify.ps1" -Path (Join-Path $scriptRoot "driver-verify.ps1")
 $e2eText = Test-CallSites -Name "run-e2e.ps1" -Path (Join-Path $scriptRoot "run-e2e.ps1")
-$smokeText = Test-CallSites -Name "ci-smoke-windows.ps1" -Path (Join-Path (Join-Path $RepoRoot "scripts") "ci-smoke-windows.ps1") -Required $false
+$smokeText = Test-CallSites -Name "ci-smoke-windows.ps1" -Path (Join-Path (Join-Path $RepoRoot "scripts") "ci-smoke-windows.ps1")
 
 if (-not [string]::IsNullOrWhiteSpace($driverText)) {
     Add-Result ($driverText -match 'Invoke-NativeCaptured -FilePath "taskkill\.exe" -Arguments @\("/F", "/PID", \$script:svcProcess\.Id\)') "driver-verify.ps1 sends taskkill /F through the helper (issue #15 line 881)" | Out-Null

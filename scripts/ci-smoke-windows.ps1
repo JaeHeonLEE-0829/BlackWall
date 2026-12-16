@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     BlackWall Windows smoke verification: canary write -> freeze -> dump -> key recovery.
 
@@ -79,6 +79,12 @@
     `-Encoding utf8`, and every native call checked through `Invoke-NativeCaptured`, which
     returns the exit code and the merged output instead of letting a standard error end the
     script (issue #15, KH-183).
+
+    This file is saved as UTF-8 **with a BOM**, unlike the other scripts: Windows PowerShell 5.1
+    reads a BOM-less file as ANSI, and the Korean strings below then decode into characters the
+    parser cannot follow - measured as 11 parse errors from line 743, none of them a real defect
+    (issue #15 follow-up, KH-183). `Test-NativeCapture.ps1` runs under 5.1 and fails if the BOM
+    goes away.
 
 .PARAMETER SandboxDir
     Throwaway directory the simulator is allowed to touch. Must be created by this script;
