@@ -111,6 +111,22 @@ jobs:
         if: steps.cargo_check.outputs.has_cargo == 'true'
         run: cargo build --workspace --release
 
+      - name: Build the MSI the way the release workflow does
+        if: steps.cargo_check.outputs.has_cargo == 'true'
+        shell: pwsh
+        run: |
+          # release.yml builds its MSI with installer/build-msi.ps1 on a runner that has never
+          # seen WiX. Nothing else in CI ran that script, so its first failure was a release
+          # (v0.1.0: WIX0144, an unpinned util extension). These are the same two commands,
+          # run before the smoke script installs WiX its own way.
+          dotnet tool install --global wix --version 5.*
+          if ($LASTEXITCODE -ne 0) { throw "dotnet tool install wix failed (exit $LASTEXITCODE)" }
+          ./installer/build-msi.ps1 -Configuration Release -ProductVersion '0.1.0.0'
+          if ($LASTEXITCODE -ne 0) { throw "build-msi.ps1 failed (exit $LASTEXITCODE)" }
+          $msi = Get-ChildItem -Path installer -Filter *.msi -Recurse | Select-Object -First 1
+          if ($null -eq $msi) { throw "build-msi.ps1 produced no MSI" }
+          Write-Output ("msi=" + $msi.FullName + " bytes=" + $msi.Length)
+
       - name: Run Windows CI smoke verification (if present)
         if: steps.cargo_check.outputs.has_cargo == 'true' && hashFiles('scripts/ci-smoke-windows.ps1') != ''
         shell: pwsh
