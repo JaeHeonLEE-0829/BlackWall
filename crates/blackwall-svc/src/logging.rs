@@ -127,6 +127,12 @@ impl Logger {
 /// Split out of [`Logger::write`] so the one caller that has no logger — the SCM stop thread,
 /// which outlives a force-finished service loop (hardening wave 16) — writes the *same* shape
 /// instead of its own private one.
+///
+/// A value is quoted only when it contains a space, `=` or is empty. Readers of this file —
+/// `scripts/vm-test/run-e2e.ps1`, `scripts/ci-smoke-windows.ps1`, `driver-verify.ps1` and the
+/// support bundle — therefore have to accept both `key=value` and `key="value with spaces"`; a
+/// pattern that only matches the quoted form silently loses the reason on exactly the errors that
+/// have no spaces in them (`detail=EtwNativeError(AlreadyExist)`, issue #11, KH-179).
 fn format_line(stamp: &str, level: &str, event: &str, fields: &[(&str, String)]) -> String {
     let mut line = format!("[svc] t={stamp} level={level} msg=\"{}\"", sanitize(event));
     for (key, value) in fields {

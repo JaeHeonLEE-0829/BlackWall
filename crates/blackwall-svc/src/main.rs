@@ -1679,24 +1679,29 @@ pub(crate) fn run_service_loop(
     let mut etw_session = if config.etw {
         match etw::windows_impl::KernelEtwSession::start(etw_queue.clone()) {
             Ok(session) => {
-                logger.info(
-                    "etw_started",
-                    &[
-                        ("session", etw::windows_impl::TRACE_NAME.to_string()),
-                        (
-                            "providers",
-                            format!(
-                                "{}, {}",
-                                etw::KERNEL_PROCESS_PROVIDER,
-                                etw::KERNEL_FILE_PROVIDER
-                            ),
+                let mut fields = vec![
+                    ("session", etw::windows_impl::TRACE_NAME.to_string()),
+                    (
+                        "providers",
+                        format!(
+                            "{}, {}",
+                            etw::KERNEL_PROCESS_PROVIDER,
+                            etw::KERNEL_FILE_PROVIDER
                         ),
-                        (
-                            "file_keywords",
-                            format!("0x{:x}", etw::KERNEL_FILE_KEYWORDS),
-                        ),
-                    ],
-                );
+                    ),
+                    (
+                        "file_keywords",
+                        format!("0x{:x}", etw::KERNEL_FILE_KEYWORDS),
+                    ),
+                ];
+                // A takeover means a previous consumer was killed without closing its trace
+                // (KH-175) and kernel telemetry was missing until this start. It is a `warn`
+                // only in the sense that the previous shutdown was not clean, so it rides on
+                // the `etw_started` line instead of a second event.
+                if session.took_over_stale() {
+                    fields.push(("took_over_stale", "true".to_string()));
+                }
+                logger.info("etw_started", &fields);
                 Some(session)
             }
             Err(err) => {

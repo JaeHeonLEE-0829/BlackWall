@@ -198,6 +198,9 @@
 | [KH-176](#kh-176-자식-프로세스의-준비는-시간이-아니라-조건으로-기다려라--고정-start-sleep은-러너가-느린-날-거짓-실패를-만든다) | 자식 프로세스의 준비는 시간이 아니라 **조건**으로 기다려라 — 고정 `Start-Sleep`은 러너가 느린 날 거짓 실패를 만든다 | `scripts/ci-smoke-windows.ps1`(파이프 사칭 검사, 잠금 폴더 검사) | `#test` `#tooling` `#powershell` | 2026-12-14 |
 | [KH-177](#kh-177-best-effort-락은-락이-아니다--배타성은-커널에게-맡기고-재읽기-검증으로-상호배제를-대신하지-마라) | best-effort 락은 락이 아니다 — 배타성은 커널에게 맡기고, 재읽기 검증으로 상호배제를 대신하지 마라 | `crates/blackwall-core/src/atomic.rs`(`FileLock`), `crates/blackwall-svc/src/allowlist.rs`(`persist`) | `#concurrency` `#rust` `#test` | 2026-12-15 |
 | [KH-178](#kh-178-테스트는-자기가-시작하지-않은-프로세스를-죽이지-않는다--픽스처-pid에-terminateprocess를-부르면-ci-스텝이-통째로-죽는다) | 테스트는 자기가 시작하지 않은 프로세스를 죽이지 않는다 — 픽스처 PID에 `TerminateProcess`를 부르면 CI 스텝이 통째로 죽는다 | `crates/blackwall-sim/src/watchdog_scenario.rs`(`run_with_killer`), `crates/blackwall-sim/src/scenario.rs` | `#test` `#ci` `#windows-api` | 2026-12-15 |
+| [KH-179](#kh-179-같은-이름의-etw-세션은-프로세스보다-오래-산다--alreadyexist면-멈추고-한-번만-다시-시작하되-판정이-사유를-읽게-하라) | 같은 이름의 ETW 세션은 프로세스보다 오래 산다 — `AlreadyExist`면 멈추고 **한 번만** 다시 시작하되, 판정이 사유를 읽게 하라 | `crates/blackwall-svc/src/etw.rs`(`start_recovering_stale`), `crates/blackwall-svc/src/main.rs`(`etw_started`), `scripts/vm-test/run-e2e.ps1`, `scripts/ci-smoke-windows.ps1`(logman) | `#etw` `#windows-api` `#tooling` | 2026-12-16 |
+| [KH-180](#kh-180-powershell-목록-반환은-한-모양만--로-정규화하고-return-arr를-겹치지-마라) | PowerShell 목록 반환은 **한 모양만** — `@()`로 정규화하고 `return ,$arr`를 겹치지 마라 | `scripts/vm-test/run-e2e.ps1`(`Get-BlackWallProducts`), `scripts/vm-test/Test-RunE2eHelpers.ps1` | `#powershell` `#tooling` `#vm-test` | 2026-12-16 |
+| [KH-181](#kh-181-없는-매크로-이름의-ifndef-폴백은-0이-되어-기능을-조용히-끈다--wdk-상수는-이름을-확인하고-폴백은-문서-값으로) | 없는 매크로 이름의 `#ifndef` 폴백은 0이 되어 기능을 조용히 끈다 — WDK 상수는 이름을 확인하고, 폴백은 문서 값으로 | `driver/blackwall_flt/blackwall_selfprotect.c`(`ObCallbackRegistrationVersion` → `OB_FLT_REGISTRATION_VERSION`), `scripts/vm-test/driver-verify.ps1` | `#kernel` `#windows-api` `#security` | 2026-12-16 |
 
 ---
 
@@ -770,7 +773,7 @@
   - **제네릭 별칭 처리**: `MAXIMUM_ALLOWED`/`GENERIC_ALL`/`GENERIC_WRITE`/`GENERIC_READ`/`GENERIC_EXECUTE`는 나중에 구체 권한으로 매핑되므로, 해당 비트를 지우고 `PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE | READ_CONTROL`만 남긴다. 이걸 빼먹으면 `PROCESS_ALL_ACCESS` 요청이 그대로 통과해 보호가 무력화된다.
   - **데코이는 보호하지 않는다**: 데코이의 죽음이 신호이므로, 보호하면 탐지가 사라진다.
   - **등록 실패는 치명적이지 않다**: `ObRegisterCallbacks`가 실패해도 파일 필터는 계속 동작하고, `BW_POLICY_ACK.Flags`의 `BW_ACK_FLAG_SELF_PROTECTED` 비트로 서비스에 알린다(서비스 로그에 `self_protected=false`).
-  - 등록 Version은 `ObCallbackRegistrationVersion`인데 **WDK 10.0.26100 헤더에는 이 상수가 없다**. `#ifndef` 폴백으로 0을 정의한다(유일한 지원 값).
+  - 등록 Version은 **`OB_FLT_REGISTRATION_VERSION`**(= `OB_FLT_REGISTRATION_VERSION_0100`, `0x0100`)이다. `wdm.h`가 정의하고, Microsoft Learn의 `OB_CALLBACK_REGISTRATION` 문서도 이 값을 쓰라고 하며, WDK의 `general/obcallback` 샘플도 그대로 쓴다. **0은 지원 값이 아니다** — `ObRegisterCallbacks`는 그 밖의 값을 `STATUS_INVALID_PARAMETER(0xC000000D)`로 거절한다. 2026-12-11에 이 자리에 "헤더에 그 상수가 없으니 `#ifndef` 폴백으로 0을 정의한다(유일한 지원 값)"이라고 적은 것은 **틀린 기록**이고, 그 폴백이 VM 실측(이슈 #12)에서 자기 보호를 통째로 껐다 → `KH-181`.
 - **재발 방지 주의사항**: 핸들 보호를 넣은 뒤에는 반드시 `sc stop`(성공해야 함)·`sc start`·MSI 제거·`taskkill /F`(실패해야 함)를 **한 세트로** 검증하라. `PsGetProcessImageFileName`은 문서화되지 않은 export이므로, 다른 방법(SID/토큰 검사)으로 대체 가능한지 여지를 남겨 두고 예외 판단은 한 함수에 모아 둔다.
 
 ### [KH-042] 프리-라이트 차단의 본체는 `IRP_MJ_CREATE` 게이트다 — WRITE와 SET_INFORMATION은 보조이다
@@ -2540,7 +2543,7 @@
   - 전제가 깨진 판정은 FAIL이 아니라 **SKIP + 이유**로 남긴다 — `taskkill`이 서비스를 끝냈으면 스레드·정상 종료·`flt_blocked`는 답할 수 없고, 그 사실을 detail에 적는다. 서비스가 남긴 `shutdown` 요약 줄의 유무로 카운터를 읽을지 정한다.
   - 설치처럼 **다음 단계가 부작용으로 성공 조건을 만들어 주는** 경우, 그 단계의 종료 코드를 **독립된 판정**으로 세우고 실패하면 다음 단계로 가지 않는다(정리 함수를 먼저 호출한다).
   - 정리 함수는 **멱등**하게(언로드 → `sc delete` → 키 → 파일) 만들고 실패 경로 셋이 같이 쓴다. `exit 1` 앞에서 정리하지 않으면 다음 실행이 앞 실험의 잔해 위에서 시작한다.
-- **재발 방지 주의사항**: ① 새 판정을 넣을 때 **일부러 틀린 로그**(패턴이 없는 로그)로 FAIL이 나는지 먼저 확인하라 — 이 스크립트의 PASS 세 건은 그 확인이 없어서 통과했다. ② 로그 형식을 바꾸면 스크립트 패턴을 같은 커밋에서 고쳐라(`logging.rs`의 `format_line`이 유일한 원본이다). ③ `-or`/`-and`로 여러 줄을 묶지 말고, 묶어야 하면 괄호로 감싼 뒤 결과 타입을 `[bool]`로 명시하라. ④ "프로세스가 살아 있다"를 전제한 판정 앞에는 생존 확인을 두고, 아니면 SKIP으로 내려라. ⑤ `bcdedit`의 `testsigning` 값은 빌드에 따라 `On`/`Off` 또는 `Yes`/`No`다 — 둘 다 접어서 비교하라(이슈 #9-8).
+- **재발 방지 주의사항**: ① 새 판정을 넣을 때 **일부러 틀린 로그**(패턴이 없는 로그)로 FAIL이 나는지 먼저 확인하라 — 이 스크립트의 PASS 세 건은 그 확인이 없어서 통과했다. ② 로그 형식을 바꾸면 스크립트 패턴을 같은 커밋에서 고쳐라(`logging.rs`의 `format_line`이 유일한 원본이다). ③ `-or`/`-and`로 여러 줄을 묶지 말고, 묶어야 하면 괄호로 감싼 뒤 결과 타입을 `[bool]`로 명시하라. ④ "프로세스가 살아 있다"를 전제한 판정 앞에는 생존 확인을 두고, 아니면 SKIP으로 내려라. ⑤ `bcdedit`의 `testsigning` 값은 빌드에 따라 `On`/`Off` 또는 `Yes`/`No`다 — 둘 다 접어서 비교하라(이슈 #9-8). ⑥ **반대 방향의 함정도 있다**: `logging.rs`는 값에 공백·`=`가 없으면 **따옴표 없이** 쓴다(`detail=EtwNativeError(AlreadyExist)`). 패턴을 `detail="([^"]*)"`로만 쓰면 정확히 *공백 없는 사유*를 놓쳐 VM의 FAIL 줄에 이유가 붙지 않는다(이슈 #11). 둘 다 읽어라 — `'detail=(?:"(?<quoted>[^"]*)"|(?<bare>[^\s"]+))'`(2026-12-16, `KH-179`).
 
 ### [KH-171] 커널의 실패 이유를 유저모드로 가져오는 가장 싼 방법 — ACK 끝에 `NTSTATUS`를 싣고 앞으로만 늘린다
 
@@ -2595,10 +2598,11 @@
   - 두 번째 함정은 **환경**이다: CI가 5.1 검사를 위해 `powershell.exe`를 띄우면 자식이 부모(pwsh 7)의 `PSModulePath`를 물려받고, 5.1은 PS7의 .NET Core 모듈 복사본(`Microsoft.PowerShell.Security`)을 찾아 **로드하지 못한다**. 첫 실행에서 `Set-Acl`/`Get-Acl`이 이것 때문에 실패했고, 그 실패는 제품 결함이 아니라 실행 환경 결함이었다.
 - **검증된 해결책**:
   - 함수는 `return ,$found`로 **배열 자체**를 돌려주고, 호출부도 `@(Get-BlackWallProducts)`로 감싼다. 둘을 함께 두면 한쪽을 나중에 지워도 다른 쪽이 버틴다. 0건일 때는 `@($null).Count = 0`이 답이므로 호출부 `@()`가 반드시 필요하다.
+  - **2026-12-16 정정(이슈 #11)**: 위 문장의 **"둘을 함께"는 틀렸다**. `return ,$arr`가 낸 배열 하나를 호출부 `@()`가 **원소 하나로 감싸므로** `@(,array).Count`는 0건에서도 2건에서도 **1**이다. 그래서 VM은 빈 ARP를 `entries=1`로 FAIL했고 "major upgrade leaves exactly one product entry"는 항상 PASS였다(pwsh 7.5 실측: 옛 모양 `1/1/1`, 새 모양 `0/1/2`). **한쪽만 고른다** — 함수는 `return $found`처럼 그대로 돌려주고 모든 호출부가 `@(...)`로 정규화한다. 이 짝을 헬퍼 시험이 스크립트가 **실제로 쓰는 호출 모양**으로 0·1·2건을 세어 고정한다 → `KH-180`.
   - 헬퍼는 `-Roots`를 받아 테스트가 HKCU의 임시 키를 씨앗으로 쓸 수 있게 한다(실기 HKLM을 읽지 않고도 0/1/2건을 모두 재현).
   - 5.1 자식은 `[Environment]::GetEnvironmentVariable("PSModulePath","Machine")` 값으로 실행하고, 끝나면 부모 값을 복원한다(`Start-Process` 직전에 `$env:PSModulePath`를 바꾸고 `finally`에서 되돌린다 — `-Command` 문자열 인용 문제를 피하는 가장 단순한 방법).
   - 테스트를 **두 호스트에서 모두** 돌린다: `powershell.exe`(5.1)와 pwsh 7. 한쪽만 통과하면 고친 것이 아니다. 실측: 5.1 → `checks=32 pass=32`, pwsh 7.6.10 → `checks=32 pass=32`. 1요소 케이스는 5.1에서 `count=1 type=Object[]`로 확인된다.
-- **재발 방지 주의사항**: ① 함수가 "목록"을 돌려주면 `return ,$list` + 호출부 `@()`를 습관으로 삼아라. ② VM에서만 도는 스크립트의 결함은 CI가 **구조적으로** 볼 수 없다 — 그래서 그 스크립트의 헬퍼를 CI가 추출해 두 호스트에서 실행해야 한다. ③ 5.1을 자식으로 띄울 때는 `PSModulePath`를 기계 값으로 되돌려라. ④ `.Count`가 `$null`인지 0인지로 분기하지 말고 `@(...)`로 정규화하라.
+- **재발 방지 주의사항**: ① 함수가 "목록"을 돌려주면 호출부에서만 `@()`로 정규화하라(`return ,$list`를 **덧붙이면 0건과 2건이 1건이 된다** — 2026-12-16 정정, `KH-180`). ② VM에서만 도는 스크립트의 결함은 CI가 **구조적으로** 볼 수 없다 — 그래서 그 스크립트의 헬퍼를 CI가 추출해 두 호스트에서 실행해야 한다. ③ 5.1을 자식으로 띄울 때는 `PSModulePath`를 기계 값으로 되돌려라. ④ `.Count`가 `$null`인지 0인지로 분기하지 말고 `@(...)`로 정규화하라.
 
 ### [KH-175] ETW 소비자를 강제 종료하면 커널 세션이 남는다 — `--max-seconds`로 스스로 끝내게 하라
 
@@ -2652,3 +2656,48 @@
   - 실패 경로도 테스트한다: kill이 오류를 돌려주면 그 이유가 반환되고 **보고서는 디스크에 남는다**(서비스는 디코이가 사라진 순간 그 보고서를 읽는다).
   - **테스트가 만든 자원은 테스트가 닫는다**: 시나리오 테스트는 디코이 핸들을 쥔 채 `remove_dir_all`을 불렀고, Windows는 열린 파일을 지우지 못하므로 매 실행마다 `%TEMP%`에 12 KiB 고엔트로피 파일과 `.locked` 컨테이너가 남았다(다음 실행의 스캐너가 주울 쓰레기). 핸들을 먼저 비우고 지운다.
 - **재발 방지 주의사항**: ① PID는 **소유권 증명이 아니다** — 테스트 픽스처의 PID로 프로세스 API를 부르지 마라. 부를 수밖에 없다면 함수를 주입해 테스트가 기록만 하게 하라. ② "테스트 결과 줄이 없이 exit 1"은 제품 실패가 아니라 **프로세스 수준 중단**의 신호다(외부 kill·abort). 그때는 출력이 잘린 지점에서 *진행 중이던 테스트*를 지목하라 — 마지막 `ok` 다음의 것이 범인이다. ③ 남의 PID를 만질 수 있는 테스트는 CI에서 간헐적으로만 터지고 원인 추적에 가장 오래 걸린다. ④ Windows에서 열린 파일은 지워지지 않는다 — 온도 폴더를 쓰는 테스트는 핸들 먼저 닫고 지워라.
+
+### [KH-179] 같은 이름의 ETW 세션은 프로세스보다 오래 산다 — `AlreadyExist`면 멈추고 **한 번만** 다시 시작하되, 판정이 사유를 읽게 하라
+
+- **작성일**: 2026-12-16
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/etw.rs`(`start_recovering_stale`·`StartFailure`·`KernelEtwSession`), `crates/blackwall-svc/src/main.rs`(`etw_started`의 `took_over_stale=true`), `scripts/vm-test/run-e2e.ps1`(ETW 판정·`etw_` 줄 출력), `scripts/ci-smoke-windows.ps1`(logman으로 같은 이름을 미리 점유), `crates/blackwall-svc/src/logging.rs`(`format_line` 주석)
+- **상황 / 증상**: VM 재시험(main `7fee116`, 이슈 #11)에서 `checks=97 pass=95`로 **`FAIL [runtime] kernel ETW session started - msg=etw_started (Kernel-Process + Kernel-File)`**가 났다. FAIL 줄에 **사유가 없었고**(스크립트 기본 문구가 그대로 찍혔다), 같은 커밋의 CI 스모크는 초록이었다. 제품 입장에서는 커널 텔레미터(정확한 PID 귀속)가 그 실행 내내 꺼져 있었다는 뜻이다.
+- **원인 두 겹**:
+  1. **세션은 프로세스보다 오래 산다**: ETW 세션은 소비자가 `CloseTrace`(정상 종료)로 닫아야 사라지고, 강제 종료는 그 정리를 건너뛴다. `run-e2e.ps1`은 MSI로 설치된 서비스를 `Stop-Service`로 멈추고 800 ms 뒤 콘솔 서비스를 띄우는데, 그 사이에 세션이 남아 `StartTraceW`가 `ERROR_ALREADY_EXISTS`를 돌려줬다. `etw.rs`의 주석은 "a stale session with the same name is stopped at start-up"이라고 적혀 있었지만 **그 코드가 없었다** — 저장소 어디에서도 `stop_trace_by_name`을 부르지 않았다. 즉 강제 종료된 서비스는 재부팅 전까지 ETW 없이 돈다.
+  2. **판정이 사유를 못 읽었다**: `etw.rs`는 오류를 `format!("{err:?}")`로 넘기므로 사유가 `EtwNativeError(AlreadyExist)`처럼 **공백 없이** 찍히고, `logging.rs`의 `format_line`은 공백·`=`가 없는 값에 **따옴표를 붙이지 않는다**. 두 스크립트의 정규식은 `detail="..."`(따옴표 있는 모양)만 찾았으므로 정확히 *공백 없는 사유*를 놓쳤다 — 그래서 VM 보고서에는 "FAIL"만 남고 왜인지는 남지 않았다(`KH-170`의 반대 방향 함정).
+- **검증된 해결책**:
+  - **복구 규칙을 순수 함수로**: `start_recovering_stale(start, stop)`가 ① 첫 시도가 `Ok`면 그대로 ② `AlreadyExists`면 `stop_trace_by_name(TRACE_NAME)` ③ 그래도 `AlreadyExists`면 "이름이 살아남았다, 재부팅이 필요하다"는 **문장**으로 보고 ④ 그 밖의 오류는 **그대로** 돌려준다(부작용 없음). 남의 트레이스를 멈추는 일은 실제 부작용이므로 조건을 좁게 잡았다: 오직 `AlreadyExists`에서, 오직 한 번, 이름은 우리 것(`BlackWall-KernelTelemetry`)뿐이다.
+  - **`ferrisetw` 1.2.0의 타입으로 판별**: `TraceError::EtwNativeError(EvntraceNativeError::AlreadyExist)`가 정확히 `ERROR_ALREADY_EXISTS`다(`stop_trace_by_name(&str) -> TraceResult<()>`도 이 크레이트에 있다). 문자열 비교로 판별하면 크레이트가 문구를 바꿀 때 조용히 깨진다.
+  - **stop 뒤 50 ms**: `ControlTrace(STOP)`은 버퍼를 플러시하고 돌아오지만 이름 해제는 ETW 워커가 마무리한다. 같은 마이크로초에 다시 시작하면 여전히 `ALREADY_EXISTS`가 올 수 있어 한 번의 재시도 앞에 스케줄러 한 틱을 둔다.
+  - **로그가 인수를 말하게**: 인수했으면 `etw_started` 줄에 `took_over_stale=true`가 붙는다. 이 줄은 "이전 소비자가 정상 종료하지 않았다"는 뜻이고, VM 재측정에서 바로 읽을 수 있는 증거다.
+  - **판정이 양쪽 모양을 읽게**: `'detail=(?:"(?<quoted>[^"]*)"|(?<bare>[^\s"]+))'`. FAIL이면 `svc.log`의 **모든 `etw_` 줄**을 보고서에 찍는다(꼬리 40줄이 아니라).
+  - **CI가 실제 API로 검증**: `ci-smoke-windows.ps1`이 서비스를 띄우기 **전에** `logman create trace BlackWall-KernelTelemetry -ets`로 같은 이름을 점유하고, 서비스가 인수해 `etw_started … took_over_stale=true`를 남기는지 단언한다(`logman`이 없거나 점유에 실패하면 WARN으로 남기고 그 사실을 요약에 적는다 — 조용히 통과하지 않는다). 정리는 `finally`에서 `logman stop`.
+  - **단위 테스트 5건**(리눅스에서 실행): 성공 시 아무것도 멈추지 않음 · `AlreadyExists`→stop→재시도 1회 · 다른 오류는 원문 그대로 반환하고 stop 없음 · stop 실패는 `stale session could not be stopped: …` · 두 번째도 `AlreadyExists`면 "survived the stop / reboot"로 끝나고 **루프를 돌지 않는다**.
+- **재발 방지 주의사항**: ① 커널 자원(ETW 세션·포트·콜백)을 잡는 프로세스는 **정상 종료**가 1차 방어고(KH-175), 인수는 2차다 — 둘 다 있어야 한다. ② "같은 이름이면 실패"하는 API를 다룰 때, 그 실패가 **기능이 조용히 사라지는** 형태인지 먼저 확인하라(여기서는 탐지의 정확도가 떨어졌고 로그 한 줄만 남았다). ③ 실패를 `{:?}`로 로그에 넘기면 그 문구가 **공백을 포함하는지**까지 보고, 소비하는 정규식을 같은 커밋에서 맞춰라. ④ 판정 스크립트는 FAIL일 때 **원본 줄**을 남겨라 — 판정 문구만 남기면 다음 실행도 추측한다.
+
+### [KH-180] PowerShell 목록 반환은 **한 모양만** — `@()`로 정규화하고 `return ,$arr`를 겹치지 마라
+
+- **작성일**: 2026-12-16
+- **관련 크레이트/파일**: `scripts/vm-test/run-e2e.ps1`(`Get-BlackWallProducts`와 호출부 4곳, `ARP entry removed` 판정), `scripts/vm-test/Test-RunE2eHelpers.ps1`
+- **상황 / 증상**: 이슈 #11 — 제거는 실제로 성공했는데(`msiexec` exit 0, 서비스·파일·Run 항목·`HKLM\SOFTWARE\BlackWall` 모두 사라짐) **`FAIL [uninstall] ARP entry removed - entries=1`**이 났다. 같은 검사가 이전 커밋(`8428f71`)에서는 `entries=0`으로 PASS였다.
+- **원인**: 이슈 #8의 수정이 `Get-BlackWallProducts`를 `return ,$found`로 바꾸면서 호출부의 `@(...)`를 **그대로 두었다**. 두 장치는 각각 옳지만 겹치면 `@(,array)`가 되어 **배열 하나를 원소 하나로 가진 배열**이 된다 → 0건에서도 2건에서도 `.Count`가 1. 그래서 "ARP entry removed"(0이어야 PASS)는 실제로는 항상 FAIL이고, 반대로 "major upgrade leaves exactly one product entry"는 **항상 PASS**였다(2건이어도 1로 세어지므로). 5.1 전용 문제가 아니다 — pwsh 7.5에서 같은 모양을 재 보면 `1/1/1`이다(옛 모양), 새 모양(`return $found` + 호출부 `@()`)은 `0/1/2`.
+- **검증된 해결책**:
+  - **함수는 그대로 돌려주고 호출부가 정규화한다**: `return $found` + 모든 호출부 `@(Get-BlackWallProducts)`. `@()`는 "한 겹 더 감싸기"가 아니라 "목록으로 정규화"이므로, **한 곳(호출부)에서만** 한다. `return ,$found`는 지운다 — 5.1 언롤링은 호출부 `@()`가 이미 막는다.
+  - **시험이 스크립트와 같은 모양을 재게**: 헬퍼 시험이 `@(Get-BlackWallProducts -Roots …)`로 0·1·2건을 세고(각각 0/1/2), 1건일 때 `$single[0].DisplayName`이 **제품 객체**인지(배열이 아닌지) 확인한다. 예전 시험은 `$empty = Get-BlackWallProducts`처럼 **스크립트가 쓰지 않는 모양**으로 재서 이 결함을 통과시켰다.
+  - **모양 자체를 고정**: `return ,$found`가 없다는 것, 네 호출부가 모두 `@(...)`라는 것, 그리고 `^\s*\$[A-Za-z]+\s*=\s*Get-BlackWallProducts`(감싸지 않은 대입)가 **0건**이라는 것을 정규식으로 단언한다.
+  - **FAIL이면 이름을 찍는다**: `ARP entry removed`가 실패하면 남은 항목의 `key`(=Uninstall 키 이름)·`DisplayName`·버전·`UninstallString`을 보고서에 남긴다 — 다음 VM 실행이 "개수"가 아니라 "무엇"을 본다.
+- **재발 방지 주의사항**: ① 같은 일을 하는 방어를 **두 겹으로 겹치지 마라**(`@()`와 `return ,`은 대체가 아니라 **중첩**이다). ② "항상 참인 검사"를 의심하라 — `-eq 1`이 늘 참이면 major upgrade 같은 조건도 늘 초록이다(테스트가 실제로 FAIL할 수 있는지 먼저 확인). ③ 헬퍼 시험은 **프로덕션 코드가 쓰는 호출 모양 그대로** 재야 한다(다른 모양으로 재면 회귀를 못 잡는다 — KH-174의 교훈이 여기서 재확인됐다). ④ 5.1 언롤링 같은 호스트 차이는 `@()` 하나로 닫고, 호스트별 분기를 만들지 마라.
+
+### [KH-181] 없는 매크로 이름의 `#ifndef` 폴백은 0이 되어 기능을 조용히 끈다 — WDK 상수는 이름을 확인하고, 폴백은 문서 값으로
+
+- **작성일**: 2026-12-16
+- **관련 크레이트/파일**: `driver/blackwall_flt/blackwall_selfprotect.c`(`BwSelfProtectStart`의 `registration.Version`), `crates/blackwall-svc/src/flt_port.rs`(`self_protect_status` 표시), `scripts/vm-test/driver-verify.ps1`
+- **상황 / 증상**: 이슈 #12 — VM에서 `self_protected=false thread_protected=false self_protect_status=0xC000000D (STATUS_INVALID_PARAMETER)`이었고, 관리자 `taskkill /F`가 서비스를 그대로 죽였다. 드라이버 로드·고도 부착·프리 라이트 차단은 모두 PASS였다(즉 커널 이미지는 정상, **등록 호출만** 거절됐다).
+- **원인**: `OB_CALLBACK_REGISTRATION.Version`에 `ObCallbackRegistrationVersion`이라는 **존재하지 않는 이름**을 쓰고 `#ifndef`로 0을 폴백하고 있었다. `wdm.h`의 실제 상수는 `OB_FLT_REGISTRATION_VERSION`(= `_0100`, `0x0100`)이고, Microsoft Learn의 구조체 문서도 "Drivers should specify OB_FLT_REGISTRATION_VERSION"이라고 적으며 WDK `general/obcallback` 샘플도 그렇게 쓴다. 0은 지원 값이 아니므로 `ObRegisterCallbacks`가 `STATUS_INVALID_PARAMETER`로 거절했고, 코드는 그 실패를 **삼켜** 파일 필터만으로 계속 돌았다(자기 보호만 조용히 없는 상태).
+- **검증된 해결책**:
+  - `registration.Version = OB_FLT_REGISTRATION_VERSION;`로 바꾸고, 없는 이름의 폴백을 지운다.
+  - **폴백을 남겨야 한다면 문서 값으로, 그리고 0을 컴파일 시간에 막는다**: `#ifndef OB_FLT_REGISTRATION_VERSION / #define … 0x0100 / #endif` + `C_ASSERT(OB_FLT_REGISTRATION_VERSION != 0);`. 이렇게 하면 헤더가 이름을 옮겨도 기능이 **조용히 꺼지지 않는다**.
+  - **값을 로그로 노출**: 등록 직전에 `BW_TRACE(… "self-protection registration version 0x%04X altitude %wZ", registration.Version, &altitude)`. CI 컴파일은 이 값이 옳다는 것을 증명하지 못하므로, VM의 `self_protect_status`(KH-171)와 함께 **실제 값**이 보여야 한다.
+  - **완료 표기는 VM 뒤에**: CI는 커널 콜백을 실행하지 못한다. `docs/PROGRESS.md`는 `ObRegisterCallbacks` 런타임 성공을 `[PENDING_WINDOWS_HOST_VERIFY]`로 남긴다(빌드 통과 ≠ 등록 성공).
+- **재발 방지 주의사항**: ① `#ifndef` 폴백을 쓸 때 **이름이 실제로 있는지** 문서/헤더로 확인하라 — 추측한 이름은 폴백이 늘 적용되어 "컴파일은 되는데 동작이 다른" 상태를 만든다. ② 폴백 값은 **문서가 말하는 값**이어야 하고, 무효 값(0)이면 `C_ASSERT`로 막아라. ③ 실패를 삼키는 커널 코드는 그 실패를 **유저모드로 올려라**(KH-171의 ACK `SelfProtectStatus`) — 이번에 원인을 10분 만에 특정한 것은 그 필드 덕분이다. ④ 커널 구조체/상수의 정확성은 Tier 2(드라이버 컴파일)와 Tier 3(VM 실행)만 답한다.
+

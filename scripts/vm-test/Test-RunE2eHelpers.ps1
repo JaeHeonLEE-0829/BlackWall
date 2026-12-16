@@ -8,12 +8,18 @@
     reported from the VM, and this harness proves both are gone - on any Windows runner, without
     installing, starting or loading anything:
 
-      1. **The array that became an object.** Windows PowerShell 5.1 unrolls a one-element array
-         on the way out of a function, so `$products = Get-BlackWallProducts` handed back a bare
-         psobject and `$products.Count` was `$null` even though one ARP entry existed (measured in
-         the VM: `psobject` with `.Count` = `$null`). `return ,$found` keeps the array, and every
-         call site also wraps the answer in `@(...)`. The function takes `-Roots` so the test can
-         seed a throwaway key under HKCU instead of reading the machine's real ARP list.
+      1. **The array that became an object, and the array that became one entry.** Windows
+         PowerShell 5.1 unrolls a one-element array on the way out of a function, so
+         `$products = Get-BlackWallProducts` handed back a bare psobject and `$products.Count`
+         was `$null` even though one ARP entry existed (measured in the VM: `psobject` with
+         `.Count` = `$null`). The first fix wrapped the array itself (`return ,$found`) while every
+         call site also wrapped the answer in `@(...)` — and that pair counts wrong: `@(,array)`
+         is a one-element array holding the array, so 0 entries and 2 entries both counted as 1
+         (the VM then reported `entries=1` on an empty ARP list, issue #11). The helper now
+         returns its list plainly and every call site normalises it with `@(...)`, and this test
+         counts 0, 1 and 2 entries through *that* shape - the one the script uses. The function
+         takes `-Roots` so the test can seed a throwaway key under HKCU instead of reading the
+         machine's real ARP list.
 
       2. **The ACL check that said "no" and nothing else.** A failure has to name the entry that
          broke a promise - SID, permission value, `IsInherited`, inheritance flags - plus the
@@ -171,47 +177,46 @@ $registryRoot = "HKCU:\Software\BlackWallHelperTest_" + $PID + "_" + (Get-Date -
 try {
     New-Item -Path $registryRoot -Force | Out-Null
 
-    # Zero entries: `@(...)` at the call site is what makes `.Count` 0 instead of $null.
-    $empty = Get-BlackWallProducts -Roots @($registryRoot)
-    Add-Result -Condition (@($empty).Count -eq 0) -Name "@(Get-BlackWallProducts) counts zero entries as 0" -Detail ("count=" + @($empty).Count)
+    # Zero entries: `@(...)` at the call site is what makes `.Count` 0 instead of $null, and the
+    # function must not hand back the array as one element (issue #11: `@(,array).Count` is 1).
+    $empty = @(Get-BlackWallProducts -Roots @($registryRoot))
+    Add-Result -Condition ($empty.Count -eq 0) -Name "@(Get-BlackWallProducts) counts zero entries as 0" -Detail ("count=" + $empty.Count)
 
     New-Item -Path (Join-Path $registryRoot "BlackWall.One") -Force | Out-Null
     Set-ItemProperty -Path (Join-Path $registryRoot "BlackWall.One") -Name "DisplayName" -Value "BlackWall 0.1.0.0"
     Set-ItemProperty -Path (Join-Path $registryRoot "BlackWall.One") -Name "DisplayVersion" -Value "0.1.0.0"
     Set-ItemProperty -Path (Join-Path $registryRoot "BlackWall.One") -Name "UninstallString" -Value "MsiExec.exe /X{A}"
 
-    # One entry - the case the VM measured: with the unrolled array `.Count` was `$null`.
-    $single = Get-BlackWallProducts -Roots @($registryRoot)
-    $singleCount = "null"
-    $singleType = "null"
-    if ($null -ne $single) {
-        $singleCount = "null"
-        if ($null -ne $single.Count) { $singleCount = [string]$single.Count }
-        $singleType = $single.GetType().Name
-    }
-    Add-Result -Condition ($singleCount -eq "1") -Name "Get-BlackWallProducts keeps a one-entry array (the 5.1 defect)" -Detail ("count=" + $singleCount + " type=" + $singleType)
-    Add-Result -Condition (@($single).Count -eq 1) -Name "@(...) also sees one entry" -Detail ("count=" + @($single).Count)
-    Add-Result -Condition ($single.DisplayName -eq "BlackWall 0.1.0.0") -Name "the single entry is still readable as an object (members do not need indexing)" -Detail ([string]$single.DisplayName)
-    Add-Result -Condition ($single.ProductCode -eq "BlackWall.One") -Name "the entry carries the product code the uninstall path uses" -Detail ([string]$single.ProductCode)
+    # One entry - the case the VM measured twice: unrolled to a psobject `.Count` was `$null`, and
+    # double-wrapped `@(,array)` would still say 1 while hiding the element.
+    $single = @(Get-BlackWallProducts -Roots @($registryRoot))
+    Add-Result -Condition ($single.Count -eq 1) -Name "@(Get-BlackWallProducts) counts one entry as 1" -Detail ("count=" + $single.Count)
+    Add-Result -Condition (($null -ne $single[0]) -and ($single[0].DisplayName -eq "BlackWall 0.1.0.0")) -Name "the single entry is the product, not an array holding it" -Detail ([string]$single[0].DisplayName)
+    Add-Result -Condition ($single[0].ProductCode -eq "BlackWall.One") -Name "the entry carries the product code the uninstall path uses" -Detail ([string]$single[0].ProductCode)
 
     New-Item -Path (Join-Path $registryRoot "BlackWall.Two") -Force | Out-Null
     Set-ItemProperty -Path (Join-Path $registryRoot "BlackWall.Two") -Name "DisplayName" -Value "BlackWall 0.2.0.0"
-    $two = Get-BlackWallProducts -Roots @($registryRoot)
-    Add-Result -Condition ($two.Count -eq 2) -Name "two entries still count as two after the fix" -Detail ("count=" + $two.Count)
+    $two = @(Get-BlackWallProducts -Roots @($registryRoot))
+    Add-Result -Condition ($two.Count -eq 2) -Name "@(Get-BlackWallProducts) counts two entries as 2 (the major-upgrade check depends on it)" -Detail ("count=" + $two.Count)
 
     # A key that is not BlackWall must not be picked up (the filter is `*BlackWall*`).
     New-Item -Path (Join-Path $registryRoot "OtherProduct") -Force | Out-Null
     Set-ItemProperty -Path (Join-Path $registryRoot "OtherProduct") -Name "DisplayName" -Value "Something Else 1.0"
-    $filtered = Get-BlackWallProducts -Roots @($registryRoot)
+    $filtered = @(Get-BlackWallProducts -Roots @($registryRoot))
     Add-Result -Condition ($filtered.Count -eq 2) -Name "a product that is not BlackWall stays out" -Detail ("count=" + $filtered.Count)
 
     # The default roots are the two real ARP keys: the helper must not have lost them while
     # gaining -Roots (a default that reads nothing would make the VM's check pass vacuously).
     Add-Result -Condition ($runE2eText.Contains('"HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"') -and $runE2eText.Contains('"HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"')) -Name "the default roots are still both ARP keys"
-    Add-Result -Condition ($runE2eText.Contains('return ,$found')) -Name "the helper returns the array itself (return ,`$found)"
+    # The pairing itself: a plain return, and `@()` at every call site. `return ,$found` together
+    # with `@()` at the call site is the bug this test was written for (issue #11).
+    Add-Result -Condition ((!$runE2eText.Contains('return ,$found')) -and $runE2eText.Contains('    return $found')) -Name "the helper returns its list plainly (no unary comma)"
     Add-Result -Condition ($runE2eText.Contains('$products = @(Get-BlackWallProducts)')) -Name "the installed-layout check wraps the answer in @()"
     Add-Result -Condition ($runE2eText.Contains('$previousProducts = @(Get-BlackWallProducts)')) -Name "the previous-product check wraps the answer in @()"
+    Add-Result -Condition ($runE2eText.Contains('$previousEntries = @(Get-BlackWallProducts)')) -Name "the previous-version read wraps the answer in @()"
     Add-Result -Condition ($runE2eText.Contains('$remaining = @(Get-BlackWallProducts)')) -Name "the uninstall check wraps the answer in @()"
+    $bareCalls = [regex]::Matches($runE2eText, '(?m)^\s*\$[A-Za-z]+\s*=\s*Get-BlackWallProducts')
+    Add-Result -Condition ($bareCalls.Count -eq 0) -Name "no call site assigns the helper without @()" -Detail ("bare=" + $bareCalls.Count)
 } finally {
     Remove-Item -Path $registryRoot -Recurse -Force -ErrorAction SilentlyContinue
 }

@@ -590,13 +590,19 @@ function Get-BlackWallProducts {
             }
         }
     }
-    # Issue #8: Windows PowerShell 5.1 unrolls a one-element array on the way out of a function,
-    # so `$products = Get-BlackWallProducts` handed back a bare psobject and `.Count` was `$null`
-    # on the VM (measured there: one ARP entry, `$null` count, so "Programs and Features entry
-    # present" failed although the entry was there). The unary comma returns the array itself —
-    # `@(...)` at every call site says the same thing from the other side, and both are kept so a
-    # future edit that drops one still holds.
-    return ,$found
+    # Issue #8, corrected by issue #11: Windows PowerShell 5.1 unrolls a one-element array on the
+    # way out of a function, so a bare `return $found` handed `$products = Get-BlackWallProducts`
+    # a single psobject (and the VM measured `.Count` as `$null`). The first fix wrapped the
+    # array itself (`return ,$found`) *and* left `@(...)` at every call site - and that pair is
+    # wrong: `@(,array)` is a one-element array whose element is the array, so 0 entries counted
+    # as 1 and 2 entries counted as 1 (the VM measured `entries=1` on an empty ARP).
+    #
+    # The rule now: the function returns its list plainly, every call site normalises it with
+    # `@(...)`. That is the shape that survives both traps - `@()` on nothing is 0, `@()` on one
+    # psobject is 1, and no call site can turn an empty list into a non-empty one. `@()` at every
+    # call site is asserted by Test-RunE2eHelpers.ps1, which counts 0/1/2 entries through the
+    # same `@(...)` shape the script uses (KH-180).
+    return $found
 }
 
 function Describe-AclRule {
@@ -1222,10 +1228,27 @@ function Invoke-ConsolePipeline {
     $etwOk = $logText.Contains('msg="etw_started"')
     $etwDetail = "msg=etw_started (Kernel-Process + Kernel-File)"
     if (-not $etwOk) {
-        $match = [regex]::Match($logText, 'msg="etw_unavailable" detail="([^"]*)"')
-        if ($match.Success) { $etwDetail = "etw_unavailable: " + $match.Groups[1].Value }
+        # `logging.rs` quotes a value only when it contains a space, `=` or is empty, so
+        # `detail=EtwNativeError(AlreadyExist)` arrives unquoted (issue #11). Read both shapes.
+        $match = [regex]::Match($logText, 'msg="etw_unavailable" detail=(?:"(?<quoted>[^"]*)"|(?<bare>[^\s"]+))')
+        if ($match.Success) {
+            $reason = $match.Groups["quoted"].Value
+            if ([string]::IsNullOrEmpty($reason)) { $reason = $match.Groups["bare"].Value }
+            $etwDetail = "etw_unavailable: " + $reason
+        }
     }
     Add-Check -Section $section -Name "kernel ETW session started" -Condition $etwOk -Detail $etwDetail | Out-Null
+    if (-not $etwOk) {
+        # Every `etw_` line the service wrote, not a tail: the reason and the takeover attempt are
+        # in there, and the next VM run should not have to guess (issue #11).
+        $etwLines = @(($logText -split "\r?\n") | Where-Object { $_ -match 'etw_' })
+        if ($etwLines.Count -eq 0) {
+            Write-ReportLine "[e2e] no etw_ line in svc.log at all"
+        }
+        foreach ($etwLine in $etwLines) {
+            Write-ReportLine ("[e2e] etw log: " + $etwLine)
+        }
+    }
 
     # Phase 2: decoy watchdog registry and a live decoy.
     $registryOk = Wait-ForCondition -Condition { return (Test-Path $watchdogRegistry) } -TimeoutSec 20
@@ -1674,6 +1697,14 @@ function Invoke-UninstallSection {
 
     $remaining = @(Get-BlackWallProducts)
     Add-Check -Section $section -Name "ARP entry removed" -Condition ($remaining.Count -eq 0) -Detail ("entries=" + $remaining.Count) | Out-Null
+    if ($remaining.Count -ne 0) {
+        # Name the keys that are still there instead of only counting them (issue #11). The ARP
+        # count was being read wrong before, so the next run has to show whether the entry is
+        # really there and which key holds it.
+        foreach ($entry in $remaining) {
+            Write-ReportLine ("[e2e] ARP entry still present: key=" + $entry.ProductCode + " name=" + $entry.DisplayName + " version=" + $entry.DisplayVersion + " uninstall=" + $entry.UninstallString)
+        }
+    }
 
     # The point of the uninstall: the program goes, the user's data stays.
     $allowlistKept = Test-Path (Join-Path $programDataBlackWall "allowlist.json")

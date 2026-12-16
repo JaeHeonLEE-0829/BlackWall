@@ -54,12 +54,23 @@
    comparison needs no allocation in a handle callback. */
 extern PCHAR PsGetProcessImageFileName(_In_ PEPROCESS Process);
 
-/* WDK 10.0.26100 does not export ObCallbackRegistrationVersion in the kernel headers
-   even though OB_CALLBACK_REGISTRATION.Version is documented to take that value; 0 is
-   the only supported version (OB_CALLBACK_REGISTRATION_VERSION_0100). */
-#ifndef ObCallbackRegistrationVersion
-#define ObCallbackRegistrationVersion 0
+/* OB_CALLBACK_REGISTRATION.Version: `wdm.h` defines OB_FLT_REGISTRATION_VERSION as
+   OB_FLT_REGISTRATION_VERSION_0100 (0x0100), and Microsoft's documentation for the
+   structure says drivers "should specify OB_FLT_REGISTRATION_VERSION"; the WDK
+   `general/obcallback` sample does exactly that. ObGetFilterVersion() answers the same
+   value at run time.
+
+   The value is not optional and zero is not a supported version: ObRegisterCallbacks
+   answers anything else with STATUS_INVALID_PARAMETER (0xC000000D), which is what the
+   clean-VM run measured while an invented macro name (`ObCallbackRegistrationVersion`)
+   made a #ifndef fallback insert 0 here (issue #12, KH-181). If a future WDK moves the
+   name, the fallback below keeps the documented value so self-protection can never be
+   silently disabled by a missing macro again - and the C_ASSERT keeps the fallback from
+   drifting into 0. */
+#ifndef OB_FLT_REGISTRATION_VERSION
+#define OB_FLT_REGISTRATION_VERSION 0x0100
 #endif
+C_ASSERT(OB_FLT_REGISTRATION_VERSION != 0);
 
 /* Process access rights. `wdm.h` exposes the file/generic masks but not the
    PROCESS_* bits (they live in the user-mode `winnt.h`), so the documented values
@@ -359,11 +370,14 @@ NTSTATUS BwSelfProtectStart(VOID)
     operations[1].PostOperation = NULL;
 
     RtlZeroMemory(&registration, sizeof(registration));
-    registration.Version = ObCallbackRegistrationVersion;
+    registration.Version = OB_FLT_REGISTRATION_VERSION;
     registration.OperationRegistrationCount = 2;
     registration.Altitude = altitude;
     registration.RegistrationContext = NULL;
     registration.OperationRegistration = operations;
+
+    BW_TRACE(DPFLTR_INFO_LEVEL, "self-protection registration version 0x%04X altitude %wZ",
+             (ULONG)registration.Version, &altitude);
 
     status = ObRegisterCallbacks(&registration, &g_Bw.ObRegistration);
     g_Bw.SelfProtectStatus = status;

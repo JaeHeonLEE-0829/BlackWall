@@ -2093,6 +2093,30 @@ Set-Content -LiteralPath $CountPath -Value ("done " + [string]$served) -Encoding
     New-Item -ItemType Directory -Path $SandboxDir -Force | Out-Null
     New-Item -ItemType Directory -Path $quarantineDir -Force | Out-Null
 
+    # 1a. A stale ETW session with our name is taken over instead of losing kernel telemetry
+    #     (issue #11). An ETW session outlives the process that created it when that process is
+    #     killed rather than shut down, and `StartTraceW` then answers ERROR_ALREADY_EXISTS for
+    #     every later start - the VM measured exactly that shape (`etw_unavailable
+    #     detail=EtwNativeError(AlreadyExist)`) and ran without kernel telemetry until a reboot.
+    #     logman holds a session with the same name; the service has to stop it, start its own,
+    #     and say so on its `etw_started` line. This is the one ETW recovery path CI can exercise
+    #     against the real API.
+    $script:staleEtwName = "BlackWall-KernelTelemetry"
+    $script:staleEtwArmed = $false
+    $script:logmanExe = Join-Path $env:SystemRoot "System32\logman.exe"
+    if (Test-Path $script:logmanExe) {
+        $staleEtl = Join-Path $artifactsDir ("stale-etw-" + $stamp + ".etl")
+        $staleCreate = (& $script:logmanExe create trace $script:staleEtwName -o $staleEtl -ets 2>&1 | Out-String)
+        $staleQuery = (& $script:logmanExe query $script:staleEtwName -ets 2>&1 | Out-String)
+        $script:staleEtwArmed = ($staleQuery -match [regex]::Escape($script:staleEtwName))
+        Write-Summary ("[smoke] stale ETW session: armed=" + $script:staleEtwArmed + " create=" + $staleCreate.Trim())
+        if (-not $script:staleEtwArmed) {
+            Write-Summary "[smoke] WARNING: logman could not hold a session name, so the takeover path is not exercised in this run"
+        }
+    } else {
+        Write-Summary ("[smoke] WARNING: logman.exe is missing at " + $script:logmanExe + "; the ETW takeover path is not exercised in this run")
+    }
+
     # 2. Start the service in console mode.
     #
     # The harness process chain is exempt from suspension. A CI runner has nobody to click
@@ -2248,12 +2272,23 @@ Set-Content -LiteralPath $CountPath -Value ("done " + [string]$served) -Encoding
     }
     $etwStarted = ($null -ne $phase2Text -and $phase2Text.Contains('msg="etw_started"'))
     if (-not $etwStarted -and $null -ne $phase2Text) {
-        $etwWarning = [regex]::Match($phase2Text, 'msg="etw_unavailable" detail="([^"]*)"')
+        # `logging.rs` quotes a value only when it contains a space, `=` or is empty, so
+        # `detail=EtwNativeError(AlreadyExist)` arrives unquoted (issue #11). Read both shapes.
+        $etwWarning = [regex]::Match($phase2Text, 'msg="etw_unavailable" detail=(?:"(?<quoted>[^"]*)"|(?<bare>[^\s"]+))')
         if ($etwWarning.Success) {
-            Write-Summary ("[smoke] etw_unavailable: " + $etwWarning.Groups[1].Value)
+            $etwReason = $etwWarning.Groups["quoted"].Value
+            if ([string]::IsNullOrEmpty($etwReason)) { $etwReason = $etwWarning.Groups["bare"].Value }
+            Write-Summary ("[smoke] etw_unavailable: " + $etwReason)
         }
     }
     Assert-True -Condition $etwStarted -Message "kernel ETW session started (Kernel-Process + Kernel-File)" | Out-Null
+    if ($script:staleEtwArmed -and $null -ne $phase2Text) {
+        # Issue #11: the session logman was holding had to be stopped and replaced, and the line
+        # that says telemetry is up has to admit the takeover.
+        Assert-True -Condition ($phase2Text -match 'msg="etw_started"[^\r\n]*took_over_stale=true') -Message "a stale ETW session is stopped and the service starts its own (etw_started ... took_over_stale=true)" | Out-Null
+        $staleQueryNow = (& $script:logmanExe query $script:staleEtwName -ets 2>&1 | Out-String)
+        Write-Summary ("[smoke] stale ETW session after the start: " + $staleQueryNow.Trim())
+    }
 
     Assert-True -Condition (Test-Path $watchdogRegistry) -Message ("decoy watchdog registry published: " + $watchdogRegistry) | Out-Null
     $decoyPid = 0
@@ -6437,6 +6472,12 @@ catch {
     Show-LogTail -Path $svcErr
 }
 finally {
+    if ($script:staleEtwArmed -and -not [string]::IsNullOrWhiteSpace($script:logmanExe)) {
+        # The service replaces the stale session with its own; if it did not, the name must not be
+        # left held by the harness (the next run would then measure our own leftovers).
+        $staleStop = (& $script:logmanExe stop $script:staleEtwName -ets 2>&1 | Out-String)
+        Write-Summary ("[smoke] cleanup stale ETW session: " + $staleStop.Trim())
+    }
     if ($script:hostIsolated -and (Test-Path $trayExe) -and $null -ne $script:svcProcess -and -not $script:svcProcess.HasExited) {
         $cleanupRun = Invoke-Tray -TrayArgs @("--action", "host-unisolate")
         Write-Summary ("[smoke] cleanup host-unisolate: exit=" + $cleanupRun.ExitCode)

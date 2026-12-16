@@ -973,6 +973,57 @@ pub const fn available() -> bool {
     cfg!(windows)
 }
 
+/// Why one attempt to open the trace session failed.
+///
+/// Split out of `ferrisetw`'s error type so that the recovery rule below is a plain function
+/// the Linux tests can drive: the crate's own error is only constructible on Windows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartFailure {
+    /// A session with this name already exists. A consumer that was killed without closing its
+    /// trace leaves exactly this behind, and `StartTraceW` answers `ERROR_ALREADY_EXISTS`
+    /// (KH-175).
+    AlreadyExists,
+    /// Anything else, already formatted for the log line.
+    Other(String),
+}
+
+/// Opens the trace session, taking over a stale session with the same name once.
+///
+/// `StartTraceW` refuses a name that is still in use, and a session outlives the process that
+/// created it when that process is killed instead of shut down (KH-175). Without this step a
+/// service that is force-killed once runs without kernel telemetry until the next reboot: the
+/// first `start` sees `AlreadyExists` and so does every retry.
+///
+/// The rule is deliberately narrow, because stopping a trace is a real side effect: only
+/// `AlreadyExists` triggers it (any other failure is returned exactly as it came), it happens
+/// once, and a session that survives the stop is reported rather than attacked again in a loop.
+/// The name is BlackWall's own, so the only session being stopped is one of ours.
+///
+/// Returns the started session and whether a stale session had to be stopped first, which the
+/// caller logs: a takeover in the log says the previous consumer died badly.
+pub fn start_recovering_stale<Session, Start, Stop>(
+    mut start: Start,
+    mut stop: Stop,
+) -> Result<(Session, bool), String>
+where
+    Start: FnMut() -> Result<Session, StartFailure>,
+    Stop: FnMut() -> Result<(), String>,
+{
+    match start() {
+        Ok(session) => return Ok((session, false)),
+        Err(StartFailure::Other(why)) => return Err(why),
+        Err(StartFailure::AlreadyExists) => {}
+    }
+    stop().map_err(|why| format!("stale session could not be stopped: {why}"))?;
+    match start() {
+        Ok(session) => Ok((session, true)),
+        Err(StartFailure::AlreadyExists) => {
+            Err("a session with our name survived the stop; the trace needs a reboot".to_string())
+        }
+        Err(StartFailure::Other(why)) => Err(why),
+    }
+}
+
 #[cfg(windows)]
 pub mod windows_impl {
     //! ferrisetw session: the only Windows-specific part of this module.
@@ -983,60 +1034,91 @@ pub mod windows_impl {
 
     use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::sync::Arc;
+    use std::time::Duration;
 
+    use ferrisetw::native::EvntraceNativeError;
     use ferrisetw::parser::Parser;
     use ferrisetw::provider::Provider;
     use ferrisetw::schema_locator::SchemaLocator;
-    use ferrisetw::trace::UserTrace;
+    use ferrisetw::trace::{stop_trace_by_name, TraceError, UserTrace};
     use ferrisetw::EventRecord;
 
     use super::{
-        EtwProvider, EtwQueue, EtwRecord, RawFields, KERNEL_FILE_KEYWORDS, KERNEL_FILE_PROVIDER,
-        KERNEL_PROCESS_PROVIDER,
+        start_recovering_stale, EtwProvider, EtwQueue, EtwRecord, RawFields, StartFailure,
+        KERNEL_FILE_KEYWORDS, KERNEL_FILE_PROVIDER, KERNEL_PROCESS_PROVIDER,
     };
 
-    /// Trace session name; a stale session with the same name is stopped at start-up.
+    /// Trace session name. A stale session with this name (its consumer was killed, KH-175) is
+    /// stopped at start-up by [`KernelEtwSession::start`].
     pub const TRACE_NAME: &str = "BlackWall-KernelTelemetry";
 
     /// A running real-time session. Dropping it stops the trace.
     pub struct KernelEtwSession {
         trace: Option<UserTrace>,
+        took_over_stale: bool,
     }
 
     impl KernelEtwSession {
         /// Starts the session for both providers and feeds `queue`.
+        ///
+        /// A session with our name that outlived its consumer is stopped and the start is tried
+        /// once more ([`start_recovering_stale`]); the event is reported through
+        /// [`Self::took_over_stale`] so the log says the previous consumer died badly.
         pub fn start(queue: Arc<EtwQueue>) -> Result<Self, String> {
-            let process_queue = queue.clone();
-            let process_provider = Provider::by_guid(KERNEL_PROCESS_PROVIDER)
-                .add_callback(move |record: &EventRecord, schema: &SchemaLocator| {
-                    let _ = catch_unwind(AssertUnwindSafe(|| {
-                        if let Some(decoded) = decode(record, schema, EtwProvider::KernelProcess) {
-                            process_queue.push(decoded);
-                        }
-                    }));
-                })
-                .build();
+            let start = || -> Result<UserTrace, StartFailure> {
+                let process_queue = queue.clone();
+                let process_provider = Provider::by_guid(KERNEL_PROCESS_PROVIDER)
+                    .add_callback(move |record: &EventRecord, schema: &SchemaLocator| {
+                        let _ = catch_unwind(AssertUnwindSafe(|| {
+                            if let Some(decoded) =
+                                decode(record, schema, EtwProvider::KernelProcess)
+                            {
+                                process_queue.push(decoded);
+                            }
+                        }));
+                    })
+                    .build();
 
-            let file_queue = queue;
-            let file_provider = Provider::by_guid(KERNEL_FILE_PROVIDER)
-                .any(KERNEL_FILE_KEYWORDS)
-                .add_callback(move |record: &EventRecord, schema: &SchemaLocator| {
-                    let _ = catch_unwind(AssertUnwindSafe(|| {
-                        if let Some(decoded) = decode(record, schema, EtwProvider::KernelFile) {
-                            file_queue.push(decoded);
-                        }
-                    }));
-                })
-                .build();
+                let file_queue = queue.clone();
+                let file_provider = Provider::by_guid(KERNEL_FILE_PROVIDER)
+                    .any(KERNEL_FILE_KEYWORDS)
+                    .add_callback(move |record: &EventRecord, schema: &SchemaLocator| {
+                        let _ = catch_unwind(AssertUnwindSafe(|| {
+                            if let Some(decoded) = decode(record, schema, EtwProvider::KernelFile) {
+                                file_queue.push(decoded);
+                            }
+                        }));
+                    })
+                    .build();
 
-            let trace = UserTrace::new()
-                .named(TRACE_NAME.to_string())
-                .enable(process_provider)
-                .enable(file_provider)
-                .start_and_process()
-                .map_err(|err| format!("{err:?}"))?;
+                UserTrace::new()
+                    .named(TRACE_NAME.to_string())
+                    .enable(process_provider)
+                    .enable(file_provider)
+                    .start_and_process()
+                    .map_err(classify_start_failure)
+            };
 
-            Ok(Self { trace: Some(trace) })
+            let stop = || -> Result<(), String> {
+                stop_trace_by_name(TRACE_NAME).map_err(|err| format!("{err:?}"))?;
+                // The stop flushes the stale session's buffers before it returns, but ETW releases
+                // the name from its own worker: a start issued in the same microsecond can still
+                // answer ERROR_ALREADY_EXISTS, so the retry waits one scheduler tick.
+                std::thread::sleep(Duration::from_millis(50));
+                Ok(())
+            };
+
+            let (trace, took_over_stale) = start_recovering_stale(start, stop)?;
+            Ok(Self {
+                trace: Some(trace),
+                took_over_stale,
+            })
+        }
+
+        /// `true` when a stale session with our name had to be stopped before this one started:
+        /// the previous consumer did not shut down, and its kernel telemetry was gone until now.
+        pub fn took_over_stale(&self) -> bool {
+            self.took_over_stale
         }
 
         /// Stops the session (also happens on drop).
@@ -1050,6 +1132,20 @@ pub mod windows_impl {
     impl Drop for KernelEtwSession {
         fn drop(&mut self) {
             self.stop();
+        }
+    }
+
+    /// Maps `ferrisetw`'s error onto the two cases the recovery rule distinguishes.
+    ///
+    /// `AlreadyExist` is the only outcome that means "our own session is still there"; every
+    /// other error is a reason to give up, formatted exactly as it was before this fix so the
+    /// `etw_unavailable detail=` line on the VM keeps reading the same way.
+    fn classify_start_failure(err: TraceError) -> StartFailure {
+        match err {
+            TraceError::EtwNativeError(EvntraceNativeError::AlreadyExist) => {
+                StartFailure::AlreadyExists
+            }
+            other => StartFailure::Other(format!("{other:?}")),
         }
     }
 
@@ -1814,5 +1910,111 @@ mod tests {
     #[test]
     fn available_matches_the_platform() {
         assert_eq!(available(), cfg!(windows));
+    }
+
+    // ---------------------------------------------------------------- the stale-session takeover
+
+    /// Drives `start_recovering_stale` with a scripted sequence of outcomes.
+    ///
+    /// The real path only exists on Windows (`StartTraceW`), so the rule is tested with the two
+    /// calls injected: `starts` yields one outcome per attempt and `stops` records that a stale
+    /// session was stopped. `(started, took_over, stops, attempts)` is the whole observable
+    /// behaviour.
+    fn run_recovery(
+        starts: Vec<Result<(), StartFailure>>,
+        stop: Result<(), String>,
+    ) -> (Result<(), String>, bool, usize, usize) {
+        let mut queue = starts.into_iter();
+        let mut attempts = 0usize;
+        let mut stops = 0usize;
+        let outcome = start_recovering_stale(
+            || {
+                attempts += 1;
+                queue
+                    .next()
+                    .expect("the recovery rule asked for more attempts than scripted")
+            },
+            || {
+                stops += 1;
+                stop.clone()
+            },
+        );
+        let took_over = matches!(outcome, Ok(((), true)));
+        (outcome.map(|_| ()), took_over, stops, attempts)
+    }
+
+    #[test]
+    fn a_free_name_starts_without_touching_anything() {
+        let (outcome, took_over, stops, attempts) = run_recovery(vec![Ok(())], Ok(()));
+        assert_eq!(outcome, Ok(()));
+        assert!(!took_over);
+        assert_eq!(stops, 0, "a successful start must not stop a trace");
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn a_stale_session_is_stopped_and_the_start_is_retried_once() {
+        // The VM's shape: a killed consumer left `BlackWall-KernelTelemetry` behind.
+        let (outcome, took_over, stops, attempts) =
+            run_recovery(vec![Err(StartFailure::AlreadyExists), Ok(())], Ok(()));
+        assert_eq!(outcome, Ok(()));
+        assert!(took_over, "the log has to say the previous consumer died");
+        assert_eq!(stops, 1);
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn any_other_failure_is_returned_without_stopping_a_trace() {
+        let (outcome, took_over, stops, attempts) = run_recovery(
+            vec![Err(StartFailure::Other(
+                "EtwNativeError(IoError(Os { code: 5 }))".to_string(),
+            ))],
+            Ok(()),
+        );
+        assert_eq!(
+            outcome,
+            Err("EtwNativeError(IoError(Os { code: 5 }))".to_string()),
+            "the reason reaches `etw_unavailable detail=` unchanged"
+        );
+        assert!(!took_over);
+        assert_eq!(stops, 0, "only AlreadyExists may stop a session");
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn a_stale_session_that_cannot_be_stopped_says_why() {
+        let (outcome, took_over, stops, attempts) = run_recovery(
+            vec![Err(StartFailure::AlreadyExists)],
+            Err("EtwNativeError(InvalidHandle)".to_string()),
+        );
+        let why = outcome.expect_err("the start cannot succeed if the stale session stays");
+        assert!(
+            why.starts_with("stale session could not be stopped:"),
+            "the detail has to name the failed step: {why}"
+        );
+        assert!(why.contains("InvalidHandle"), "{why}");
+        assert!(!took_over);
+        assert_eq!(stops, 1);
+        assert_eq!(attempts, 1, "no second start once the stop failed");
+    }
+
+    #[test]
+    fn a_session_that_survives_the_takeover_is_reported_and_not_fought_over() {
+        let (outcome, took_over, stops, attempts) = run_recovery(
+            vec![
+                Err(StartFailure::AlreadyExists),
+                Err(StartFailure::AlreadyExists),
+            ],
+            Ok(()),
+        );
+        let why = outcome.expect_err("the second refusal is the answer");
+        assert!(why.contains("survived the stop"), "{why}");
+        assert!(
+            why.contains("reboot"),
+            "the message has to say what to do: {why}"
+        );
+        assert!(!took_over);
+        assert_eq!(stops, 1, "one takeover attempt per start, never a loop");
+        assert_eq!(attempts, 2);
     }
 }
