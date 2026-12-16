@@ -207,6 +207,7 @@
 | [KH-185](#kh-185-동결-지연은-nrsuspendprocess-완료까지다--전체-응답-시간으로-재면-덤프-크기가-회귀처럼-보인다) | 동결 지연은 `NtSuspendProcess` 완료까지다 — 전체 응답 시간으로 재면 덤프 크기가 회귀처럼 보인다 | `crates/blackwall-core/src/pipeline.rs`(`ResponseTimings`), `crates/blackwall-svc/src/runtime.rs`(`freeze_latency_ms`), `crates/blackwall-svc/src/artifacts.rs`(`incident.json`), `scripts/vm-test/run-e2e.ps1` | `#performance` `#vm-test` `#security` | 2026-12-16 |
 | [KH-186](#kh-186-working-set의-증가는-이미지페이지일-수-있다--세-숫자와-기동-기준선을-함께-남겨라) | Working Set의 증가는 이미지·공유 페이지일 수 있다 — 세 숫자와 기동 기준선을 함께 남겨라 | `crates/blackwall-svc/src/main.rs`(`memory` 줄), `scripts/vm-test/run-e2e.ps1`(`Measure-IdleBudget`), `docs/TDD.md`(§목표 성능 지표), `AGENTS.md`(§3) | `#performance` `#etw` `#vm-test` | 2026-12-16 |
 | [KH-187](#kh-187-etag는-릴리즈를-알리거나-설치를-시작한-뒤에만-저장하라--304가-정책-전환과-실패-재시도를-가리지-않게-하라) | ETag는 릴리즈를 알리거나 설치를 시작한 뒤에만 저장하라 — `304`가 정책 전환과 실패 재시도를 가리지 않게 하라 | `crates/blackwall-intel/src/app_update.rs`(`remember`·`forget`), `crates/blackwall-svc/src/app_update.rs`(`cycle`) | `#updater` `#security` `#rust` | 2026-12-16 |
+| [KH-188](#kh-188-같은-파일을-읽는-경로가-둘이면-먼저-읽은-쪽이-받아들인-보고서도-로그로-가야-한다--fast-path가-버린-allowlist-재적재) | 같은 파일을 읽는 경로가 둘이면 먼저 읽은 쪽이 받아들인 보고서도 로그로 가야 한다 — fast path가 버린 allowlist 재적재 | `crates/blackwall-svc/src/allowlist.rs`(`pending_reloads`·`note_reload`·`take_reload_notices`·`MAX_PENDING_RELOADS`), `crates/blackwall-svc/src/action_service.rs`(`refresh_allowlist`) | `#rust` `#security` `#vm-test` | 2026-12-16 |
 
 ---
 
@@ -2799,3 +2800,19 @@
   - **바꾸지 않은 것**: 설치 프로그램이 시작된 뒤 실패한 설치는 주기 확인이 다시 시작하지 않는다(실패하는 설치가 주기마다 되풀이되지 않게 하는 선택, 다시 시도는 "지금 설치"로 한다). `auto`가 드라이버가 바뀐 릴리즈를 알리기만 하는 것, `off`가 아무것도 보지 않는 것, 최신일 때 ETag를 저장하지 않는 것도 그대로다.
   - **테스트**: 서비스 5개 추가(`notify`에서 알린 뒤 `auto`면 설치 시작, 정책 변경 뒤 첫 확인이 실패해도 다음 확인이 설치, `auto`에서 깨진 내려받기 뒤 다음 주기 확인이 재시도, `--app-update-check`로 스테이징만 한 릴리즈를 주기 확인이 판단, `auto`에서 드라이버 릴리즈는 한 번 알리고 조용함 — 앞의 네 개는 고치기 전 코드에서 `NotModified`로 실패함을 확인), intel 1개 추가·1개 수정. Linux `cargo test --workspace` 1329개 통과·실패 0개, Windows CI(PR 실행 49810560975, push 재실행 49810537432 attempt 2) 모두 통과.
 - **재발 방지 주의사항**: ① **"찾았다"는 "처리했다"가 아니다** — 단축 응답용 캐시(ETag)는 부수효과를 낸 뒤에만 저장하라. ② 정책·설정에 따라 결과가 달라지는 판단을 `304` 같은 단축 응답이 가려서는 안 된다 — 그 판단의 입력이 바뀌면(정책이 바뀌거나 상태 파일이 없으면) 캐시를 버려라. ③ **실패는 다음 주기에 다시 시도할 수 있어야 한다** — 실패하기 전에 "봤다"고 기록하면 재시도 자체가 사라진다. ④ 상태가 바뀐 것을 알아챘을 때는 "이번만 무조건부"보다 캐시를 지워라 — 이번 확인이 실패해 상태 파일이 새 값으로 덮여도 다음 확인이 놓치지 않는다.
+
+### [KH-188] 같은 파일을 읽는 경로가 둘이면 먼저 읽은 쪽이 받아들인 보고서도 로그로 가야 한다 — fast path가 버린 allowlist 재적재
+
+- **작성일**: 2026-12-16
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/allowlist.rs`(`AllowlistStore::evaluate`·`note_reload`·`take_reload_notices`, `pending_reloads`·`MAX_PENDING_RELOADS`), `crates/blackwall-svc/src/action_service.rs`(`ServiceState::refresh_allowlist`), `scripts/ci-smoke-windows.ps1`(smoke 16b)
+- **태그**: `#rust` `#security` `#vm-test`
+- **상황 / 증상**: PR #19의 push 실행 49810537432 1차 시도에서 smoke 16b의 검사 두 건이 실패했다 — `the running service adopted the removal and logged it (allowlist_reloaded removed=1)`와 이어지는 `entries=0` 검사다. `--allowlist-remove`는 exit 0이었고 파일은 0개 항목이었는데, 스모크가 20초 동안 상태를 32번 읽는 사이 `allowlist_reloaded` 줄이 서비스 로그에 나오지 않았다. 같은 커밋의 pull_request 실행 49810560975와 재실행은 PASS였고, 그 실행에서는 첫 상태 읽기에 `msg="allowlist_reloaded" entries=0 added=0 removed=1 reloads=4`가 나왔다. 제품은 편집을 적용했는데 "적용했다"는 말만 사라지는 간헐 실패였다.
+- **원인**: 실행 중 서비스가 `allowlist.json`을 읽는 경로가 둘이다 — 탐지 fast path(`evaluate`, 파일 이벤트마다, 500 ms 스로틀)와 상태 경로(`refresh_allowlist`, 트레이가 2초마다 읽는 상태마다). **먼저 읽은 쪽이 그 편집을 받아들이고**(스탬프 갱신) 다른 쪽은 스탬프가 같아 아무것도 하지 않는다. 그런데 `allowlist_reloaded` 로그는 상태 경로만 남겼고 fast path는 `refresh_if_changed`가 돌려준 `ReloadReport`를 그대로 버렸다 — 편집이 fast path에 먼저 닿으면 **적용은 되지만 로그가 남지 않았다**. 16b는 상태 읽기로 그 줄을 기다리는 검사라서, fast path가 이기는 순서를 만나면 실패하고 아니면 통과했다.
+- **검증된 해결책**:
+  - **버리지 않고 큐에 둔다**: `evaluate`는 보고서를 `pending_reloads: Mutex<Vec<ReloadReport>>`에 넣고(`note_reload`), 상태 경로가 `take_reload_notices()`로 비우며 가져간다. 로그 규칙과 같은 규칙을 큐 쪽에도 적용해, 항목이 늘지도 줄지도 않았고 읽기 오류도 없는 보고서는 넣지 않는다 — 큐에 넣었다면 상태 경로가 직접 읽었을 때는 나오지 않았을 줄이 나온다.
+  - **직접 읽은 쪽은 큐에 넣지 않는다**: `refresh_if_changed`를 부른 쪽은 이미 보고서를 들고 있으므로 그 보고서를 큐에 넣지 않는다. 이것이 "각 재적재는 정확히 한 번"을 지키는 조건이다.
+  - **순서를 지킨다**: `refresh_allowlist`는 큐에서 꺼낸 보고서를 **자기 보고서보다 먼저** 같은 형식으로 남겨, 로그 순서가 편집 순서와 같아진다.
+  - **상한과 정직한 필드**: 큐는 `MAX_PENDING_RELOADS`(16)로 제한하고 오래된 것부터 버린다(상태를 아무도 읽지 않을 때만 닿는 상한). `reloads=`는 전처럼 **로그를 쓰는 시점의 누적 재적재 횟수**이므로, 큐에서 나온 줄은 그 사이에 다른 재적재가 있었으면 자기 순번보다 큰 값을 보일 수 있다.
+  - **탐지는 바꾸지 않는다**: fast path가 먼저 편집을 받아들이는 것, 500 ms 스로틀, 스탬프 비교, 변조 통지(`allowlist_external_tamper`) 경로는 그대로다.
+  - **테스트 2건**: fast path가 받아들인 제거가 이어지는 `refresh_if_changed`가 `None`인데도 `take_reload_notices()`에서 `removed=1`·`entries=0`으로 한 번 나오고(큐에 넣는 줄을 빼면 0건으로 실패), 상태 경로가 직접 받아들인 보고서는 큐에 없으며 큐가 상한을 지키고 담긴 것은 모두 항목이 바뀐 보고서다.
+- **재발 방지 주의사항**: ① **같은 입력을 두 경로가 읽고 "먼저 온 쪽이 적용"하는 구조에서는 보고서를 읽은 경로가 아니라 공유 지점(큐)으로 보내라** — 어느 쪽이 이길지는 타이밍이 정한다. ② **로그·통지·사건 기록의 규칙(조용한 편집은 남기지 않는다)은 큐에 넣는 쪽에도 같이 적용하라** — 아니면 우회 경로에서만 나오는 줄이 생긴다. ③ **한 번만 남기는 계약은 "누가 이미 들고 있는가"로 지켜라** — 직접 읽은 호출자의 보고서는 큐에 넣지 않는다. ④ 소비자가 잠시 없을 수 있으니 **큐에 상한**을 두고, 대신 필드의 의미(`reloads=`는 로그 시점 누적)를 문서와 주석에 적어 순번으로 오해되지 않게 하라. ⑤ 스모크·E2E가 **경합 상대 중 한쪽의 산출물**을 기다리는 검사는 그 자체로 간헐 실패를 만든다 — 검사가 "제품이 편집을 잃었다"를 보는 것인지 "제품이 말을 안 했다"를 보는 것인지 나누고, 후자면 어느 경로가 이겨도 남도록 제품을 고쳐라. ⑥ CI에서 재현되지 않는 실패는 코드와 단위 테스트로 원인을 좁히되, **그 실행이 실제로 그 순서였는지는 로그로 확인하지 못했다고 보고하라**(이번에는 실패한 시도의 아티팩트를 받지 못했다). 이 수정은 PR #20으로 `main`에 들어갔고(`67a252e`), 실행 49819272341·49819286291이 모두 PASS하며 16b가 `removal while the service runs: msg="allowlist_reloaded" entries=0 added=0 removed=1 reloads=4`로 통과했다.
