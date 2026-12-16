@@ -89,10 +89,15 @@ function Get-ScriptAst {
     $ast = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$tokens, [ref]$errors)
     $parseErrors = @($errors)
     if ($parseErrors.Count -gt 0) {
-        $first = $parseErrors[0]
-        $where = "line " + $first.Extent.StartLineNumber + ", column " + $first.Extent.StartColumnNumber
-        $lineText = [string]$first.Extent.StartLineNumber
-        throw ("could not parse " + $Path + " at " + $where + " (" + $parseErrors.Count + " error(s)): " + $first.Message)
+        # Every error, not just the first: PowerShell reports the outermost unclosed block first,
+        # so the token that actually broke the parse is usually in the last few lines reported.
+        $report = @()
+        foreach ($parseError in $parseErrors) {
+            $lineNumber = $parseError.Extent.StartLineNumber
+            $lineText = [string]$parseError.Extent.StartLineNumber
+            $report += ("line " + $lineNumber + ": " + $parseError.Message)
+        }
+        throw ("could not parse " + $Path + " (" + $parseErrors.Count + " error(s)): " + ($report -join " | "))
     }
     return $ast
 }
