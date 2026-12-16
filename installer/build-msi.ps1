@@ -194,7 +194,7 @@ if ([string]::IsNullOrWhiteSpace($WixExe) -or -not (Test-Path $WixExe)) {
     Write-Host "[msi] WiX Toolset v4/v5 was not found."
     Write-Host "[msi] Install it once with:"
     Write-Host "        dotnet tool install --global wix"
-    Write-Host "        wix extension add -g WixToolset.Util.wixext"
+    Write-Host "        wix extension add -g WixToolset.Util.wixext/<the version 'wix --version' prints>"
     Fail "wix.exe not found (tried PATH and %USERPROFILE%\.dotnet\tools)" 3
 }
 
@@ -216,11 +216,17 @@ if ($wixMajor -lt 4) {
 # ---------------------------------------------------------------- util extension
 
 $extensionId = "WixToolset.Util.wixext"
+# Pin the extension to the toolset's own version. An unversioned `wix extension add` fetches
+# the newest major, which an older toolset cannot load: WiX 5.0.2 answered WIX6101 for
+# WixToolset.Util.wixext/7.0.1 and then failed the build with WIX0144 (the first v0.1.0
+# release run). scripts/ci-smoke-windows.ps1 pins it the same way.
+$toolsetVersion = $versionText.Split("+")[0]
+$extensionSpec = $extensionId + "/" + $toolsetVersion
 $extensionList = (& $WixExe extension list -g 2>&1 | Out-String)
-$extensionKnown = ($extensionList -match "Util")
+$extensionKnown = ($extensionList -match ([regex]::Escape($extensionId) + "\s+" + [regex]::Escape($toolsetVersion)))
 if (-not $extensionKnown) {
-    Write-Step ("adding extension " + $extensionId)
-    & $WixExe extension add -g $extensionId
+    Write-Step ("adding extension " + $extensionSpec)
+    & $WixExe extension add -g $extensionSpec
     if ($LASTEXITCODE -ne 0) {
         Write-Host "[msi] WARNING: could not add the extension to the global cache."
         Write-Host "[msi]          `wix build -ext` may still restore it from nuget.org."
