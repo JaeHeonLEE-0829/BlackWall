@@ -81,13 +81,18 @@ function Write-Info {
 }
 
 function Get-ScriptAst {
+    # Parses a script and refuses to continue on a parse error, naming where it is: a bare
+    # "Missing closing '}'" message cost a CI run while issue #15 was being fixed (KH-170).
     param([string]$Path)
     $tokens = $null
     $errors = $null
     $ast = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$tokens, [ref]$errors)
     $parseErrors = @($errors)
     if ($parseErrors.Count -gt 0) {
-        throw ("could not parse " + $Path + ": " + $parseErrors[0].Message)
+        $first = $parseErrors[0]
+        $where = "line " + $first.Extent.StartLineNumber + ", column " + $first.Extent.StartColumnNumber
+        $lineText = [string]$first.Extent.StartLineNumber
+        throw ("could not parse " + $Path + " at " + $where + " (" + $parseErrors.Count + " error(s)): " + $first.Message)
     }
     return $ast
 }
