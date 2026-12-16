@@ -1373,8 +1373,9 @@ function Invoke-AppUpdateCheck {
     $keysDir = Join-Path $root "keys"
     New-Item -ItemType Directory -Force -Path $releaseDir, $dataDir, $keysDir | Out-Null
 
-    # 1. A throw-away signing key pair. The compiled-in key in this build is deliberately the
-    #    placeholder, so the run supplies its own with --app-update-public-key.
+    # 1. A throw-away signing key pair. The compiled-in key is the placeholder or the owner's
+    #    public key, and its private half is never here, so the run supplies its own pair with
+    #    --app-update-public-key.
     $keygen = Invoke-Svc -SvcArgs @("--app-update-keygen", $keysDir) -Label "app-update-keygen"
     Assert-True -Condition ($keygen.ExitCode -eq 0) -Message ("keygen exits 0 (exit " + $keygen.ExitCode + ", " + $keygen.Output.Trim() + ")") | Out-Null
     $publicKey = ""

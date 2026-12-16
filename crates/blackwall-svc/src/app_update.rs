@@ -330,6 +330,12 @@ pub struct AppUpdateService {
     /// wrapper; the shipped binary uses the compiled-in key, and a build with the placeholder
     /// still refuses every update.
     trust: Option<blackwall_intel::updater::TrustStore>,
+    /// Tests only: behave as a build whose compiled-in key is still the placeholder.
+    ///
+    /// The repository's own key file stops being the placeholder once the owner has run the
+    /// setup helper, so the refusal path cannot be reached through the compiled-in key alone.
+    #[cfg(test)]
+    placeholder_key: bool,
 }
 
 impl AppUpdateService {
@@ -347,6 +353,8 @@ impl AppUpdateService {
             interval,
             current_version: env!("CARGO_PKG_VERSION").to_string(),
             trust: None,
+            #[cfg(test)]
+            placeholder_key: false,
         }
     }
 
@@ -398,8 +406,20 @@ impl AppUpdateService {
         self
     }
 
+    /// Tests only: a service that sees no trust key, as a build with the placeholder does.
+    #[cfg(test)]
+    fn with_placeholder_key(mut self) -> Self {
+        self.trust = None;
+        self.placeholder_key = true;
+        self
+    }
+
     /// The trust anchor that will be used.
     fn trust_anchor(&self) -> Result<blackwall_intel::updater::TrustStore, IntelError> {
+        #[cfg(test)]
+        if self.placeholder_key {
+            return Err(IntelError::MissingTrustKey);
+        }
         match &self.trust {
             Some(trust) => Ok(trust.clone()),
             None => app_trust_key(),
@@ -1537,8 +1557,9 @@ mod tests {
     /// A temp data directory + a local "release server", wired into a service.
     ///
     /// The trust key is injected: the repository's compiled-in key is the placeholder until
-    /// the owner runs the setup helper, and no test may depend on the owner's private key.
-    /// The placeholder path has its own test (`the_placeholder_key_stops_the_cycle`).
+    /// the owner runs the setup helper and the owner's public key afterwards, and no test may
+    /// depend on the owner's private key. The placeholder path has its own test
+    /// (`the_placeholder_key_stops_the_cycle_before_any_traffic`), which forces that state.
     struct Fixture {
         dir: PathBuf,
         service: AppUpdateService,
@@ -1855,13 +1876,15 @@ mod tests {
     #[test]
     fn the_placeholder_key_stops_the_cycle_before_any_traffic() {
         let dir = scratch("no_key");
-        // No injected trust: this is the shipped state until the owner runs the helper.
+        // No trust key at all: the shipped state until the owner runs the helper. It is
+        // forced here because the compiled-in key file holds a real key after that.
         let service = AppUpdateService::new(
             AppUpdatePaths::new(&dir),
             dir.join("server").display().to_string(),
             Some(AppUpdatePolicy::Notify),
             Duration::from_secs(60),
-        );
+        )
+        .with_placeholder_key();
         let outcome = service.cycle(
             now_ms(),
             ApplyMode::PerPolicy,

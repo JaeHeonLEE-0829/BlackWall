@@ -1,0 +1,215 @@
+# BlackWall release workflow — signed program (MSI) auto-update assets (issue #5).
+#
+# This file exists twice and the two copies are kept identical:
+#   * `docs/release-workflow-template.yml` — the template. It lives under `docs/` because the
+#     token the development agent uses has no `workflows` permission (KH-021).
+#   * `.github/workflows/release.yml` — the installed copy GitHub Actions runs.
+# Change both together.
+#
+# What one `v*` tag push does, in order:
+#
+#   1. Refuses a tag that is not the version in Cargo.toml (the version the binaries report).
+#   2. Builds the workspace and the MSI (WiX v5, the same command `installer/build-msi.ps1`
+#      runs) on `windows-latest`.
+#   3. Writes `blackwall-app-manifest.json`: the version from the tag, the MSI's file name,
+#      its SHA-256 and size, and `driver_changed` — required, and `true` whenever the tag's
+#      commit touched `driver/` since the previous tag. A release that forgets the field is
+#      refused by every client (the manifest type has no default for it).
+#   4. Signs the manifest with the Ed25519 key held by the **environment** `app-update-signing`
+#      (required reviewers). The private key exists only as that environment's secret, is
+#      written to a `RUNNER_TEMP` file for the length of one command, and is removed in an
+#      `always()` step. It never reaches the repository, an artifact, or a log.
+#   5. Creates the GitHub Release for the tag and uploads the MSI, the manifest and its `.sig`.
+#
+# The client (`blackwall-svc --app-update-check`) verifies, in this order: manifest size cap →
+# Ed25519 with the **program** key compiled into the binary → MSI size cap → SHA-256 → a
+# version strictly greater than the installed one. Nothing below that order matters if the
+# signature is wrong, which is why the key lives behind an approval gate.
+#
+# Prerequisites (once, ~3 minutes, see docs/RELEASE_SETUP.md):
+#   * `scripts/setup-app-update-key.ps1` — generates the key pair, writes the public key into
+#     `crates/blackwall-intel/app_update_pubkey.txt`, creates the environment with required
+#     reviewers, allows it to deploy from `v*` tags only, and stores the secret.
+#   * For the driver flag: the workflow reads `driver/` history with `git diff` against the
+#     previous tag. Nothing to configure.
+#   * A manual run (workflow_dispatch) has to be started from the tag itself ("Use workflow
+#     from" → Tags), because the environment accepts `v*` tags only.
+
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to (re)release, e.g. v0.2.0 (must already exist)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    # The environment is what gates the signing key: the whole job waits for an approval from
+    # one of its reviewers before its first step, so nothing is built, signed or published
+    # until then.
+    environment: app-update-signing
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Resolve the version
+        id: version
+        shell: pwsh
+        env:
+          # Read through the environment, never pasted into the script: a tag name may hold
+          # quotes, and this job is the one that is handed the signing key. Every later step
+          # uses only the outputs below, which have passed the pattern.
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $tag = if ([string]::IsNullOrWhiteSpace($env:INPUT_TAG)) { $env:REF_NAME } else { $env:INPUT_TAG.Trim() }
+          if ($tag -cnotmatch '^v(\d+\.\d+\.\d+)$') { throw "tag '$tag' is not vMAJOR.MINOR.PATCH" }
+          $version = $Matches[1]
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "msi_version=$version.0" >> $env:GITHUB_OUTPUT
+          Write-Output "release $tag -> version $version"
+
+      - name: Refuse a tag that is not the version the binaries report
+        shell: pwsh
+        run: |
+          # The client compares the manifest's version with the version compiled into the
+          # running service (the workspace version in Cargo.toml). A tag ahead of that number
+          # would publish an MSI that still reports the old version: after installing it every
+          # client would see the same release as newer again, and the upgrade hand-off would
+          # never find the version it waits for. Bump Cargo.toml first, then tag that commit.
+          $expected = '${{ steps.version.outputs.version }}'
+          $metadata = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $null -eq $metadata) { throw "cargo metadata failed" }
+          $packages = @($metadata.packages)
+          if ($packages.Count -eq 0) { throw "cargo metadata listed no workspace package" }
+          foreach ($package in $packages) {
+            if ($package.version -ne $expected) {
+              throw "tag v$expected does not match $($package.name) $($package.version): set [workspace.package] version in Cargo.toml to $expected, commit, and tag that commit"
+            }
+          }
+          Write-Output "tag and workspace version agree: $expected"
+
+      - name: Does this release change the kernel driver?
+        id: driver
+        shell: pwsh
+        run: |
+          # `driver_changed` decides whether an `auto` policy may install this release without
+          # the owner: a driver change never is. Comparing the tag against the previous one is
+          # the only honest answer available in CI (the driver is built, not versioned).
+          $previous = (git tag --sort=-creatordate | Where-Object { $_ -ne '${{ steps.version.outputs.tag }}' } | Select-Object -First 1)
+          if ([string]::IsNullOrWhiteSpace($previous)) {
+            $changed = "true"   # the first release carries the driver
+            $reason = "no previous tag"
+          } else {
+            $diff = git diff --name-only "$previous" HEAD
+            $changed = if ($diff -match '^driver/') { "true" } else { "false" }
+            $reason = "compared with $previous"
+          }
+          "driver_changed=$changed" >> $env:GITHUB_OUTPUT
+          Write-Output "driver_changed=$changed ($reason)"
+
+      - name: Build
+        run: cargo build --workspace --release
+
+      - name: Install the WiX toolset
+        run: dotnet tool install --global wix --version 5.*
+
+      - name: Build the MSI
+        shell: pwsh
+        run: |
+          # The driver is built separately (scripts/vm-test, WDK); without it the MSI is a
+          # user-mode package, which is exactly what `auto` is allowed to install.
+          ./installer/build-msi.ps1 -Configuration Release -ProductVersion '${{ steps.version.outputs.msi_version }}'
+          $msi = Get-ChildItem -Path installer -Filter *.msi -Recurse | Select-Object -First 1
+          if ($null -eq $msi) { throw "build-msi.ps1 produced no MSI" }
+          Copy-Item $msi.FullName "BlackWall-Setup-x64.msi" -Force
+          Write-Output ("msi=" + $msi.FullName + " bytes=" + $msi.Length)
+
+      - name: Write the manifest
+        shell: pwsh
+        run: |
+          $msi = "BlackWall-Setup-x64.msi"
+          $hash = (Get-FileHash -LiteralPath $msi -Algorithm SHA256).Hash.ToLower()
+          $size = (Get-Item -LiteralPath $msi).Length
+          $publishedAt = [int][double]::Parse((Get-Date -UFormat "%s"))
+          $manifest = [ordered]@{
+            schema         = 1
+            version        = '${{ steps.version.outputs.version }}'
+            msi_filename   = $msi
+            msi_sha256     = $hash
+            msi_size       = $size
+            driver_changed = ('${{ steps.driver.outputs.driver_changed }}' -eq 'true')
+            published_at   = $publishedAt
+            notes          = "BlackWall ${{ steps.version.outputs.version }}"
+          }
+          $manifest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath "blackwall-app-manifest.json" -Encoding UTF8 -NoNewline
+          Get-Content "blackwall-app-manifest.json"
+
+      - name: Sign the manifest (environment secret, never printed)
+        shell: pwsh
+        env:
+          APP_UPDATE_SIGNING_KEY: ${{ secrets.APP_UPDATE_SIGNING_KEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:APP_UPDATE_SIGNING_KEY)) {
+            throw "secrets.APP_UPDATE_SIGNING_KEY is empty: run scripts/setup-app-update-key.ps1"
+          }
+          $seedPath = Join-Path $env:RUNNER_TEMP "app-update-signing-key.seed"
+          # -NoNewline: the value is the hex seed itself, and a trailing newline would make it
+          # "not a 32-byte hex seed" at the one moment nobody can debug it.
+          Set-Content -LiteralPath $seedPath -Value $env:APP_UPDATE_SIGNING_KEY.Trim() -NoNewline
+          try {
+            ./target/release/blackwall-svc.exe --app-update-sign blackwall-app-manifest.json --app-update-sign-key $seedPath
+            if ($LASTEXITCODE -ne 0) { throw "signing the manifest failed (exit $LASTEXITCODE)" }
+            # Sign what we are about to publish, then check it the way a client will.
+            ./target/release/blackwall-svc.exe --app-update-verify blackwall-app-manifest.json
+            if ($LASTEXITCODE -ne 0) { throw "the fresh signature does not verify (exit $LASTEXITCODE)" }
+          } finally {
+            if (Test-Path $seedPath) { Remove-Item -LiteralPath $seedPath -Force }
+            $env:APP_UPDATE_SIGNING_KEY = ""
+          }
+
+      - name: Refuse a release whose manifest does not verify
+        shell: pwsh
+        run: |
+          # The signature was made with the environment key; the verifier here uses the key
+          # compiled into this build. If the two disagree the public key file was not updated
+          # after the key was generated, and shipping now would publish a release no client
+          # can install.
+          ./target/release/blackwall-svc.exe --app-update-verify blackwall-app-manifest.json
+          if ($LASTEXITCODE -ne 0) { throw "the manifest does not verify with this build's public key" }
+
+      - name: Publish the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = '${{ steps.version.outputs.tag }}'
+          $assets = @("BlackWall-Setup-x64.msi", "blackwall-app-manifest.json", "blackwall-app-manifest.json.sig")
+          # A re-run must not fail because the release already exists.
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @assets --clobber
+          } else {
+            gh release create $tag @assets --title "BlackWall ${{ steps.version.outputs.version }}" --notes "BlackWall ${{ steps.version.outputs.version }} (driver_changed=${{ steps.driver.outputs.driver_changed }})"
+          }
+          gh release view $tag --json assets --jq '.assets[].name'
+
+      - name: Clean up the signing material
+        if: always()
+        shell: pwsh
+        run: |
+          # Belt and braces: the key file is already removed in the signing step's `finally`.
+          Get-ChildItem -Path $env:RUNNER_TEMP -Filter "app-update-signing-key.seed" -ErrorAction SilentlyContinue | Remove-Item -Force
+          Write-Output "signing material removed"
