@@ -206,6 +206,7 @@
 | [KH-184](#kh-184-windows-powershell-51-파이프는-코드페이지-65001에서-utf-8-bom을-붙인다--시크릿과-바이너리-입력은-파일-리다이렉션으로-넘겨라) | Windows PowerShell 5.1 파이프는 코드페이지 65001에서 UTF-8 BOM을 붙인다 — 시크릿과 바이너리 입력은 파일 리다이렉션으로 넘겨라 | `scripts/setup-app-update-key.ps1`, `.github/workflows/release.yml`, `crates/blackwall-intel/src/app_update.rs` | `#powershell` `#tooling` `#security` `#updater` | 2026-12-16 |
 | [KH-185](#kh-185-동결-지연은-nrsuspendprocess-완료까지다--전체-응답-시간으로-재면-덤프-크기가-회귀처럼-보인다) | 동결 지연은 `NtSuspendProcess` 완료까지다 — 전체 응답 시간으로 재면 덤프 크기가 회귀처럼 보인다 | `crates/blackwall-core/src/pipeline.rs`(`ResponseTimings`), `crates/blackwall-svc/src/runtime.rs`(`freeze_latency_ms`), `crates/blackwall-svc/src/artifacts.rs`(`incident.json`), `scripts/vm-test/run-e2e.ps1` | `#performance` `#vm-test` `#security` | 2026-12-16 |
 | [KH-186](#kh-186-working-set의-증가는-이미지페이지일-수-있다--세-숫자와-기동-기준선을-함께-남겨라) | Working Set의 증가는 이미지·공유 페이지일 수 있다 — 세 숫자와 기동 기준선을 함께 남겨라 | `crates/blackwall-svc/src/main.rs`(`memory` 줄), `scripts/vm-test/run-e2e.ps1`(`Measure-IdleBudget`), `docs/TDD.md`(§목표 성능 지표), `AGENTS.md`(§3) | `#performance` `#etw` `#vm-test` | 2026-12-16 |
+| [KH-187](#kh-187-etag는-릴리즈를-알리거나-설치를-시작한-뒤에만-저장하라--304가-정책-전환과-실패-재시도를-가리지-않게-하라) | ETag는 릴리즈를 알리거나 설치를 시작한 뒤에만 저장하라 — `304`가 정책 전환과 실패 재시도를 가리지 않게 하라 | `crates/blackwall-intel/src/app_update.rs`(`remember`·`forget`), `crates/blackwall-svc/src/app_update.rs`(`cycle`) | `#updater` `#security` `#rust` | 2026-12-16 |
 
 ---
 
@@ -2451,8 +2452,8 @@
   - `FsTransport::get`이 **먼저** `<root>/<URL 마지막 요소>` 실제 파일을 찾고, 없으면 기존 `.body` 미러로 폴백한다. `.etag` 사이드카가 있으면 `If-None-Match`도 그대로 동작한다(GitHub Releases와 같은 의미).
   - 마지막 요소가 비었거나 `.`/`..`/`:`/`\`를 포함하거나 `.`으로 시작하면 **404**로 답한다(루트 밖을 이름 붙일 수 없다). `candidate.parent() == root` 검사를 함께 둔다.
   - 프로그램 매니페스트는 `driver_changed`에 **기본값을 두지 않는다**(serde에서 필드 누락 = 파싱 실패). "필드가 없으면 false"로 읽으면 드라이버가 바뀐 릴리즈가 `auto`에서 자동 설치된다 — 이 파일에서 가장 위험한 기본값이다.
-  - ETag는 **모든 검증을 통과한 뒤에만** 캐시한다(거부한 응답을 "봤다"고 기억하면 영원히 304만 받는다 — KH의 wave 9 교훈을 프로그램 경로에도 그대로 적용).
-  - `AppUpdater::check_with(conditional)` — 주기 확인은 조건부(304 = 싸다), **행동할 확인**(사용자가 설치를 누름, `--app-update-check`)은 무조건부. 304가 "설치할 것이 없다"로 읽히면 안 된다.
+  - ETag는 **릴리즈를 알리거나 설치를 시작한 뒤에만** 저장한다(`AppUpdater::remember`). 찾기만 한 릴리즈는 아직 처리한 것이 아니고, 거부한 응답도 저장하지 않는다("봤다"고 기억하면 영원히 304만 받는다 — KH의 wave 9 교훈을 프로그램 경로에도 그대로 적용). 상태 파일의 정책이 지금 정책과 다르거나 상태 파일이 없으면 `AppUpdater::forget`으로 버려 매니페스트를 다시 받아 지금 정책으로 판단한다(2026-12-16 PR #19로 갱신 → `KH-187`).
+  - `AppUpdater::check_with(conditional)` — 주기 확인은 조건부(304 = 싸다), **행동할 확인**(사용자가 설치를 누름, `--app-update-check`)은 무조건부. 304는 "이 릴리즈에 주기 확인이 할 일이 없다"(알렸거나 설치 프로그램을 시작했다)는 뜻일 때만 받는다. 304가 "설치할 것이 없다"로 읽히면 안 된다.
 - **재발 방지 주의사항**: ① "로컬 폴더 = 릴리즈 서버"를 약속하는 기능은 **사람이 만든 파일 이름**으로 읽어야 한다(정규화 키는 테스트 내부 형식). ② 서명 대상(매니페스트 원문 바이트)과 검증 대상(같은 바이트)이 같아야 하며, 파싱 후 재직렬화한 값을 검증하면 안 된다.
 
 ### [KH-165] 검증과 설치 사이의 틈을 배타 핸들로 닫는다
@@ -2783,3 +2784,18 @@
   - **상한을 근거와 함께 현실화**: Working Set 상한을 서비스 26→32 / 트레이 12→14 / 합계 38→46 MB(측정값 26.95/10.44/37.39의 약 1.2배)로 올리고, **Private 상한 10/5/15 MB는 그대로** 둔다. 실제 커밋 회귀는 계속 실패하고, 이미지 페이지가 회수되지 않고 계속 늘어나는 회귀도 상한에 걸린다.
   - **줄일 것을 찾았는가**: 이번에는 찾지 못했다. `AppUpdateService::new`·`reconcile_startup`은 파일 읽기뿐이고(추측을 코드로 반증), TLS 스택은 업데이트 확인이라는 기능 자체의 비용이며, ETW는 PID 귀속의 근거다. 줄이려면 기능을 빼야 한다.
 - **재발 방지 주의사항**: ① 메모리 판정은 **세 숫자**(Working Set / Working Set - Private / Private Bytes)와 **측정 시점의 기능 플래그**를 함께 남겨라 — 숫자 하나는 질문 하나만 답한다. ② 예산은 **응답을 한 번도 하지 않은 콜드 상태**와 **덤프·스캔을 끝낸 상태**를 구분해 잡아라(다르면 둘 다 재라). ③ 시계열을 남겨라: 기동 직후·첫 네트워크 주기 직후·주기적 — 한 실행 한 값으로는 증가의 원인을 말할 수 없다. ④ 새 기능이 시스템 DLL을 매핑하면 Working Set이 계단처럼 오른다 — 기능을 넣을 때 그 몫을 예산에 적어라.
+
+### [KH-187] ETag는 릴리즈를 알리거나 설치를 시작한 뒤에만 저장하라 — `304`가 정책 전환과 실패 재시도를 가리지 않게 하라
+
+- **작성일**: 2026-12-16
+- **관련 크레이트/파일**: `crates/blackwall-intel/src/app_update.rs`(`AppUpdater::check_with`·`remember`·`forget`, `APP_ETAG_FILE`), `crates/blackwall-svc/src/app_update.rs`(`AppUpdateService::cycle`·`remember`)
+- **태그**: `#updater` `#security` `#rust`
+- **상황 / 증상**: 2026-12-16 격리된 Hyper-V VM(0.1.0 → 0.1.1)에서 서비스가 기본 정책 `notify`로 0.1.1을 알렸고, `--app-update-policy auto`로 바꾸고 서비스를 재시작했더니 `app_update_reconciled state=none policy=auto` 뒤 주기 확인이 `app_update_cycle outcome=not_modified`만 기록했다. 120초를 기다려도 설치는 시작되지 않았고, 상태 파일(`app_update.json`)은 `"policy": "notify"`, `"phase": "available"`, 같은 `checked_at_ms` 그대로였다. 같은 이유로 `auto`에서 내려받기·스테이징이 한 번 실패한 릴리즈도 다음 주기 확인이 다시 시도하지 않았다(이슈 #5 후속, PR #19).
+- **원인**: `AppUpdater::check_with`가 더 새로운 릴리즈를 **찾은 순간** 매니페스트의 ETag를 저장했다. 그 뒤의 주기 확인은 모두 `If-None-Match`로 `304`를 받고, **정책을 읽기도 전에** `not_modified`로 끝났다. ETag가 가리던 것은 "이 릴리즈를 처리했다"가 아니라 "이 매니페스트를 봤다"였고, 그래서 ① `notify`에서 알린 릴리즈는 `auto`로 바꿔도 매니페스트가 바뀔 때까지 설치되지 않았고 ② 실패한 내려받기는 "본 것"으로 남아 재시도 기회가 사라졌다.
+- **검증된 해결책**:
+  - **찾기와 처리를 나눈다**: `check_with`는 더 이상 ETag를 저장하지 않는다. `AppUpdater::remember(&release)`가 그 릴리즈의 ETag를 저장하고(호스트가 ETag를 안 보냈으면 아무것도 안 함), `AppUpdater::forget()`이 지운다(파일이 없으면 오류가 아니다). 거부한 응답의 ETag를 저장하지 않는 기존 규칙은 그대로다.
+  - **서비스가 처리의 끝에서 부른다**: `cycle`은 릴리즈를 알린 뒤(`Announced`)와 설치 프로그램을 시작한 뒤(`InstallerStarted`)에 `remember`를 부른다. `StageOnly`(`--app-update-check`), 실패한 스테이징, 시작하지 못한 설치 프로그램에서는 부르지 않는다. ETag를 쓰지 못하면 경고 한 줄(`app_update_etag_unwritable`)이고 오류가 아니다 — 다음 주기 확인이 매니페스트를 다시 받을 뿐이다.
+  - **정책이 바뀌면 캐시를 버린다**: 주기 확인(`PerPolicy`)에서 상태 파일의 정책이 지금 정책과 다르거나 상태 파일이 없으면 `forget`을 먼저 부른다. 무조건부로 한 번만 묻지 않고 ETag를 지우는 이유는, 바로 그 확인이 네트워크 오류로 실패해 상태 파일이 새 정책으로 다시 쓰여도 다음 확인이 그 릴리즈를 놓치지 않게 하기 위해서다. ETag 파일을 지우지 못하면 경고(`app_update_etag_unremovable`)를 남기고 그 확인만 무조건부로 한다.
+  - **바꾸지 않은 것**: 설치 프로그램이 시작된 뒤 실패한 설치는 주기 확인이 다시 시작하지 않는다(실패하는 설치가 주기마다 되풀이되지 않게 하는 선택, 다시 시도는 "지금 설치"로 한다). `auto`가 드라이버가 바뀐 릴리즈를 알리기만 하는 것, `off`가 아무것도 보지 않는 것, 최신일 때 ETag를 저장하지 않는 것도 그대로다.
+  - **테스트**: 서비스 5개 추가(`notify`에서 알린 뒤 `auto`면 설치 시작, 정책 변경 뒤 첫 확인이 실패해도 다음 확인이 설치, `auto`에서 깨진 내려받기 뒤 다음 주기 확인이 재시도, `--app-update-check`로 스테이징만 한 릴리즈를 주기 확인이 판단, `auto`에서 드라이버 릴리즈는 한 번 알리고 조용함 — 앞의 네 개는 고치기 전 코드에서 `NotModified`로 실패함을 확인), intel 1개 추가·1개 수정. Linux `cargo test --workspace` 1329개 통과·실패 0개, Windows CI(PR 실행 49810560975, push 재실행 49810537432 attempt 2) 모두 통과.
+- **재발 방지 주의사항**: ① **"찾았다"는 "처리했다"가 아니다** — 단축 응답용 캐시(ETag)는 부수효과를 낸 뒤에만 저장하라. ② 정책·설정에 따라 결과가 달라지는 판단을 `304` 같은 단축 응답이 가려서는 안 된다 — 그 판단의 입력이 바뀌면(정책이 바뀌거나 상태 파일이 없으면) 캐시를 버려라. ③ **실패는 다음 주기에 다시 시도할 수 있어야 한다** — 실패하기 전에 "봤다"고 기록하면 재시도 자체가 사라진다. ④ 상태가 바뀐 것을 알아챘을 때는 "이번만 무조건부"보다 캐시를 지워라 — 이번 확인이 실패해 상태 파일이 새 값으로 덮여도 다음 확인이 놓치지 않는다.
