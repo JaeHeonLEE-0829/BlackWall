@@ -33,7 +33,9 @@
                            disk, and that `taskkill /F` on the service is denied.
 
     PowerShell 5.1 compatible (KH-004, KH-012, KH-021):
-      * no `&&` / `||` / `??` / ternary, native calls are followed by `$LASTEXITCODE`,
+      * no `&&` / `||` / `??` / ternary, native calls go through `Invoke-NativeCaptured`
+        (issue #15) and their exit code is checked - a standard error under
+        `$ErrorActionPreference = "Stop"` would otherwise end the script (KH-183),
       * every wait has a deadline, no WMI probes, no unbounded blocking reads,
       * file writes use `-Encoding utf8` (the report is UTF-8 with BOM, readable by both
         PowerShell 5.1 and Notepad).
@@ -201,6 +203,48 @@ $script:refused = $false
 $script:traySeq = 0
 
 # ---------------------------------------------------------------- reporting helpers
+
+function Invoke-NativeCaptured {
+    # Runs a native program and answers with its merged output and its exit code (issue #15).
+    #
+    # Windows PowerShell 5.1 turns a native program's standard error into an ErrorRecord, and
+    # under `$ErrorActionPreference = "Stop"` the `2>&1` that merges it hands that record to the
+    # pipeline as a *terminating* error. The calls a harness makes *because* a program may refuse
+    # are exactly that case - `taskkill /F` against a self-protected service, `fltmc unload` or
+    # `sc delete` on an artefact that is already gone, `logman query` on a session that has
+    # ended - and the refusal is the answer, not a failure of the harness. The VM measured it in
+    # `driver-verify.ps1` at line 881 of the version it ran: the refusal became
+    # `RESULT: FAIL (exception)` and the thread-handle and clean-shutdown assertions after it
+    # never ran (issue #15).
+    #
+    # The preference is lowered for the length of the one call and restored in `finally`, so an
+    # error anywhere else still stops the script. The caller judges `ExitCode` and `Output`
+    # rather than an exception, and gets both even when the program's only output is stderr.
+    #
+    # This text is identical in every script that carries it (`driver-verify.ps1`,
+    # `run-e2e.ps1`, `ci-smoke-windows.ps1`), and `Test-NativeCapture.ps1` runs the copy found in
+    # them - the same rule as the VM guest gate (issue #4), so one fix is every fix.
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        # [object[]], not [string[]]: one element may itself be an array, which is how a
+        # `-Names a b c` parameter of another PowerShell script travels through the splat
+        # intact instead of arriving as three positional arguments.
+        [object[]]$Arguments = @()
+    )
+    $previous = $ErrorActionPreference
+    $exitCode = $null
+    try {
+        $ErrorActionPreference = "Continue"
+        $merged = (& $FilePath @Arguments 2>&1 | Out-String)
+        $exitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previous
+    }
+    $captured = New-Object psobject
+    $captured | Add-Member -MemberType NoteProperty -Name Output -Value ([string]$merged)
+    $captured | Add-Member -MemberType NoteProperty -Name ExitCode -Value $exitCode
+    return $captured
+}
 
 function Write-ReportLine {
     param([string]$Line)
@@ -1002,8 +1046,9 @@ function Invoke-InstallSection {
     # authored failure actions (the SCM default is 60 000 ms), and the functional proof
     # below actually kills the process. `sc` output is localized, so no action word is
     # matched here.
-    $failureText = (& sc.exe qfailure $serviceName 2>&1 | Out-String)
-    $failureExit = $LASTEXITCODE
+    $failureCaptured = Invoke-NativeCaptured -FilePath "sc.exe" -Arguments @("qfailure", $serviceName)
+    $failureText = $failureCaptured.Output
+    $failureExit = $failureCaptured.ExitCode
     $delayOk = $failureText.Contains("5000")
     Add-Check -Section $section -Name "failure actions configured (restart after 5000 ms)" -Condition ($failureExit -eq 0 -and $delayOk) -Detail (($failureText -replace "`r`n", " | ").Trim()) | Out-Null
 
@@ -1619,7 +1664,7 @@ function Invoke-UninstallSection {
     # .sys is a file in use, and Windows would schedule its delete for the next boot instead.
     $loadedFilter = ""
     try {
-        $fltmcOutput = (& fltmc filters 2>&1 | Out-String)
+        $fltmcOutput = (Invoke-NativeCaptured -FilePath "fltmc.exe" -Arguments @("filters")).Output
         foreach ($line in ($fltmcOutput -split "`r?`n")) {
             if ($line -match "BlackWallFlt") { $loadedFilter = $line.Trim() }
         }
@@ -1628,8 +1673,8 @@ function Invoke-UninstallSection {
     }
     if (-not [string]::IsNullOrWhiteSpace($loadedFilter)) {
         Write-ReportLine ("[e2e] unloading the test minifilter: " + $loadedFilter)
-        & fltmc unload BlackWallFlt 2>&1 | Out-Null
-        & sc.exe delete BlackWallFlt 2>&1 | Out-Null
+        Invoke-NativeCaptured -FilePath "fltmc.exe" -Arguments @("unload", "BlackWallFlt") | Out-Null
+        Invoke-NativeCaptured -FilePath "sc.exe" -Arguments @("delete", "BlackWallFlt") | Out-Null
         Start-Sleep -Milliseconds 500
     } else {
         Add-Info "no BlackWallFlt minifilter is loaded (the MSI only stages it)"
