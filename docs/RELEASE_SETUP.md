@@ -14,7 +14,7 @@ BlackWall이 새 버전을 **스스로 내려받아 서명을 검증하고 설�
 ### 1. 키 쌍 만들기 + 공개키 반영 + Secret·Environment 등록 — **명령 하나**
 
 ```powershell
-# 저장소 루트, 관리자 PowerShell (gh 로그인 상태)
+# 저장소 루트, 일반 PowerShell (gh 로그인 상태, 관리자 권한은 필요 없음)
 powershell -ExecutionPolicy Bypass -File scripts/setup-app-update-key.ps1
 ```
 
@@ -32,7 +32,7 @@ powershell -ExecutionPolicy Bypass -File scripts/setup-app-update-key.ps1
 | :--- | :--- | :--- |
 | 1 | 호스트 안전 경로: `openssl genpkey -algorithm ed25519` → DER에서 시드·공개키 추출 (BlackWall 빌드·실행 없음) | `app-update-signing-key.seed`(64자 hex), `.pem`(openssl로 다시 열 수 있는 원본), `app-update-pubkey.txt` |
 | 2 | 공개키를 `crates/blackwall-intel/app_update_pubkey.txt`의 값 줄에 기록 | 커밋할 변경 1줄 |
-| 3 | GitHub Environment `app-update-signing` 생성 + **필수 검토자**(본인) 지정 | 승인 없이는 서명 불가 |
+| 3 | GitHub Environment `app-update-signing` 생성 + **필수 검토자**(본인) 지정 + `v*` 태그에서만 배포 허용 | 승인 없이는 서명 불가 |
 | 4 | 시드를 그 Environment의 Secret `APP_UPDATE_SIGNING_KEY`로 등록 (`gh secret set`, stdin) | 저장소·로그·아티팩트에 남지 않음 |
 | 5 | 시드 파일을 오프라인 보관 매체로 옮기고 로컬 사본을 지우라는 안내 출력 | 로컬 백업(잃으면 `-Rotate`) |
 
@@ -43,6 +43,8 @@ powershell -ExecutionPolicy Bypass -File scripts/setup-app-update-key.ps1
 > 그 키의 것인지"가 배포 전에 자동으로 확인됩니다.
 
 ### 2. 워크플로 파일 복사
+
+`.github/workflows/release.yml`이 이미 있으면 이 단계는 건너뜁니다(두 파일은 같은 내용으로 유지합니다).
 
 ```powershell
 Copy-Item docs/release-workflow-template.yml .github/workflows/release.yml
@@ -61,13 +63,21 @@ git push origin main
 
 ### 4. 릴리즈
 
+**태그와 Cargo 버전이 같아야 합니다.** 클라이언트는 매니페스트의 버전을 실행 중인 서비스에 박힌 버전
+(루트 `Cargo.toml`의 `[workspace.package] version`)과 비교하므로, 버전을 올리지 않고 태그만 밀면 설치한
+뒤에도 같은 릴리즈를 계속 새 버전으로 봅니다. 워크플로는 둘이 다르면 빌드 전에 멈춥니다.
+
 ```powershell
+# 1) 루트 Cargo.toml 의 [workspace.package] version 을 0.2.0 으로 올리고 (Cargo.lock 도 함께) 커밋·푸시
+# 2) 그 커밋에 태그
 git tag v0.2.0
 git push origin v0.2.0
 ```
 
-태그를 밀면 워크플로가 MSI를 빌드하고, 매니페스트를 쓰고, **Environment 승인**을 기다립니다.
-GitHub의 *Actions → release → Review deployments*에서 승인하면 서명과 릴리즈 업로드가 진행됩니다.
+태그를 밀면 워크플로가 먼저 **Environment 승인**을 기다립니다(잡 전체가 승인 뒤에 시작합니다).
+GitHub의 *Actions → release → Review deployments*에서 승인하면 빌드, 매니페스트, 서명, 릴리즈 업로드가
+차례로 진행됩니다. 수동 실행(workflow_dispatch)은 Environment가 `v*` 태그만 받으므로 *Use workflow
+from*에서 그 태그를 골라 시작해야 합니다.
 
 ### 5. VM 안에서 오프라인으로 확인 (선택, 권장)
 

@@ -12,7 +12,8 @@
 # What it does (docs/RELEASE_SETUP.md, step 1):
 #   1. generates an Ed25519 key pair         openssl (no BlackWall binary involved)
 #   2. writes the public key into            crates/blackwall-intel/app_update_pubkey.txt
-#   3. creates the GitHub environment        app-update-signing + a required reviewer
+#   3. creates the GitHub environment        app-update-signing + a required reviewer,
+#                                            deployable from v* tags only
 #   4. stores the seed as the secret         APP_UPDATE_SIGNING_KEY (never printed)
 #
 # The seed is the 32-byte private scalar; PKCS#8 DER for Ed25519 ends with exactly those 32
@@ -228,29 +229,29 @@ Write-Step "2/4 writing the public key into crates\blackwall-intel\app_update_pu
 if ($WhatIf) {
     Write-Step "would replace the value line of the public key file"
 } else {
-    $lines = @(Get-Content -LiteralPath $pubkeyPath)
-    $written = $false
-    $out = @()
-    foreach ($line in $lines) {
-        if (-not $written -and $line -match '^\s*[0-9a-fA-F]{64}\s*$') {
-            $written = $true
-            $out += $publicKey
-        } else {
-            $out += $line
-        }
-    }
-    if (-not $written) {
+    # Read and write the file as UTF-8 without a BOM and leave its line endings alone.
+    # Windows PowerShell 5.1 reads a BOM-less file in the ANSI code page (on a Korean Windows
+    # the comments of this file came back as mojibake), and its `Set-Content -Encoding UTF8`
+    # writes a BOM and CRLF line ends. Only the value line may change.
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $text = [System.IO.File]::ReadAllText($pubkeyPath, $utf8NoBom)
+    $valueLine = New-Object System.Text.RegularExpressions.Regex('(?m)^[ \t]*[0-9a-fA-F]{64}[ \t]*(?=\r?$)')
+    if ($valueLine.IsMatch($text)) {
+        $text = $valueLine.Replace($text, $publicKey, 1)
+    } else {
         # No placeholder line left (somebody removed it): append rather than fail.
-        $out += $publicKey
+        if ($text.Length -gt 0 -and -not $text.EndsWith("`n")) { $text += "`n" }
+        $text += $publicKey + "`n"
     }
-    Set-Content -LiteralPath $pubkeyPath -Value $out -Encoding UTF8
+    [System.IO.File]::WriteAllText($pubkeyPath, $text, $utf8NoBom)
     Write-Step "public key file updated (commit it)"
 }
 
 # --- 3. Environment with a required reviewer --------------------------------------------
 Write-Step ("3/4 creating the GitHub environment '" + $Environment + "' with a required reviewer")
 if ($WhatIf) {
-    Write-Step "would create the environment and require a review before its secret is usable"
+    Write-Step "would create the environment, require a review before its secret is usable,"
+    Write-Step "and allow it to deploy from tags matching v* only"
 } else {
     if ([string]::IsNullOrWhiteSpace($Reviewer)) {
         $Reviewer = (& gh api user --jq ".login" 2>$null | Out-String).Trim()
@@ -275,7 +276,10 @@ if ($WhatIf) {
         }
     } | ConvertTo-Json -Depth 6
     $bodyPath = Join-Path $env:TEMP ("bw-environment-" + [guid]::NewGuid().ToString("N") + ".json")
-    Set-Content -LiteralPath $bodyPath -Value $body -Encoding UTF8
+    # UTF-8 without a BOM: `Set-Content -Encoding UTF8` in Windows PowerShell 5.1 writes a BOM,
+    # and the GitHub API answers a body that starts with one with HTTP 400 (Problems parsing
+    # JSON).
+    [System.IO.File]::WriteAllText($bodyPath, $body, (New-Object System.Text.UTF8Encoding($false)))
     try {
         & gh api --method PUT ("repos/" + $repo + "/environments/" + $Environment) --input $bodyPath | Out-Null
         if ($LASTEXITCODE -ne 0) { Fail "creating the environment failed" }
@@ -283,6 +287,22 @@ if ($WhatIf) {
         Remove-Item -LiteralPath $bodyPath -Force -ErrorAction SilentlyContinue
     }
     Write-Step ("environment '" + $Environment + "' requires a review from " + $Reviewer)
+
+    # With custom policies on, only a ref that matches a rule may deploy, and a new environment
+    # has no rule. Allow exactly the release tags; a rerun (or -Rotate) finds the rule in place.
+    $policiesPath = "repos/" + $repo + "/environments/" + $Environment + "/deployment-branch-policies"
+    $hasTagRule = $false
+    $listed = (& gh api $policiesPath | Out-String)
+    if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($listed)) {
+        foreach ($policy in @((ConvertFrom-Json $listed).branch_policies)) {
+            if ($null -ne $policy -and $policy.name -eq "v*" -and $policy.type -eq "tag") { $hasTagRule = $true }
+        }
+    }
+    if (-not $hasTagRule) {
+        & gh api --method POST $policiesPath -f "name=v*" -f "type=tag" | Out-Null
+        if ($LASTEXITCODE -ne 0) { Fail "adding the tag rule 'v*' to the environment failed" }
+    }
+    Write-Step ("environment '" + $Environment + "' deploys from tags matching v* only")
 }
 
 # --- 4. Secret ---------------------------------------------------------------------------
@@ -301,11 +321,13 @@ if ($WhatIf) {
 # --- Done --------------------------------------------------------------------------------
 Write-Host ""
 Write-Host "[key] done. Remaining steps:" -ForegroundColor Green
-Write-Host "  1) copy docs/release-workflow-template.yml to .github/workflows/release.yml"
+Write-Host "  1) if .github/workflows/release.yml is not there yet, copy docs/release-workflow-template.yml to it"
 Write-Host "     (the collaborator can open this as a pull request once the key is set up)"
 Write-Host "  2) git add crates/blackwall-intel/app_update_pubkey.txt .github/workflows/release.yml"
 Write-Host "  3) git commit -m 'chore(release): program-update signing key + release workflow (#5)'"
-Write-Host "  4) git push, then: git tag v<version>; git push origin v<version> (approve the deployment)"
+Write-Host "  4) set [workspace.package] version in Cargo.toml to <version>, commit and push"
+Write-Host "     (the release workflow refuses a tag that is not the Cargo version)"
+Write-Host "  5) git tag v<version>; git push origin v<version> (approve the deployment)"
 Write-Host ""
 Write-Host ("[key] the seed is at " + $seedFile)
 if (-not [string]::IsNullOrWhiteSpace($pemPath)) {

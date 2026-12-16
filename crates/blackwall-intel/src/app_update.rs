@@ -1241,10 +1241,31 @@ mod tests {
     }
 
     #[test]
-    fn the_placeholder_key_refuses_to_build_a_trust_store() {
-        assert!(pubkey_from_text(PUBKEY_FILE_TEXT).is_none());
-        assert!(matches!(app_trust_key(), Err(IntelError::MissingTrustKey)));
-        assert!(app_trust_key_optional().is_none());
+    fn the_placeholder_key_is_read_as_no_key_at_all() {
+        // The placeholder alone, and the way the checked-in file carries it: comments, blank
+        // lines and surrounding whitespace.
+        assert!(pubkey_from_text(PLACEHOLDER_KEY).is_none());
+        let commented = format!("# a comment line\n\n  {PLACEHOLDER_KEY}  \n");
+        assert!(pubkey_from_text(&commented).is_none());
+    }
+
+    #[test]
+    fn the_compiled_in_key_file_is_the_placeholder_or_a_usable_key() {
+        // Until the owner runs the setup helper the file holds the placeholder and every
+        // update is refused. Afterwards it holds their public key, and that key must build a
+        // trust store. This test passes in both states so that committing the key does not
+        // turn the suite red; what it refuses is a file that is neither.
+        match pubkey_from_text(PUBKEY_FILE_TEXT) {
+            None => {
+                assert!(matches!(app_trust_key(), Err(IntelError::MissingTrustKey)));
+                assert!(app_trust_key_optional().is_none());
+            }
+            Some(hex) => {
+                let trust = app_trust_key().expect("the compiled-in key builds a trust store");
+                assert_eq!(trust.public_key_hex(), hex.to_ascii_lowercase());
+                assert!(app_trust_key_optional().is_some());
+            }
+        }
     }
 
     #[test]
