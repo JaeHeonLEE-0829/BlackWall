@@ -202,6 +202,7 @@
 | [KH-180](#kh-180-powershell-목록-반환은-한-모양만--로-정규화하고-return-arr를-겹치지-마라) | PowerShell 목록 반환은 **한 모양만** — `@()`로 정규화하고 `return ,$arr`를 겹치지 마라 | `scripts/vm-test/run-e2e.ps1`(`Get-BlackWallProducts`), `scripts/vm-test/Test-RunE2eHelpers.ps1` | `#powershell` `#tooling` `#vm-test` | 2026-12-16 |
 | [KH-181](#kh-181-없는-매크로-이름의-ifndef-폴백은-0이-되어-기능을-조용히-끈다--wdk-상수는-이름을-확인하고-폴백은-문서-값으로) | 없는 매크로 이름의 `#ifndef` 폴백은 0이 되어 기능을 조용히 끈다 — WDK 상수는 이름을 확인하고, 폴백은 문서 값으로 | `driver/blackwall_flt/blackwall_selfprotect.c`(`ObCallbackRegistrationVersion` → `OB_FLT_REGISTRATION_VERSION`), `scripts/vm-test/driver-verify.ps1` | `#kernel` `#windows-api` `#security` | 2026-12-16 |
 | [KH-182](#kh-182-wix-확장은-버전-없이-추가하지-마라--툴셋과-같은-버전으로-고정해야-wix6101wix0144를-피한다) | WiX 확장은 버전 없이 추가하지 마라 — 툴셋과 같은 버전으로 고정해야 WIX6101/WIX0144를 피한다 | `installer/build-msi.ps1`, `.github/workflows/windows-ci.yml`, `scripts/ci-smoke-windows.ps1` | `#tooling` `#vm-test` | 2026-12-16 |
+| [KH-184](#kh-184-windows-powershell-51-파이프는-코드페이지-65001에서-utf-8-bom을-붙인다--시크릿과-바이너리-입력은-파일-리다이렉션으로-넘겨라) | Windows PowerShell 5.1 파이프는 코드페이지 65001에서 UTF-8 BOM을 붙인다 — 시크릿과 바이너리 입력은 파일 리다이렉션으로 넘겨라 | `scripts/setup-app-update-key.ps1`, `.github/workflows/release.yml`, `crates/blackwall-intel/src/app_update.rs` | `#powershell` `#tooling` `#security` `#updater` | 2026-12-16 |
 
 ---
 
@@ -2716,3 +2717,18 @@
   - 릴리즈 워크플로가 쓰는 스크립트는 CI가 **같은 명령**으로 먼저 돌린다: Windows CI의 스모크 앞에 `dotnet tool install --global wix --version 5.*` → `./installer/build-msi.ps1 -Configuration Release -ProductVersion '0.1.0.0'` 단계를 두고, MSI가 없으면 실패시킨다(PR #14, 실행 49756249442). 이 실행에서 `[msi] adding extension WixToolset.Util.wixext/5.0.2`와 `BlackWall-Setup-x64.msi` 4,730,880바이트 생성(MSI RESULT: PASS), 스모크 1,067개 어서션 PASS를 확인했다.
 - **재발 방지 주의사항**: ① 릴리즈 워크플로만 쓰는 스크립트는 CI가 같은 명령으로 한 번은 돌아야 한다 — "CI는 초록인데 릴리즈 첫 실행에서만 깨지는" 간극이 이번 실패를 가능하게 했다. ② WiX 확장은 툴셋의 주 버전과 어긋나면 WIX6101/WIX0144로 끝나므로 `WixToolset.*` 확장은 항상 `wix --version`에서 읽은 버전으로 고정하라. ③ 태그로 도는 워크플로는 **그 태그가 가리키는 커밋**의 스크립트를 쓰므로, 스크립트를 고친 뒤에는 기존 태그를 지우고 머지된 커밋에 다시 푸시해야 릴리즈가 고쳐진 스크립트로 돈다.
 
+---
+
+### [KH-184] Windows PowerShell 5.1 파이프는 코드페이지 65001에서 UTF-8 BOM을 붙인다 — 시크릿과 바이너리 입력은 파일 리다이렉션으로 넘겨라
+
+- **작성일**: 2026-12-16
+- **관련 크레이트/파일**: `scripts/setup-app-update-key.ps1`, `.github/workflows/release.yml`("Sign the manifest"), `crates/blackwall-intel/src/app_update.rs`
+- **태그**: `#powershell` `#tooling` `#security` `#updater`
+- **상황 / 증상**: `v0.1.0` 릴리즈의 "Sign the manifest" 단계가 `is not a 32-byte hex Ed25519 seed`로 실패했다. 디스크의 `app-update-signing-key.seed`는 64자 hex로 정확했고, 공개키를 빌드에 넣는 단계와 지문 확인도 통과하고 있었다. 시크릿은 읽을 수 없으니 화면에는 "키는 맞는데 서명만 안 되는" 모양으로만 보였다.
+- **원인**: 키 등록 스크립트가 시드를 `$seed | & gh secret set APP_UPDATE_SIGNING_KEY --env $Environment`처럼 **파이프**로 넘겼다. Windows PowerShell 5.1은 문자열을 네이티브 프로그램의 표준 입력으로 보낼 때 `$OutputEncoding`으로 인코딩하는데, 콘솔 코드페이지가 65001이면 그 값이 "UTF-8 with BOM"이라 시크릿이 `BOM + 64자`(65바이트)로 저장됐다. 릴리즈 워크플로는 `shell: pwsh`(PowerShell 7 / .NET Core)에서 `$env:APP_UPDATE_SIGNING_KEY.Trim()`을 쓰는데 .NET Core의 `Trim()`은 U+FEFF를 공백으로 보지 않고, Rust 서명기의 `trim()`도 마찬가지여서 BOM이 그대로 남았다. PowerShell 5.1(.NET Framework)의 `Trim()`은 U+FEFF를 지우므로, "등록할 때도 Trim이 있으니 괜찮다"는 가정이 두 런타임 사이에서만 깨진 것이다.
+- **검증된 해결책**:
+  - 값을 파이프하지 말고 **시드 파일 자체를 표준 입력으로** 준다. `Push-Location -LiteralPath $KeyDir` 뒤 `& cmd.exe /d /c ("gh secret set APP_UPDATE_SIGNING_KEY --env " + $Environment + " --repo " + $repo + " < " + $seedFileName)`. cmd.exe의 `<`는 코드페이지와 무관하게 디스크의 바이트를 그대로 넘기고, 값은 명령줄에도 프로세스 목록에도 나타나지 않는다(`finally { Pop-Location }`으로 폴더를 되돌린다).
+  - 넘기기 전에 **바이트로** 검사한다: `[System.IO.File]::ReadAllBytes($seedFile)`로 길이가 정확히 64이고 모든 바이트가 `0-9a-fA-F`인지 보고 아니면 실패시킨다. 파일 끝에 개행 하나만 붙어도 시크릿이 깨지므로, 이 검사가 실패를 등록 단계로 당겨 온다(검사 직후 `Remove-Variable seedBytes`).
+  - `cmd.exe` 줄에는 따옴표를 쓰지 않는다(PowerShell 5.1은 네이티브 프로그램용 중첩 따옴표를 망가뜨린다). 대신 `-Environment`와 `--repo`를 `^[A-Za-z0-9._-]+$` / `^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$`로 검증해 따옴표가 필요 없는 문자만 받고, 폴더를 옮기므로 `--repo`를 명시한다.
+  - 같은 원칙을 파일 쪽에도 적용한다: 시드를 쓸 때는 `Set-Content -Encoding ASCII -NoNewline`으로 **한 줄, 개행 없이** 쓴다(v0.1.0의 스크립트도 이미 그렇게 썼다).
+- **재발 방지 주의사항**: ① 시크릿·해시·키·바이너리처럼 바이트 단위로 정확해야 하는 값은 PowerShell 5.1에서 네이티브 도구로 **파이프하지 마라** — 코드페이지가 65001인 날 앞에 BOM이 붙는다. 파일 리다이렉션(`< file`)이나 임시 파일 경로 인자를 쓴다. ② "Trim()이 있으니 괜찮다"는 통하지 않는다 — U+FEFF를 공백으로 보는지는 런타임(.NET Framework / .NET Core)과 언어(Rust)마다 다르다. ③ 시크릿은 되읽어 확인할 수 없으므로 이 결함은 **사용 단계(서명)** 에서만 드러난다. 등록 스크립트가 넘기기 전에 바이트를 검사해야 실패가 등록 단계에서 끝난다. ④ 이 수정은 PR #16(실행 49785132653: Linux Core 1m12s, Windows Native 15m35s 모두 PASS)으로 `main`에 들어갔고, 실제 시크릿 바이트가 맞는지는 `v0.1.1` 태그 릴리즈의 서명 단계가 처음 답한다 — CI는 시크릿을 만들지 않으므로 이 경로를 증명하지 못한다.
