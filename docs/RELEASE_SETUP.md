@@ -167,3 +167,4 @@ blackwall-tray.exe --print-app-update
 | `failed detail=sha256 mismatch` | 매니페스트가 가리키는 MSI와 실제 자산이 다름. 릴리즈 자산을 다시 올림(`gh release upload --clobber`) |
 | `up_to_date latest=0.1.0` 인데 새 버전이 있음 | 태그의 버전이 설치본보다 높지 않음(`v0.1.0` 태그를 다시 밀었는지 확인) |
 | `Archived / release 가 없다` | 워크플로가 승인 대기 중. *Review deployments*에서 승인 |
+| 릴리즈가 *Sign the manifest*에서 `is not a 32-byte hex Ed25519 seed`로 실패 | Secret 값이 64자 hex와 바이트 단위로 같지 않음(예: 앞에 UTF-8 BOM). PowerShell 파이프(`$seed \| gh secret set`)로 넣지 말고 시드 파일을 그대로 넘김: 키 폴더에서 `cmd /d /c "gh secret set APP_UPDATE_SIGNING_KEY --env app-update-signing --repo <owner>/<repo> < app-update-signing-key.seed"`. 그 뒤 실패한 실행을 다시 돌리고 승인 |
