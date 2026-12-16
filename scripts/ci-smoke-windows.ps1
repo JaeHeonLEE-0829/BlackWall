@@ -6473,10 +6473,15 @@ catch {
 }
 finally {
     if ($script:staleEtwArmed -and -not [string]::IsNullOrWhiteSpace($script:logmanExe)) {
-        # The service replaces the stale session with its own; if it did not, the name must not be
-        # left held by the harness (the next run would then measure our own leftovers).
-        $staleStop = (& $script:logmanExe stop $script:staleEtwName -ets 2>&1 | Out-String)
-        Write-Summary ("[smoke] cleanup stale ETW session: " + $staleStop.Trim())
+        # Only while the name is still held: after a takeover the service owned the session and
+        # released it when it exited, and `logman stop` on a gone name prints "Error:".
+        $staleStill = (& $script:logmanExe query $script:staleEtwName -ets 2>&1 | Out-String)
+        if ($staleStill -match [regex]::Escape($script:staleEtwName)) {
+            $staleStop = (& $script:logmanExe stop $script:staleEtwName -ets 2>&1 | Out-String)
+            Write-Summary ("[smoke] cleanup stale ETW session: " + $staleStop.Trim())
+        } else {
+            Write-Summary "[smoke] cleanup stale ETW session: the name is free again (the service released it)"
+        }
     }
     if ($script:hostIsolated -and (Test-Path $trayExe) -and $null -ne $script:svcProcess -and -not $script:svcProcess.HasExited) {
         $cleanupRun = Invoke-Tray -TrayArgs @("--action", "host-unisolate")

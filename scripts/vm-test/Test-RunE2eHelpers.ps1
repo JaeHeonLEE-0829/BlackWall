@@ -208,9 +208,13 @@ try {
     # The default roots are the two real ARP keys: the helper must not have lost them while
     # gaining -Roots (a default that reads nothing would make the VM's check pass vacuously).
     Add-Result -Condition ($runE2eText.Contains('"HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"') -and $runE2eText.Contains('"HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"')) -Name "the default roots are still both ARP keys"
-    # The pairing itself: a plain return, and `@()` at every call site. `return ,$found` together
-    # with `@()` at the call site is the bug this test was written for (issue #11).
-    Add-Result -Condition ((!$runE2eText.Contains('return ,$found')) -and $runE2eText.Contains('    return $found')) -Name "the helper returns its list plainly (no unary comma)"
+    # The pairing itself: a plain return, and `@()` at every call site. A *statement*
+    # `return ,$found` next to `@()` at the call site is the bug this test was written for
+    # (issue #11); saying so in a comment is fine, so this matches a code line, not the file.
+    $unary = [regex]::Matches($runE2eText, '(?m)^\s*return\s*,\s*\$found\s*$')
+    Add-Result -Condition ($unary.Count -eq 0) -Name "the helper returns its list plainly (no unary comma)" -Detail ("return ,`$found statements=" + $unary.Count)
+    $plainReturn = [regex]::Matches($runE2eText, '(?m)^\s*return\s+\$found\s*$')
+    Add-Result -Condition ($plainReturn.Count -eq 1) -Name "the helper ends with a plain return of the list" -Detail ("return `$found statements=" + $plainReturn.Count)
     Add-Result -Condition ($runE2eText.Contains('$products = @(Get-BlackWallProducts)')) -Name "the installed-layout check wraps the answer in @()"
     Add-Result -Condition ($runE2eText.Contains('$previousProducts = @(Get-BlackWallProducts)')) -Name "the previous-product check wraps the answer in @()"
     Add-Result -Condition ($runE2eText.Contains('$previousEntries = @(Get-BlackWallProducts)')) -Name "the previous-version read wraps the answer in @()"
