@@ -277,6 +277,12 @@ pub struct MockProcessControl {
     pub fail_dump: RefCell<HashSet<u32>>,
     /// Byte count reported by the dump.
     pub dump_bytes: u64,
+    /// How long each `suspend` call pretends to take.
+    ///
+    /// Zero everywhere except in the test that proves the freeze stage is timed apart from the
+    /// stages that follow it (issue #17): on a mock that returns instantly every field would be
+    /// 0 and a swapped `Instant` would not show up.
+    pub suspend_delay: std::cell::Cell<std::time::Duration>,
     /// Currently suspended PIDs.
     pub suspended: RefCell<HashSet<u32>>,
 }
@@ -290,6 +296,7 @@ impl Default for MockProcessControl {
             fail_resume: RefCell::new(HashSet::new()),
             fail_dump: RefCell::new(HashSet::new()),
             dump_bytes: 64 * 1024,
+            suspend_delay: std::cell::Cell::new(std::time::Duration::ZERO),
             suspended: RefCell::new(HashSet::new()),
         }
     }
@@ -324,6 +331,11 @@ impl MockProcessControl {
         self.fail_dump.borrow_mut().insert(pid);
     }
 
+    /// Makes every `suspend` call sleep for `delay` first.
+    pub fn set_suspend_delay(&self, delay: std::time::Duration) {
+        self.suspend_delay.set(delay);
+    }
+
     /// PIDs currently suspended.
     pub fn suspended_pids(&self) -> Vec<u32> {
         let mut pids: Vec<u32> = self.suspended.borrow().iter().copied().collect();
@@ -344,6 +356,10 @@ impl ProcessControl for MockProcessControl {
 
     fn suspend(&self, pid: ProcessId) -> Result<(), OsError> {
         self.log.record(PlatformCall::Suspend(pid));
+        let delay = self.suspend_delay.get();
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
         if self.fail_suspend.borrow().contains(&pid.0) {
             return Err(OsError::new(
                 "NtSuspendProcess",

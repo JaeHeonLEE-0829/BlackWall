@@ -1391,6 +1391,10 @@ mod tests {
         assert_eq!(version_component(&parsed), "0.1.0");
         let pre = RuleVersion::parse("1.2.3-rc1").expect("version");
         assert_eq!(version_component(&pre), "1.2.3-rc1");
-        assert_eq!(AppUpdater::<MockTransport>::running_version(), "0.1.0");
+        // The running version is whatever Cargo.toml says, so this must not pin a number:
+        // it has to parse and round-trip, whichever release this is.
+        let running = AppUpdater::<MockTransport>::running_version();
+        let parsed = RuleVersion::parse(running).expect("the running version parses");
+        assert_eq!(version_component(&parsed), running);
     }
 }

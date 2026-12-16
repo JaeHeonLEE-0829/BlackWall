@@ -15,6 +15,9 @@
 //! "Mock pipeline: detect → freeze → isolate → dump order".
 
 use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
 
 use crate::ipc::AlertEvent;
 use crate::traits::{DumpReport, NetworkIsolator, OsError, ProcessControl, ProcessId, ProcessInfo};
@@ -41,6 +44,58 @@ pub enum ResponseStep {
     Failed { stage: &'static str, detail: String },
 }
 
+/// Where one response spent its time, in milliseconds.
+///
+/// Two of these numbers answer different questions and the difference matters (issue #17,
+/// `KH-185`):
+///
+/// * [`Self::freeze_latency_ms`] — detection to `NtSuspendProcess` completion: the moment the
+///   program that was encrypting stops. This is the TDD's `< 150 ms` criterion.
+/// * [`Self::total_ms`] — the whole responder, including the WFP block and the RAM dump that
+///   *follow* the freeze. A 688 KB dump makes this larger without making the freeze slower,
+///   so a budget that only knew one number could not tell the two apart.
+///
+/// The per-stage fields exist so `incident.json` says **which** stage was slow instead of
+/// leaving one 240 ms to be guessed at.
+///
+/// Every field is measured from the responder's entry, one instruction after the score
+/// reached Critical, so the gaps the caller spends before calling `respond` (map pruning, the
+/// alert build) are not in here. `Runtime` records that gap separately. A stage that did not
+/// run (no dump when the suspend failed) stays 0.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResponseTimings {
+    /// Process-tree enumeration (`CreateToolhelp32Snapshot` + the walk).
+    pub tree_expand_ms: u64,
+    /// Every `NtSuspendProcess` call on the tree, in order.
+    pub suspend_ms: u64,
+    /// Detection → freeze: tree enumeration + suspends.
+    pub freeze_latency_ms: u64,
+    /// Installing the WFP block for the root image.
+    pub isolate_ms: u64,
+    /// Creating the quarantine folder.
+    pub quarantine_ms: u64,
+    /// Writing `fast_rw_dump.bin`.
+    pub dump_ms: u64,
+    /// Everything above, i.e. what `incident.json` calls `latency_ms`.
+    pub total_ms: u64,
+}
+
+impl ResponseTimings {
+    /// One-line, greppable summary for the service log and the incident report.
+    pub fn summary(&self) -> String {
+        format!(
+            "tree={} suspend={} freeze={} isolate={} quarantine={} dump={} total={}",
+            self.tree_expand_ms,
+            self.suspend_ms,
+            self.freeze_latency_ms,
+            self.isolate_ms,
+            self.quarantine_ms,
+            self.dump_ms,
+            self.total_ms
+        )
+    }
+}
+
 /// Result of one response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResponseOutcome {
@@ -54,6 +109,8 @@ pub struct ResponseOutcome {
     pub quarantine_dir: Option<PathBuf>,
     /// Errors that did not stop the response.
     pub errors: Vec<String>,
+    /// Per-stage durations, including the freeze the TDD's `< 150 ms` is about.
+    pub timings: ResponseTimings,
 }
 
 impl ResponseOutcome {
@@ -107,6 +164,7 @@ impl<C: ProcessControl, N: NetworkIsolator> DefenderPipeline<C, N> {
     /// Never terminates anything. Failures are captured in [`ResponseOutcome::errors`]
     /// so the caller can still show the user what happened.
     pub fn respond(&self, alert: &AlertEvent) -> ResponseOutcome {
+        let started = Instant::now();
         let root = ProcessId(alert.pid);
         let mut steps = Vec::new();
         let mut errors = Vec::new();
@@ -133,7 +191,9 @@ impl<C: ProcessControl, N: NetworkIsolator> DefenderPipeline<C, N> {
         steps.push(ResponseStep::TreeDiscovered {
             pids: tree.iter().map(|info| info.pid.as_u32()).collect(),
         });
+        let tree_expand_ms = started.elapsed().as_millis() as u64;
 
+        let suspend_started = Instant::now();
         let mut root_suspended = false;
         for info in &tree {
             match self.control.suspend(info.pid) {
@@ -155,6 +215,12 @@ impl<C: ProcessControl, N: NetworkIsolator> DefenderPipeline<C, N> {
                 }
             }
         }
+        let suspend_ms = suspend_started.elapsed().as_millis() as u64;
+        // The TDD's freeze window ends here: every process of the tree has been suspended (or
+        // the attempt failed and the response goes on without it). It is measured from
+        // `started`, so the tree enumeration is inside the freeze — the encryption stops when
+        // the last `NtSuspendProcess` returns, not earlier.
+        let freeze_latency_ms = started.elapsed().as_millis() as u64;
 
         let image_path = tree
             .iter()
@@ -162,6 +228,7 @@ impl<C: ProcessControl, N: NetworkIsolator> DefenderPipeline<C, N> {
             .map(|info| info.image_path.clone())
             .unwrap_or_else(|| PathBuf::from(&alert.image_path));
 
+        let isolate_started = Instant::now();
         match self.isolator.block_process(root, &image_path) {
             Ok(()) => steps.push(ResponseStep::IsolateNetwork {
                 pid: alert.pid,
@@ -175,9 +242,12 @@ impl<C: ProcessControl, N: NetworkIsolator> DefenderPipeline<C, N> {
                 errors.push(err.to_string());
             }
         }
+        let isolate_ms = isolate_started.elapsed().as_millis() as u64;
 
         let mut dump = None;
         let mut quarantine_dir = None;
+        let mut quarantine_ms = 0u64;
+        let mut dump_ms = 0u64;
         if root_suspended {
             let dir = self
                 .quarantine_root
@@ -188,6 +258,7 @@ impl<C: ProcessControl, N: NetworkIsolator> DefenderPipeline<C, N> {
             // that filled — and the incident report (`incident.json`) lives in this folder.
             // Creating it first is what keeps "frozen, dump failed, error=…" from being
             // reported as nothing at all.
+            let quarantine_started = Instant::now();
             match std::fs::create_dir_all(&dir) {
                 Ok(()) => quarantine_dir = Some(dir.clone()),
                 Err(err) => {
@@ -198,7 +269,11 @@ impl<C: ProcessControl, N: NetworkIsolator> DefenderPipeline<C, N> {
                     errors.push(format!("create {}: {err}", dir.display()));
                 }
             }
-            match self.control.dump_private_readwrite(root, &dir) {
+            quarantine_ms = quarantine_started.elapsed().as_millis() as u64;
+            let dump_started = Instant::now();
+            let dumped = self.control.dump_private_readwrite(root, &dir);
+            dump_ms = dump_started.elapsed().as_millis() as u64;
+            match dumped {
                 Ok(report) => {
                     steps.push(ResponseStep::Dump {
                         pid: alert.pid,
@@ -229,6 +304,15 @@ impl<C: ProcessControl, N: NetworkIsolator> DefenderPipeline<C, N> {
             dump,
             quarantine_dir,
             errors,
+            timings: ResponseTimings {
+                tree_expand_ms,
+                suspend_ms,
+                freeze_latency_ms,
+                isolate_ms,
+                quarantine_ms,
+                dump_ms,
+                total_ms: started.elapsed().as_millis() as u64,
+            },
         }
     }
 
@@ -307,6 +391,66 @@ mod tests {
             infos.push(info);
         }
         infos
+    }
+
+    #[test]
+    fn the_freeze_stage_is_measured_apart_from_the_dump() {
+        // Issue #17: the VM reported `freeze latency 240 ms` from a number that also wrapped the
+        // WFP block and a 688 KB dump. The TDD's `< 150 ms` is about `NtSuspendProcess`
+        // completing, so the responder has to say when that was. A slow suspend and an instant
+        // dump are enough to prove the two are not the same number.
+        use std::time::Duration;
+
+        let log = CallLog::new();
+        let control = MockProcessControl::with_log(log.clone());
+        control.set_tree(tree(4242, &[4243]));
+        control.set_suspend_delay(Duration::from_millis(40));
+        let isolator = MockNetworkIsolator::with_log(log.clone());
+        let root = std::env::temp_dir().join(format!(
+            "bw_pipeline_timings_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let pipeline = DefenderPipeline::new(control, isolator, root.clone());
+
+        let outcome = pipeline.respond(&alert(4242));
+        let timings = outcome.timings;
+
+        // Two suspends at 40 ms each are inside the freeze window...
+        assert!(
+            timings.suspend_ms >= 40,
+            "the suspends are timed: {timings:?}"
+        );
+        assert!(
+            timings.freeze_latency_ms >= timings.suspend_ms,
+            "the freeze window contains every suspend: {timings:?}"
+        );
+        assert!(
+            timings.freeze_latency_ms >= 40,
+            "the freeze window reaches the suspends: {timings:?}"
+        );
+        assert!(
+            timings.tree_expand_ms <= timings.freeze_latency_ms,
+            "the enumeration is inside the freeze window: {timings:?}"
+        );
+        // ...and the work that follows them is not, which is the whole point of the split.
+        assert!(
+            timings.dump_ms < timings.freeze_latency_ms,
+            "the dump is after the freeze, not inside it: {timings:?}"
+        );
+        assert!(
+            timings.total_ms >= timings.freeze_latency_ms + timings.isolate_ms + timings.dump_ms,
+            "the total covers every stage: {timings:?}"
+        );
+        assert!(
+            timings.summary().contains("freeze=") && timings.summary().contains("dump="),
+            "the one-line summary names the stages: {}",
+            timings.summary()
+        );
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]

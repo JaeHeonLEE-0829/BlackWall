@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/JaeHeonLEE-0829/BlackWall"
@@ -31,6 +31,7 @@ windows = { version = "0.58", features = [
   "Win32_System_IO",
   "Win32_System_LibraryLoader",
   "Win32_System_Memory",
+  "Win32_System_ProcessStatus",
   "Win32_System_Pipes",
   "Win32_System_Rpc",
   "Win32_System_Services",

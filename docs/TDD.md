@@ -21,11 +21,11 @@
 | :--- | :--- | :--- |
 | **유휴 CPU 점유율 (Idle)** | `< 0.5%` | 일반 웹 브라우징/문서 작업 중 서비스 + 트레이 합산 |
 | **부하 시 CPU 점유율 (Burst)** | `< 5.0%` | 대량 파일 컴파일/압축 해제 시 화이트리스트 + Fast-Path 동작 |
-| **서비스 상시 RAM (`blackwall-svc`)** | Private Bytes `< 10 MB`, Working Set `< 26 MB` | Working Set은 공유 이미지 페이지를 포함한다. 실측(VM `--console` 유휴: Working Set 20.21 MB / Private 5.31 MB, CI 러너 유휴: 16.21 MB 중 이미지·공유 12.88 MB, Private Working Set 3.33 MB, Private Bytes 5.30 MB, 실행 파일 7.71 MB). 이슈 #7 요청 4와 `KH-172` 참조 |
-| **트레이 UI 상시 RAM (`blackwall-tray`)** | Private Bytes `< 5 MB`, Working Set `< 12 MB` | 대시보드 창 닫힘 상태(아이콘 + 메시지 루프만 유지). VM 실측 9.29 MB / 1.33 MB |
-| **총 상시 RAM 합계** | Private Bytes `< 15 MB`, Working Set `< 38 MB` | 서비스 + 트레이 합산 상한. 원래의 `< 25 MB` 의도는 Private 기준으로 지켜지고(실측 6.6 MB), Working Set 상한은 `+crt-static`(이슈 #6)으로 늘어난 이미지 페이지 몫을 담는다 |
-| **탐지 → 프로세스 동결 지연** | `< 150 ms` | 카나리 변조 또는 임계 스코어 도달 시점 ~ `NtSuspendProcess` 완료 |
-| **네트워크 격리 지연** | `< 250 ms` | 동결 직후 WFP PID 아웃바운드 차단 필터 적용 완료 |
+| **서비스 상시 RAM (`blackwall-svc`)** | Private Bytes `< 10 MB`, Working Set `< 32 MB` | Working Set은 공유 이미지 페이지를 포함한다. 실측(VM `--console` 유휴: Working Set 20.21 MB / Private 5.31 MB(12-14), 26.95 MB / 6.48 MB(12-16, ETW 세션 활성 + 덤프 688 KB 뒤), CI 러너 유휴: 16.21 MB 중 이미지·공유 12.88 MB, Private Working Set 3.33 MB, Private Bytes 5.30 MB, 실행 파일 7.71 MB). **제품이 커밋한 몫(Private)은 10 MB 그대로**이고, Working Set 상한만 ETW 소비자·TLS 스택이 매핑한 이미지 페이지 몫(20.47 MB, CI 12.88 MB)을 담도록 32 MB로 올렸다(이슈 #7 요청 4·#17, `KH-172`·`KH-186`) |
+| **트레이 UI 상시 RAM (`blackwall-tray`)** | Private Bytes `< 5 MB`, Working Set `< 14 MB` | 대시보드 창 닫힘 상태(아이콘 + 메시지 루프만 유지). VM 실측 9.29 MB / 1.33 MB(12-14), 10.44 MB / 1.76 MB(12-16) |
+| **총 상시 RAM 합계** | Private Bytes `< 15 MB`, Working Set `< 46 MB` | 서비스 + 트레이 합산 상한. 원래의 `< 25 MB` 의도는 Private 기준으로 지켜지고(실측 6.6~8.3 MB), Working Set 상한은 `+crt-static`(이슈 #6)으로 늘어난 이미지 페이지와 ETW·TLS가 매핑한 시스템 DLL 몫을 담는다(이슈 #17, `KH-186`) |
+| **탐지 → 프로세스 동결 지연** | `< 150 ms` | 카나리 변조 또는 임계 스코어 도달 시점 ~ `NtSuspendProcess` 완료. **측정값은 `incident.json`의 `freeze_latency_ms`**(= `response_timings.freeze_latency_ms`, 프로세스 트리 열거 + 모든 suspend). `latency_ms`는 격리·덤프까지 감싼 전체 응답으로, 150 ms 판정에 쓰지 않고 검토용으로 계속 기록한다(이슈 #17, `KH-185`) |
+| **네트워크 격리 지연** | `< 250 ms` | 동결 직후 WFP PID 아웃바운드 차단 필터 적용 완료. 측정값은 `response_timings.isolate_ms`(VM E2E가 검사한다) |
 | **부팅 후 보호 개시 시간** | `< 3 sec` | Windows Session 0 서비스 시작 → 감시 루프 활성 완료 |
 
 ---

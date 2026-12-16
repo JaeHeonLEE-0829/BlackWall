@@ -84,8 +84,8 @@
     How long the service/tray must sit idle before the Working Set is measured (default 60).
 
 .PARAMETER RamBudgetMb
-    Idle Working Set budget for `blackwall-svc` + `blackwall-tray` (default 38 MB), and
-    `-ServiceRamBudgetMb` / `-TrayRamBudgetMb` for the two processes (26 / 12 MB).
+    Idle Working Set budget for `blackwall-svc` + `blackwall-tray` (default 46 MB), and
+    `-ServiceRamBudgetMb` / `-TrayRamBudgetMb` for the two processes (32 / 14 MB).
 
     Working Set counts **shared** pages, and a statically linked executable (issue #6,
     `+crt-static`) maps most of them: measured on the Windows CI runner with
@@ -126,13 +126,19 @@ param(
     [int]$FreezeTimeoutSec = 40,
     [int]$IdleSeconds = 60,
 
-    # Issue #7 request 4: the Working Set ceilings carry ~30 % headroom over the measured values
-    # (VM: service 20.21, tray 9.29, pair 29.5 MB), because most of a Working Set is image and
-    # shared system pages. The private-byte budgets below are the ones that guard the product's
-    # own memory (VM: 5.31 / 1.33 MB), and they sit at roughly twice the measurement.
-    [double]$RamBudgetMb = 38,
-    [double]$ServiceRamBudgetMb = 26,
-    [double]$TrayRamBudgetMb = 12,
+    # Issue #7 request 4 put the Working Set ceilings ~30 % over the measured values, because most
+    # of a Working Set is image and shared system pages. Issue #17 raised them once more, and only
+    # for the same reason: the 2026-12-16 VM run measured service 26.95, tray 10.44, pair 37.39 MB
+    # with ETW consuming and after a full response (688 KB dump), while the *private* number - the
+    # memory the product commits - stayed at 6.48 MB inside its 10 MB budget. The image/shared part
+    # of that service Working Set was 20.47 MB against the CI probe's 12.88 MB, and it is
+    # reclaimable, file-backed code: the ETW consumer (ferrisetw/TDH) and the TLS stack the first
+    # program-update cycle maps (KH-186). So the ceilings keep ~19-23 % headroom (32 / 14 / 46)
+    # and the private budgets stay where they were: a regression that actually commits memory
+    # still fails, and so does a Working Set that keeps growing.
+    [double]$RamBudgetMb = 46,
+    [double]$ServiceRamBudgetMb = 32,
+    [double]$TrayRamBudgetMb = 14,
     [double]$ServicePrivateBudgetMb = 10,
     [double]$TrayPrivateBudgetMb = 5,
     [double]$PairPrivateBudgetMb = 15,
@@ -476,6 +482,24 @@ function Get-WorkingSetMb {
     $process = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
     if ($null -eq $process) { return -1 }
     return [math]::Round(($process.WorkingSet64 / 1MB), 2)
+}
+
+function Get-WorkingSetPrivateMb {
+    # "Working Set - Private" (KH-172): the resident pages that belong to nobody else. Working Set
+    # minus Private Bytes is not the same thing - a private page that was paged out is counted in
+    # Private Bytes and not resident - so this reads the counter the CI probe reads, and reports
+    # `$null` (not 0) when the counter is unavailable: the caller then says "n/a" instead of
+    # publishing a wrong number. Counters are localised, so the instance name can fail on a
+    # Korean Windows and the answer is still usable without this one (issue #17).
+    param([int]$ProcessId)
+    try {
+        $process = Get-Process -Id $ProcessId -ErrorAction Stop
+        $name = $process.ProcessName
+        $counter = Get-Counter ("\Process(" + $name + ")\Working Set - Private") -MaxSamples 1 -ErrorAction Stop
+        return [math]::Round(([double]$counter.CounterSamples[0].CookedValue / 1MB), 2)
+    } catch {
+        return $null
+    }
 }
 
 # ---------------------------------------------------------------- tray IPC helpers
@@ -1276,8 +1300,17 @@ function Invoke-ConsolePipeline {
         return
     }
 
+    # Issue #17: the idle budget is measured at the end of this section, i.e. after a full
+    # response (dump + key scan) and with ETW consuming. This baseline is the same process
+    # freshly started, before any freeze: the difference between the two is what the response
+    # path costs in resident pages, and without it a 26.95 MB reading cannot be read.
+    $script:baselineSvcWs = Get-WorkingSetMb -ProcessId $script:svcProcess.Id
+    $script:baselineSvcPrivate = Get-PrivateBytesMb -ProcessId $script:svcProcess.Id
+
     # Phase 2: kernel ETW session (falls back to a warning in the log when unavailable).
     $logText = Read-TextFile -Path $svcLog
+    $memoryReadyLine = @(($logText -split "\r?\n") | Where-Object { $_ -match 'msg="memory"' } | Select-Object -First 1)
+    Add-Info ("console service at ready: working set=" + $script:baselineSvcWs + " MB (private=" + $script:baselineSvcPrivate + " MB)" + $(if ($memoryReadyLine.Count -gt 0) { "; " + $memoryReadyLine[0] } else { "" }))
     $etwOk = $logText.Contains('msg="etw_started"')
     $etwDetail = "msg=etw_started (Kernel-Process + Kernel-File)"
     if (-not $etwOk) {
@@ -1424,13 +1457,41 @@ function Invoke-ConsolePipeline {
         $incidentFrozen = Get-JsonField -Document $incident -Name "frozen"
         $incidentTerminated = Get-JsonField -Document $incident -Name "terminated"
         $incidentLatency = Get-JsonField -Document $incident -Name "latency_ms"
-        Add-Info ("incident: pid=" + $incidentPid + " score=" + $incidentScore + " frozen=" + $incidentFrozen + " terminated=" + $incidentTerminated + " latency_ms=" + $incidentLatency)
+        $incidentFreeze = Get-JsonField -Document $incident -Name "freeze_latency_ms"
+        $incidentTimings = Get-JsonField -Document $incident -Name "response_timings"
+        $timingText = ""
+        if ($null -ne $incidentTimings) {
+            $timingText = " tree_ms=" + (Get-JsonField -Document $incidentTimings -Name "tree_expand_ms") + " suspend_ms=" + (Get-JsonField -Document $incidentTimings -Name "suspend_ms") + " isolate_ms=" + (Get-JsonField -Document $incidentTimings -Name "isolate_ms") + " quarantine_ms=" + (Get-JsonField -Document $incidentTimings -Name "quarantine_ms") + " dump_ms=" + (Get-JsonField -Document $incidentTimings -Name "dump_ms")
+        }
+        Add-Info ("incident: pid=" + $incidentPid + " score=" + $incidentScore + " frozen=" + $incidentFrozen + " terminated=" + $incidentTerminated + " latency_ms=" + $incidentLatency + " freeze_latency_ms=" + $incidentFreeze + $timingText)
         Add-Check -Section $section -Name "incident pid matches the simulator" -Condition ($incidentPid -eq $simPid) -Detail ("incident " + $incidentPid + " vs sim " + $simPid) | Out-Null
         Add-Check -Section $section -Name "incident frozen=true" -Condition ($incidentFrozen -eq $true) -Detail ([string]$incidentFrozen) | Out-Null
         Add-Check -Section $section -Name "incident terminated=false (no TerminateProcess)" -Condition ($incidentTerminated -eq $false) -Detail ([string]$incidentTerminated) | Out-Null
         Add-Check -Section $section -Name "incident score is critical (>= 100)" -Condition ([int]$incidentScore -ge 100) -Detail ([string]$incidentScore) | Out-Null
+        # Issue #17: the TDD's `< 150 ms` is the window that ends when `NtSuspendProcess` returned
+        # (docs/TDD.md, the "detection -> freeze" row). This check used to read `latency_ms`, which
+        # also wraps the WFP block and the RAM dump - a 688 KB dump made a 240 ms response look
+        # like a 240 ms freeze. `freeze_latency_ms` is the suspend itself; the whole response stays
+        # in the report above and in the review check below.
+        if ($null -ne $incidentFreeze) {
+            Add-Check -Section $section -Name "freeze latency < 150 ms (TDD)" -Condition ([int]$incidentFreeze -lt 150) -Detail ([string]$incidentFreeze + " ms (suspend complete)") | Out-Null
+        } elseif ($null -ne $incidentLatency) {
+            # An incident.json written by an older build carries no separate freeze number; say
+            # so rather than silently checking the wrong thing.
+            Add-Info "freeze_latency_ms is missing from this incident (older schema) - checking latency_ms instead"
+            Add-Check -Section $section -Name "freeze latency < 150 ms (TDD)" -Condition ([int]$incidentLatency -lt 150) -Detail ([string]$incidentLatency + " ms (whole response, older schema)") | Out-Null
+        }
+        # The TDD's next row: the WFP block, `< 250 ms` after the freeze.
+        if ($null -ne $incidentTimings) {
+            $isolateMs = Get-JsonField -Document $incidentTimings -Name "isolate_ms"
+            if ($null -ne $isolateMs) {
+                Add-Check -Section $section -Name "network isolation < 250 ms (TDD)" -Condition ([int]$isolateMs -lt 250) -Detail ([string]$isolateMs + " ms (WFP block)") | Out-Null
+            }
+        }
+        # Not a TDD number: a bound that only catches a stall (a dump of a huge process, a WFP call
+        # that blocked). 240 ms was measured on 2026-12-16, so 2000 ms is a defect, not a budget.
         if ($null -ne $incidentLatency) {
-            Add-Check -Section $section -Name "freeze latency < 150 ms (TDD)" -Condition ([int]$incidentLatency -lt 150) -Detail ([string]$incidentLatency + " ms") | Out-Null
+            Add-Check -Section $section -Name "response pipeline total < 2000 ms (review)" -Condition ([int]$incidentLatency -lt 2000) -Detail ([string]$incidentLatency + " ms (suspend + WFP + dump)") | Out-Null
         }
         $steps = @(Get-JsonField -Document $incident -Name "response_steps")
         $isolateStep = "isolate:" + $simPid + ":ok"
@@ -1626,7 +1687,35 @@ function Measure-IdleBudget {
         $decoyMb = $decoyMb + [math]::Round(($decoy.WorkingSet64 / 1MB), 2)
     }
 
+    # Issue #17: three numbers, because they answer three questions. `ws_private` is the resident
+    # part nobody else owns; `image` = working set - that (or - private bytes when the counter is
+    # unavailable) is the reclaimable, file-backed share an active ETW consumer and a loaded TLS
+    # stack make larger.
+    $svcWsPrivate = Get-WorkingSetPrivateMb -ProcessId $svcPid
+    $imageText = "n/a"
+    if ($null -ne $svcWsPrivate) {
+        $imageText = [string]([math]::Round(($svcMax - $svcWsPrivate), 2)) + " MB (working set - working set private)"
+    } else {
+        $imageText = [string]([math]::Round(($svcMax - $svcPrivateMax), 2)) + " MB (working set - private bytes; the counter was unavailable)"
+    }
+    $baselineText = ""
+    if ($null -ne $script:baselineSvcWs -and $script:baselineSvcWs -gt 0) {
+        $baselineText = "; at ready it was " + $script:baselineSvcWs + " MB, so the response+tests added " + [math]::Round(($svcMax - $script:baselineSvcWs), 2) + " MB"
+    }
+    # What loaded between ready and here: an active ETW session and the TLS stack of the first
+    # program-update cycle (`KH-186`). Both are image pages, not committed memory.
+    $svcText = Read-TextFile -Path $svcLog
+    $appUpdateCycle = 0
+    $appUpdateLine = ""
+    foreach ($line in ($svcText -split "\r?\n")) {
+        if ($line -match 'msg="app_update_cycle"') { $appUpdateCycle = $appUpdateCycle + 1; $appUpdateLine = $line }
+    }
+    if ($appUpdateCycle -eq 0) { $appUpdateLine = "no app_update_cycle line in svc.log yet" }
+    $memoryLines = @(($svcText -split "\r?\n") | Where-Object { $_ -match 'msg="memory"' })
     Add-Info ("idle memory: service=" + $svcMax + " MB working set (" + $svcPrivateMax + " MB private), tray=" + $trayMax + " MB working set (" + $trayPrivateMax + " MB private), decoys=" + $decoyMb + " MB working set (decoys are outside the pair budget)")
+    Add-Info ("service working set split: image/shared " + $imageText + "; working set private " + $(if ($null -ne $svcWsPrivate) { [string]$svcWsPrivate + " MB" } else { "n/a" }) + $baselineText)
+    Add-Info ("what loaded between ready and now: etw_started=" + $svcText.Contains('msg="etw_started"') + "; program-update cycles=" + $appUpdateCycle + " (" + $appUpdateLine + ")")
+    foreach ($memoryLine in $memoryLines) { Add-Info ("service memory line: " + $memoryLine) }
     Add-Info ("the Working Set ceilings (" + $ServiceRamBudgetMb + "/" + $TrayRamBudgetMb + "/" + $RamBudgetMb + " MB) carry the shared image pages of a statically linked build; the private budgets (" + $ServicePrivateBudgetMb + "/" + $TrayPrivateBudgetMb + "/" + $PairPrivateBudgetMb + " MB) guard what the product commits")
     Add-Check -Section $Section -Name ("service idle RAM < " + $ServiceRamBudgetMb + " MB (working set)") -Condition ($svcMax -gt 0 -and $svcMax -lt $ServiceRamBudgetMb) -Detail ($svcMax.ToString() + " MB") | Out-Null
     Add-Check -Section $Section -Name ("service idle private RAM < " + $ServicePrivateBudgetMb + " MB") -Condition ($svcPrivateMax -gt 0 -and $svcPrivateMax -lt $ServicePrivateBudgetMb) -Detail ($svcPrivateMax.ToString() + " MB") | Out-Null

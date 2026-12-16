@@ -1175,8 +1175,15 @@ pub struct IncidentSummaryEntry {
     pub suspended: u64,
     /// Always false for this product; carried so the reader sees it.
     pub terminated: bool,
-    /// Response latency in milliseconds.
+    /// Response latency in milliseconds (the whole responder, dump included).
     pub latency_ms: u64,
+    /// Detection → freeze latency in milliseconds (`NtSuspendProcess` completed).
+    ///
+    /// The TDD's `< 150 ms`, and the number a support engineer reads first (issue #17):
+    /// `latency_ms` above it is the dump, not a slow freeze. `0` in reports written before the
+    /// field existed.
+    #[serde(default)]
+    pub freeze_latency_ms: u64,
     /// Signal codes that contributed.
     pub signals: Vec<String>,
     /// Recovered candidate **count** — never the keys.
@@ -1317,6 +1324,7 @@ fn incident_summary(directory: &str, document: &Value) -> IncidentSummaryEntry {
             .and_then(Value::as_bool)
             .unwrap_or(false),
         latency_ms: number("latency_ms"),
+        freeze_latency_ms: number("freeze_latency_ms"),
         signals,
         key_candidates,
         score_breakdown: breakdown,

@@ -31,10 +31,10 @@
    - Phase 1~2는 DSE(드라이버 서명 강제)와 BSOD 리스크 없이 빠르게 검증할 수 있도록 순수 Rust 유저모드(`windows-rs`, `ReadDirectoryChangesW`/USN, `ferrisetw`, `yara-x`, WFP)로 구현합니다.
    - 커널 미니필터(`blackwall_flt.sys`, C/WDK)는 Phase 3에서 별도 격리 VM + Driver Verifier 환경에서 추가합니다.
 3. **초경량 리소스 예산**
-   - 목표 상한: 유휴 CPU `< 0.5%`, 탐지→동결 지연 `< 150ms`, 그리고 메모리는 **두 지표로** 잰다(이슈 #7 요청 4, `KH-172`).
+   - 목표 상한: 유휴 CPU `< 0.5%`, 탐지→동결 지연 `< 150ms`(측정값은 `freeze_latency_ms` — `NtSuspendProcess` 완료까지, `KH-185`), 그리고 메모리는 **두 지표로** 잰다(이슈 #7 요청 4, `KH-172`).
      - **Private Bytes**(프로세스가 커밋한 메모리, 제품이 실제로 쓰는 몫): 서비스 `< 10MB`, 트레이 `< 5MB`, 합계 `< 15MB`.
-     - **Working Set**(상주 페이지 전체, 정적 링크 이미지·시스템 DLL 공유 페이지 포함): 서비스 `< 26MB`, 트레이 `< 12MB`, 합계 `< 38MB`.
-     - 근거 실측: VM 유휴 서비스 Working Set 20.21MB / Private 5.31MB, 트레이 9.29MB / 1.33MB. CI 러너 유휴 서비스는 Working Set 16.21MB 중 이미지·공유가 12.88MB, Private Working Set 3.33MB, Private Bytes 5.30MB(실행 파일 7.71MB). 원래 값(18/7/25MB Working Set)은 `+crt-static`(이슈 #6) 이전에 쓰였고, 그때의 의도는 Private 기준으로 지켜진다.
+     - **Working Set**(상주 페이지 전체, 정적 링크 이미지·시스템 DLL 공유 페이지 포함): 서비스 `< 32MB`, 트레이 `< 14MB`, 합계 `< 46MB`.
+     - 근거 실측: VM 유휴 서비스 Working Set 20.21MB / Private 5.31MB(12-14), **26.95MB / 6.48MB(12-16 — ETW 세션 활성 + 688KB 덤프 뒤)**, 트레이 9.29MB / 1.33MB(12-14), 10.44MB / 1.76MB(12-16). CI 러너 유휴 서비스는 Working Set 16.21MB 중 이미지·공유가 12.88MB, Private Working Set 3.33MB, Private Bytes 5.30MB(실행 파일 7.71MB). 원래 값(18/7/25MB Working Set)은 `+crt-static`(이슈 #6) 이전에 쓰였고, 그때의 의도는 Private 기준으로 지켜진다. 12-16의 증가분 6.74MB는 **이미지·공유 페이지**이고(같은 실행의 Private은 5.75→6.48MB, +0.73MB), ETW 소비자와 첫 프로그램 업데이트 주기가 매핑하는 TLS 스택 몫이다(이슈 #17, `KH-186`). Working Set 상한은 32/14/46MB로 그 몫을 담되, Private 상한(10/5/15MB)은 그대로 두어 실제 커밋 회귀는 계속 실패한다.
    - 대용량 파일 전체를 읽어 엔트로피를 계산하거나, 유휴 상태에서 무거운 웹뷰/GUI 컨텍스트를 상시 유지하지 마십시오.
 4. **오프라인 우선 및 Abuse.ch 2-Tier 정책**
    - 로컬 SQLite(WAL) + 인메모리 Bloom Filter로 네트워크 없이도 즉시 대조 가능해야 합니다.

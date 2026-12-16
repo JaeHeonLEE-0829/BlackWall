@@ -203,8 +203,9 @@
 | [KH-181](#kh-181-없는-매크로-이름의-ifndef-폴백은-0이-되어-기능을-조용히-끈다--wdk-상수는-이름을-확인하고-폴백은-문서-값으로) | 없는 매크로 이름의 `#ifndef` 폴백은 0이 되어 기능을 조용히 끈다 — WDK 상수는 이름을 확인하고, 폴백은 문서 값으로 | `driver/blackwall_flt/blackwall_selfprotect.c`(`ObCallbackRegistrationVersion` → `OB_FLT_REGISTRATION_VERSION`), `scripts/vm-test/driver-verify.ps1` | `#kernel` `#windows-api` `#security` | 2026-12-16 |
 | [KH-182](#kh-182-wix-확장은-버전-없이-추가하지-마라--툴셋과-같은-버전으로-고정해야-wix6101wix0144를-피한다) | WiX 확장은 버전 없이 추가하지 마라 — 툴셋과 같은 버전으로 고정해야 WIX6101/WIX0144를 피한다 | `installer/build-msi.ps1`, `.github/workflows/windows-ci.yml`, `scripts/ci-smoke-windows.ps1` | `#tooling` `#vm-test` | 2026-12-16 |
 | [KH-183](#kh-183-powershell-51에서-네이티브-표준-오류는-예외가-된다--실패가-정상인-호출은-invoke-nativecaptured로-감싸라) | PowerShell 5.1에서 네이티브 표준 오류는 예외가 된다 — 실패가 정상인 호출은 `Invoke-NativeCaptured`로 감싸라 | `scripts/vm-test/driver-verify.ps1`(`Invoke-NativeCaptured`), `scripts/vm-test/run-e2e.ps1`, `scripts/ci-smoke-windows.ps1`, `scripts/vm-test/Test-NativeCapture.ps1` | `#powershell` `#tooling` `#vm-test` | 2026-12-16 |
-
----
+| [KH-184](#kh-184-windows-powershell-51-파이프는-코드페이지-65001에서-utf-8-bom을-붙인다--시크릿과-바이너리-입력은-파일-리다이렉션으로-넘겨라) | Windows PowerShell 5.1 파이프는 코드페이지 65001에서 UTF-8 BOM을 붙인다 — 시크릿과 바이너리 입력은 파일 리다이렉션으로 넘겨라 | `scripts/setup-app-update-key.ps1`, `.github/workflows/release.yml`, `crates/blackwall-intel/src/app_update.rs` | `#powershell` `#tooling` `#security` `#updater` | 2026-12-16 |
+| [KH-185](#kh-185-동결-지연은-nrsuspendprocess-완료까지다--전체-응답-시간으로-재면-덤프-크기가-회귀처럼-보인다) | 동결 지연은 `NtSuspendProcess` 완료까지다 — 전체 응답 시간으로 재면 덤프 크기가 회귀처럼 보인다 | `crates/blackwall-core/src/pipeline.rs`(`ResponseTimings`), `crates/blackwall-svc/src/runtime.rs`(`freeze_latency_ms`), `crates/blackwall-svc/src/artifacts.rs`(`incident.json`), `scripts/vm-test/run-e2e.ps1` | `#performance` `#vm-test` `#security` | 2026-12-16 |
+| [KH-186](#kh-186-working-set의-증가는-이미지페이지일-수-있다--세-숫자와-기동-기준선을-함께-남겨라) | Working Set의 증가는 이미지·공유 페이지일 수 있다 — 세 숫자와 기동 기준선을 함께 남겨라 | `crates/blackwall-svc/src/main.rs`(`memory` 줄), `scripts/vm-test/run-e2e.ps1`(`Measure-IdleBudget`), `docs/TDD.md`(§목표 성능 지표), `AGENTS.md`(§3) | `#performance` `#etw` `#vm-test` | 2026-12-16 |
 
 ---
 
@@ -2734,3 +2735,51 @@
   - **catch 경로도 같은 함정**: 예외 처리 안의 `& sc.exe delete $serviceName | Out-Null`(2>&1 없음)도 5.1에서 표준 오류가 종료 오류가 되어 **정리 도중 다시 터진다**. 같은 헬퍼로 바꿨다.
   - **같은 VM 실행이 드러낸 두 번째 결함**: 패치한 VM 실행의 `service stopped cleanly - exited=True exit_code=unreadable`은 이 스크립트가 `Start-Process -PassThru` 직후 `.Handle`을 열지 않았기 때문이다(`run-e2e.ps1`에는 있던 한 줄이 `driver-verify.ps1`에 없었다, `KH-169`). 서비스 시작 직후 `try { $null = $script:svcProcess.Handle } catch { }`를 넣어 다음 실행이 `exit_code=0`을 **판정에 쓰게** 했고, 헬퍼 시험이 그 줄의 존재를 단언한다.
 - **재발 방지 주의사항**: ① 5.1에서 네이티브 호출의 표준 오류는 `2>&1` 유무와 무관하게 예외 후보다 — **"실패가 정상"인 호출**(거절·없는 대상·오프라인)은 전부 헬퍼로 감싸라. ② `$LASTEXITCODE`만 보고 판정하되, 그 값을 잃지 않게 헬퍼가 `ExitCode`로 함께 돌려주게 하라. ③ **pwsh 7에서만 도는 CI는 이 함정을 영원히 못 본다** — VM에서 도는 스크립트는 `powershell.exe` 자식 프로세스로 **한 번 더** 돌려라(KH-180 ③의 `PSModulePath` 처리 포함). ④ 호출부 모양을 정규식으로 고정해 새 `& … 2>&1`이 다시 들어오지 못하게 하라. ⑤ 같은 함수를 세 스크립트가 **같은 글자**로 들고 있게 하고 시험이 추출해 비교하라 — 한 곳만 고치는 수정은 다음 VM에서 다시 터진다.
+### [KH-184] Windows PowerShell 5.1 파이프는 코드페이지 65001에서 UTF-8 BOM을 붙인다 — 시크릿과 바이너리 입력은 파일 리다이렉션으로 넘겨라
+
+- **작성일**: 2026-12-16
+- **관련 크레이트/파일**: `scripts/setup-app-update-key.ps1`, `.github/workflows/release.yml`("Sign the manifest"), `crates/blackwall-intel/src/app_update.rs`
+- **태그**: `#powershell` `#tooling` `#security` `#updater`
+- **상황 / 증상**: `v0.1.0` 릴리즈의 "Sign the manifest" 단계가 `is not a 32-byte hex Ed25519 seed`로 실패했다. 디스크의 `app-update-signing-key.seed`는 64자 hex로 정확했고, 공개키를 빌드에 넣는 단계와 지문 확인도 통과하고 있었다. 시크릿은 읽을 수 없으니 화면에는 "키는 맞는데 서명만 안 되는" 모양으로만 보였다.
+- **원인**: 키 등록 스크립트가 시드를 `$seed | & gh secret set APP_UPDATE_SIGNING_KEY --env $Environment`처럼 **파이프**로 넘겼다. Windows PowerShell 5.1은 문자열을 네이티브 프로그램의 표준 입력으로 보낼 때 `$OutputEncoding`으로 인코딩하는데, 콘솔 코드페이지가 65001이면 그 값이 "UTF-8 with BOM"이라 시크릿이 `BOM + 64자`(65바이트)로 저장됐다. 릴리즈 워크플로는 `shell: pwsh`(PowerShell 7 / .NET Core)에서 `$env:APP_UPDATE_SIGNING_KEY.Trim()`을 쓰는데 .NET Core의 `Trim()`은 U+FEFF를 공백으로 보지 않고, Rust 서명기의 `trim()`도 마찬가지여서 BOM이 그대로 남았다. PowerShell 5.1(.NET Framework)의 `Trim()`은 U+FEFF를 지우므로, "등록할 때도 Trim이 있으니 괜찮다"는 가정이 두 런타임 사이에서만 깨진 것이다.
+- **검증된 해결책**:
+  - 값을 파이프하지 말고 **시드 파일 자체를 표준 입력으로** 준다. `Push-Location -LiteralPath $KeyDir` 뒤 `& cmd.exe /d /c ("gh secret set APP_UPDATE_SIGNING_KEY --env " + $Environment + " --repo " + $repo + " < " + $seedFileName)`. cmd.exe의 `<`는 코드페이지와 무관하게 디스크의 바이트를 그대로 넘기고, 값은 명령줄에도 프로세스 목록에도 나타나지 않는다(`finally { Pop-Location }`으로 폴더를 되돌린다).
+  - 넘기기 전에 **바이트로** 검사한다: `[System.IO.File]::ReadAllBytes($seedFile)`로 길이가 정확히 64이고 모든 바이트가 `0-9a-fA-F`인지 보고 아니면 실패시킨다. 파일 끝에 개행 하나만 붙어도 시크릿이 깨지므로, 이 검사가 실패를 등록 단계로 당겨 온다(검사 직후 `Remove-Variable seedBytes`).
+  - `cmd.exe` 줄에는 따옴표를 쓰지 않는다(PowerShell 5.1은 네이티브 프로그램용 중첩 따옴표를 망가뜨린다). 대신 `-Environment`와 `--repo`를 `^[A-Za-z0-9._-]+$` / `^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$`로 검증해 따옴표가 필요 없는 문자만 받고, 폴더를 옮기므로 `--repo`를 명시한다.
+  - 같은 원칙을 파일 쪽에도 적용한다: 시드를 쓸 때는 `Set-Content -Encoding ASCII -NoNewline`으로 **한 줄, 개행 없이** 쓴다(v0.1.0의 스크립트도 이미 그렇게 썼다).
+- **재발 방지 주의사항**: ① 시크릿·해시·키·바이너리처럼 바이트 단위로 정확해야 하는 값은 PowerShell 5.1에서 네이티브 도구로 **파이프하지 마라** — 코드페이지가 65001인 날 앞에 BOM이 붙는다. 파일 리다이렉션(`< file`)이나 임시 파일 경로 인자를 쓴다. ② "Trim()이 있으니 괜찮다"는 통하지 않는다 — U+FEFF를 공백으로 보는지는 런타임(.NET Framework / .NET Core)과 언어(Rust)마다 다르다. ③ 시크릿은 되읽어 확인할 수 없으므로 이 결함은 **사용 단계(서명)** 에서만 드러난다. 등록 스크립트가 넘기기 전에 바이트를 검사해야 실패가 등록 단계에서 끝난다. ④ 이 수정은 PR #16(실행 49785132653: Linux Core 1m12s, Windows Native 15m35s 모두 PASS)으로 `main`에 들어갔고, 실제 시크릿 바이트가 맞는지는 `v0.1.1` 태그 릴리즈의 서명 단계가 처음 답한다 — CI는 시크릿을 만들지 않으므로 이 경로를 증명하지 못한다.
+
+
+---
+
+### [KH-185] 동결 지연은 `NtSuspendProcess` 완료까지다 — 전체 응답 시간으로 재면 덤프 크기가 회귀처럼 보인다
+
+- **작성일**: 2026-12-16
+- **관련 크레이트/파일**: `crates/blackwall-core/src/pipeline.rs`(`ResponseTimings`·`DefenderPipeline::respond`), `crates/blackwall-svc/src/runtime.rs`(`DetectionOutcome::freeze_latency_ms`·`detect_to_respond_ms`), `crates/blackwall-svc/src/artifacts.rs`(`incident.json`의 `freeze_latency_ms`·`response_timings`), `crates/blackwall-svc/src/main.rs`(`detection` 로그), `scripts/vm-test/run-e2e.ps1`(판정)
+- **태그**: `#performance` `#vm-test` `#security`
+- **상황 / 증상**: 이슈 #17 — 같은 VM, 같은 시나리오에서 `FAIL [runtime] freeze latency < 150 ms (TDD) - 240 ms`가 났다. 12-14(`8428f71`)에는 같은 검사가 20 ms로 PASS였고, 그 사이 잠긴 것은 없었다. 다른 지표(`frozen=true`, `terminated=false`, CPU 정지, WFP 차단, 키 복구)는 모두 PASS였으므로 사용자에게는 "동결은 되는데 숫자 하나가 빨갛다"로 보였다. 같은 실행의 덤프는 319,488 → 688,128 바이트로 두 배가 넘었다.
+- **원인**: `runtime.rs`의 `latency_ms`가 `self.pipeline.respond(&alert)` **전체**를 감싼 시간이었는데, TDD의 KPI는 `탐지 → 프로세스 동결 지연`이고 그 창은 "카나리 변조 또는 임계 스코어 도달 시점 ~ **`NtSuspendProcess` 완료**"로 이미 적혀 있었다. `respond`는 그 뒤에 WFP 필터 설치, 격리 폴더 생성, `fast_rw_dump.bin` 쓰기까지 하므로, 동결과 무관한 **덤프 크기**가 동결 지연으로 보고됐다. 즉 제품 회귀가 아니라 **측정 대상이 틀린 판정**이었고, 동시에 VM 보고서에는 어느 단계가 느렸는지 알 방법이 없었다(240 ms 한 덩어리).
+- **검증된 해결책**:
+  - **단계별 계측을 파이프라인 안에** 넣는다: `ResponseTimings { tree_expand_ms, suspend_ms, freeze_latency_ms, isolate_ms, quarantine_ms, dump_ms, total_ms }`. `Instant::now()` 하나를 `respond` 진입에 두고, 트리 열거 뒤, suspend 루프 뒤, WFP 뒤, 폴더 생성 뒤, 덤프 뒤에 읽어 차이를 남긴다. `freeze_latency_ms`는 **`started`부터 suspend 루프가 끝난 시점**까지(= 트리 열거 + 모든 `NtSuspendProcess`)로 정의했다. 열거도 "동결까지"의 일부이므로 안에 넣는 쪽이 보수적이다.
+  - **판정은 `freeze_latency_ms`로, 전체는 계속 기록**: `incident.json`에 `freeze_latency_ms`(정수)와 `response_timings`(선택, 0이면 생략)를 더하고, 'freeze latency < 150 ms (TDD)' 검사가 그 값을 읽는다. `latency_ms`는 그대로 남겨 `response pipeline total < 2000 ms (review)`로만 본다(스톨 감지용). 같은 표의 다음 KPI인 '네트워크 격리 < 250 ms'도 `isolate_ms`로 처음 검사한다.
+  - **"탐지 → 응답 시작"도 남긴다**: `detect_to_respond_ms = now_ms - signal_at_ms`(호출자가 이미 쓰는 같은 벽시계). TDD 창의 앞부분(패스트패스·스코어러·알림 생성)은 응답기가 볼 수 없으므로 `detection` 로그에 함께 찍어 `freeze_latency_ms`와 더하면 전체 창이 된다.
+  - **하위 호환**: `incident.json`의 새 필드는 `#[serde(default)]`이고, E2E는 옛 스키마(필드 없음)를 만나면 `latency_ms`로 되돌아가되 **그 사실을 보고서에 한 줄로 말한다**(조용히 다른 것을 재지 않는다).
+  - **테스트가 "따로 잰다"를 증명**: `MockProcessControl::set_suspend_delay(40 ms)`로 suspend를 느리게 만들어 `suspend_ms >= 40`, `freeze_latency_ms >= suspend_ms`, `dump_ms < freeze_latency_ms`, `total_ms >= freeze + isolate + dump`를 단언한다. 목이 즉시 반환하면 모든 값이 0이라 `Instant`를 잘못 옮긴 회귀가 보이지 않는다.
+- **재발 방지 주의사항**: ① KPI 표의 **측정 창**을 코드가 재는 값과 한 문장으로 일치시켜라 — "지연"이라는 단어는 어디서 시작해 어디서 끝나는지 말하지 않는다. ② 한 숫자로 여러 단계를 감싸면 **가장 큰 단계(여기서는 덤프)** 가 그 숫자의 정체가 된다. 단계 이름을 붙여 남겨라. ③ 기준을 바꿀 때는 **옛 숫자도 계속 기록**하라(리뷰용 상한과 함께) — 안 그러면 회귀를 다른 각도에서 못 본다. ④ 판정 스크립트가 스키마 변화를 만나면 **추측하지 말고 말하게** 하라.
+
+### [KH-186] Working Set의 증가는 이미지·공유 페이지일 수 있다 — 세 숫자와 기동 기준선을 함께 남겨라
+
+- **작성일**: 2026-12-16
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/main.rs`(`log_memory`·`memory_snapshot`, `MEMORY_LOG_INTERVAL_S`, `ready`/`app_update`/`idle` 시점), `crates/blackwall-svc/src/app_update.rs`(`cycle`의 신뢰 키 선검사), `scripts/vm-test/run-e2e.ps1`(`Measure-IdleBudget`·`Get-WorkingSetPrivateMb`·기동 기준선), `docs/TDD.md`(§목표 성능 지표), `AGENTS.md`(§3)
+- **태그**: `#performance` `#etw` `#vm-test`
+- **상황 / 증상**: 이슈 #17 — 같은 VM의 같은 측정이 12-14 `20.21 MB`(ETW 시작됨) → 12-16 오전 `13.8 MB`(ETW 시작 안 됨) → 12-16 저녁 `26.95 MB`(ETW 시작됨, Private 6.48 MB)로 움직였고, Working Set 상한 26 MB를 0.95 MB 넘겨 FAIL이 났다. Private Bytes는 6.48 MB로 10 MB 예산 안이었다. 한 실행당 한 번씩 잰 값이라 "제품이 커졌나"와 "같은 이미지가 더 상주했나"를 구분할 수 없었다.
+- **원인**:
+  - **Working Set은 상주 페이지 전부**다(이미지·시스템 DLL의 파일 기반 공유 페이지 포함). **Private Bytes는 커밋**이라 상주 여부와 무관하다. 그래서 "WS 26.95 / Private 6.48"은 모순이 아니고, 그 차이 **20.47 MB가 이미지·공유 페이지**다(CI 유휴 측정은 16.21 MB 중 12.88 MB).
+  - **12-14 → 12-16의 6.74 MB는 커밋이 아니다**: 같은 사이 Private은 5.75 → 6.48 MB(+0.73 MB)뿐이다. 코드를 보면 그 사이 새로 매핑되는 것이 둘 있다. ⓐ **ETW 소비자**(`ferrisetw` + `tdh.dll` 스키마 처리) — ETW가 꺼진 실행이 13.8 MB인 것이 그 반대 증거다. ⓑ **프로그램 자동 업데이트의 TLS 스택** — `6599da1`(12-16)이 컴파일된 공개키를 넣기 전에는 `cycle()`이 `NoTrustKey`로 **네트워크를 만지기 전에** 끝났고, 그 뒤로는 서비스 기동 60초 뒤 첫 주기가 실제로 GitHub에 TLS 연결을 시도하며 `winhttp`/`secur32`/`crypt32`를 매핑한다. 반대로 `AppUpdateService::new`/`reconcile_startup`은 마커 파일만 읽으므로 기동 자체의 초기화 비용은 아니다(코드로 확인).
+  - **측정 지점이 달랐다**: 상한 26 MB는 CI 러너의 *응답을 한 번도 하지 않은* 유휴 콘솔 서비스(16.21 MB)에서 1.3배로 잡은 값인데, VM E2E는 **688 KB 덤프 + 키 스캔을 끝낸 뒤** 같은 프로세스를 잰다. 응답 경로는 실행 파일의 코드 페이지를 훨씬 많이 건드리므로 WS가 커지고, 그 페이지들은 회수 가능한 파일 기반 페이지다.
+- **검증된 해결책**:
+  - **서비스가 자기 메모리를 말한다**: `GetProcessMemoryInfo` + `PROCESS_MEMORY_COUNTERS_EX2`(`Win32_System_ProcessStatus`)로 `ws_mb`/`ws_private_mb`/`private_mb`를 `memory` 로그 줄로 남긴다. 시점은 `ready`, 프로그램 업데이트 주기 직후, 그리고 5분마다(`MEMORY_LOG_INTERVAL_S`) — **언제 늘었는지**가 숫자와 함께 남는다. Linux에서는 `None`(제품이 Windows 전용).
+  - **E2E가 기동 기준선과 분해를 남긴다**: 콘솔 서비스가 `ready`가 된 직후의 WS/Private을 기준선으로 저장하고, 유휴 측정에서 `image/shared = WS - Working Set Private`(카운터가 없으면 `WS - Private Bytes`, 그 사실을 적는다)와 `기준선 대비 증가분`을 함께 보고한다. 같은 로그에서 `etw_started`와 `app_update_cycle` 횟수·마지막 줄도 함께 찍어 "무엇이 로드됐나"를 붙인다.
+  - **상한을 근거와 함께 현실화**: Working Set 상한을 서비스 26→32 / 트레이 12→14 / 합계 38→46 MB(측정값 26.95/10.44/37.39의 약 1.2배)로 올리고, **Private 상한 10/5/15 MB는 그대로** 둔다. 실제 커밋 회귀는 계속 실패하고, 이미지 페이지가 회수되지 않고 계속 늘어나는 회귀도 상한에 걸린다.
+  - **줄일 것을 찾았는가**: 이번에는 찾지 못했다. `AppUpdateService::new`·`reconcile_startup`은 파일 읽기뿐이고(추측을 코드로 반증), TLS 스택은 업데이트 확인이라는 기능 자체의 비용이며, ETW는 PID 귀속의 근거다. 줄이려면 기능을 빼야 한다.
+- **재발 방지 주의사항**: ① 메모리 판정은 **세 숫자**(Working Set / Working Set - Private / Private Bytes)와 **측정 시점의 기능 플래그**를 함께 남겨라 — 숫자 하나는 질문 하나만 답한다. ② 예산은 **응답을 한 번도 하지 않은 콜드 상태**와 **덤프·스캔을 끝낸 상태**를 구분해 잡아라(다르면 둘 다 재라). ③ 시계열을 남겨라: 기동 직후·첫 네트워크 주기 직후·주기적 — 한 실행 한 값으로는 증가의 원인을 말할 수 없다. ④ 새 기능이 시스템 DLL을 매핑하면 Working Set이 계단처럼 오른다 — 기능을 넣을 때 그 몫을 예산에 적어라.
