@@ -289,6 +289,7 @@ if (-not [string]::IsNullOrWhiteSpace($driverText)) {
     Add-Result ($driverText -match 'Invoke-NativeCaptured -FilePath "taskkill\.exe" -Arguments @\("/F", "/PID", \$script:svcProcess\.Id\)') "driver-verify.ps1 sends taskkill /F through the helper (issue #15 line 881)" | Out-Null
     Add-Result ($driverText -match '"create", \$serviceName, "type=", "filesys", "start=", "demand"') "sc create still passes the argv of issue #9-1 (type= filesys, start= demand)" | Out-Null
     Add-Result ($driverText -match 'Invoke-NativeCaptured -FilePath "bcdedit\.exe" -Arguments @\("/enum", "\{current\}"\)') "the testsigning read still asks bcdedit for {current}" | Out-Null
+    Add-Result ($driverText -match '\$null = \$script:svcProcess\.Handle') "driver-verify.ps1 opens the service handle while it is alive (KH-169, so exit_code is a number)" | Out-Null
 }
 if (-not [string]::IsNullOrWhiteSpace($e2eText)) {
     Add-Result ($e2eText -match 'Invoke-NativeCaptured -FilePath "sc\.exe" -Arguments @\("qfailure", \$serviceName\)') "run-e2e.ps1 reads the failure actions through the helper" | Out-Null

@@ -424,6 +424,14 @@ function Start-ConsoleService {
     )
     $script:svcProcess = Start-Process -FilePath $ServiceExe -ArgumentList $arguments -PassThru `
         -RedirectStandardOutput $svcOut -RedirectStandardError $svcErr
+    # KH-169: Windows PowerShell 5.1 opens a process handle lazily, so `ExitCode` read after the
+    # child has exited is empty unless the handle was opened while it was alive. The VM run that
+    # closed issue #15 recorded `service stopped cleanly - exited=True exit_code=unreadable` for
+    # exactly this reason (the patch it applied only touched the taskkill line). Opening the
+    # handle here turns that into the actual number, so the assertion checks the code.
+    if ($null -ne $script:svcProcess) {
+        try { $null = $script:svcProcess.Handle } catch { }
+    }
     Write-Line ("[driver-verify] started console service pid=" + $script:svcProcess.Id)
 }
 
