@@ -231,7 +231,8 @@ function Wait-For {
 # ---------------------------------------------------------------- helpers
 
 function Invoke-NativeCaptured {
-    # Runs a native program and answers with its merged output and its exit code (issue #15).
+    # Runs a native program (or another PowerShell script) and answers with its merged output and
+    # its exit code (issue #15).
     #
     # Windows PowerShell 5.1 turns a native program's standard error into an ErrorRecord, and
     # under `$ErrorActionPreference = "Stop"` the `2>&1` that merges it hands that record to the
@@ -247,10 +248,10 @@ function Invoke-NativeCaptured {
     # error anywhere else still stops the script. The caller judges `ExitCode` and `Output`
     # rather than an exception, and gets both even when the program's only output is stderr.
     #
-    # `-NamedArguments` is for another PowerShell script with named parameters: a hashtable keeps
-    # an array value (`-Names @('a', 'b')`) intact, where an array splat spreads it over
-    # positional parameters - measured in CI as "A positional parameter cannot be found that
-    # accepts argument 'System.Object[]'". Native programs always use `-Arguments`.
+    # `-Arguments` is for native programs, whose arguments are positional switches. A PowerShell
+    # script with named parameters must use `-NamedArguments`: an array splat binds positionally
+    # (KH-160), so `@("-RepoRoot", $path)` arrives as two positional values and the second one
+    # fails with "A positional parameter cannot be found that accepts argument '<path>'".
     #
     # This text is identical in every script that carries it (`driver-verify.ps1`,
     # `run-e2e.ps1`, `ci-smoke-windows.ps1`), and `Test-NativeCapture.ps1` runs the copy found in

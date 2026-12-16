@@ -159,7 +159,8 @@ function Write-Summary {
 }
 
 function Invoke-NativeCaptured {
-    # Runs a native program and answers with its merged output and its exit code (issue #15).
+    # Runs a native program (or another PowerShell script) and answers with its merged output and
+    # its exit code (issue #15).
     #
     # Windows PowerShell 5.1 turns a native program's standard error into an ErrorRecord, and
     # under `$ErrorActionPreference = "Stop"` the `2>&1` that merges it hands that record to the
@@ -175,10 +176,10 @@ function Invoke-NativeCaptured {
     # error anywhere else still stops the script. The caller judges `ExitCode` and `Output`
     # rather than an exception, and gets both even when the program's only output is stderr.
     #
-    # `-NamedArguments` is for another PowerShell script with named parameters: a hashtable keeps
-    # an array value (`-Names @('a', 'b')`) intact, where an array splat spreads it over
-    # positional parameters - measured in CI as "A positional parameter cannot be found that
-    # accepts argument 'System.Object[]'". Native programs always use `-Arguments`.
+    # `-Arguments` is for native programs, whose arguments are positional switches. A PowerShell
+    # script with named parameters must use `-NamedArguments`: an array splat binds positionally
+    # (KH-160), so `@("-RepoRoot", $path)` arrives as two positional values and the second one
+    # fails with "A positional parameter cannot be found that accepts argument '<path>'".
     #
     # This text is identical in every script that carries it (`driver-verify.ps1`,
     # `run-e2e.ps1`, `ci-smoke-windows.ps1`), and `Test-NativeCapture.ps1` runs the copy found in
@@ -563,7 +564,7 @@ function Invoke-VmTestOnHost {
         [string]$ArtifactPrefix = "vm-test"
     )
     if ([string]::IsNullOrWhiteSpace($HostSpec.Exe)) {
-        $inProcess = Invoke-NativeCaptured -FilePath $Path -Arguments @("-RepoRoot", $repoRoot)
+        $inProcess = Invoke-NativeCaptured -FilePath $Path -NamedArguments @{ RepoRoot = $repoRoot }
         return @{ Output = $inProcess.Output; ExitCode = $inProcess.ExitCode; Label = $HostSpec.Label }
     }
     $savedModulePath = $env:PSModulePath
@@ -655,7 +656,7 @@ function Invoke-StaticChecks {
     if (-not (Test-Path $gateTest)) {
         Write-Failure "scripts/vm-test/Test-VmGuestGate.ps1 is missing: the gate that an MSI install, a driver load and a certificate trust depend on would be unverified"
     } else {
-        $gateCaptured = Invoke-NativeCaptured -FilePath $gateTest -Arguments @("-RepoRoot", $repoRoot)
+        $gateCaptured = Invoke-NativeCaptured -FilePath $gateTest -NamedArguments @{ RepoRoot = $repoRoot }
         $gateOutput = $gateCaptured.Output
         foreach ($gateLine in ($gateOutput -split "`r?`n")) {
             if (-not [string]::IsNullOrWhiteSpace($gateLine)) { Write-Summary ("[smoke] | " + $gateLine) }
@@ -706,7 +707,7 @@ function Invoke-StaticChecks {
     if (-not (Test-Path $peAuditScript)) {
         Write-Failure "scripts/pe-import-audit.ps1 is missing: the check that the shipped executables need no VC++ runtime would be unverified"
     } else {
-        $peSelfTestCaptured = Invoke-NativeCaptured -FilePath $peAuditScript -Arguments @("-SelfTest")
+        $peSelfTestCaptured = Invoke-NativeCaptured -FilePath $peAuditScript -NamedArguments @{ SelfTest = $true }
         $peSelfTestOutput = $peSelfTestCaptured.Output
         foreach ($peLine in ($peSelfTestOutput -split "`r?`n")) {
             if (-not [string]::IsNullOrWhiteSpace($peLine)) { Write-Summary ("[smoke] | " + $peLine) }
@@ -6566,6 +6567,9 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
 }
 catch {
     Write-Failure ($_.Exception.Message)
+    # A failure has to say where it happened (KH-170): the message alone cost two CI runs while
+    # issue #15's call sites were being converted.
+    Write-Summary ("[smoke] where: " + $_.InvocationInfo.ScriptName + " line " + $_.InvocationInfo.ScriptLineNumber + " - " + ([string]$_.InvocationInfo.Line).Trim())
     Show-LogTail -Path $svcLog
     Show-LogTail -Path $simOut
     Show-LogTail -Path $simErr
