@@ -62,8 +62,12 @@
 
     Exit codes: 0 = PASS, 1 = FAIL, 4 = REFUSED (not a VM guest).
 
-    PowerShell 5.1 compatible (KH-004): no `&&`/`||`/ternary, every native call is
-    followed by a `$LASTEXITCODE` check, every wait has a deadline (KH-021).
+    PowerShell 5.1 compatible (KH-004): no `&&`/`||`/ternary, every native call goes through
+    `Invoke-NativeCaptured` and its exit code is checked, every wait has a deadline (KH-021).
+    That helper exists for the calls whose standard error is an *answer* - `taskkill /F` being
+    refused is self-protection working, not a failure - because Windows PowerShell 5.1 turns such
+    a standard error into a terminating error under `$ErrorActionPreference = "Stop"` (issue #15,
+    KH-183).
 
 .PARAMETER DriverDir
     Folder containing `blackwall_flt.sys` and `blackwall_flt.inf`
@@ -226,6 +230,56 @@ function Wait-For {
 
 # ---------------------------------------------------------------- helpers
 
+function Invoke-NativeCaptured {
+    # Runs a native program (or another PowerShell script) and answers with its merged output and
+    # its exit code (issue #15).
+    #
+    # Windows PowerShell 5.1 turns a native program's standard error into an ErrorRecord, and
+    # under `$ErrorActionPreference = "Stop"` the `2>&1` that merges it hands that record to the
+    # pipeline as a *terminating* error. The calls a harness makes *because* a program may refuse
+    # are exactly that case - `taskkill /F` against a self-protected service, `fltmc unload` or
+    # `sc delete` on an artefact that is already gone, `logman query` on a session that has
+    # ended - and the refusal is the answer, not a failure of the harness. The VM measured it in
+    # `driver-verify.ps1` at line 881 of the version it ran: the refusal became
+    # `RESULT: FAIL (exception)` and the thread-handle and clean-shutdown assertions after it
+    # never ran (issue #15).
+    #
+    # The preference is lowered for the length of the one call and restored in `finally`, so an
+    # error anywhere else still stops the script. The caller judges `ExitCode` and `Output`
+    # rather than an exception, and gets both even when the program's only output is stderr.
+    #
+    # `-Arguments` is for native programs, whose arguments are positional switches. A PowerShell
+    # script with named parameters must use `-NamedArguments`: an array splat binds positionally
+    # (KH-160), so `@("-RepoRoot", $path)` arrives as two positional values and the second one
+    # fails with "A positional parameter cannot be found that accepts argument '<path>'".
+    #
+    # This text is identical in every script that carries it (`driver-verify.ps1`,
+    # `run-e2e.ps1`, `ci-smoke-windows.ps1`), and `Test-NativeCapture.ps1` runs the copy found in
+    # them - the same rule as the VM guest gate (issue #4), so one fix is every fix.
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [object[]]$Arguments = @(),
+        [hashtable]$NamedArguments = @{}
+    )
+    $previous = $ErrorActionPreference
+    $exitCode = $null
+    try {
+        $ErrorActionPreference = "Continue"
+        if ($NamedArguments.Count -gt 0) {
+            $merged = (& $FilePath @NamedArguments 2>&1 | Out-String)
+        } else {
+            $merged = (& $FilePath @Arguments 2>&1 | Out-String)
+        }
+        $exitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previous
+    }
+    $captured = New-Object psobject
+    $captured | Add-Member -MemberType NoteProperty -Name Output -Value ([string]$merged)
+    $captured | Add-Member -MemberType NoteProperty -Name ExitCode -Value $exitCode
+    return $captured
+}
+
 function Test-Elevated {
     $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
     $principal = New-Object System.Security.Principal.WindowsPrincipal($identity)
@@ -238,7 +292,7 @@ function Get-TestsigningState {
     # print `On`/`Off`, so both spellings are folded here and the caller keeps comparing
     # against 'On' only. An unfamiliar spelling is returned as written, so the run log shows
     # it instead of the script quietly calling testsigning off.
-    $output = (& bcdedit /enum "{current}" 2>&1 | Out-String)
+    $output = (Invoke-NativeCaptured -FilePath "bcdedit.exe" -Arguments @("/enum", "{current}")).Output
     $match = [regex]::Match($output, "testsigning\s+(\w+)")
     if (-not $match.Success) { return "" }
     $value = $match.Groups[1].Value
@@ -255,8 +309,9 @@ function Remove-ServiceKey {
 
 function Unload-Filter {
     if (-not $script:loaded) { return }
-    $output = (& fltmc unload $filterName 2>&1 | Out-String)
-    $code = $LASTEXITCODE
+    $unloadCaptured = Invoke-NativeCaptured -FilePath "fltmc.exe" -Arguments @("unload", $filterName)
+    $output = $unloadCaptured.Output
+    $code = $unloadCaptured.ExitCode
     Write-Line ("[driver-verify] fltmc unload exit=" + $code + " " + $output.Trim())
     $script:loaded = $false
 }
@@ -268,7 +323,7 @@ function Remove-DriverInstall {
     # the normal cleanup can both call it (issue #9-3: the load-failure path used to `exit 1`
     # and leave System32\drivers\blackwall_flt.sys and the Services key on the machine).
     Unload-Filter
-    $deleteOutput = (& sc.exe delete $serviceName 2>&1 | Out-String)
+    $deleteOutput = (Invoke-NativeCaptured -FilePath "sc.exe" -Arguments @("delete", $serviceName)).Output
     Write-Line ("[driver-verify] sc delete: " + $deleteOutput.Trim())
     Remove-ServiceKey
     if (Test-Path $systemDriver) {
@@ -327,7 +382,7 @@ function Get-FilterAltitude {
     # The altitude is the third column, so the whole row is scanned for the first
     # pure number (a filter that is loaded but attached to no volume still lists a
     # row, and its altitude is what proves the attach).
-    $output = (& fltmc filters 2>&1 | Out-String)
+    $output = (Invoke-NativeCaptured -FilePath "fltmc.exe" -Arguments @("filters")).Output
     $line = ($output -split "`r?`n" | Where-Object { $_ -match ("^\s*" + $filterName + "\b") } | Select-Object -First 1)
     if ($null -eq $line) { return "" }
     $numbers = @([regex]::Matches($line, "\b(\d+)\b") | ForEach-Object { $_.Groups[1].Value })
@@ -377,6 +432,14 @@ function Start-ConsoleService {
     )
     $script:svcProcess = Start-Process -FilePath $ServiceExe -ArgumentList $arguments -PassThru `
         -RedirectStandardOutput $svcOut -RedirectStandardError $svcErr
+    # KH-169: Windows PowerShell 5.1 opens a process handle lazily, so `ExitCode` read after the
+    # child has exited is empty unless the handle was opened while it was alive. The VM run that
+    # closed issue #15 recorded `service stopped cleanly - exited=True exit_code=unreadable` for
+    # exactly this reason (the patch it applied only touched the taskkill line). Opening the
+    # handle here turns that into the actual number, so the assertion checks the code.
+    if ($null -ne $script:svcProcess) {
+        try { $null = $script:svcProcess.Handle } catch { }
+    }
     Write-Line ("[driver-verify] started console service pid=" + $script:svcProcess.Id)
 }
 
@@ -763,9 +826,11 @@ try {
     # service key as a side effect - so the next line reported "service key installed" PASS on
     # a machine where nothing had been installed. The create is now an assertion of its own,
     # and the Instances values are only written once it succeeded.
-    $createOutput = (& sc.exe create $serviceName "type=" "filesys" "start=" "demand" "error=" "normal" `
-        "binPath=" "\SystemRoot\System32\drivers\blackwall_flt.sys" "DisplayName=" "BlackWall File Filter" 2>&1 | Out-String)
-    $createCode = $LASTEXITCODE
+    $createCaptured = Invoke-NativeCaptured -FilePath "sc.exe" -Arguments @(
+        "create", $serviceName, "type=", "filesys", "start=", "demand", "error=", "normal",
+        "binPath=", "\SystemRoot\System32\drivers\blackwall_flt.sys", "DisplayName=", "BlackWall File Filter")
+    $createOutput = $createCaptured.Output
+    $createCode = $createCaptured.ExitCode
     Write-Line ("[driver-verify] sc create: exit=" + $createCode + " " + $createOutput.Trim())
     $serviceCreated = Add-Check -Name "sc create (type= filesys start= demand)" -Condition ($createCode -eq 0) `
         -Detail ("exit=" + $createCode + " " + $createOutput.Trim())
@@ -784,8 +849,9 @@ try {
     Set-ItemProperty -Path (Join-Path $serviceKey "Instances\BlackWallFlt Instance") -Name "Flags" -Value 0 -Type DWord
     Add-Check -Name "service key installed" -Condition (Test-Path $serviceKey) -Detail ($serviceName + " -> " + $systemDriver) | Out-Null
 
-    $loadOutput = (& fltmc load $filterName 2>&1 | Out-String)
-    $loadCode = $LASTEXITCODE
+    $loadCaptured = Invoke-NativeCaptured -FilePath "fltmc.exe" -Arguments @("load", $filterName)
+    $loadOutput = $loadCaptured.Output
+    $loadCode = $loadCaptured.ExitCode
     $script:loaded = ($loadCode -eq 0)
     Add-Check -Name "fltmc load" -Condition ($loadCode -eq 0) -Detail ("exit=" + $loadCode + " " + $loadOutput.Trim()) | Out-Null
 
@@ -878,8 +944,12 @@ try {
     if ($SkipSelfProtection) {
         Add-Skip -Name "taskkill /F blocked by ObRegisterCallbacks" -Detail "-SkipSelfProtection"
     } else {
-        $killOutput = (& taskkill.exe /F /PID $script:svcProcess.Id 2>&1 | Out-String)
-        $killCode = $LASTEXITCODE
+        # Issue #15: this is the call whose refusal (stderr + exit 128) used to end the run as an
+        # exception. The helper returns that text and the code instead, so the assertions after
+        # it - the thread handle probe and the clean shutdown - actually run.
+        $killCaptured = Invoke-NativeCaptured -FilePath "taskkill.exe" -Arguments @("/F", "/PID", $script:svcProcess.Id)
+        $killOutput = $killCaptured.Output
+        $killCode = $killCaptured.ExitCode
         Start-Sleep -Milliseconds 700
         $stillAlive = $null -ne (Get-Process -Id $script:svcProcess.Id -ErrorAction SilentlyContinue)
         Add-Check -Name "taskkill /F blocked by ObRegisterCallbacks" -Condition (($killCode -ne 0) -and $stillAlive) `
@@ -1031,7 +1101,7 @@ public static class BwThreadProbe {
         $unloaded = Wait-For -Condition { [string]::IsNullOrWhiteSpace((Get-FilterAltitude)) } -TimeoutSec 20
         Add-Check -Name "filter unloaded" -Condition $unloaded -Detail "fltmc filters no longer lists $filterName" | Out-Null
 
-        $deleteOutput = (& sc.exe delete $serviceName 2>&1 | Out-String)
+        $deleteOutput = (Invoke-NativeCaptured -FilePath "sc.exe" -Arguments @("delete", $serviceName)).Output
         Write-Line ("[driver-verify] sc delete: " + $deleteOutput.Trim())
         Remove-ServiceKey
         Remove-Item -Path $systemDriver -Force -ErrorAction SilentlyContinue
@@ -1070,7 +1140,7 @@ public static class BwThreadProbe {
     }
     if (-not $KeepDriver) {
         Unload-Filter
-        & sc.exe delete $serviceName | Out-Null
+        Invoke-NativeCaptured -FilePath "sc.exe" -Arguments @("delete", $serviceName) | Out-Null
         Remove-ServiceKey
         if (Test-Path $systemDriver) {
             Remove-Item -Path $systemDriver -Force -ErrorAction SilentlyContinue

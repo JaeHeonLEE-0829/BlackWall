@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     BlackWall Windows smoke verification: canary write -> freeze -> dump -> key recovery.
 
@@ -76,7 +76,15 @@
          that must be either freed or named in the errors, never skipped silently).
 
     PowerShell 5.1 compatible by design (KH-004): no `&&`, no `??`, no ternary, explicit
-    `-Encoding utf8`, and every native call checked through `$LASTEXITCODE`.
+    `-Encoding utf8`, and every native call checked through `Invoke-NativeCaptured`, which
+    returns the exit code and the merged output instead of letting a standard error end the
+    script (issue #15, KH-183).
+
+    This file is saved as UTF-8 **with a BOM**, unlike the other scripts: Windows PowerShell 5.1
+    reads a BOM-less file as ANSI, and the Korean strings below then decode into characters the
+    parser cannot follow - measured as 11 parse errors from line 743, none of them a real defect
+    (issue #15 follow-up, KH-183; the same 5.1 pipe/BOM family as KH-184). `Test-NativeCapture.ps1` runs under 5.1 and fails if the BOM
+    goes away.
 
 .PARAMETER SandboxDir
     Throwaway directory the simulator is allowed to touch. Must be created by this script;
@@ -154,6 +162,56 @@ function Write-Summary {
     param([string]$Message)
     Write-Host $Message
     Add-Content -Path $summaryPath -Value $Message -Encoding utf8
+}
+
+function Invoke-NativeCaptured {
+    # Runs a native program (or another PowerShell script) and answers with its merged output and
+    # its exit code (issue #15).
+    #
+    # Windows PowerShell 5.1 turns a native program's standard error into an ErrorRecord, and
+    # under `$ErrorActionPreference = "Stop"` the `2>&1` that merges it hands that record to the
+    # pipeline as a *terminating* error. The calls a harness makes *because* a program may refuse
+    # are exactly that case - `taskkill /F` against a self-protected service, `fltmc unload` or
+    # `sc delete` on an artefact that is already gone, `logman query` on a session that has
+    # ended - and the refusal is the answer, not a failure of the harness. The VM measured it in
+    # `driver-verify.ps1` at line 881 of the version it ran: the refusal became
+    # `RESULT: FAIL (exception)` and the thread-handle and clean-shutdown assertions after it
+    # never ran (issue #15).
+    #
+    # The preference is lowered for the length of the one call and restored in `finally`, so an
+    # error anywhere else still stops the script. The caller judges `ExitCode` and `Output`
+    # rather than an exception, and gets both even when the program's only output is stderr.
+    #
+    # `-Arguments` is for native programs, whose arguments are positional switches. A PowerShell
+    # script with named parameters must use `-NamedArguments`: an array splat binds positionally
+    # (KH-160), so `@("-RepoRoot", $path)` arrives as two positional values and the second one
+    # fails with "A positional parameter cannot be found that accepts argument '<path>'".
+    #
+    # This text is identical in every script that carries it (`driver-verify.ps1`,
+    # `run-e2e.ps1`, `ci-smoke-windows.ps1`), and `Test-NativeCapture.ps1` runs the copy found in
+    # them - the same rule as the VM guest gate (issue #4), so one fix is every fix.
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [object[]]$Arguments = @(),
+        [hashtable]$NamedArguments = @{}
+    )
+    $previous = $ErrorActionPreference
+    $exitCode = $null
+    try {
+        $ErrorActionPreference = "Continue"
+        if ($NamedArguments.Count -gt 0) {
+            $merged = (& $FilePath @NamedArguments 2>&1 | Out-String)
+        } else {
+            $merged = (& $FilePath @Arguments 2>&1 | Out-String)
+        }
+        $exitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previous
+    }
+    $captured = New-Object psobject
+    $captured | Add-Member -MemberType NoteProperty -Name Output -Value ([string]$merged)
+    $captured | Add-Member -MemberType NoteProperty -Name ExitCode -Value $exitCode
+    return $captured
 }
 
 
@@ -471,15 +529,92 @@ function Install-WixToolset {
         return ""
     }
     Write-Summary "[smoke] wix: installing 'dotnet tool install --global wix --version 5.*'"
-    $installOutput = (& $dotnet.Source tool install --global wix --version "5.*" 2>&1 | Out-String)
+    $installCaptured = Invoke-NativeCaptured -FilePath $dotnet.Source -Arguments @("tool", "install", "--global", "wix", "--version", "5.*")
+    $installOutput = $installCaptured.Output
     foreach ($line in ($installOutput -split "`r?`n")) {
         if (-not [string]::IsNullOrWhiteSpace($line)) { Write-Summary ("[smoke] | " + $line) }
     }
-    if ($LASTEXITCODE -ne 0) {
-        Write-Summary ("[smoke] wix: 'dotnet tool install' failed with exit " + $LASTEXITCODE)
+    if ($installCaptured.ExitCode -ne 0) {
+        Write-Summary ("[smoke] wix: 'dotnet tool install' failed with exit " + $installCaptured.ExitCode)
         return ""
     }
     return (Resolve-WixExe)
+}
+
+function Get-VmTestHosts {
+    # The two hosts a VM harness has to survive (issues #8, #15): Windows PowerShell 5.1, which is
+    # what the VM operator runs, and the host running now (pwsh 7 in CI). A harness that passes in
+    # only one of them is not fixed.
+    $hosts = @()
+    $windowsPowerShell = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+    if (Test-Path $windowsPowerShell) { $hosts += @{ Label = "5.1"; Exe = $windowsPowerShell } }
+    else { Write-Summary "[smoke] WARNING: Windows PowerShell 5.1 has no powershell.exe on this runner; the defects that only 5.1 shows cannot be re-run here" }
+    $hosts += @{ Label = "pwsh"; Exe = "" }
+    return $hosts
+}
+
+function Invoke-VmTestOnHost {
+    # Runs one VM-test harness in one host and answers @{ Output; ExitCode; Label }.
+    #
+    # 5.1 runs out of process, because `& powershell.exe -File ...` is the only way a Windows
+    # PowerShell-only defect can be executed. The child inherits this process's `PSModulePath`,
+    # which PowerShell 7 points at **its own** module copies (Microsoft.PowerShell.Security as a
+    # .NET Core assembly); 5.1 then finds that module and cannot load it - measured on the first
+    # run of this check: "The 'Set-Acl' command was found in the module
+    # 'Microsoft.PowerShell.Security', but the module could not be loaded", which made the ACL
+    # half of the run-e2e helper test fail for an environment reason and not a defect. A child
+    # gets the machine's own module path for the duration.
+    param(
+        [Parameter(Mandatory = $true)][hashtable]$HostSpec,
+        [Parameter(Mandatory = $true)][string]$Path,
+        [string]$ArtifactPrefix = "vm-test"
+    )
+    if ([string]::IsNullOrWhiteSpace($HostSpec.Exe)) {
+        $inProcess = Invoke-NativeCaptured -FilePath $Path -NamedArguments @{ RepoRoot = $repoRoot }
+        return @{ Output = $inProcess.Output; ExitCode = $inProcess.ExitCode; Label = $HostSpec.Label }
+    }
+    $savedModulePath = $env:PSModulePath
+    $machineModulePath = [Environment]::GetEnvironmentVariable("PSModulePath", "Machine")
+    if (-not [string]::IsNullOrWhiteSpace($machineModulePath)) { $env:PSModulePath = $machineModulePath }
+    $argumentLine = ConvertTo-ArgumentLine @("-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", $Path, "-RepoRoot", $repoRoot)
+    $outputLine = Join-Path $artifactsDir ($ArtifactPrefix + "-" + $HostSpec.Label + "-" + $stamp + ".log")
+    $child = $null
+    try {
+        $child = Start-Process -FilePath $HostSpec.Exe -ArgumentList $argumentLine -PassThru -NoNewWindow -RedirectStandardOutput $outputLine -RedirectStandardError ($outputLine + ".err")
+    } finally {
+        $env:PSModulePath = $savedModulePath
+    }
+    $output = ""
+    if ($null -eq $child) {
+        return @{ Output = ("could not start " + $HostSpec.Exe); ExitCode = 99; Label = $HostSpec.Label }
+    }
+    if (-not $child.WaitForExit(180000)) {
+        Stop-Process -Id $child.Id -Force -ErrorAction SilentlyContinue
+        return @{ Output = ("timed out after 180 s: " + $HostSpec.Exe + " -File " + $Path); ExitCode = 98; Label = $HostSpec.Label }
+    }
+    if (Test-Path $outputLine) { $output = (Get-Content -Path $outputLine -Raw -ErrorAction SilentlyContinue) }
+    if ($null -eq $output) { $output = "" }
+    return @{ Output = $output; ExitCode = $child.ExitCode; Label = $HostSpec.Label }
+}
+
+function Invoke-VmTestOnBothHosts {
+    # Runs a VM-test harness under both hosts, echoes its output and asserts one line per host.
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Label,
+        [string]$ArtifactPrefix = "vm-test"
+    )
+    $allPassed = $true
+    foreach ($hostSpec in (Get-VmTestHosts)) {
+        $run = Invoke-VmTestOnHost -HostSpec $hostSpec -Path $Path -ArtifactPrefix $ArtifactPrefix
+        foreach ($runLine in ($run.Output -split "`r?`n")) {
+            if (-not [string]::IsNullOrWhiteSpace($runLine)) { Write-Summary ("[smoke] | [" + $run.Label + "] " + $runLine) }
+        }
+        if (-not (Assert-True -Condition ($run.ExitCode -eq 0) -Message ($Label + ", under " + $run.Label + " (exit " + $run.ExitCode + ")"))) {
+            $allPassed = $false
+        }
+    }
+    return $allPassed
 }
 
 function Invoke-StaticChecks {
@@ -527,11 +662,12 @@ function Invoke-StaticChecks {
     if (-not (Test-Path $gateTest)) {
         Write-Failure "scripts/vm-test/Test-VmGuestGate.ps1 is missing: the gate that an MSI install, a driver load and a certificate trust depend on would be unverified"
     } else {
-        $gateOutput = (& $gateTest -RepoRoot $repoRoot 2>&1 | Out-String)
+        $gateCaptured = Invoke-NativeCaptured -FilePath $gateTest -NamedArguments @{ RepoRoot = $repoRoot }
+        $gateOutput = $gateCaptured.Output
         foreach ($gateLine in ($gateOutput -split "`r?`n")) {
             if (-not [string]::IsNullOrWhiteSpace($gateLine)) { Write-Summary ("[smoke] | " + $gateLine) }
         }
-        Assert-True -Condition ($LASTEXITCODE -eq 0) -Message ("the VM guest gate refuses, asserts and forwards as designed, and is one text in three scripts (gate test exit " + $LASTEXITCODE + ")") | Out-Null
+        Assert-True -Condition ($gateCaptured.ExitCode -eq 0) -Message ("the VM guest gate refuses, asserts and forwards as designed, and is one text in three scripts (gate test exit " + $gateCaptured.ExitCode + ")") | Out-Null
     }
 
     # 1b2. The run-e2e helpers that only a VM would notice (BlackWall issue #8).
@@ -546,59 +682,26 @@ function Invoke-StaticChecks {
     #      under the current host (pwsh 7). A helper that only passes in one of them is not fixed.
     $helperTest = Join-Path $vmTestDir "Test-RunE2eHelpers.ps1"
     if (-not (Test-Path $helperTest)) {
-        Write-Failure "scripts/vm-test/Test-RunE2eHelpers.ps1 is missing: the run-e2e helpers that issue #8 fixed would be unverified"
+        Write-Failure "scripts/vm-test/Test-RunE2eHelpers.ps1 is missing: the run-e2e helpers that issues #8 and #11 fixed would be unverified"
     } else {
-        $hosts = @()
-        $windowsPowerShell = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
-        if (Test-Path $windowsPowerShell) { $hosts += @{ Label = "5.1"; Exe = $windowsPowerShell } }
-        else { Write-Summary "[smoke] WARNING: Windows PowerShell 5.1 has no powershell.exe on this runner; the 5.1-only array defect cannot be re-run here" }
-        $hosts += @{ Label = "pwsh"; Exe = "" }
+        Invoke-VmTestOnBothHosts -Path $helperTest -Label "the run-e2e helpers keep the ARP array and name the ACL entry that fails" -ArtifactPrefix "run-e2e-helpers" | Out-Null
+    }
 
-        foreach ($hostSpec in $hosts) {
-            $helperOutput = ""
-            if ([string]::IsNullOrWhiteSpace($hostSpec.Exe)) {
-                $helperOutput = (& $helperTest -RepoRoot $repoRoot 2>&1 | Out-String)
-                $helperExit = $LASTEXITCODE
-            } else {
-                # Out-of-process so the test really runs in 5.1: `& powershell.exe -File ...` is
-                # the only way to execute a Windows PowerShell-only defect.
-                #
-                # The child inherits this process's `PSModulePath`, which PowerShell 7 points at
-                # **its own** module copies (Microsoft.PowerShell.Security as a .NET Core
-                # assembly). Windows PowerShell 5.1 then finds that module and cannot load it -
-                # measured on the first run of this check: "The 'Set-Acl' command was found in
-                # the module 'Microsoft.PowerShell.Security', but the module could not be loaded",
-                # which made the ACL half of the helper test fail for an environment reason and
-                # not a defect. A child gets the machine's own module path for the duration.
-                $savedModulePath = $env:PSModulePath
-                $machineModulePath = [Environment]::GetEnvironmentVariable("PSModulePath", "Machine")
-                if (-not [string]::IsNullOrWhiteSpace($machineModulePath)) { $env:PSModulePath = $machineModulePath }
-                $argumentLine = ConvertTo-ArgumentLine @("-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", $helperTest, "-RepoRoot", $repoRoot)
-                $helperLine = Join-Path $artifactsDir ("run-e2e-helpers-" + $hostSpec.Label + "-" + $stamp + ".log")
-                try {
-                    $helperChild = Start-Process -FilePath $hostSpec.Exe -ArgumentList $argumentLine -PassThru -NoNewWindow -RedirectStandardOutput $helperLine -RedirectStandardError ($helperLine + ".err")
-                } finally {
-                    $env:PSModulePath = $savedModulePath
-                }
-                if ($null -eq $helperChild) {
-                    $helperExit = 99
-                    $helperOutput = "could not start " + $hostSpec.Exe
-                } else {
-                    if (-not $helperChild.WaitForExit(180000)) {
-                        Stop-Process -Id $helperChild.Id -Force -ErrorAction SilentlyContinue
-                        $helperExit = 98
-                    } else {
-                        $helperExit = $helperChild.ExitCode
-                    }
-                    if (Test-Path $helperLine) { $helperOutput = (Get-Content -Path $helperLine -Raw -ErrorAction SilentlyContinue) }
-                    if ($null -eq $helperOutput) { $helperOutput = "" }
-                }
-            }
-            foreach ($helperTextLine in ($helperOutput -split "`r?`n")) {
-                if (-not [string]::IsNullOrWhiteSpace($helperTextLine)) { Write-Summary ("[smoke] | [" + $hostSpec.Label + "] " + $helperTextLine) }
-            }
-            Assert-True -Condition ($helperExit -eq 0) -Message ("the run-e2e helpers keep the ARP array and name the ACL entry that fails, under " + $hostSpec.Label + " (helper test exit " + $helperExit + ")") | Out-Null
-        }
+    # 1b3. A native program's standard error must not end the harness (BlackWall issue #15).
+    #      The VM measured `driver-verify.ps1` catching "ERROR: The process with PID 3708 could not
+    #      be terminated." as an exception: under `$ErrorActionPreference = "Stop"`, Windows
+    #      PowerShell 5.1 turns `& taskkill.exe ... 2>&1` standard error into a terminating error,
+    #      so the thread-handle and clean-shutdown assertions after it never ran. The harness runs
+    #      `Invoke-NativeCaptured` (the function text every script that needs it carries verbatim,
+    #      see `Test-NativeCapture.ps1`) against real programs that write stderr and exit non-zero
+    #      - `cmd.exe` and `taskkill /F` on a PID that is gone - and checks the output, the exit
+    #      code and that the preference is restored afterwards. It also holds the call sites to
+    #      the helper, so a new `& ... 2>&1` cannot come back unnoticed. Twice, like 1b2.
+    $captureTest = Join-Path $vmTestDir "Test-NativeCapture.ps1"
+    if (-not (Test-Path $captureTest)) {
+        Write-Failure "scripts/vm-test/Test-NativeCapture.ps1 is missing: the trap that cost issue #15 its assertions would be unverified"
+    } else {
+        Invoke-VmTestOnBothHosts -Path $captureTest -Label "a native program's stderr and exit code come back from Invoke-NativeCaptured instead of ending the script" -ArtifactPrefix "native-capture" | Out-Null
     }
 
     # 1c. The PE import audit must itself be able to fail (BlackWall issue #6). A verifier that
@@ -610,11 +713,12 @@ function Invoke-StaticChecks {
     if (-not (Test-Path $peAuditScript)) {
         Write-Failure "scripts/pe-import-audit.ps1 is missing: the check that the shipped executables need no VC++ runtime would be unverified"
     } else {
-        $peSelfTestOutput = (& $peAuditScript -SelfTest 2>&1 | Out-String)
+        $peSelfTestCaptured = Invoke-NativeCaptured -FilePath $peAuditScript -NamedArguments @{ SelfTest = $true }
+        $peSelfTestOutput = $peSelfTestCaptured.Output
         foreach ($peLine in ($peSelfTestOutput -split "`r?`n")) {
             if (-not [string]::IsNullOrWhiteSpace($peLine)) { Write-Summary ("[smoke] | " + $peLine) }
         }
-        Assert-True -Condition ($LASTEXITCODE -eq 0) -Message ("the PE import audit fails on a VC++ runtime import and reads PE32, PE32+ and delay-load descriptors (self-test exit " + $LASTEXITCODE + ")") | Out-Null
+        Assert-True -Condition ($peSelfTestCaptured.ExitCode -eq 0) -Message ("the PE import audit fails on a VC++ runtime import and reads PE32, PE32+ and delay-load descriptors (self-test exit " + $peSelfTestCaptured.ExitCode + ")") | Out-Null
     }
 
     # 2. The WiX source must at least be well-formed XML (the toolchain may be absent).
@@ -931,7 +1035,7 @@ function Invoke-MsiBuild {
         Write-Summary "[smoke] SKIP wix build: WiX Toolset is not available on this runner (XML well-formedness was checked instead)"
         return
     }
-    $wixVersion = (& $wixPath --version 2>&1 | Out-String).Trim()
+    $wixVersion = (Invoke-NativeCaptured -FilePath $wixPath -Arguments @("--version")).Output.Trim()
     $wixMajor = 0
     $versionMatch = [regex]::Match($wixVersion, "^(\d+)\.")
     if ($versionMatch.Success) { $wixMajor = [int]$versionMatch.Groups[1].Value }
@@ -945,13 +1049,13 @@ function Invoke-MsiBuild {
     # version as the toolset: an unversioned add would fetch the newest major, which an
     # older toolset refuses to load.
     $toolsetVersion = $wixVersion.Split("+")[0]
-    $extensionList = (& $wixPath extension list -g 2>&1 | Out-String)
+    $extensionList = (Invoke-NativeCaptured -FilePath $wixPath -Arguments @("extension", "list", "-g")).Output
     if (-not ($extensionList -match "Util")) {
         $extensionSpec = "WixToolset.Util.wixext/" + $toolsetVersion
         Write-Summary ("[smoke] wix extension add -g " + $extensionSpec)
-        & $wixPath extension add -g $extensionSpec | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            Write-Summary "[smoke] SKIP wix build: WixToolset.Util.wixext is not available (offline runner)"
+        $addCaptured = Invoke-NativeCaptured -FilePath $wixPath -Arguments @("extension", "add", "-g", $extensionSpec)
+        if ($addCaptured.ExitCode -ne 0) {
+            Write-Summary ("[smoke] SKIP wix build: WixToolset.Util.wixext is not available (offline runner) - " + $addCaptured.Output.Trim())
             return
         }
     }
@@ -985,8 +1089,9 @@ function Invoke-MsiBuild {
     $buildArgs += @("-o", $msiOutput, $wxsForBuild)
     Write-Summary ("[smoke] driver staged in the MSI: " + $driverPackaged + " (" + $DriverDir + ")")
 
-    $buildOutput = (& $wixPath @buildArgs 2>&1 | Out-String)
-    $buildExit = $LASTEXITCODE
+    $buildCaptured = Invoke-NativeCaptured -FilePath $wixPath -Arguments $buildArgs
+    $buildOutput = $buildCaptured.Output
+    $buildExit = $buildCaptured.ExitCode
     if ($buildExit -ne 0) {
         Write-Summary "[smoke] ----- wix build output -----"
         foreach ($line in ($buildOutput -split "`r`n")) { Write-Summary ("[smoke] | " + $line) }
@@ -1665,11 +1770,12 @@ try {
     if (-not (Test-Path $peAudit)) {
         Write-Failure "scripts/pe-import-audit.ps1 is missing: the release binaries' runtime imports are unaudited"
     } else {
-        $peAuditOutput = (& $peAudit -BinDir $binDir -Names @("blackwall-svc.exe", "blackwall-tray.exe", "blackwall-sim.exe") -ArtifactsDir $artifactsDir 2>&1 | Out-String)
+        $peAuditCaptured = Invoke-NativeCaptured -FilePath $peAudit -NamedArguments @{ BinDir = $binDir; Names = @("blackwall-svc.exe", "blackwall-tray.exe", "blackwall-sim.exe"); ArtifactsDir = $artifactsDir }
+        $peAuditOutput = $peAuditCaptured.Output
         foreach ($peLine in ($peAuditOutput -split "`r?`n")) {
             if (-not [string]::IsNullOrWhiteSpace($peLine)) { Write-Summary ("[smoke] " + $peLine) }
         }
-        Assert-True -Condition ($LASTEXITCODE -eq 0) -Message ("all three release executables import only libraries Windows itself ships - no VC++ redistributable, no dynamic C runtime (pe import audit exit " + $LASTEXITCODE + ")") | Out-Null
+        Assert-True -Condition ($peAuditCaptured.ExitCode -eq 0) -Message ("all three release executables import only libraries Windows itself ships - no VC++ redistributable, no dynamic C runtime (pe import audit exit " + $peAuditCaptured.ExitCode + ")") | Out-Null
     }
 
     # 0. Static validation of the automation and the installer source (fast, no service).
@@ -2106,8 +2212,8 @@ Set-Content -LiteralPath $CountPath -Value ("done " + [string]$served) -Encoding
     $script:logmanExe = Join-Path $env:SystemRoot "System32\logman.exe"
     if (Test-Path $script:logmanExe) {
         $staleEtl = Join-Path $artifactsDir ("stale-etw-" + $stamp + ".etl")
-        $staleCreate = (& $script:logmanExe create trace $script:staleEtwName -o $staleEtl -ets 2>&1 | Out-String)
-        $staleQuery = (& $script:logmanExe query $script:staleEtwName -ets 2>&1 | Out-String)
+        $staleCreate = (Invoke-NativeCaptured -FilePath $script:logmanExe -Arguments @("create", "trace", $script:staleEtwName, "-o", $staleEtl, "-ets")).Output
+        $staleQuery = (Invoke-NativeCaptured -FilePath $script:logmanExe -Arguments @("query", $script:staleEtwName, "-ets")).Output
         $script:staleEtwArmed = ($staleQuery -match [regex]::Escape($script:staleEtwName))
         Write-Summary ("[smoke] stale ETW session: armed=" + $script:staleEtwArmed + " create=" + $staleCreate.Trim())
         if (-not $script:staleEtwArmed) {
@@ -2286,7 +2392,7 @@ Set-Content -LiteralPath $CountPath -Value ("done " + [string]$served) -Encoding
         # Issue #11: the session logman was holding had to be stopped and replaced, and the line
         # that says telemetry is up has to admit the takeover.
         Assert-True -Condition ($phase2Text -match 'msg="etw_started"[^\r\n]*took_over_stale=true') -Message "a stale ETW session is stopped and the service starts its own (etw_started ... took_over_stale=true)" | Out-Null
-        $staleQueryNow = (& $script:logmanExe query $script:staleEtwName -ets 2>&1 | Out-String)
+        $staleQueryNow = (Invoke-NativeCaptured -FilePath $script:logmanExe -Arguments @("query", $script:staleEtwName, "-ets")).Output
         Write-Summary ("[smoke] stale ETW session after the start: " + $staleQueryNow.Trim())
     }
 
@@ -2315,11 +2421,12 @@ Set-Content -LiteralPath $CountPath -Value ("done " + [string]$served) -Encoding
             }
             $decoyAudit = Join-Path $scriptRoot "pe-import-audit.ps1"
             if ((Test-Path $decoyImagePath) -and (Test-Path $decoyAudit)) {
-                $decoyAuditOutput = (& $decoyAudit -BinDir (Split-Path -Parent $decoyImagePath) -Names @((Split-Path -Leaf $decoyImagePath)) 2>&1 | Out-String)
+                $decoyAuditCaptured = Invoke-NativeCaptured -FilePath $decoyAudit -NamedArguments @{ BinDir = (Split-Path -Parent $decoyImagePath); Names = @((Split-Path -Leaf $decoyImagePath)) }
+                $decoyAuditOutput = $decoyAuditCaptured.Output
                 foreach ($decoyLine in ($decoyAuditOutput -split "`r?`n")) {
                     if (-not [string]::IsNullOrWhiteSpace($decoyLine)) { Write-Summary ("[smoke] | " + $decoyLine) }
                 }
-                Assert-True -Condition ($LASTEXITCODE -eq 0) -Message ("the decoy copy needs no VC++ runtime either - it is the same image as the service (audit exit " + $LASTEXITCODE + ")") | Out-Null
+                Assert-True -Condition ($decoyAuditCaptured.ExitCode -eq 0) -Message ("the decoy copy needs no VC++ runtime either - it is the same image as the service (audit exit " + $decoyAuditCaptured.ExitCode + ")") | Out-Null
             } else {
                 Write-Summary ("[smoke] SKIP: the decoy copy's import table (image " + $decoyImagePath + " or the audit script is missing)")
             }
@@ -6475,6 +6582,9 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
 }
 catch {
     Write-Failure ($_.Exception.Message)
+    # A failure has to say where it happened (KH-170): the message alone cost two CI runs while
+    # issue #15's call sites were being converted.
+    Write-Summary ("[smoke] where: " + $_.InvocationInfo.ScriptName + " line " + $_.InvocationInfo.ScriptLineNumber + " - " + ([string]$_.InvocationInfo.Line).Trim())
     Show-LogTail -Path $svcLog
     Show-LogTail -Path $simOut
     Show-LogTail -Path $simErr
@@ -6484,9 +6594,9 @@ finally {
     if ($script:staleEtwArmed -and -not [string]::IsNullOrWhiteSpace($script:logmanExe)) {
         # Only while the name is still held: after a takeover the service owned the session and
         # released it when it exited, and `logman stop` on a gone name prints "Error:".
-        $staleStill = (& $script:logmanExe query $script:staleEtwName -ets 2>&1 | Out-String)
+        $staleStill = (Invoke-NativeCaptured -FilePath $script:logmanExe -Arguments @("query", $script:staleEtwName, "-ets")).Output
         if ($staleStill -match [regex]::Escape($script:staleEtwName)) {
-            $staleStop = (& $script:logmanExe stop $script:staleEtwName -ets 2>&1 | Out-String)
+            $staleStop = (Invoke-NativeCaptured -FilePath $script:logmanExe -Arguments @("stop", $script:staleEtwName, "-ets")).Output
             Write-Summary ("[smoke] cleanup stale ETW session: " + $staleStop.Trim())
         } else {
             Write-Summary "[smoke] cleanup stale ETW session: the name is free again (the service released it)"
