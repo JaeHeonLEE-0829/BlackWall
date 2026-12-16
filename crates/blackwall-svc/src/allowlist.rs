@@ -652,6 +652,9 @@ pub struct AllowlistStore {
     last_mismatch: Mutex<Option<MismatchNotice>>,
     /// Unauthorized edits waiting to be logged, bounded by [`MAX_PENDING_TAMPER`].
     pending_tamper: Mutex<Vec<TamperEvent>>,
+    /// Reloads the fast path adopted, waiting to be logged, bounded by
+    /// [`MAX_PENDING_RELOADS`].
+    pending_reloads: Mutex<Vec<ReloadReport>>,
     /// How many unauthorized edits this store has recorded.
     tampers: AtomicU64,
     /// An allowlist too large to read that the last write moved aside.
@@ -681,6 +684,7 @@ impl AllowlistStore {
             unverified: AtomicU64::new(0),
             last_mismatch: Mutex::new(None),
             pending_tamper: Mutex::new(Vec::new()),
+            pending_reloads: Mutex::new(Vec::new()),
             tampers: AtomicU64::new(0),
             last_oversize: Mutex::new(None),
         }
@@ -819,7 +823,14 @@ impl AllowlistStore {
         // Adopt an external edit before answering (hardening wave 17): a removal made in the
         // dashboard must stop the bypass on the next event, not at the next restart. Throttled
         // inside (`REFRESH_INTERVAL_MS`), so this is one `metadata()` per half second.
-        self.refresh_if_changed(now_ms);
+        //
+        // The report is kept for the service's log. Whichever of the two readers of the file
+        // gets there first adopts the edit, and the other then finds nothing changed: dropped
+        // here, an edit this path adopted was never logged (`allowlist_reloaded`) although the
+        // service had acted on it.
+        if let Some(report) = self.refresh_if_changed(now_ms) {
+            self.note_reload(report);
+        }
 
         let needle = normalise(image);
         if needle.is_empty() {
@@ -1420,6 +1431,33 @@ impl AllowlistStore {
             .unwrap_or_default()
     }
 
+    /// Queues a reload the fast path adopted, when it has something to say.
+    ///
+    /// The same rule as the service's log: a file that changed without adding or dropping an
+    /// entry, and read cleanly, is adopted silently.
+    fn note_reload(&self, report: ReloadReport) {
+        if !report.changed() && report.error.is_none() {
+            return;
+        }
+        if let Ok(mut queue) = self.pending_reloads.lock() {
+            queue.push(report);
+            if queue.len() > MAX_PENDING_RELOADS {
+                let excess = queue.len() - MAX_PENDING_RELOADS;
+                queue.drain(..excess);
+            }
+        }
+    }
+
+    /// Takes the reloads the fast path adopted, oldest first, so the service can log each one
+    /// exactly once. A reload returned by [`Self::refresh_if_changed`] itself is never queued:
+    /// its caller already holds the report.
+    pub fn take_reload_notices(&self) -> Vec<ReloadReport> {
+        self.pending_reloads
+            .lock()
+            .map(|mut queue| std::mem::take(&mut *queue))
+            .unwrap_or_default()
+    }
+
     /// Number of external edits this store has recorded.
     pub fn tamper_count(&self) -> u64 {
         self.tampers.load(Ordering::Relaxed)
@@ -1461,6 +1499,12 @@ impl ReloadReport {
         self.added > 0 || self.removed > 0
     }
 }
+
+/// Upper bound on the fast path's reloads waiting for the service to log them.
+///
+/// The service drains the queue on every status read (the tray polls every two seconds), so
+/// this is only reached when nothing reads the status at all; the oldest are dropped first.
+pub const MAX_PENDING_RELOADS: usize = 16;
 
 /// How often the fast path may look at the file's stamp.
 ///
@@ -2978,6 +3022,69 @@ mod tests {
             assert!(!report.changed(), "{report:?}");
         }
         assert_eq!(store.len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_edit_the_fast_path_adopted_is_still_reported_once() {
+        let dir = temp_dir("fast-path-report");
+        let list = dir.join("allowlist.json");
+        let app = image(&dir, "app.exe", b"app");
+        write_file(&list, &[plain_entry(&app, 1)]).expect("seed");
+        let store = AllowlistStore::load(Some(list.clone()));
+        assert!(store.check_at(&app, 1_000).bypasses(), "listed at first");
+        assert!(store.take_reload_notices().is_empty());
+
+        // Another process removes the entry, and a file event reaches the detector before
+        // anybody reads the status: the fast path adopts the removal.
+        write_file(&list, &[]).expect("external removal");
+        assert!(
+            !store.check_at(&app, 10_000).bypasses(),
+            "the removal takes effect on the next event"
+        );
+        assert_eq!(store.reload_count(), 1);
+
+        // The status path looks next and finds nothing changed: without the queue the
+        // removal would never be logged.
+        assert!(store.refresh_if_changed(20_000).is_none());
+        let notices = store.take_reload_notices();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert_eq!(notices[0].removed, 1, "{notices:?}");
+        assert_eq!(notices[0].entries, 0, "{notices:?}");
+        assert!(
+            store.take_reload_notices().is_empty(),
+            "each reload is reported exactly once"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_reload_the_caller_already_holds_is_not_queued_and_a_silent_one_never_is() {
+        let dir = temp_dir("reload-queue");
+        let list = dir.join("allowlist.json");
+        let app = image(&dir, "app.exe", b"app");
+        write_file(&list, &[plain_entry(&app, 1)]).expect("seed");
+        let store = AllowlistStore::load(Some(list.clone()));
+
+        // The status path adopts a removal itself: it holds the report, nothing is queued.
+        write_file(&list, &[]).expect("external removal");
+        let report = store.refresh_if_changed(10_000).expect("adopted");
+        assert_eq!(report.removed, 1, "{report:?}");
+        assert!(store.take_reload_notices().is_empty());
+
+        // The queue is bounded, oldest first out.
+        for round in 0..(MAX_PENDING_RELOADS as u64 + 3) {
+            let entries = if round % 2 == 0 {
+                vec![plain_entry(&app, 1)]
+            } else {
+                Vec::new()
+            };
+            write_file(&list, &entries).expect("external edit");
+            let _ = store.check_at(&app, 20_000 + round * 1_000);
+        }
+        let notices = store.take_reload_notices();
+        assert_eq!(notices.len(), MAX_PENDING_RELOADS, "{}", notices.len());
+        assert!(notices.iter().all(ReloadReport::changed), "{notices:?}");
         std::fs::remove_dir_all(&dir).ok();
     }
 
