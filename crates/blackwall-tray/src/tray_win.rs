@@ -22,6 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
 };
 
+use crate::dashboard::Tab;
 use crate::model::{self, Command, MenuItemModel, MenuModel, ShieldColor, TrayState, ICON_SIZE};
 use crate::notify::{self, NotificationCenter};
 use crate::pipe_client::ActionReply;
@@ -93,6 +94,8 @@ pub fn run() -> ExitCode {
     // A restarted service is a new session; this is what tells the tray so.
     let mut tracker = ReconnectTracker::new();
     let sink = notify::BalloonSink;
+    // The dashboard window lives in a child process (#27); this is the one that is open.
+    let mut dashboard_child: Option<std::process::Child> = None;
 
     loop {
         // 0. Did anything ask this process to exit? `util:CloseApplication` during an MSI
@@ -116,18 +119,13 @@ pub fn run() -> ExitCode {
                     return ExitCode::SUCCESS;
                 }
                 Command::Ignored => {}
-                // The dashboard is created here and dropped when its window closes; while
-                // it is open the tray keeps its icon but stops polling (it refreshes the
-                // snapshot itself, once a second).
+                // The dashboard runs in a child process and the loop does not wait for it:
+                // the icon keeps polling while the window is open.
                 Command::OpenDashboard => {
-                    match crate::dashboard::open(state.clone()) {
-                        Ok(()) => {}
-                        Err(err) => {
-                            last_result = Some(format!("dashboard: {err}"));
-                            state.last_result = last_result.clone();
-                        }
+                    if let Err(err) = open_dashboard(&mut dashboard_child, Tab::Overview) {
+                        last_result = Some(format!("dashboard: {err}"));
+                        state.last_result = last_result.clone();
                     }
-                    last_poll = Instant::now() - POLL_INTERVAL;
                 }
                 // The user answered a `notify` announcement. Installing means writing
                 // Program Files and starting `msiexec`, so it goes through the elevated
@@ -239,15 +237,25 @@ pub fn run() -> ExitCode {
         // here, after the pump, because a window created inside a window procedure would run
         // a nested message loop and the shield colour would freeze until it closed.
         while let Some(target) = notify::take_pending_tab() {
-            let tab = crate::dashboard::Tab::from_target(target);
-            match crate::dashboard::open_on(state.clone(), tab) {
-                Ok(()) => {}
-                Err(err) => {
-                    last_result = Some(format!("dashboard: {err}"));
-                    state.last_result = last_result.clone();
-                }
+            if let Err(err) = open_dashboard(&mut dashboard_child, Tab::from_target(target)) {
+                last_result = Some(format!("dashboard: {err}"));
+                state.last_result = last_result.clone();
             }
-            last_poll = Instant::now() - POLL_INTERVAL;
+        }
+        // The dashboard closed: refresh at once, as the old blocking call did when it returned
+        // (the user may have resumed or terminated something in the window). A child that
+        // failed to open its window says so through its exit code, since it has no console.
+        if let Some(child) = dashboard_child.as_mut() {
+            let waited = child.try_wait();
+            if !crate::dashboard::still_open(&waited) {
+                if let Ok(Some(status)) = waited {
+                    if !status.success() {
+                        last_result = Some(format!("dashboard: {status}"));
+                    }
+                }
+                dashboard_child = None;
+                last_poll = Instant::now() - POLL_INTERVAL;
+            }
         }
         std::thread::sleep(PUMP_SLEEP);
 
@@ -260,6 +268,20 @@ pub fn run() -> ExitCode {
             last_poll = Instant::now() - POLL_INTERVAL;
         }
     }
+}
+
+/// Starts the dashboard child on `tab` unless one still has its window open.
+///
+/// One window at a time, as when the tray blocked on it; a second request is dropped rather
+/// than answered with a second ~110 MB process.
+fn open_dashboard(child: &mut Option<std::process::Child>, tab: Tab) -> Result<(), String> {
+    if let Some(running) = child {
+        if crate::dashboard::still_open(&running.try_wait()) {
+            return Ok(());
+        }
+    }
+    *child = Some(crate::dashboard::spawn_child(tab)?);
+    Ok(())
 }
 
 /// One-line description of an action outcome, shown on the status row.

@@ -10,6 +10,7 @@
 //! blackwall-tray.exe --status                          # print the status snapshot as JSON
 //! blackwall-tray.exe --print-menu                      # dump the context menu model
 //! blackwall-tray.exe --print-dashboard                 # dump the dashboard view model (3 tabs)
+//! blackwall-tray.exe --dashboard [--tab overview|recover|doctor]   # the window, in this process
 //! blackwall-tray.exe --print-recover <DIR> [--scan-dir <DIR>] [--on-conflict rename|skip|overwrite]
 //! blackwall-tray.exe --print-doctor
 //! blackwall-tray.exe --elevation-plan                  # does a repair need UAC here?
@@ -26,6 +27,7 @@ use std::path::PathBuf;
 use blackwall_core::ipc::UserAction;
 use blackwall_core::recover::ConflictPolicy;
 
+use crate::dashboard::Tab;
 use crate::pipe_client::PipeChoice;
 
 /// What the process should do.
@@ -48,6 +50,12 @@ pub enum Command {
     Action(UserAction),
     /// Print the context menu model (live state when the service answers).
     PrintMenu,
+    /// Run the dashboard window in this process and exit when it closes
+    /// (`--dashboard [--tab <ID>]`).
+    ///
+    /// This is the child the tray starts for `[보호 상태 열기]`: the OpenGL driver's memory is
+    /// only returned when its process exits, so the window never lives in the tray (#27).
+    Dashboard(Tab),
     /// Print the on-demand dashboard view model as text (no window).
     PrintDashboard,
     /// Run the recovery wizard's dry run and print its view model (`--print-recover <DIR>`).
@@ -161,6 +169,9 @@ USAGE:
                                          Measure N status round trips (default 5)
     blackwall-tray --print-menu          Print the context menu the user would see
     blackwall-tray --print-dashboard     Print the dashboard view model (no window)
+    blackwall-tray --dashboard [--tab overview|recover|doctor]
+                                         Open the dashboard window in this process (what the
+                                         tray starts as a child); exits when the window closes
     blackwall-tray --print-recover <DIR> [--scan-dir <DIR>] [--on-conflict rename|skip|overwrite]
                                          Run the recovery dry run and print its view model
     blackwall-tray --print-doctor        Run --doctor and print its view model
@@ -216,6 +227,7 @@ where
     let mut out: Option<PathBuf> = None;
     let mut pipe: Option<PipeChoice> = None;
     let mut repeat: Option<u32> = None;
+    let mut tab: Option<Tab> = None;
     let mut iter = args.into_iter();
 
     while let Some(arg) = iter.next() {
@@ -252,6 +264,13 @@ where
             }
             "--print-menu" => set_once(&mut command, Command::PrintMenu, &flag)?,
             "--print-dashboard" => set_once(&mut command, Command::PrintDashboard, &flag)?,
+            "--dashboard" => set_once(&mut command, Command::Dashboard(Tab::Overview), &flag)?,
+            "--tab" => {
+                let value = take_value(&flag, inline, &mut iter)?;
+                tab = Some(Tab::from_id(&value).ok_or_else(|| {
+                    format!("--tab expects overview, recover or doctor, got '{value}'")
+                })?);
+            }
             "--print-doctor" => print_doctor = true,
             "--print-support-bundle" => set_once(&mut command, Command::PrintSupportBundle, &flag)?,
             "--elevation-plan" => set_once(&mut command, Command::ElevationPlan, &flag)?,
@@ -435,6 +454,11 @@ where
     };
 
     let command = apply_repeat(command, repeat)?;
+    let command = match (command, tab) {
+        (Command::Dashboard(_), Some(tab)) => Command::Dashboard(tab),
+        (_, Some(_)) => return Err("--tab only applies to --dashboard".to_string()),
+        (command, None) => command,
+    };
     let pipe = apply_pipe(command.clone(), pipe)?;
     Ok(Options { command, out, pipe })
 }
@@ -642,6 +666,34 @@ mod tests {
         assert!(parse_args(&["--pid", "4"]).is_err());
         assert!(parse_args(&["--watch-everything"]).is_err());
         assert!(parse_args(&["--action"]).is_err());
+    }
+
+    #[test]
+    fn the_dashboard_window_command_is_parsed_with_its_tab() {
+        assert_eq!(
+            parse_args(&["--dashboard"]).expect("parse").command,
+            Command::Dashboard(Tab::Overview)
+        );
+        // What the tray spawns must parse back to the tab it asked for (#27).
+        for tab in Tab::ALL {
+            assert_eq!(
+                parse_args(&crate::dashboard::child_args(tab))
+                    .expect("parse")
+                    .command,
+                Command::Dashboard(tab)
+            );
+        }
+        assert_eq!(
+            parse_args(&["--tab=doctor", "--dashboard"])
+                .expect("parse")
+                .command,
+            Command::Dashboard(Tab::Doctor)
+        );
+        assert!(parse_args(&["--dashboard", "--tab", "settings"]).is_err());
+        assert!(parse_args(&["--dashboard", "--tab"]).is_err());
+        assert!(parse_args(&["--tab", "doctor"]).is_err(), "not a tray flag");
+        assert!(parse_args(&["--status", "--tab", "doctor"]).is_err());
+        assert!(parse_args(&["--dashboard", "--print-dashboard"]).is_err());
     }
 
     #[test]
