@@ -208,6 +208,7 @@
 | [KH-186](#kh-186-working-set의-증가는-이미지페이지일-수-있다--세-숫자와-기동-기준선을-함께-남겨라) | Working Set의 증가는 이미지·공유 페이지일 수 있다 — 세 숫자와 기동 기준선을 함께 남겨라 | `crates/blackwall-svc/src/main.rs`(`memory` 줄), `scripts/vm-test/run-e2e.ps1`(`Measure-IdleBudget`), `docs/TDD.md`(§목표 성능 지표), `AGENTS.md`(§3) | `#performance` `#etw` `#vm-test` | 2026-12-16 |
 | [KH-187](#kh-187-etag는-릴리즈를-알리거나-설치를-시작한-뒤에만-저장하라--304가-정책-전환과-실패-재시도를-가리지-않게-하라) | ETag는 릴리즈를 알리거나 설치를 시작한 뒤에만 저장하라 — `304`가 정책 전환과 실패 재시도를 가리지 않게 하라 | `crates/blackwall-intel/src/app_update.rs`(`remember`·`forget`), `crates/blackwall-svc/src/app_update.rs`(`cycle`) | `#updater` `#security` `#rust` | 2026-12-16 |
 | [KH-188](#kh-188-같은-파일을-읽는-경로가-둘이면-먼저-읽은-쪽이-받아들인-보고서도-로그로-가야-한다--fast-path가-버린-allowlist-재적재) | 같은 파일을 읽는 경로가 둘이면 먼저 읽은 쪽이 받아들인 보고서도 로그로 가야 한다 — fast path가 버린 allowlist 재적재 | `crates/blackwall-svc/src/allowlist.rs`(`pending_reloads`·`note_reload`·`take_reload_notices`·`MAX_PENDING_RELOADS`), `crates/blackwall-svc/src/action_service.rs`(`refresh_allowlist`) | `#rust` `#security` `#vm-test` | 2026-12-16 |
+| [KH-189](#kh-189-재시작-동작이-든-복구-사다리는-service_start-권한이-있는-핸들로만-쓸-수-있다--설치된-서비스에서만-보이는-apply_failed) | 재시작 동작이 든 복구 사다리는 `SERVICE_START` 권한이 있는 핸들로만 쓸 수 있다 — 설치된 서비스에서만 보이는 `apply_failed` | `crates/blackwall-svc/src/scm_hardening.rs`(`imp::apply`) | `#rust` `#windows-api` `#host-verify` | 2026-12-19 |
 
 ---
 
@@ -2816,3 +2817,13 @@
   - **탐지는 바꾸지 않는다**: fast path가 먼저 편집을 받아들이는 것, 500 ms 스로틀, 스탬프 비교, 변조 통지(`allowlist_external_tamper`) 경로는 그대로다.
   - **테스트 2건**: fast path가 받아들인 제거가 이어지는 `refresh_if_changed`가 `None`인데도 `take_reload_notices()`에서 `removed=1`·`entries=0`으로 한 번 나오고(큐에 넣는 줄을 빼면 0건으로 실패), 상태 경로가 직접 받아들인 보고서는 큐에 없으며 큐가 상한을 지키고 담긴 것은 모두 항목이 바뀐 보고서다.
 - **재발 방지 주의사항**: ① **같은 입력을 두 경로가 읽고 "먼저 온 쪽이 적용"하는 구조에서는 보고서를 읽은 경로가 아니라 공유 지점(큐)으로 보내라** — 어느 쪽이 이길지는 타이밍이 정한다. ② **로그·통지·사건 기록의 규칙(조용한 편집은 남기지 않는다)은 큐에 넣는 쪽에도 같이 적용하라** — 아니면 우회 경로에서만 나오는 줄이 생긴다. ③ **한 번만 남기는 계약은 "누가 이미 들고 있는가"로 지켜라** — 직접 읽은 호출자의 보고서는 큐에 넣지 않는다. ④ 소비자가 잠시 없을 수 있으니 **큐에 상한**을 두고, 대신 필드의 의미(`reloads=`는 로그 시점 누적)를 문서와 주석에 적어 순번으로 오해되지 않게 하라. ⑤ 스모크·E2E가 **경합 상대 중 한쪽의 산출물**을 기다리는 검사는 그 자체로 간헐 실패를 만든다 — 검사가 "제품이 편집을 잃었다"를 보는 것인지 "제품이 말을 안 했다"를 보는 것인지 나누고, 후자면 어느 경로가 이겨도 남도록 제품을 고쳐라. ⑥ CI에서 재현되지 않는 실패는 코드와 단위 테스트로 원인을 좁히되, **그 실행이 실제로 그 순서였는지는 로그로 확인하지 못했다고 보고하라**(이번에는 실패한 시도의 아티팩트를 받지 못했다). 이 수정은 PR #20으로 `main`에 들어갔고(`67a252e`), 실행 49819272341·49819286291이 모두 PASS하며 16b가 `removal while the service runs: msg="allowlist_reloaded" entries=0 added=0 removed=1 reloads=4`로 통과했다.
+
+### [KH-189] 재시작 동작이 든 복구 사다리는 `SERVICE_START` 권한이 있는 핸들로만 쓸 수 있다 — 설치된 서비스에서만 보이는 `apply_failed`
+
+- **작성일**: 2026-12-19
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/scm_hardening.rs`(`imp::apply`)
+- **태그**: `#rust` `#windows-api` `#host-verify`
+- **상황 / 증상**: 0.1.1 MSI를 실기(Windows 10 19045, 관리자)에 설치하자 서비스가 기동마다 `service_recovery … status=apply_failed`를 남겼고, `--doctor`의 `service-recovery`는 `actions 3/5`(MSI의 `util:ServiceConfig` 값) WARN이었다. 관리자 셸의 `--service-hardening`도 같은 답이었다. CI 러너에는 서비스가 없어 `not_installed`만 나오므로 Tier 1/2에서는 보이지 않는다.
+- **원인**: `OpenServiceW`를 `SERVICE_CHANGE_CONFIG`만으로 열었다. `ChangeServiceConfig2W(SERVICE_CONFIG_FAILURE_ACTIONS)`는 목록에 `SC_ACTION_RESTART`가 있으면 핸들에 `SERVICE_START`도 요구한다(없으면 `ERROR_ACCESS_DENIED`).
+- **검증된 해결책**: `SERVICE_CHANGE_CONFIG | SERVICE_START`로 연다. 같은 실기에서 고친 빌드의 `--service-hardening` → `status=applied`, `--verify` → `status=verified matches=true`, `sc qfailure` → 5/15/30/60/300초 다섯 단계.
+- **재발 방지 주의사항**: SCM 설정 API는 "바꾸려는 내용"에 따라 추가 접근 권한을 요구한다. 서비스가 설치된 곳에서만 도는 경로는 `not_installed`가 아닌 답을 VM/실기에서 한 번은 확인한다.
