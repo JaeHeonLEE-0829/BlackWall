@@ -233,7 +233,7 @@ dependencies = [
 
 [[package]]
 name = "blackwall-core"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -242,7 +242,7 @@ dependencies = [
 
 [[package]]
 name = "blackwall-intel"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "ed25519-dalek",
  "rusqlite",
@@ -255,7 +255,7 @@ dependencies = [
 
 [[package]]
 name = "blackwall-sim"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "blackwall-core",
  "serde",
@@ -265,7 +265,7 @@ dependencies = [
 
 [[package]]
 name = "blackwall-svc"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "blackwall-core",
  "blackwall-intel",
@@ -281,7 +281,7 @@ dependencies = [
 
 [[package]]
 name = "blackwall-tray"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "blackwall-core",
  "eframe",
