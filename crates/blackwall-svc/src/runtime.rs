@@ -365,6 +365,9 @@ pub struct Runtime<C: ProcessControl, N: NetworkIsolator> {
     filter: Box<dyn FastPathFilter>,
     protected: HashSet<u32>,
     frozen: HashSet<u32>,
+    /// Frozen root → the descendants suspended with it. Whatever ends the root's freeze
+    /// (resume, terminate, shutdown) has to end theirs, or they stay suspended until reboot.
+    frozen_children: HashMap<u32, Vec<u32>>,
     handled: HashMap<u32, HandledProcess>,
     records: Vec<FrozenRecord>,
     alerts: Vec<AlertEvent>,
@@ -422,6 +425,7 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
             filter,
             protected,
             frozen: HashSet::new(),
+            frozen_children: HashMap::new(),
             handled: HashMap::new(),
             records: Vec::new(),
             alerts: Vec::new(),
@@ -935,6 +939,14 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
 
         if response.fully_frozen {
             self.frozen.insert(pid.as_u32());
+            let children: Vec<u32> = response
+                .suspended_pids()
+                .into_iter()
+                .filter(|child| *child != pid.as_u32())
+                .collect();
+            if !children.is_empty() {
+                self.frozen_children.insert(pid.as_u32(), children);
+            }
             // Only a process that is really suspended is listed by the tray: a failed
             // suspend means nothing is frozen and the user has nothing to decide.
             self.push_record(FrozenRecord {
@@ -1141,6 +1153,11 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
             if self.pipeline.control().resume(process).is_ok() {
                 resumed.push(*pid);
             }
+            for child in self.frozen_children.remove(pid).unwrap_or_default() {
+                if self.pipeline.control().resume(ProcessId(child)).is_ok() {
+                    resumed.push(child);
+                }
+            }
             let _ = self.pipeline.isolator().unblock_process(process);
         }
         self.frozen.clear();
@@ -1189,6 +1206,14 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
             Err(err) => {
                 ok = false;
                 details.push(format!("resume:{pid}:fail({err})"));
+            }
+        }
+        // A child may have been killed while it sat suspended, so its failure is reported
+        // but does not fail the decision.
+        for child in self.frozen_children.remove(&pid).unwrap_or_default() {
+            match self.pipeline.control().resume(ProcessId(child)) {
+                Ok(()) => details.push(format!("resume:{child}:ok")),
+                Err(err) => details.push(format!("resume:{child}:fail({err})")),
             }
         }
 
@@ -1266,6 +1291,14 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
                         }
                     }
                 }
+            }
+        }
+
+        // The descendants frozen with this root go with it: left alone they would stay
+        // suspended for good, because nothing lists them.
+        for child in self.frozen_children.remove(&pid).unwrap_or_default() {
+            if !targets.contains(&child) {
+                targets.push(child);
             }
         }
 
@@ -2109,6 +2142,61 @@ mod tests {
             runtime.on_file_event(&canary_event(500), 3_000),
             EventVerdict::Frozen(_)
         ));
+    }
+
+    fn freeze_with_child(name: &str) -> Runtime<MockProcessControl, MockNetworkIsolator> {
+        let mut runtime = runtime_with_image(4242, name);
+        let root = runtime.control().tree.borrow()[0].clone();
+        let mut child = root.clone();
+        child.pid = ProcessId(4243);
+        child.parent = Some(ProcessId(4242));
+        runtime.control().set_tree(vec![root, child]);
+        runtime.on_file_event(&canary_event(4242), 1_000);
+        assert_eq!(runtime.control().suspended_pids(), vec![4242, 4243]);
+        runtime
+    }
+
+    #[test]
+    fn a_false_positive_resume_also_resumes_the_children_frozen_with_the_root() {
+        let mut runtime = freeze_with_child("fpr_tree");
+        let result = runtime.dispatch(
+            &UserAction::FalsePositiveResume {
+                pid: 4242,
+                add_to_whitelist: false,
+                note: None,
+            },
+            2_000,
+        );
+        assert!(
+            result.detail.contains("resume:4243:ok"),
+            "{}",
+            result.detail
+        );
+        assert!(runtime.control().suspended_pids().is_empty());
+    }
+
+    #[test]
+    fn terminate_and_shutdown_leave_no_child_suspended() {
+        let mut runtime = freeze_with_child("term_tree");
+        let result = runtime.dispatch(
+            &UserAction::Terminate {
+                pid: 4242,
+                group_id: Some(4242),
+            },
+            2_000,
+        );
+        assert!(
+            result.detail.contains("terminate:4243:ok"),
+            "{}",
+            result.detail
+        );
+        assert!(runtime.control().suspended_pids().is_empty());
+
+        let mut runtime = freeze_with_child("shutdown_tree");
+        let mut resumed = runtime.shutdown();
+        resumed.sort_unstable();
+        assert_eq!(resumed, vec![4242, 4243]);
+        assert!(runtime.control().suspended_pids().is_empty());
     }
 
     #[test]
