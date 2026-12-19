@@ -689,8 +689,7 @@ mod imp {
     };
     use windows::Win32::System::Threading::{
         GetProcessIoCounters, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
-        IO_COUNTERS, PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION,
-        PROCESS_QUERY_LIMITED_INFORMATION,
+        IO_COUNTERS, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
     /// Hands one notification to the bounded queue without ever blocking the watch thread.
@@ -1048,7 +1047,11 @@ mod imp {
             }
 
             // SAFETY: plain Win32 call; the handle is closed by the guard.
-            let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_INFORMATION, false, entry.pid) })
+            // LIMITED is all `GetProcessIoCounters` needs, and the only query right a
+            // protected process (anti-cheat, PPL) hands out: the full right would hide the
+            // very processes whose writes this sample is meant to compare.
+            let Ok(handle) =
+                (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, entry.pid) })
             else {
                 continue;
             };

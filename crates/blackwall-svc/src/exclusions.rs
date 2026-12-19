@@ -47,6 +47,9 @@ pub enum Exclusion {
     CloudSync,
     /// BlackWall's own service or tray.
     SelfImage,
+    /// A game anti-cheat service. Suspending one in the middle of a match reads as tampering
+    /// to the game (a kick, possibly a flagged account), which no decoy touch is worth.
+    AntiCheat,
     /// `msiexec.exe` in the middle of *our own* upgrade.
     ///
     /// Not part of [`ExclusionTable::classify`]: this one is true only while an upgrade
@@ -64,6 +67,7 @@ impl Exclusion {
             Self::SecurityProduct => "excluded_security_product",
             Self::CloudSync => "excluded_cloud_sync",
             Self::SelfImage => "excluded_blackwall_image",
+            Self::AntiCheat => "excluded_anti_cheat",
             Self::UpgradeInstaller => "excluded_upgrade_installer",
         }
     }
@@ -143,6 +147,12 @@ const CLOUD_SYNC_IMAGES: &[&str] = &[
     "pcloud.exe",
 ];
 
+/// Riot Vanguard's user-mode half. Only this vendor is listed because only its install
+/// folder is fixed and admin-writable; Nexon Game Security runs from each game's own folder
+/// (and a user-writable ProgramData one), so it is left to the Authenticode fast path — its
+/// modules carry a valid NEXON Korea signature (checked on a host, 2026-12-19).
+const ANTI_CHEAT_IMAGES: &[&str] = &["vgc.exe", "vgtray.exe"];
+
 /// BlackWall's own executables.
 const SELF_IMAGES: &[&str] = &["blackwall-svc.exe", "blackwall-tray.exe"];
 
@@ -189,6 +199,9 @@ impl ExclusionTable {
         }
         if CLOUD_SYNC_IMAGES.contains(&name.as_str()) && is_cloud_sync_root(&normalized) {
             return Some(Exclusion::CloudSync);
+        }
+        if ANTI_CHEAT_IMAGES.contains(&name.as_str()) && is_anti_cheat_root(&normalized) {
+            return Some(Exclusion::AntiCheat);
         }
         if SECURITY_IMAGES.contains(&name.as_str()) && is_security_root(&normalized) {
             return Some(Exclusion::SecurityProduct);
@@ -278,6 +291,12 @@ pub fn is_installer_image(image: &Path) -> bool {
     INSTALLER_IMAGES.contains(&name) && is_system_root(&normalized)
 }
 
+/// `true` when the image sits directly in `<drive>:\Program Files\Riot Vanguard`.
+fn is_anti_cheat_root(normalized: &str) -> bool {
+    let parts: Vec<&str> = normalized.split('/').collect();
+    parts.len() == 4 && parts[1] == "program files" && parts[2] == "riot vanguard"
+}
+
 /// `true` when the path is inside Defender's or another AV vendor's install folder.
 fn is_security_root(normalized: &str) -> bool {
     normalized.contains("/windows defender/")
@@ -359,6 +378,29 @@ mod tests {
                 Some(Exclusion::OperatingSystem),
                 "{path}"
             );
+        }
+    }
+
+    #[test]
+    fn vanguard_is_excluded_only_from_its_own_program_files_folder() {
+        let table = ExclusionTable::default();
+        for image in [
+            r"C:\Program Files\Riot Vanguard\vgc.exe",
+            r"C:\Program Files\Riot Vanguard\vgtray.exe",
+        ] {
+            assert_eq!(
+                table.classify(Path::new(image)),
+                Some(Exclusion::AntiCheat),
+                "{image}"
+            );
+        }
+        for image in [
+            r"C:\Users\Public\vgc.exe",
+            r"C:\Users\me\Program Files\Riot Vanguard\vgc.exe",
+            r"C:\Program Files\Riot Vanguard\sub\vgc.exe",
+            r"C:\Program Files\Riot Vanguard\other.exe",
+        ] {
+            assert_eq!(table.classify(Path::new(image)), None, "{image}");
         }
     }
 
