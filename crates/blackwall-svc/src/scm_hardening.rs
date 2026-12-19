@@ -330,6 +330,7 @@ mod imp {
         QueryServiceConfig2W, SC_ACTION, SC_MANAGER_CONNECT, SERVICE_CHANGE_CONFIG,
         SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
         SERVICE_FAILURE_ACTIONSW, SERVICE_FAILURE_ACTIONS_FLAG, SERVICE_QUERY_CONFIG,
+        SERVICE_START,
     };
 
     use super::{FailureAction, ObservedPlan, RecoveryPlan, RecoveryQuery};
@@ -358,8 +359,13 @@ mod imp {
                 Ok(handle) => handle,
                 Err(_) => return Ok("manager_unavailable"),
             };
-            let service = match OpenServiceW(manager, PCWSTR(wide.as_ptr()), SERVICE_CHANGE_CONFIG)
-            {
+            // SERVICE_START as well: the SCM refuses a failure-action list that holds
+            // SC_ACTION_RESTART on a handle without it (ERROR_ACCESS_DENIED → apply_failed).
+            let service = match OpenServiceW(
+                manager,
+                PCWSTR(wide.as_ptr()),
+                SERVICE_CHANGE_CONFIG | SERVICE_START,
+            ) {
                 Ok(handle) => handle,
                 Err(_) => {
                     let _ = CloseServiceHandle(manager);
