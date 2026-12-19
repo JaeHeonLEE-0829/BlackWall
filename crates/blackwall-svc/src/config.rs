@@ -272,6 +272,67 @@ pub fn default_allowlist_path() -> PathBuf {
     std::env::temp_dir().join("BlackWall").join(ALLOWLIST_FILE)
 }
 
+/// File in the data folder that names extra folders to keep decoys in.
+pub const DECOY_DIRS_FILE: &str = "decoy_dirs.json";
+/// Upper bound on extra decoy folders (each one is inspected every five seconds).
+pub const MAX_EXTRA_DECOY_DIRS: usize = 16;
+
+/// Extra decoy folders from `<data dir>\decoy_dirs.json` and what was wrong with the rest.
+///
+/// `{"dirs": ["C:\\Users\\me\\Documents"]}`. These folders get decoys and the decoy
+/// self-heal, nothing else: a touched decoy is caught by name through ETW wherever it lies,
+/// while the mass-write scoring of a watched folder would freeze compilers and archivers
+/// working in a user's own documents. The data folder is writable by administrators only,
+/// so the list is as trusted as the allowlist beside it.
+pub fn extra_decoy_dirs(data_dir: &Path) -> (Vec<PathBuf>, Vec<String>) {
+    let path = data_dir.join(DECOY_DIRS_FILE);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => parse_decoy_dirs(&text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (Vec::new(), Vec::new()),
+        Err(error) => (
+            Vec::new(),
+            vec![format!("{} cannot be read: {error}", path.display())],
+        ),
+    }
+}
+
+fn parse_decoy_dirs(text: &str) -> (Vec<PathBuf>, Vec<String>) {
+    let mut dirs = Vec::new();
+    let mut problems = Vec::new();
+    let value: serde_json::Value = match serde_json::from_str(text.trim_start_matches('\u{feff}')) {
+        Ok(value) => value,
+        Err(error) => {
+            return (
+                dirs,
+                vec![format!("{DECOY_DIRS_FILE} is not JSON: {error}")],
+            )
+        }
+    };
+    let Some(entries) = value.get("dirs").and_then(|dirs| dirs.as_array()) else {
+        return (
+            dirs,
+            vec![format!("{DECOY_DIRS_FILE} has no \"dirs\" array")],
+        );
+    };
+    for entry in entries {
+        let Some(text) = entry.as_str() else {
+            problems.push(format!("not a string: {entry}"));
+            continue;
+        };
+        let dir = PathBuf::from(text);
+        if dirs.len() >= MAX_EXTRA_DECOY_DIRS {
+            problems.push(format!(
+                "more than {MAX_EXTRA_DECOY_DIRS} folders: {text} ignored"
+            ));
+        } else if !dir.is_absolute() || !dir.is_dir() {
+            problems.push(format!("not an existing absolute folder: {text}"));
+        } else if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    (dirs, problems)
+}
+
 /// Directories the service watches when the SCM starts it without arguments.
 ///
 /// The installer (Phase 2) will hand the real per-user folders to the service; until
@@ -305,6 +366,33 @@ mod tests {
             watch_dirs: vec![dir.to_path_buf()],
             ..CliOptions::default()
         }
+    }
+
+    #[test]
+    fn extra_decoy_dirs_keep_existing_absolute_folders_and_report_the_rest() {
+        let dir = temp_dir("decoy_dirs");
+        let json = serde_json::json!({
+            "dirs": [dir.display().to_string(), dir.display().to_string(), "relative", 7]
+        })
+        .to_string();
+        let (dirs, problems) = parse_decoy_dirs(&format!("\u{feff}{json}"));
+        assert_eq!(dirs, vec![dir.clone()], "{problems:?}");
+        assert_eq!(problems.len(), 2, "{problems:?}");
+
+        let many: Vec<String> = (0..=MAX_EXTRA_DECOY_DIRS)
+            .map(|index| {
+                let sub = dir.join(index.to_string());
+                std::fs::create_dir_all(&sub).expect("sub");
+                sub.display().to_string()
+            })
+            .collect();
+        let (dirs, problems) = parse_decoy_dirs(&serde_json::json!({ "dirs": many }).to_string());
+        assert_eq!(dirs.len(), MAX_EXTRA_DECOY_DIRS);
+        assert_eq!(problems.len(), 1);
+
+        assert_eq!(parse_decoy_dirs("{").0, Vec::<PathBuf>::new());
+        assert_eq!(parse_decoy_dirs("{}").1.len(), 1);
+        assert!(extra_decoy_dirs(&dir.join("absent")).1.is_empty());
     }
 
     #[test]
