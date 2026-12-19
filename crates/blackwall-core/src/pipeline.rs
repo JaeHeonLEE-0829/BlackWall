@@ -195,7 +195,17 @@ impl<C: ProcessControl, N: NetworkIsolator> DefenderPipeline<C, N> {
 
         let suspend_started = Instant::now();
         let mut root_suspended = false;
-        for info in &tree {
+        // Root first, and its children only when it is really suspended: children frozen
+        // under a root that keeps running (a system image, a protected process) would have
+        // no record, so nothing would ever resume them.
+        let root_first = tree
+            .iter()
+            .filter(|info| info.pid == root)
+            .chain(tree.iter().filter(|info| info.pid != root));
+        for info in root_first {
+            if info.pid != root && !root_suspended {
+                break;
+            }
             match self.control.suspend(info.pid) {
                 Ok(()) => {
                     steps.push(ResponseStep::Suspend {
@@ -535,6 +545,21 @@ mod tests {
             outcome.quarantine_dir,
             Some(PathBuf::from("C:\\Quarantine").join("1700000001000_4242"))
         );
+    }
+
+    #[test]
+    fn children_are_left_running_when_the_root_cannot_be_suspended() {
+        let control = MockProcessControl::default();
+        control.set_tree(tree(4242, &[4243, 4244]));
+        control.fail_suspend_for(4242);
+        let pipeline =
+            DefenderPipeline::new(control, MockNetworkIsolator::default(), PathBuf::from("q"));
+
+        let outcome = pipeline.respond(&alert(4242));
+
+        assert!(!outcome.fully_frozen);
+        assert!(outcome.suspended_pids().is_empty());
+        assert!(pipeline.control().suspended_pids().is_empty());
     }
 
     #[test]
