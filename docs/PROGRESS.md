@@ -251,12 +251,13 @@ Tier 1(Linux) · Tier 2(`windows-latest`)는 컴파일·단위 테스트·스모
 
 ## 3. 누적 커밋 및 UI·실검증 보고 아카이브
 
-### [2026-12-20 00:45 KST] `b0f04e3` — **실기(호스트) 설치 뒤 호환성 수정 PR #22·#23·#24** 병합 · **0.1.3** 버전
+### [2026-12-20 00:45 KST] `b0f04e3` — **실기(호스트) 설치 뒤 호환성 수정 PR #22·#23·#24·#26** 병합 · **0.1.3** 버전
 
 - **배경**: 소유자 요청으로 0.1.1 MSI를 실기(Windows 10 Pro 19045, 한국어, Defender 실시간, 넥슨 NGS 실행 중)에 유저모드 구성으로 설치했다(커널 드라이버 없음). `--doctor` 14 PASS / 2 WARN(드라이버 두 항목) / 0 FAIL, 정책 `auto`, 첫 확인 `up_to_date`.
 - **PR #22** (`KH-189`): 복구 사다리 적용이 `SERVICE_START` 없는 핸들이라 `apply_failed`였다. 고친 빌드로 같은 실기에서 `applied`/`verified` 실측.
 - **PR #23**: 루트 suspend가 실패하면 자식을 suspend하지 않고, 루트와 함께 suspend된 자손을 런타임이 기억해 재개·종료·shutdown에서 같이 끝낸다(자식이 재부팅까지 정지로 남던 경로 두 개).
 - **PR #24**: `Exclusion::AntiCheat`(Riot Vanguard `vgc.exe`/`vgtray.exe`, `Program Files\Riot Vanguard` 바로 아래만), `sample_writes`는 `PROCESS_QUERY_LIMITED_INFORMATION`. 넥슨 NGS는 MapleStory 실행 중 약 40분 공존 실측(오류 0, 모듈 전부 NEXON Korea 서명 유효).
+- **PR #26**: 트레이가 자기 콘솔 창을 놓는다(`Run` 키로 시작한 트레이가 보이는 콘솔 창을 세션 내내 갖고 있었다). 대시보드를 닫은 뒤 Private 113.6 MB가 남는 것은 이슈 #27.
 - **실기에서 본 것**: 설치된 서비스가 `cargo test -p blackwall-svc`의 복구 테스트(가짜 카나리)를 37 ms에 동결했다(`canary_modify` 100점, 덤프 9.1 MB). 트레이 `--action terminate`로 정리. BlackWall이 설치된 PC에서는 서비스 테스트를 돌리지 않는다.
 - **남은 것** `[PENDING_WINDOWS_HOST_VERIFY]`: 설치된 서비스의 기동 시 사다리 자동 적용(0.1.3 설치 뒤), `auto` 정책의 무인 설치 첫 실증(0.1.1 → 새 릴리스), Vanguard 실측, 재부팅 뒤 무인 기동.
 
