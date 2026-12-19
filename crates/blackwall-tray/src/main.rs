@@ -649,6 +649,31 @@ fn send_action(report: &mut String, action: &UserAction) -> ExitCode {
     }
 }
 
+/// Lets go of the console window Windows opened for this process.
+///
+/// The tray is a console program (its headless commands print), so a start from the logon
+/// `Run` key or the Start menu gets a console window of its own that stays on the desktop,
+/// and closing it kills the tray. A console shared with a shell (more than one process
+/// attached) is somebody else's and is left alone.
+// shortcut: the window still flashes once at start; a windows-subsystem launcher would
+// remove that, worth it if users report the flash.
+#[cfg(windows)]
+fn release_own_console() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+        fn FreeConsole() -> i32;
+    }
+    let mut attached = [0u32; 2];
+    // SAFETY: the buffer holds the two entries its length says; both calls take no pointers
+    // beyond it.
+    unsafe {
+        if GetConsoleProcessList(attached.as_mut_ptr(), attached.len() as u32) == 1 {
+            FreeConsole();
+        }
+    }
+}
+
 /// Runs the tray on Windows; explains the platform limit elsewhere.
 ///
 /// The single-instance guard runs before the message loop: a second launch hands over to the
@@ -672,6 +697,9 @@ fn run_tray() -> ExitCode {
     }
     // Hold the guard for the whole lifetime of the icon.
     let _guard = check.guard();
+
+    #[cfg(windows)]
+    release_own_console();
 
     #[cfg(windows)]
     {
