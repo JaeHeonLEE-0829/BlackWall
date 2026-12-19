@@ -28,7 +28,11 @@ use blackwall_core::traits::{FileEvent, FsWatcher, OsError};
 /// Directory notification buffer (64 KiB, the largest `ReadDirectoryChangesW` accepts).
 pub const WATCH_BUFFER_BYTES: usize = 64 * 1024;
 /// Interval of the I/O counter sampler.
-pub const IO_SAMPLE_INTERVAL_MS: u64 = 200;
+///
+/// One sample opens every process on the machine. The baseline a decision uses is the
+/// oldest sample within 1.5 s, so sampling more often than this buys no accuracy; at
+/// 200 ms the sampler alone cost ~3.5 % of a core on a host with ~300 processes.
+pub const IO_SAMPLE_INTERVAL_MS: u64 = 500;
 /// How many I/O snapshots are retained.
 pub const IO_HISTORY_LEN: usize = 12;
 /// Minimum write delta that can win the I/O correlation.
