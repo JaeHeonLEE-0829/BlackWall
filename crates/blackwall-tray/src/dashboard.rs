@@ -4,8 +4,10 @@
 //!
 //! The tray's idle budget is `< 7 MB` Working Set (TDD 0, KH-003). An `egui` context with a
 //! GPU backend, a font atlas and a render target costs tens of megabytes, so the dashboard is
-//! created when the user picks `[보호 상태 열기]` and **dropped the moment the window closes**
-//! ([`open`] returns and every `eframe`/`glow` resource goes with it).
+//! created when the user picks `[보호 상태 열기]` and lives in a **child process**
+//! (`blackwall-tray --dashboard`, started by [`spawn_child`]). Dropping every `eframe`/`glow`
+//! resource in-process was not enough: the OpenGL driver keeps ~110 MB committed for the life
+//! of the process, so only the child's exit returns it to the OS (#27).
 //!
 //! ## The three tabs
 //!
@@ -193,6 +195,11 @@ impl Tab {
             Self::Recover => "추출 키 복구 위저드",
             Self::Doctor => "자가진단 (--doctor)",
         }
+    }
+
+    /// The tab `--tab <id>` names (the same ids the headless dump prints).
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|tab| tab.id() == id)
     }
 
     /// The tab a balloon click asked for.
@@ -451,15 +458,48 @@ pub fn korean_font_in(dir: &Path) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-/// Opens the dashboard window; returns when the user closes it.
+/// Command line the tray starts its dashboard child with.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn child_args(tab: Tab) -> [&'static str; 3] {
+    ["--dashboard", "--tab", tab.id()]
+}
+
+/// Whether the dashboard child the tray remembers still has its window open.
 ///
-/// Every `egui`/`glow` resource is released before this function returns (KH-003).
+/// A `try_wait` error counts as closed: refusing to ever open the dashboard again would be
+/// worse than a rare second window.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn still_open(waited: &std::io::Result<Option<std::process::ExitStatus>>) -> bool {
+    matches!(waited, Ok(None))
+}
+
+/// Starts `blackwall-tray --dashboard --tab <id>` and returns without waiting for it.
+///
+/// A child process because the OpenGL driver's ~110 MB of committed memory only goes back to
+/// the OS when the process that created the context exits (#27; tray budget is 5 MB).
 #[cfg(windows)]
-pub fn open(initial: TrayState) -> Result<(), String> {
-    open_on(initial, Tab::Overview)
+pub fn spawn_child(tab: Tab) -> Result<std::process::Child, String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    /// No console window for the console-subsystem child (it would flash on every open).
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let exe =
+        std::env::current_exe().map_err(|err| format!("cannot find this executable: {err}"))?;
+    std::process::Command::new(exe)
+        .args(child_args(tab))
+        // Null, not inherited: a caller that captures the tray's output must not wait on a
+        // window the user leaves open.
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|err| format!("cannot start the dashboard process: {err}"))
 }
 
 /// Opens the dashboard on a specific tab; returns when the user closes it.
+///
+/// Runs in the `--dashboard` child process, never in the tray itself (see [`spawn_child`]).
 ///
 /// This is what a balloon click calls: the freeze balloon says "[오탐: 재개] 또는 [프로세스 종료]"
 /// and those buttons are on the overview tab, so a click that opened the window on the tab the
@@ -484,12 +524,6 @@ pub fn open_on(initial: TrayState, tab: Tab) -> Result<(), String> {
         }),
     )
     .map_err(|err| err.to_string())
-}
-
-/// Non-Windows builds have no windowing backend; the text dumps are the portable equivalent.
-#[cfg(not(windows))]
-pub fn open(_initial: TrayState) -> Result<(), String> {
-    Err("the dashboard window is Windows-only; use --print-dashboard".to_string())
 }
 
 /// Non-Windows builds have no windowing backend; the text dumps are the portable equivalent.
@@ -1436,6 +1470,19 @@ pub fn button_widget(button: &ActionButton) -> eframe::egui::Button<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dashboard_child_is_open_only_while_it_has_not_exited() {
+        // The tray spawns a second child exactly when this is false (#27).
+        assert!(still_open(&Ok(None)), "running -> no second spawn");
+        assert!(!still_open(&Ok(Some(std::process::ExitStatus::default()))));
+        assert!(!still_open(&Err(std::io::Error::other("gone"))));
+        for tab in Tab::ALL {
+            assert_eq!(Tab::from_id(tab.id()), Some(tab));
+            assert_eq!(child_args(tab), ["--dashboard", "--tab", tab.id()]);
+        }
+        assert_eq!(Tab::from_id("settings"), None);
+    }
 
     #[test]
     fn the_three_tabs_have_stable_ids_and_labels() {

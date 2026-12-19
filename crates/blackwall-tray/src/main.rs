@@ -117,6 +117,7 @@ fn main() -> ExitCode {
         }
         Command::Action(action) => send_action(&mut report, action),
         Command::Tray => return run_tray(),
+        Command::Dashboard(tab) => return run_dashboard(*tab),
     };
 
     match options.out.as_deref() {
@@ -715,11 +716,28 @@ fn run_tray() -> ExitCode {
     }
 }
 
+/// Runs the dashboard window in this process and exits when it closes (`--dashboard`).
+///
+/// The tray starts this as a child so the OpenGL driver's memory dies with the window (#27).
+/// It takes no single-instance lock: that lock means "an icon exists", and holding it here
+/// would stop the tray from starting while a dashboard is open.
+fn run_dashboard(tab: dashboard::Tab) -> ExitCode {
+    #[cfg(windows)]
+    release_own_console();
+    match dashboard::open_on(live_state(), tab) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("[tray] dashboard: {err}");
+            ExitCode::from(EXIT_UNAVAILABLE)
+        }
+    }
+}
+
 /// Current state, taken from the service when it answers.
 ///
-/// Used by the Win32 tray loop, which must keep showing the last snapshot (with an error
-/// line) instead of exiting when the service is momentarily unreachable.
-#[cfg(windows)]
+/// Used by the Win32 tray loop and the dashboard child, which must keep showing the last
+/// snapshot (with an error line) instead of exiting when the service is momentarily
+/// unreachable.
 fn live_state() -> TrayState {
     let mut state = TrayState::disconnected("service not queried");
     match fetch_status() {
