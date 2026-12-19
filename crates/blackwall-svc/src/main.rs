@@ -64,6 +64,7 @@ mod whitelist;
 
 #[cfg(windows)]
 mod service;
+mod session_launch;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -940,6 +941,14 @@ fn emit_report(text: &str, out: Option<&Path>) -> bool {
 /// The plan is printed either way, so a host without the service (a CI runner, a Linux build,
 /// a binary that runs only in console mode) still shows what BlackWall asks the SCM for. Exit
 /// code is always 0: this is a report, and an absent service is a normal answer.
+/// The tray installed beside this executable.
+fn tray_image() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("blackwall-tray.exe")))
+        .unwrap_or_else(|| PathBuf::from("blackwall-tray.exe"))
+}
+
 fn service_hardening(service_name: &str, verify: bool) -> u8 {
     let plan = scm_hardening::RecoveryPlan::blackwall();
     let command = plan.sc_command(service_name);
@@ -1133,6 +1142,21 @@ fn main() -> ExitCode {
             options.json,
             options.out.as_deref(),
         ));
+    }
+
+    // One-shot: start the tray on the interactive desktop (what the service does after an
+    // upgrade), so the path can be exercised without one.
+    if options.launch_tray {
+        return match session_launch::launch_in_active_session(&tray_image()) {
+            Ok(pid) => {
+                println!("launch_tray status=started pid={pid}");
+                ExitCode::SUCCESS
+            }
+            Err(reason) => {
+                println!("launch_tray status=failed reason={reason}");
+                ExitCode::from(1)
+            }
+        };
     }
 
     // One-shot: what BlackWall asks the SCM to do after a failure (and, on Windows, applying
@@ -1551,9 +1575,32 @@ pub(crate) fn run_service_loop(
         logger.info("quota", &quota_fields);
     }
 
+    // Folders that hold decoys: the watched ones plus the administrator's extra list.
+    let mut decoy_dirs = config.watch_dirs.clone();
+    if config.deploy_canaries {
+        let (extra, problems) = config::extra_decoy_dirs(&config::data_dir_from(options));
+        for problem in problems {
+            logger.warn("decoy_dirs_problem", &[("detail", problem)]);
+        }
+        for dir in extra {
+            if !decoy_dirs.contains(&dir) {
+                decoy_dirs.push(dir);
+            }
+        }
+        if decoy_dirs.len() > config.watch_dirs.len() {
+            logger.info(
+                "decoy_dirs",
+                &[(
+                    "extra",
+                    (decoy_dirs.len() - config.watch_dirs.len()).to_string(),
+                )],
+            );
+        }
+    }
+
     // 1. Decoys first, so the watcher never sees a folder without canaries.
     if config.deploy_canaries {
-        for report in canary_deploy::deploy_canaries_into(&config.watch_dirs) {
+        for report in canary_deploy::deploy_canaries_into(&decoy_dirs) {
             logger.info(
                 "canaries_deployed",
                 &[
@@ -1666,6 +1713,14 @@ pub(crate) fn run_service_loop(
             ("handoff", app_update_paths.handoff().display().to_string()),
         ],
     );
+
+    // A silent upgrade closed the tray and nothing else brings it back before the next logon.
+    if options.service && matches!(reconciled, app_update::StartupReconcile::Installed { .. }) {
+        match session_launch::launch_in_active_session(&tray_image()) {
+            Ok(pid) => logger.info("tray_relaunched", &[("pid", pid.to_string())]),
+            Err(reason) => logger.info("tray_not_relaunched", &[("reason", reason)]),
+        }
+    }
 
     let started = Instant::now();
     let state = Arc::new(
@@ -1902,6 +1957,8 @@ pub(crate) fn run_service_loop(
     let mut stop_reason = "stop_requested";
     let mut last_watchdog_poll = Instant::now();
     let mut last_etw_stats = Instant::now();
+    #[cfg(windows)]
+    let mut etw_stall = etw::StallWatch::default();
     // Cheap watches: a 200-byte marker file every 2 s, a retention pass every 6 h.
     let mut last_isolation_check = Instant::now();
     let mut last_retention = Instant::now();
@@ -1942,7 +1999,7 @@ pub(crate) fn run_service_loop(
         if config.deploy_canaries && last_decoy_heal.elapsed() >= Duration::from_secs(5) {
             last_decoy_heal = Instant::now();
             let now = now_ms();
-            for report in decoy_guard.inspect_all(&config.watch_dirs, now) {
+            for report in decoy_guard.inspect_all(&decoy_dirs, now) {
                 let touched = report.written();
                 if !touched.is_empty() {
                     decoy_heals += report.healed.len() as u64;
@@ -2093,6 +2150,21 @@ pub(crate) fn run_service_loop(
                     ),
                 ],
             );
+            #[cfg(windows)]
+            if config.etw && etw_stall.tick(etw_queue.pushed(), etw_session.is_some()) {
+                // Stop ours first: the name has to be free for the new session.
+                etw_session = None;
+                match etw::windows_impl::KernelEtwSession::start(etw_queue.clone()) {
+                    Ok(session) => {
+                        logger.warn(
+                            "etw_restarted",
+                            &[("reason", "no_records_or_not_running".to_string())],
+                        );
+                        etw_session = Some(session);
+                    }
+                    Err(err) => logger.warn("etw_unavailable", &[("detail", err)]),
+                }
+            }
         }
 
         // Decoy watchdog: a decoy that disappeared without being asked to was killed — unless
@@ -2194,7 +2266,9 @@ pub(crate) fn run_service_loop(
 
         // Program (MSI) auto-update. `PerPolicy` means: `auto` stages and starts the
         // installer, `notify` only writes the state the tray announces, `off` does nothing.
-        if app_updates.policy().checks() && Instant::now() >= next_app_update {
+        // The clock first: `policy()` reads the policy file, and asking it on every tick was
+        // twenty file reads a second (most of this loop's CPU on a busy host).
+        if Instant::now() >= next_app_update && app_updates.policy().checks() {
             next_app_update = Instant::now() + app_updates.interval();
             let outcome = app_updates.cycle(
                 now_ms(),

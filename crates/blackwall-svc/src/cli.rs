@@ -177,6 +177,8 @@ pub struct CliOptions {
     /// Apply the SCM recovery contract to the installed service and report it, then exit
     /// (`--service-hardening`, `--verify` to read it back).
     pub service_hardening: bool,
+    /// `--launch-tray`: start the tray in the active console session (LocalSystem only).
+    pub launch_tray: bool,
     /// With `--service-hardening`: read the SCM configuration back instead of applying it.
     pub service_hardening_verify: bool,
     /// Recovery: stop cleanly when this file appears (`--stop-file`).
@@ -320,6 +322,7 @@ impl Default for CliOptions {
             frame_path_chars: None,
             support_bundle: None,
             service_hardening: false,
+            launch_tray: false,
             service_hardening_verify: false,
             json: false,
             doctor: false,
@@ -372,6 +375,7 @@ USAGE:
     blackwall-svc --decoy-heal-check <DIR> [--json]
     blackwall-svc --exclusion-check <IMAGE> [--json]
     blackwall-svc --service-hardening [--verify]
+    blackwall-svc --launch-tray
     blackwall-svc --unisolate [--dry-run] [--json] [--quarantine-dir <DIR>]
     blackwall-svc --prune-only [--json] [--quarantine-dir <DIR>]
     blackwall-svc --sync-feed-only [--sync-feed-url <URL>]
@@ -723,6 +727,7 @@ where
                 options.support_bundle = Some(PathBuf::from(take_value(&flag, inline, &mut iter)?));
             }
             "--service-hardening" => options.service_hardening = true,
+            "--launch-tray" => options.launch_tray = true,
             "--verify" => options.service_hardening_verify = true,
             "--stop-file" => {
                 options.recover_stop_file =

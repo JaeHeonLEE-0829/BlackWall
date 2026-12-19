@@ -38,6 +38,38 @@ use std::sync::{Arc, Mutex};
 
 use blackwall_core::canary;
 
+/// Stats ticks (10 s each) without one new record before the session is started again.
+pub const STALL_TICKS: u32 = 12;
+
+/// Notices a kernel session that stopped delivering.
+///
+/// Another tool can stop a real-time session by name (`logman stop … -ets`, a profiler), and
+/// a start can fail at boot; neither is an error the consumer ever hears about. A machine
+/// that is up produces process and file events all the time, so "nothing for two minutes"
+/// is the signal, and starting the session again is cheap when the signal was wrong.
+#[derive(Debug, Default)]
+pub struct StallWatch {
+    last_pushed: u64,
+    flat_ticks: u32,
+}
+
+impl StallWatch {
+    /// One stats tick; `true` means "start the session (again) now".
+    pub fn tick(&mut self, pushed: u64, running: bool) -> bool {
+        if running && pushed != self.last_pushed {
+            self.flat_ticks = 0;
+        } else {
+            self.flat_ticks += 1;
+        }
+        self.last_pushed = pushed;
+        if self.flat_ticks >= STALL_TICKS {
+            self.flat_ticks = 0;
+            return true;
+        }
+        false
+    }
+}
+
 /// `Microsoft-Windows-Kernel-Process` provider GUID.
 pub const KERNEL_PROCESS_PROVIDER: &str = "22fb2cd6-0e7b-422b-a0c7-2fad1fd0e716";
 /// `Microsoft-Windows-Kernel-File` provider GUID.
@@ -1233,6 +1265,33 @@ pub fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod stall_tests {
+    use super::{StallWatch, STALL_TICKS};
+
+    #[test]
+    fn a_session_is_started_again_only_after_a_long_silence_or_while_it_is_down() {
+        let mut watch = StallWatch::default();
+        // Records keep coming: never.
+        for pushed in 1..=(u64::from(STALL_TICKS) * 2) {
+            assert!(!watch.tick(pushed, true));
+        }
+        // Silence: on the STALL_TICKS-th flat tick, then the count starts over.
+        let flat = u64::from(STALL_TICKS) * 2;
+        for _ in 1..STALL_TICKS {
+            assert!(!watch.tick(flat, true));
+        }
+        assert!(watch.tick(flat, true));
+        assert!(!watch.tick(flat, true));
+        // A session that never started is retried on the same clock, records or not.
+        let mut down = StallWatch::default();
+        let fired = (1..=u64::from(STALL_TICKS))
+            .filter(|n| down.tick(*n, false))
+            .count();
+        assert_eq!(fired, 1);
+    }
 }
 
 #[cfg(test)]
