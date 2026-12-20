@@ -1346,9 +1346,9 @@ impl eframe::App for DashboardApp {
                         let green = rgb(theme::TERMINAL);
                         let console_button = egui::Button::new(
                             RichText::new(if open {
-                                "✕ 콘솔 닫기"
+                                "× 콘솔 닫기"
                             } else {
-                                "▣ 로그 콘솔"
+                                ">_ 로그 콘솔"
                             })
                             .monospace()
                             .size(12.5)

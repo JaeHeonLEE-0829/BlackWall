@@ -214,7 +214,11 @@ impl eframe::App for Toast {
                 logo::paint(painter, logo_rect);
 
                 let text_x = logo_rect.right() + 16.0;
-                let tag = format!("⚠ 확인 필요 · {}", self.alert.story().headline);
+                // Clipped so it never runs under the close button.
+                let tag = clip(
+                    &format!("⚠ 확인 필요 · {}", self.alert.story().headline),
+                    22,
+                );
                 painter.text(
                     pos2(text_x, card.top() + 18.0),
                     Align2::LEFT_TOP,
@@ -252,17 +256,14 @@ impl eframe::App for Toast {
                 );
                 painter.rect_filled(bar, 1.5, rgb(tone).gamma_multiply(alpha * 0.8));
 
-                // ✕ in the corner.
+                // Close cross in the corner, drawn with lines (the fonts have no ✕ glyph).
                 let close_rect = Rect::from_center_size(
                     pos2(card.right() - 16.0, card.top() + 16.0),
                     vec2(20.0, 20.0),
                 );
                 let close = ui.interact(close_rect, ui.id().with("toast_close"), Sense::click());
-                painter.text(
-                    close_rect.center(),
-                    Align2::CENTER_CENTER,
-                    "✕",
-                    FontId::proportional(13.0),
+                let cross = Stroke::new(
+                    1.6_f32,
                     rgb(if close.hovered() {
                         theme::TEXT
                     } else {
@@ -270,6 +271,9 @@ impl eframe::App for Toast {
                     })
                     .gamma_multiply(alpha),
                 );
+                let c = close_rect.center();
+                painter.line_segment([c + vec2(-4.5, -4.5), c + vec2(4.5, 4.5)], cross);
+                painter.line_segment([c + vec2(-4.5, 4.5), c + vec2(4.5, -4.5)], cross);
 
                 if close.clicked() {
                     self.close(false);

@@ -2864,4 +2864,4 @@
   - 창은 `with_visible(false)`로 만든 뒤 첫 프레임에서 `SPI_GETWORKAREA`(물리 픽셀 / `pixels_per_point`)의 오른쪽 아래로 옮기고 보인다. 투명 창은 `App::clear_color`가 `[0.0; 4]`를 돌려줘야 한다. 슬라이드는 창을 움직이지 않고 창 안의 카드를 움직인다.
   - 로그는 `%ProgramData%\BlackWall\logs\blackwall-svc.log`의 마지막 256KB만 읽는다(Users 읽기 권한).
   - 로고는 이미지 없이 `egui::Painter` 도형으로 그린다(어떤 DPI에서도 선명하고, 바이너리 자산이 없다).
-- **재발 방지 주의사항**: 토스트가 연 대시보드는 트레이가 추적하는 자식이 아니므로 드물게 창이 두 개 뜰 수 있다. 로컬 `cargo test -p blackwall-svc`의 `acl_tests` 3건과 `a_healthy_linux_host_reports_only_warnings`는 비관리자 Windows 호스트에서 원래부터 실패한다(1.0.0 코드에서도 동일). CI가 게이트다.
+- **재발 방지 주의사항**: 토스트가 연 대시보드는 트레이가 추적하는 자식이 아니므로 드물게 창이 두 개 뜰 수 있다. 로컬 `cargo test -p blackwall-svc`의 `acl_tests` 3건과 `a_healthy_linux_host_reports_only_warnings`는 비관리자 Windows 호스트에서 원래부터 실패한다(1.0.0 코드에서도 동일). CI가 게이트다. **블랙월이 설치된 호스트에서 `blackwall-svc` 테스트를 돌리지 마라**: 테스트가 `%TEMP%`에서 미끼 파일을 `.locked`로 바꾸므로 설치된 서비스가 테스트 바이너리를 랜섬웨어로 탐지해 동결한다(2026-12-20: 42ms 탐지, 22ms 동결). 그러면 `cargo test`는 끝나지 않는다. 테스트 프로세스를 종료해도 동결 기록은 남는다. egui 기본 글꼴과 맑은 고딕에는 `✕ ⧉ ⟳ ▣` 글리프가 없어 네모로 나온다. `×`를 쓰거나 선으로 그려라(`✔ ⚠ › ●`는 나온다).

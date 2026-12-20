@@ -111,7 +111,7 @@ impl ConsoleView {
                 .color(green),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let copy = egui::Button::new(RichText::new("⧉ 전체 복사").color(green))
+                let copy = egui::Button::new(RichText::new("전체 복사").color(green))
                     .fill(mix(theme::BG, theme::TERMINAL, 0.10))
                     .stroke(Stroke::new(1.0_f32, green));
                 if ui
@@ -122,7 +122,7 @@ impl ConsoleView {
                     ui.ctx().copy_text(self.lines.join("\r\n"));
                     self.copied_at = Some(std::time::Instant::now());
                 }
-                if ui.button("⟳ 새로고침").clicked() {
+                if ui.button("새로고침").clicked() {
                     reload = true;
                 }
                 if self
