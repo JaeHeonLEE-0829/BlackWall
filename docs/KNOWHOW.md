@@ -212,6 +212,7 @@
 | [KH-190](#kh-190-kernel-file-namedelete11는-삭제가-아니다--system-pid-4의-이름-캐시-정리를-미끼-삭제로-읽지-마라) | `Kernel-File` `NameDelete`(11)는 삭제가 아니다 — System(pid 4)의 이름 캐시 정리를 미끼 삭제로 읽지 마라 | `crates/blackwall-svc/src/etw.rs`(`decode_record`) | `#etw` `#rust` `#host-verify` | 2026-12-20 |
 | [KH-191](#kh-191-감사-판정이-ours가-아니면-이제-우리-레인이라고-말하지-마라--busy를-만난-스모크-간헐-실패) | 감사 판정이 `ours`가 아니면 "이제 우리 레인"이라고 말하지 마라 — `busy`를 만난 스모크 간헐 실패 | `crates/blackwall-svc/src/doctor.rs`(`audit_view`), `scripts/ci-smoke-windows.ps1`(0e-b) | `#rust` `#ci` `#security` | 2026-12-20 |
 | [KH-192](#kh-192-알림-토스트와-로그-콘솔은-대시보드처럼-자식-프로세스로--알림-본문은-파일로-넘겨라) | 알림 토스트와 로그 콘솔은 대시보드처럼 자식 프로세스로 — 알림 본문은 파일로 넘겨라 | `crates/blackwall-tray/src/{toast,alert}.rs`, `dashboard/{console,logo}.rs` | `#ui` `#egui` `#rust` | 2026-12-20 |
+| [KH-193](#kh-193-원클릭-업데이트-버튼은-승격-자식의-표준출력-대신-app_updatejson과-종료-코드로-말하게-하라--사이버펑크-블랙월-테마와-데이터-프리미티브-로고) | 원클릭 업데이트 버튼은 승격 자식의 표준출력 대신 `app_update.json`과 종료 코드로 말하게 하라 — 사이버펑크 블랙월 테마와 데이터 프리미티브 로고 | `crates/blackwall-tray/src/dashboard/{update,logo}.rs`, `dashboard.rs`(테마·배경 스트림), `model.rs`(트레이 아이콘), `scripts/{preview-logo.py,ci-smoke-windows.ps1}` | `#ui` `#egui` `#updater` `#rust` | 2026-12-21 |
 
 ---
 
@@ -2865,3 +2866,19 @@
   - 로그는 `%ProgramData%\BlackWall\logs\blackwall-svc.log`의 마지막 256KB만 읽는다(Users 읽기 권한).
   - 로고는 이미지 없이 `egui::Painter` 도형으로 그린다(어떤 DPI에서도 선명하고, 바이너리 자산이 없다).
 - **재발 방지 주의사항**: 토스트가 연 대시보드는 트레이가 추적하는 자식이 아니므로 드물게 창이 두 개 뜰 수 있다. 로컬 `cargo test -p blackwall-svc`의 `acl_tests` 3건과 `a_healthy_linux_host_reports_only_warnings`는 비관리자 Windows 호스트에서 원래부터 실패한다(1.0.0 코드에서도 동일). CI가 게이트다. **블랙월이 설치된 호스트에서 `blackwall-svc` 테스트를 돌리지 마라**: 테스트가 `%TEMP%`에서 미끼 파일을 `.locked`로 바꾸므로 설치된 서비스가 테스트 바이너리를 랜섬웨어로 탐지해 동결한다(2026-12-20: 42ms 탐지, 22ms 동결). 그러면 `cargo test`는 끝나지 않는다. 테스트 프로세스를 종료해도 동결 기록은 남는다. egui 기본 글꼴과 맑은 고딕에는 `✕ ⧉ ⟳ ▣` 글리프가 없어 네모로 나온다. `×`를 쓰거나 선으로 그려라(`✔ ⚠ › ●`는 나온다).
+
+### [KH-193] 원클릭 업데이트 버튼은 승격 자식의 표준출력 대신 `app_update.json`과 종료 코드로 말하게 하라 — 사이버펑크 블랙월 테마와 데이터 프리미티브 로고
+
+- **작성일**: 2026-12-21
+- **관련 크레이트/파일**: `crates/blackwall-tray/src/dashboard/update.rs`, `dashboard/logo.rs`, `dashboard.rs`(`theme`·`paint_data_streams`·`UpdateJob`), `dashboard/overview.rs`, `model.rs`(`render_icon_rgba`), `main.rs`(`app_update_install`), `scripts/preview-logo.py`, `scripts/preview-dashboard.py`, `scripts/ci-smoke-windows.ps1`, `docs/reports/screenshots/20261221_*`
+- **태그**: `#ui` `#egui` `#updater` `#rust`
+- **상황 / 증상**: 대시보드에 원클릭 업데이트 버튼을 달라는 요청과 함께 로고·UI를 블랙월 사이버펑크(칠흑 `#05050A` + 선혈 크림슨 `#FF1A2D`/`#C80D1F`/`#4D040B` 수직 데이터 장벽)로 재디자인했다. 함께 드러난 함정 두 가지: ① `ShellExecuteExW runas`로 띄운 `blackwall-svc --app-update-check --app-update-apply` 자식의 stdout은 부모(트레이)로 돌아오지 않는다. ② Linux 호스트에서 `cargo test --workspace`를 돌리면 `blackwall-tray`의 오래된 테스트(`open(...)` 호출)가 컴파일에 실패했다(CI는 Linux에서 `-p blackwall-core`만 돌리고 tray 테스트는 Windows에서만 컴파일해 가려져 있었다).
+- **원인**: ① 승격 자식은 `SW_HIDE` + `ShellExecuteExW`라 파이프가 없다. 결과의 단일 진실은 서비스가 쓰는 `%ProgramData%\BlackWall\app_update.json`과 자식의 종료 코드뿐이다. ② 대시보드 창을 자식 프로세스로 옮기며 `open`이 `open_on`으로 바뀌었는데 `#[cfg(not(windows))]` 테스트만 옛 이름을 불렀다.
+- **검증된 해결책**:
+  - **상태 기계는 순수 데이터**: `UpdateState`(Idle → Checking → UpToDate / Available / Installing / Failed)와 `resolve_outcome`·`button_for`가 모든 문장·색 의도를 결정하고 Linux에서 단위 테스트된다. `Installing`(state 파일 `applying`)과 `UpToDate`만 초록(`Tone::Good`), UAC 취소·정책 `off`는 주황(`Tone::Warn`), 실제 실패는 빨강(`Tone::Bad`) — 누르면 다시 시도.
+  - **작업은 워커 스레드, 결과는 파일**: `UpdateJob`이 `run_elevated_svc(UPDATE_ARGS)`(트레이 메뉴의 `app_update_install`과 같은 상수)를 백그라운드에서 돌리고, 실행 중에는 `app_update.json`을 300 ms 간격으로 읽되 시작 시점의 `(checked_at_ms, phase)`와 달라진 **새 기록만** 반영한다. 그렇지 않으면 방금 표시한 "UAC 취소" 문장이 1초 뒤 그대로 남아 있는 옛 파일로 덮여 사라진다. 1초 갱신도 같은 키 비교로만 덮어쓴다.
+  - **쫀득한 버튼**: `spring_step`(언더댐프드 스프링 k=260/c=18, dt 0.05 클램프)로 호버·누름 스케일이 살짝 넘쳤다 자리 잡고, `approach`(프레임률 독립 지수 접근)로 색·회전·캡션 페이드를 보간한다. 회전하는 스피너 호(그라데이션 점), 초록 전환 시 글로우 펄스+체크, 실패 시 `!` 원, 설치는 아래 화살표 — 아이콘은 모두 선으로 그린다(`✔`/`⚠` 같은 글리프에 기대지 않는다, KH-192). 캡션은 문장이 바뀔 때 페이드+상승.
+  - **테마**: `theme` 팔레트만 바꿔 카드·탭·배지·토스트·버튼이 한 번에 사이버펑크로 간다. 배경은 `paint_data_streams`가 오른쪽으로 갈수록 밝아지는 수직 크림슨 스트림을 그리고, 250 ms 갱신 루프에서 `time` 기반 위상으로 천천히 숨쉰다(60 Hz 요청 없음).
+  - **로고·아이콘**: 로고는 `Prim::{Rect,Line,Circle}` 데이터(`logo::emblem()`)로 두고 egui 페인터·SVG(`logo::svg()`)·JSON-Pillow 미리보기(`scripts/preview-logo.py`)가 **같은 목록**을 그린다. 트레이 아이콘은 16×16 RGBA 픽셀(모서리 챔퍼 + `#C80D1F` 프레임 + 5개 수직 슬랫의 데이터 장벽, 중심 첨탑이 가장 높고 밝다)이고 상태 색(네온 에메랄드/앰버/핫 레드)만 바뀐다.
+  - **미리보기 산출물**: `cargo test -p blackwall-tray preview_artifacts -- --ignored --nocapture` → `python3 scripts/preview-logo.py` → `docs/reports/screenshots/20261221_blackwall_logo.svg|png`, `20261221_blackwall_tray_icons.png`. `preview-dashboard.py`는 새 팔레트·헤더 로고·업데이트 카드를 그려 `20261221_blackwall_dashboard_overview_preview.png`를 만든다(여전히 실제 egui 캡처가 아니다 — `[PENDING_WINDOWS_UI_CAPTURE]`).
+- **재발 방지 주의사항**: 승격 자식(`ShellExecuteExW runas`)에게는 stdout을 기대하지 마라 — 파일(상태 문서) + 종료 코드 + 승격 결과(`Declined`/`TimedOut`) 세 가지로 분기하라. 같은 상태 파일을 UI가 폴링할 때는 **내가 읽은 마지막 키**와 비교해 새 기록만 받아라. `cargo clippy --workspace --all-targets -- -D warnings`의 게이트는 Windows 타깃이다(로컬 Linux는 `--target x86_64-pc-windows-msvc`로, 호스트 Linux clippy는 기존 `alert.rs`/`notify.rs`의 비-Windows dead_code로 원래부터 실패한다). `dashboard/logo.rs`를 Linux 테스트에서도 쓰려면 egui 의존(`draw`/`paint`)만 `#[cfg(windows)]`로 가두고 프리미티브·SVG는 공용으로 둔다.

@@ -46,11 +46,11 @@ pub mod console;
 pub mod doctor;
 pub mod hint;
 pub mod incident;
-#[cfg(windows)]
 pub mod logo;
 pub mod overview;
 pub mod recover;
 pub mod run;
+pub mod update;
 
 use std::path::{Path, PathBuf};
 
@@ -75,28 +75,34 @@ pub const DEFAULT_SIZE: [f32; 2] = [880.0, 580.0];
 #[cfg(windows)]
 pub const REFRESH_MS: u64 = 1_000;
 
-/// The "dokkaebi" palette (2026-12-20 redesign): near-black, amber accent, terminal green.
+/// The BlackWall cyberpunk palette (2026-12-21 redesign from the reference still): pitch
+/// black `#05050A` with vertical crimson data streams (`#FF1A2D` / `#C80D1F` / `#4D040B`),
+/// a neon emerald for healthy/done states and an amber for notices.
 pub mod theme {
-    /// Window background.
-    pub const BG: (u8, u8, u8) = (11, 11, 13);
+    /// Window background — pitch black (`#05050A`).
+    pub const BG: (u8, u8, u8) = (5, 5, 10);
     /// Panels and the tab strip.
-    pub const PANEL: (u8, u8, u8) = (19, 19, 23);
+    pub const PANEL: (u8, u8, u8) = (11, 10, 18);
     /// Cards, rows and buttons.
-    pub const CARD: (u8, u8, u8) = (27, 27, 32);
-    /// Interactive accents (links, the active tab, the recovery button).
-    pub const ACCENT: (u8, u8, u8) = (245, 162, 26);
-    /// Healthy.
-    pub const GOOD: (u8, u8, u8) = (64, 220, 120);
+    pub const CARD: (u8, u8, u8) = (18, 16, 26);
+    /// Interactive accents (links, the active tab, the recovery button) — neon crimson.
+    pub const ACCENT: (u8, u8, u8) = (255, 26, 45);
+    /// Deep crimson — borders, fading stream tails, pressed accents (`#C80D1F`).
+    pub const ACCENT_DEEP: (u8, u8, u8) = (200, 13, 31);
+    /// Darkest crimson — background data-stream tails and dim rules (`#4D040B`).
+    pub const ACCENT_DIM: (u8, u8, u8) = (77, 4, 11);
+    /// Healthy / up to date — neon emerald (`#2EF596`).
+    pub const GOOD: (u8, u8, u8) = (46, 245, 150);
     /// Needs attention.
-    pub const WARN: (u8, u8, u8) = (250, 196, 64);
-    /// A threat.
-    pub const BAD: (u8, u8, u8) = (240, 72, 72);
+    pub const WARN: (u8, u8, u8) = (255, 176, 32);
+    /// A threat or a failure — hot red.
+    pub const BAD: (u8, u8, u8) = (255, 58, 92);
     /// Primary text.
-    pub const TEXT: (u8, u8, u8) = (234, 234, 238);
+    pub const TEXT: (u8, u8, u8) = (238, 236, 246);
     /// Secondary text (labels, hints, paths).
-    pub const MUTED: (u8, u8, u8) = (138, 138, 150);
-    /// Hairline between cards.
-    pub const LINE: (u8, u8, u8) = (46, 46, 54);
+    pub const MUTED: (u8, u8, u8) = (138, 132, 160);
+    /// Hairline between cards — dark crimson-tinted.
+    pub const LINE: (u8, u8, u8) = (46, 22, 33);
     /// The log console's phosphor green.
     pub const TERMINAL: (u8, u8, u8) = (51, 255, 102);
 }
@@ -615,6 +621,61 @@ pub fn mix(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> eframe::egui::Color32 {
     eframe::egui::Color32::from_rgb(blend(a.0, b.0), blend(a.1, b.1), blend(a.2, b.2))
 }
 
+/// Paints the cyberpunk backdrop: vertical crimson data streams rising on pitch black, denser
+/// and brighter toward the right edge (the reference's "Blackwall" of red vertical lines) and
+/// barely there on the left. Each stream breathes at its own phase so the 250 ms refresh loop
+/// gives it a slow glitch shimmer without a 60 Hz repaint.
+#[cfg(windows)]
+pub fn paint_data_streams(
+    ui: &eframe::egui::Ui,
+    rect: eframe::egui::Rect,
+    time: f32,
+    strength: f32,
+) {
+    use eframe::egui::{pos2, Shape, Stroke};
+
+    if rect.width() <= 0.0 || rect.height() <= 0.0 || strength <= 0.0 {
+        return;
+    }
+    let painter = ui.painter();
+    let count = 52usize;
+    let width = rect.width();
+    for i in 0..count {
+        // Deterministic placement: the pattern is the same every frame.
+        let seed = (i as f32 * 12.9898).sin() * 43_758.547;
+        let frac = seed - seed.floor();
+        let x = rect.left() + frac * width;
+        let edge = ((x - rect.left()) / width).clamp(0.0, 1.0);
+        // Black on the left, a crimson wall on the right.
+        let side = 0.05 + 0.95 * edge * edge;
+        let breathe = ((time * 0.55 + i as f32 * 0.37).sin() * 0.5 + 0.5).powi(3);
+        let alpha = (strength * side * (0.18 + 0.82 * breathe)).clamp(0.0, 1.0);
+        if alpha < 0.008 {
+            continue;
+        }
+        let length = rect.height() * (0.35 + 0.65 * frac);
+        let top = rect.bottom() - length;
+        let tone = mix(
+            theme::ACCENT_DIM,
+            theme::ACCENT,
+            (edge * (0.35 + 0.65 * breathe)).min(1.0),
+        );
+        let thickness: f32 = if i % 6 == 0 { 1.8 } else { 1.0 };
+        painter.add(Shape::line_segment(
+            [pos2(x, top), pos2(x, rect.bottom())],
+            Stroke::new(thickness, tone.gamma_multiply(alpha)),
+        ));
+        // A short brighter glitch dash near the bottom of every few streams.
+        if i % 7 == 0 {
+            let dash_top = rect.bottom() - length * 0.42;
+            painter.add(Shape::line_segment(
+                [pos2(x, dash_top), pos2(x, dash_top + length * 0.18)],
+                Stroke::new(thickness + 0.6, tone.gamma_multiply((alpha * 1.6).min(1.0))),
+            ));
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------
 // The window
 // ---------------------------------------------------------------------------------------
@@ -817,6 +878,57 @@ impl AllowlistJob {
     }
 }
 
+/// The one-click update worker: runs the elevated `--app-update-check --app-update-apply`
+/// and returns its [`update::UpdateOutcome`].
+///
+/// Same shape as [`DoctorJob`]: a child process (through UAC) that can take half a minute, so
+/// it runs on a worker thread and the frame loop polls the channel. While it runs the window
+/// also reads `app_update.json` (throttled) for live progress.
+#[cfg(windows)]
+struct UpdateJob {
+    rx: std::sync::mpsc::Receiver<update::UpdateOutcome>,
+    started: std::time::Instant,
+    last_state_read: std::time::Instant,
+    /// `(checked_at_ms, phase)` of `app_update.json` when the job started, so a write from
+    /// this run can be told apart from the state that was already there.
+    start_key: Option<(u64, blackwall_core::upgrade::AppUpdatePhase)>,
+}
+
+#[cfg(windows)]
+impl UpdateJob {
+    fn spawn(
+        work: impl FnOnce() -> update::UpdateOutcome + Send + 'static,
+        start_key: Option<(u64, blackwall_core::upgrade::AppUpdatePhase)>,
+    ) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(work());
+        });
+        Self {
+            rx,
+            started: std::time::Instant::now(),
+            last_state_read: std::time::Instant::now(),
+            start_key,
+        }
+    }
+
+    fn poll(&self) -> Option<update::UpdateOutcome> {
+        match self.rx.try_recv() {
+            Ok(outcome) => Some(outcome),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Some(update::UpdateOutcome::LaunchFailed(
+                    "업데이트 작업이 예기치 않게 중단되었습니다".to_string(),
+                ))
+            }
+        }
+    }
+
+    fn elapsed_label(&self) -> String {
+        format!("{:.1}s", self.started.elapsed().as_secs_f32())
+    }
+}
+
 #[cfg(windows)]
 struct DashboardApp {
     tab: Tab,
@@ -831,6 +943,10 @@ struct DashboardApp {
     recover_job: Option<Job>,
     allowlist_job: Option<AllowlistJob>,
     status_job: Option<StatusJob>,
+    update_job: Option<UpdateJob>,
+    update_state: update::UpdateState,
+    update_anim: update::UpdateAnim,
+    update_file_key: Option<(u64, blackwall_core::upgrade::AppUpdatePhase)>,
     last_refresh: std::time::Instant,
     last_action: Option<String>,
     footer: Option<String>,
@@ -862,6 +978,11 @@ impl DashboardApp {
                 recover: Some(&recover),
             },
         );
+        let update_state = update::from_app_update(state.app_update.as_ref());
+        let update_file_key = state
+            .app_update
+            .as_ref()
+            .map(|state| (state.checked_at_ms, state.phase));
         let mut app = Self {
             tab,
             state,
@@ -875,6 +996,10 @@ impl DashboardApp {
             recover_job: None,
             allowlist_job: None,
             status_job: None,
+            update_job: None,
+            update_state,
+            update_anim: update::UpdateAnim::default(),
+            update_file_key,
             last_refresh: std::time::Instant::now(),
             last_action: None,
             footer: None,
@@ -899,6 +1024,9 @@ impl DashboardApp {
                 recover: Some(&self.recover),
             },
         );
+        // The live machine (a running job, a declined prompt) outranks the state file alone.
+        self.overview.update =
+            update::button_for(&self.update_state, &update::current_version(&self.state));
     }
 
     /// Asks for a fresh status snapshot **without blocking the frame**.
@@ -1067,7 +1195,102 @@ impl DashboardApp {
         self.rebuild();
     }
 
+    /// The one-click update: runs `blackwall-svc --app-update-check --app-update-apply`
+    /// elevated on a worker thread, never on the frame thread.
+    fn start_update_check(&mut self) {
+        if self.update_job.is_some() {
+            return;
+        }
+        if matches!(
+            self.update_state,
+            update::UpdateState::Checking | update::UpdateState::Installing { .. }
+        ) {
+            return;
+        }
+        let start_key = self
+            .state
+            .app_update
+            .as_ref()
+            .map(|state| (state.checked_at_ms, state.phase));
+        self.update_state = update::UpdateState::Checking;
+        self.footer = Some(
+            "업데이트를 확인하는 중… (관리자 권한 승인 창이 뜨면 [예]를 눌러 주십시오)".to_string(),
+        );
+        self.update_job = Some(UpdateJob::spawn(update::run_one_shot, start_key));
+        self.rebuild();
+    }
+
+    /// Adopts a changed `app_update.json` while no update job of ours is running.
+    ///
+    /// Only a genuinely new write (`checked_at_ms` or phase changed) replaces the state, so
+    /// a notice the user just got (a declined UAC prompt) is not wiped a second later by the
+    /// old file that is still on disk.
+    fn poll_update_file(&mut self) {
+        if self.update_job.is_some() {
+            return;
+        }
+        let fresh = crate::read_app_update();
+        let key = fresh
+            .as_ref()
+            .map(|state| (state.checked_at_ms, state.phase));
+        if key == self.update_file_key {
+            return;
+        }
+        self.update_file_key = key;
+        self.update_state = update::from_app_update(fresh.as_ref());
+        self.state.app_update = fresh;
+        self.rebuild();
+    }
+
+    /// Picks up the update worker's live progress and its final answer.
+    fn poll_update(&mut self) {
+        let mut progress = None;
+        let mut outcome = None;
+        if let Some(job) = self.update_job.as_mut() {
+            // Live progress: the elevated child writes `app_update.json` when the release is
+            // staged and again when the installer starts. A fresh write moves the button from
+            // the spinner to green before the child exits.
+            if job.last_state_read.elapsed() >= std::time::Duration::from_millis(300) {
+                job.last_state_read = std::time::Instant::now();
+                let start_key = job.start_key;
+                if let Some(state) = crate::read_app_update() {
+                    let fresh = start_key != Some((state.checked_at_ms, state.phase));
+                    let interesting = matches!(
+                        state.phase,
+                        blackwall_core::upgrade::AppUpdatePhase::Applying
+                            | blackwall_core::upgrade::AppUpdatePhase::UpToDate
+                            | blackwall_core::upgrade::AppUpdatePhase::Failed
+                    );
+                    if fresh && interesting {
+                        progress = Some(state);
+                    }
+                }
+            }
+            outcome = job.poll();
+        }
+        if let Some(state) = progress {
+            if !matches!(self.update_state, update::UpdateState::Installing { .. }) {
+                self.update_state = update::from_app_update(Some(&state));
+                self.state.app_update = Some(state);
+                self.rebuild();
+            }
+        }
+        if let Some(outcome) = outcome {
+            self.update_job = None;
+            let current = update::current_version(&self.state);
+            self.update_state = update::resolve_outcome(&current, outcome);
+            let fresh = crate::read_app_update();
+            self.update_file_key = fresh
+                .as_ref()
+                .map(|state| (state.checked_at_ms, state.phase));
+            self.state.app_update = fresh;
+            self.footer = Some(update::status_line(&self.update_state));
+            self.rebuild();
+        }
+    }
+
     fn poll_jobs(&mut self) {
+        self.poll_update();
         if let Some(job) = &self.bundle_job {
             if let Some(result) = job.poll() {
                 self.bundle_job = None;
@@ -1208,6 +1431,11 @@ impl DashboardApp {
     }
 
     fn press(&mut self, button_id: &str, ctx: &eframe::egui::Context) {
+        // The update pill is drawn by `update::draw` (it animates), not in the footer bar.
+        if button_id == update::UPDATE_BUTTON_ID {
+            self.start_update_check();
+            return;
+        }
         let buttons = match self.tab {
             Tab::Overview => &self.overview.buttons,
             Tab::Recover => &self.recover.buttons,
@@ -1313,6 +1541,7 @@ impl eframe::App for DashboardApp {
             // A toast raised while the window is open puts its `!` here within a second.
             self.alert = crate::alert::load_from(&crate::alert::path());
             self.refresh();
+            self.poll_update_file();
         }
 
         // Header: title, refresh hint and the tab strip (mockup 1..3, identical on all tabs).
@@ -1323,8 +1552,19 @@ impl eframe::App for DashboardApp {
                     .inner_margin(Margin::symmetric(16.0, 10.0)),
             )
             .show(ctx, |ui| {
+                // Crimson data streams rising behind the brand row, fading to black on the left.
+                let time = ui.input(|input| input.time) as f32;
+                paint_data_streams(ui, ui.max_rect(), time, 0.32);
                 ui.horizontal(|ui| {
                     logo::draw(ui, 46.0);
+                    // A thin neon bar between the emblem and the wordmark.
+                    let (bar, _) =
+                        ui.allocate_exact_size(egui::vec2(3.0, 40.0), egui::Sense::hover());
+                    ui.painter().rect_filled(
+                        bar,
+                        1.5,
+                        mix(theme::ACCENT, theme::ACCENT_DEEP, 0.35),
+                    );
                     ui.vertical(|ui| {
                         ui.add_space(2.0);
                         ui.label(
@@ -1338,7 +1578,7 @@ impl eframe::App for DashboardApp {
                             RichText::new("// 보호 상태 대시보드")
                                 .monospace()
                                 .size(11.5)
-                                .color(rgb(theme::ACCENT)),
+                                .color(mix(theme::ACCENT, theme::TEXT, 0.12)),
                         );
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1414,13 +1654,18 @@ impl eframe::App for DashboardApp {
                     });
                 });
                 ui.add_space(6.0);
-                // Amber hairline under the brand row.
+                // Crimson hairline under the brand row, brightest at the right (the wall).
                 let (line, _) = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width(), 1.0),
+                    egui::vec2(ui.available_width(), 2.0),
                     egui::Sense::hover(),
                 );
-                ui.painter()
-                    .rect_filled(line, 0.0, rgb(theme::ACCENT).gamma_multiply(0.55));
+                let painter = ui.painter();
+                painter.rect_filled(line, 0.0, rgb(theme::ACCENT_DIM).gamma_multiply(0.65));
+                let hot = egui::Rect::from_min_size(
+                    egui::pos2(line.left() + line.width() * 0.45, line.top()),
+                    egui::vec2(line.width() * 0.55, line.height()),
+                );
+                painter.rect_filled(hot, 0.0, rgb(theme::ACCENT).gamma_multiply(0.6));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     for tab in Tab::ALL {
@@ -1499,7 +1744,8 @@ impl eframe::App for DashboardApp {
                     .doctor_job
                     .as_ref()
                     .map(DoctorJob::elapsed_label)
-                    .or_else(|| self.recover_job.as_ref().map(Job::elapsed_label));
+                    .or_else(|| self.recover_job.as_ref().map(Job::elapsed_label))
+                    .or_else(|| self.update_job.as_ref().map(UpdateJob::elapsed_label));
                 if let Some(elapsed) = busy {
                     line(&format!("작업 진행 중 · {elapsed}"), Tone::Accent);
                 }
@@ -1521,6 +1767,9 @@ impl eframe::App for DashboardApp {
                     .inner_margin(Margin::symmetric(16.0, 4.0)),
             )
             .show(ctx, |ui| {
+                // The body backdrop: the same crimson streams, toned down so cards stay legible.
+                let time = ui.input(|input| input.time) as f32;
+                paint_data_streams(ui, ui.max_rect(), time, 0.16);
                 if let Some(console) = self.console.as_mut() {
                     if let (Some(alert), Some(opened)) = (&self.alert, self.story_opened) {
                         if console::draw_story(ui, alert, opened) {
@@ -1540,7 +1789,11 @@ impl eframe::App for DashboardApp {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| match self.tab {
-                        Tab::Overview => overview::draw(ui, &self.overview),
+                        Tab::Overview => {
+                            if overview::draw(ui, &self.overview, &mut self.update_anim) {
+                                self.press(update::UPDATE_BUTTON_ID, ctx);
+                            }
+                        }
                         Tab::Recover => recover::draw(ui, &mut self.recover),
                         Tab::Doctor => doctor::draw(ui, &self.doctor),
                     });
@@ -1632,18 +1885,28 @@ mod tests {
     }
 
     #[test]
-    fn the_palette_matches_the_approved_mockups() {
-        assert_eq!(theme::BG, (11, 11, 13));
-        assert_eq!(theme::PANEL, (19, 19, 23));
-        assert_eq!(theme::CARD, (27, 27, 32));
-        assert_eq!(theme::ACCENT, (245, 162, 26));
-        assert_eq!(theme::GOOD, (64, 220, 120));
-        assert_eq!(theme::WARN, (250, 196, 64));
-        assert_eq!(theme::BAD, (240, 72, 72));
+    fn the_palette_is_the_cyberpunk_blackwall_theme() {
+        // Pitch black backing with crimson data streams (the reference still), a neon emerald
+        // for healthy/done states and an amber for notices.
+        assert_eq!(theme::BG, (5, 5, 10));
+        assert_eq!(theme::PANEL, (11, 10, 18));
+        assert_eq!(theme::CARD, (18, 16, 26));
+        assert_eq!(theme::ACCENT, (255, 26, 45));
+        assert_eq!(theme::ACCENT_DEEP, (200, 13, 31));
+        assert_eq!(theme::ACCENT_DIM, (77, 4, 11));
+        assert_eq!(theme::GOOD, (46, 245, 150));
+        assert_eq!(theme::WARN, (255, 176, 32));
+        assert_eq!(theme::BAD, (255, 58, 92));
         assert_eq!(theme::TERMINAL, (51, 255, 102));
         assert_eq!(Tone::Good.rgb(), theme::GOOD);
         assert_eq!(Tone::Bad.name(), "bad");
         assert_eq!(Tone::Accent.name(), "accent");
+        // The emblem tile is the same pitch black as the window backdrop.
+        assert_eq!(logo::ink::TILE, (5, 5, 10, 255));
+        // Green stays clearly greener than the crimson accent (the update button turns
+        // emerald when last checked, while idle/checking stays crimson).
+        assert!(theme::GOOD.1 > theme::GOOD.0 * 4);
+        assert!(theme::ACCENT.0 > theme::ACCENT.1 * 8);
     }
 
     #[test]
@@ -1927,7 +2190,8 @@ mod tests {
     fn opening_the_dashboard_outside_windows_explains_the_limit() {
         // On Windows this test would create a real window; there the CI smoke script is
         // what exercises the dashboard instead (it has a desktop-less session).
-        let err = open(TrayState::disconnected("test")).expect_err("Windows-only");
+        let err =
+            open_on(TrayState::disconnected("test"), Tab::Overview).expect_err("Windows-only");
         assert!(err.contains("--print-dashboard"), "{err}");
     }
 }

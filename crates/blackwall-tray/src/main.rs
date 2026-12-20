@@ -804,10 +804,12 @@ fn run_elevated_svc(args: Vec<String>) -> Result<elevate::ElevationOutcome, Stri
 /// only carries the user's answer to them.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn app_update_install(version: Option<&str>) -> String {
-    let args = vec![
-        "--app-update-check".to_string(),
-        "--app-update-apply".to_string(),
-    ];
+    // The dashboard's one-click update button sends the same two switches
+    // (`dashboard::update::UPDATE_ARGS`).
+    let args = dashboard::update::UPDATE_ARGS
+        .iter()
+        .map(|arg| (*arg).to_string())
+        .collect();
     match run_elevated_svc(args) {
         Ok(outcome) => {
             // The proof is not the exit code (the child installs and exits), it is what the

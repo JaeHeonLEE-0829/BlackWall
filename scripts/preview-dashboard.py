@@ -21,12 +21,14 @@ from PIL import Image, ImageDraw, ImageFont
 
 # First font that exists wins: the Korean face matters (the UI is Korean), the path does not.
 FONT_CANDIDATES = [
+    "/usr/share/fonts/pickle-hwp/NotoSansCJKkr-Regular.ttf",
     "/usr/share/fonts/pickle-hwp/NotoSansCJKkr-Regular.otf",
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
     "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
     "C:/Windows/Fonts/malgun.ttf",
 ]
 BOLD_CANDIDATES = [
+    "/usr/share/fonts/pickle-hwp/NotoSansCJKkr-Bold.ttf",
     "/usr/share/fonts/pickle-hwp/NotoSansCJKkr-Bold.otf",
     "/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf",
     "C:/Windows/Fonts/malgunbd.ttf",
@@ -34,16 +36,19 @@ BOLD_CANDIDATES = [
 FONT = next((path for path in FONT_CANDIDATES if Path(path).exists()), FONT_CANDIDATES[0])
 BOLD = next((path for path in BOLD_CANDIDATES if Path(path).exists()), FONT)
 
-BG = (27, 27, 30)
-PANEL = (36, 37, 42)
-CARD = (45, 47, 54)
-ACCENT = (74, 144, 226)
-GOOD = (62, 196, 125)
-WARN = (238, 179, 56)
-BAD = (232, 82, 82)
-TEXT = (226, 228, 232)
-MUTED = (150, 155, 166)
-LINE = (58, 60, 68)
+# The BlackWall cyberpunk palette (matches crates/blackwall-tray/src/dashboard.rs `theme`).
+BG = (5, 5, 10)
+PANEL = (11, 10, 18)
+CARD = (18, 16, 26)
+ACCENT = (255, 26, 45)
+ACCENT_DEEP = (200, 13, 31)
+ACCENT_DIM = (77, 4, 11)
+GOOD = (46, 245, 150)
+WARN = (255, 176, 32)
+BAD = (255, 58, 92)
+TEXT = (238, 236, 246)
+MUTED = (138, 132, 160)
+LINE = (46, 22, 33)
 
 TONES = {"good": GOOD, "warn": WARN, "bad": BAD, "neutral": MUTED, "accent": ACCENT}
 W, H = 880, 580
@@ -98,7 +103,7 @@ def fields(text):
     for key in ("id", "active", "tone", "badge", "title", "value", "text", "at", "status", "enabled",
                 "label", "name", "bytes", "selected", "variant", "preview", "index",
                 "verified_files", "schedule_bytes", "bits", "status", "score", "image",
-                "headline", "detail", "headline"):
+                "headline", "detail", "headline", "state"):
         match = re.search(rf"(?:^|\s){key}=(.*?)(?=\s(?:id|active|tone|badge|title|value|text|at|status|enabled|label|name|bytes|selected|variant|preview|index|verified_files|schedule_bytes|bits|score|image|headline|detail|path|summary|x)=|$)", text)
         if match:
             out[key] = match.group(1).strip()
@@ -122,11 +127,81 @@ def blend(a, b, t):
     return tuple(int(x + (y - x) * t) for x, y in zip(a, b))
 
 
+def paint_streams(img, top, bottom, strength=0.32):
+    """The crimson vertical data streams of the cyberpunk backdrop (right side is brighter)."""
+    layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+    import math
+    for i in range(52):
+        seed = math.sin(i * 12.9898) * 43758.547
+        frac = seed - math.floor(seed)
+        x = int(frac * W)
+        edge = x / W
+        side = 0.05 + 0.95 * edge * edge
+        alpha = int(255 * strength * side * (0.55 + 0.45 * frac))
+        if alpha < 4:
+            continue
+        color = blend(ACCENT_DIM, ACCENT, min(1.0, edge * 0.9)) + (alpha,)
+        length = int((bottom - top) * (0.35 + 0.65 * frac))
+        d.line([(x, bottom - length), (x, bottom)], fill=color, width=2 if i % 6 == 0 else 1)
+        if i % 7 == 0:
+            y0 = bottom - int(length * 0.42)
+            d.line([(x, y0), (x, y0 + int(length * 0.18))], fill=color, width=3)
+    img.paste(Image.alpha_composite(img.convert("RGBA"), layer).convert("RGB"))
+
+
+def paint_logo(img, x, y, size):
+    """The emblem, from the same vector primitives the Windows window paints."""
+    import json
+    import tempfile
+    dump = Path(tempfile.gettempdir()) / "bw_logo_preview.json"
+    if dump.exists():
+        try:
+            prims = json.loads(dump.read_text(encoding="utf-8"))["logo"]["prims"]
+        except Exception:
+            return
+    else:
+        # Fall back to the committed SVG's sibling JSON when present.
+        sibling = Path(__file__).resolve().parent.parent / "docs" / "reports" / "screenshots" / "20261221_blackwall_logo.json"
+        if not sibling.exists():
+            return
+        prims = json.loads(sibling.read_text(encoding="utf-8"))["logo"]["prims"]
+    s = size / 100.0
+    layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    for prim in prims:
+        sub = Image.new("RGBA", img.size, (0, 0, 0, 0))
+        d = ImageDraw.Draw(sub)
+        if prim["kind"] == "rect":
+            box = [x + prim["x"] * s, y + prim["y"] * s,
+                   x + (prim["x"] + prim["w"]) * s, y + (prim["y"] + prim["h"]) * s]
+            fill = tuple(prim["fill"]) if prim.get("fill") else None
+            stroke = prim.get("stroke")
+            outline = tuple(stroke[:4]) if stroke else None
+            d.rounded_rectangle(box, radius=prim["r"] * s, fill=fill, outline=outline,
+                                width=max(1, round(stroke[4] * s)) if stroke else 0)
+        elif prim["kind"] == "line":
+            pts = [(x + px * s, y + py * s) for px, py in prim["points"]]
+            d.line(pts, fill=tuple(prim["color"]), width=max(1, round(prim["width"] * s)))
+        elif prim["kind"] == "circle":
+            cx, cy, r = x + prim["x"] * s, y + prim["y"] * s, prim["r"] * s
+            fill = tuple(prim["fill"]) if prim.get("fill") else None
+            d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=fill)
+        layer = Image.alpha_composite(layer, sub)
+    img.paste(Image.alpha_composite(img.convert("RGBA"), layer).convert("RGB"))
+
+
 def frame(img, draw, title, tab_index, tabs):
     """Window chrome shared by the three tabs."""
-    draw.text((16, 14), title, font=font(15, True), fill=TEXT)
-    hint = "실시간 갱신 · 1s"
-    draw.text((W - 16 - draw.textlength(hint, font=font(11)), 18), hint, font=font(11), fill=MUTED)
+    paint_streams(img, 0, 104, 0.32)
+    draw = ImageDraw.Draw(img)
+    paint_logo(img, 14, 4, 34)
+    draw = ImageDraw.Draw(img)
+    draw.rectangle((54, 8, 56, 36), fill=ACCENT)
+    draw.text((62, 6), "BLACKWALL", font=font(15, True), fill=TEXT)
+    draw.text((62, 24), "// " + title.split("— ")[-1], font=font(10), fill=(255, 197, 202))
+    hint = "● LIVE · 1s"
+    draw.text((W - 16 - draw.textlength(hint, font=font(11)), 18), hint, font=font(11), fill=GOOD)
+    draw.rectangle((0, 76, W, 77), fill=ACCENT)
     x = 16
     for index, (label, active) in enumerate(tabs):
         f = font(12)
@@ -214,6 +289,23 @@ def overview(path):
             draw.text((box[0] + 12, y + 38), detail[:78], font=font(10.5), fill=MUTED)
         y += 84
 
+    update = fields(data["update"]) if data.get("update") else None
+    if update:
+        box = (16, y, W - 16, y + 104)
+        rounded(draw, box, CARD, blend(LINE, ACCENT_DEEP, 0.45), radius=5)
+        draw.text((30, y + 10), "프로그램 업데이트", font=font(12), fill=TEXT)
+        tone_color = TONES.get(update.get("tone", "accent"), ACCENT)
+        bw = draw.textlength(update.get("label", ""), font=font(13)) + 64
+        pill_box = (30, y + 32, 30 + max(bw, 200), y + 32 + 42)
+        rounded(draw, pill_box, blend(CARD, tone_color, 0.18), tone_color, radius=21, width=2)
+        cx, cy = pill_box[0] + 26, (pill_box[1] + pill_box[3]) // 2
+        draw.ellipse((cx - 10, cy - 10, cx + 10, cy + 10), fill=blend(CARD, tone_color, 0.22))
+        draw.ellipse((cx - 5, cy - 5, cx + 5, cy + 5), outline=tone_color, width=2)
+        draw.text((cx + 18, cy - 8), update.get("label", ""), font=font(13), fill=blend(tone_color, (255, 255, 255), 0.45))
+        draw.text((30, y + 80), update.get("detail", "")[:110], font=font(10.5), fill=TONES.get(update.get("tone", "neutral"), MUTED))
+        pill(draw, W - 30, y + 8, {"up_to_date": "최신", "available": "새 버전", "installing": "설치 중",
+                                   "failed": "확인 실패", "checking": "확인 중"}.get(update.get("state", ""), "확인 전"), update.get("tone", "neutral"))
+        y += 114
     rounded(draw, (16, y, W - 16, H - 74), PANEL, LINE, radius=8)
     head = f"최근 탐지 사건 및 대응 타임라인"
     draw.text((30, y + 12), head, font=font(12), fill=TEXT)

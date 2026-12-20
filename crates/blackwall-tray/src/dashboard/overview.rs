@@ -28,6 +28,7 @@ use blackwall_core::ipc::StatusSnapshot;
 use super::doctor::DoctorView;
 use super::incident::IncidentSummary;
 use super::recover::RecoverView;
+use super::update::{self, UpdateButton};
 use super::{
     format_duration, incident, ActionButton, Badge, DashboardAction, IncidentRow, StatusRow, Tab,
     Tone, TITLE,
@@ -99,6 +100,8 @@ pub struct DashboardView {
     pub incidents: Vec<IncidentRow>,
     /// The response timeline of the newest incident.
     pub timeline: Vec<TimelineRow>,
+    /// The one-click program-update button and its caption.
+    pub update: UpdateButton,
     /// Buttons, in draw order.
     pub buttons: Vec<ActionButton>,
     /// Result of the last action the user pressed.
@@ -188,6 +191,15 @@ impl DashboardView {
         if self.timeline.is_empty() {
             out.push_str("timeline none\n");
         }
+        out.push_str(&format!(
+            "update id={} state={} tone={} enabled={} label={} detail={}\n",
+            self.update.id,
+            self.update.state.wire_name(),
+            self.update.tone.name(),
+            self.update.enabled,
+            super::one_line(&self.update.label),
+            super::one_line(&self.update.detail)
+        ));
         for button in &self.buttons {
             out.push_str(&format!(
                 "button id={} enabled={} label={}\n",
@@ -385,6 +397,9 @@ pub fn build_view_with(state: &TrayState, inputs: &DashboardInputs<'_>) -> Dashb
         ),
     ];
 
+    let update_state = update::from_app_update(state.app_update.as_ref());
+    let update = update::button_for(&update_state, &update::current_version(state));
+
     DashboardView {
         title: TITLE.to_string(),
         summary: state.status_line(),
@@ -397,6 +412,7 @@ pub fn build_view_with(state: &TrayState, inputs: &DashboardInputs<'_>) -> Dashb
         cards,
         incidents,
         timeline,
+        update,
         buttons,
         last_result: state.last_result.clone(),
         error: state.last_error.clone(),
@@ -682,9 +698,15 @@ fn merge_badges(items: &[&str]) -> Badge {
     }
 }
 
-/// Draws tab 1 (Windows only; the model above holds every rule).
+/// Draws tab 1 (Windows only; the model above holds every rule). `update_anim` is the
+/// update pill's per-frame animation state; the return value is `true` when that pill was
+/// clicked this frame.
 #[cfg(windows)]
-pub fn draw(ui: &mut eframe::egui::Ui, view: &DashboardView) {
+pub fn draw(
+    ui: &mut eframe::egui::Ui,
+    view: &DashboardView,
+    update_anim: &mut super::update::UpdateAnim,
+) -> bool {
     use eframe::egui::{self, Margin, RichText, Stroke};
 
     use crate::dashboard::{mix, rgb, theme, Tone};
@@ -727,8 +749,11 @@ pub fn draw(ui: &mut eframe::egui::Ui, view: &DashboardView) {
                 let ui = &mut columns[index];
                 egui::Frame::none()
                     .fill(rgb(theme::CARD))
-                    .stroke(Stroke::new(1.0_f32, rgb(theme::LINE)))
-                    .rounding(6.0)
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        mix(theme::LINE, theme::ACCENT_DEEP, 0.35),
+                    ))
+                    .rounding(5.0)
                     .inner_margin(Margin::same(12.0))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -755,10 +780,16 @@ pub fn draw(ui: &mut eframe::egui::Ui, view: &DashboardView) {
     }
 
     ui.add_space(2.0);
+    // The one-click program update: springy pill button with its caption underneath.
+    let update_clicked = super::update::draw(ui, &view.update, update_anim);
+    ui.add_space(2.0);
     egui::Frame::none()
         .fill(rgb(theme::PANEL))
-        .stroke(Stroke::new(1.0_f32, rgb(theme::LINE)))
-        .rounding(8.0)
+        .stroke(Stroke::new(
+            1.0_f32,
+            mix(theme::LINE, theme::ACCENT_DEEP, 0.45),
+        ))
+        .rounding(6.0)
         .inner_margin(Margin::same(12.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -846,6 +877,7 @@ pub fn draw(ui: &mut eframe::egui::Ui, view: &DashboardView) {
                 ui.label(RichText::new(error).size(11.0).color(rgb(Tone::Warn.rgb())));
             }
         });
+    update_clicked
 }
 
 #[cfg(test)]
@@ -927,6 +959,60 @@ mod tests {
         );
         assert!(text.contains("tab id=recover active=false"), "{text}");
         assert!(text.contains("tab id=doctor active=false"), "{text}");
+    }
+
+    #[test]
+    fn the_update_button_is_printed_with_the_state_from_app_update_json() {
+        use blackwall_core::upgrade::{AppUpdatePhase, AppUpdatePolicy, AppUpdateState};
+
+        // With no app_update.json the button invites a check, in the crimson accent.
+        let idle = build_view(&connected(status(Vec::new(), false)));
+        let text = idle.render_text();
+        assert!(
+            text.contains(
+                "update id=dashboard:update state=idle tone=accent enabled=true label=업데이트 확인"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("detail=현재 v0.1.0"), "{text}");
+
+        // An app_update.json saying up to date turns the button green with its caption.
+        let mut state = connected(status(Vec::new(), false));
+        state.app_update = Some(AppUpdateState {
+            phase: AppUpdatePhase::UpToDate,
+            ..AppUpdateState::idle(AppUpdatePolicy::Notify, "1.1.0", 1)
+        });
+        let view = build_view(&state);
+        let text = view.render_text();
+        assert!(
+            text.contains(
+                "update id=dashboard:update state=up_to_date tone=good enabled=true label=최신 버전 detail=v1.1.0 사용 중 · 최신 버전입니다"
+            ),
+            "{text}"
+        );
+        assert_eq!(view.update.tone, Tone::Good);
+        assert_eq!(view.update.kind, update::UpdateKind::UpToDate);
+
+        // A parked release is offered for install.
+        let mut state = connected(status(Vec::new(), false));
+        let mut available = AppUpdateState::idle(AppUpdatePolicy::Notify, "1.1.0", 1);
+        available.phase = AppUpdatePhase::Available;
+        available.available = Some(blackwall_core::upgrade::AvailableRelease {
+            version: "1.2.0".to_string(),
+            driver_changed: false,
+            msi_size: 1024,
+            published_at: 1,
+            notes: None,
+        });
+        state.app_update = Some(available);
+        let view = build_view(&state);
+        assert_eq!(view.update.state.wire_name(), "available");
+        assert!(
+            view.update.label.contains("v1.2.0"),
+            "{}",
+            view.update.label
+        );
+        assert!(view.update.enabled, "one click installs it");
     }
 
     #[test]

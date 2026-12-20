@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="100" height="100">
+  <rect x="6" y="6" width="88" height="88" rx="14" fill="#05050A" fill-opacity="1.000" stroke="#C80D1F" stroke-opacity="1.000" stroke-width="2.4"/>
+  <polyline points="18,34 18,86" fill="none" stroke="#4D040B" stroke-opacity="0.588" stroke-width="1.2" stroke-linecap="square" stroke-linejoin="miter"/>
+  <polyline points="26,22 26,86" fill="none" stroke="#4D040B" stroke-opacity="0.431" stroke-width="1.2" stroke-linecap="square" stroke-linejoin="miter"/>
+  <polyline points="34,28 34,86" fill="none" stroke="#4D040B" stroke-opacity="0.510" stroke-width="1.2" stroke-linecap="square" stroke-linejoin="miter"/>
+  <polyline points="42,18 42,86" fill="none" stroke="#4D040B" stroke-opacity="0.471" stroke-width="1.2" stroke-linecap="square" stroke-linejoin="miter"/>
+  <polyline points="58,18 58,86" fill="none" stroke="#4D040B" stroke-opacity="0.471" stroke-width="1.2" stroke-linecap="square" stroke-linejoin="miter"/>
+  <polyline points="66,28 66,86" fill="none" stroke="#4D040B" stroke-opacity="0.510" stroke-width="1.2" stroke-linecap="square" stroke-linejoin="miter"/>
+  <polyline points="74,22 74,86" fill="none" stroke="#4D040B" stroke-opacity="0.431" stroke-width="1.2" stroke-linecap="square" stroke-linejoin="miter"/>
+  <polyline points="82,34 82,86" fill="none" stroke="#4D040B" stroke-opacity="0.588" stroke-width="1.2" stroke-linecap="square" stroke-linejoin="miter"/>
+  <rect x="16" y="64" width="8" height="22" rx="0" fill="#12040A" fill-opacity="1.000"/>
+  <rect x="24" y="52" width="8" height="34" rx="0" fill="#12040A" fill-opacity="1.000"/>
+  <rect x="32" y="40" width="8" height="46" rx="0" fill="#12040A" fill-opacity="1.000"/>
+  <rect x="40" y="26" width="8" height="60" rx="0" fill="#12040A" fill-opacity="1.000"/>
+  <rect x="48" y="12" width="4" height="74" rx="0" fill="#12040A" fill-opacity="1.000"/>
+  <rect x="52" y="26" width="8" height="60" rx="0" fill="#12040A" fill-opacity="1.000"/>
+  <rect x="60" y="40" width="8" height="46" rx="0" fill="#12040A" fill-opacity="1.000"/>
+  <rect x="68" y="52" width="8" height="34" rx="0" fill="#12040A" fill-opacity="1.000"/>
+  <rect x="76" y="64" width="8" height="22" rx="0" fill="#12040A" fill-opacity="1.000"/>
+  <polyline points="20,68 20,84" fill="none" stroke="#A00C1A" stroke-opacity="1.000" stroke-width="1.6" stroke-linecap="square" stroke-linejoin="miter"/>
+  <polyline points="25,58 25,84" fill="none" stroke="#A00C1A" stroke-opacity="1.000" stroke-width="1.6" stroke-linecap="square" stroke-linejoin="miter"/>
+  <polyline points="29,56 29,84" fill="none" stroke="#A00C1A" stroke-opacity="1.000" stroke-width="1.6" stroke-linecap="square" stroke-linejoin="miter"/>
+  <polyline points="35,44 35,84" fill="none" stroke="#FF3C4E" stroke-opacity="1.000" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter"/>
+  <polyline points="39,42 39,84" fill="none" stroke="#FF3C4E" stroke-opacity="1.000" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter"/>
+  <polyline points="45,30 45,84" fill="none" stroke="#FF1A2D" stroke-opacity="1.000" stroke-width="2.4" stroke-linecap="square" stroke-linejoin="miter"/>
+  <polyline points="55,30 55,84" fill="none" stroke="#FF1A2D" stroke-opacity="1.000" stroke-width="2.4" stroke-linecap="square" stroke-linejoin="miter"/>
+  <polyline points="61,42 61,84" fill="none" stroke="#FF3C4E" stroke-opacity="1.000" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter"/>
+  <polyline points="65,44 65,84" fill="none" stroke="#FF3C4E" stroke-opacity="1.000" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter"/>
+  <polyline points="71,56 71,84" fill="none" stroke="#A00C1A" stroke-opacity="1.000" stroke-width="1.6" stroke-linecap="square" stroke-linejoin="miter"/>
+  <polyline points="75,58 75,84" fill="none" stroke="#A00C1A" stroke-opacity="1.000" stroke-width="1.6" stroke-linecap="square" stroke-linejoin="miter"/>
+  <polyline points="80,68 80,84" fill="none" stroke="#A00C1A" stroke-opacity="1.000" stroke-width="1.6" stroke-linecap="square" stroke-linejoin="miter"/>
+  <polyline points="16,86 16,64 24,64 24,52 32,52 32,40 40,40 40,26 48,26 48,12 52,12 52,26 60,26 60,40 68,40 68,52 76,52 76,64 84,64 84,86" fill="none" stroke="#FF1A2D" stroke-opacity="1.000" stroke-width="2.4" stroke-linecap="square" stroke-linejoin="miter"/>
+  <rect x="26" y="55" width="22" height="2.2" rx="0" fill="#FF4656" fill-opacity="1.000"/>
+  <rect x="53" y="43" width="21" height="2.2" rx="0" fill="#FF828C" fill-opacity="1.000"/>
+  <rect x="38" y="69" width="24" height="2" rx="0" fill="#C80D1F" fill-opacity="1.000"/>
+  <polyline points="50,14 50,84" fill="none" stroke="#FF1A2D" stroke-opacity="0.275" stroke-width="6" stroke-linecap="square" stroke-linejoin="miter"/>
+  <circle cx="50" cy="9" r="1.5" fill="#FFD6DC" fill-opacity="1.000"/>
+  <polyline points="50,12 50,84" fill="none" stroke="#FFD6DC" stroke-opacity="1.000" stroke-width="1.8" stroke-linecap="square" stroke-linejoin="miter"/>
+  <polyline points="16,86 84,86" fill="none" stroke="#FF1A2D" stroke-opacity="1.000" stroke-width="2.8" stroke-linecap="square" stroke-linejoin="miter"/>
+  <polyline points="30,88 30,93" fill="none" stroke="#C80D1F" stroke-opacity="0.706" stroke-width="1.4" stroke-linecap="square" stroke-linejoin="miter"/>
+  <polyline points="38,88 38,93" fill="none" stroke="#C80D1F" stroke-opacity="0.706" stroke-width="1.4" stroke-linecap="square" stroke-linejoin="miter"/>
+  <polyline points="46,88 46,93" fill="none" stroke="#C80D1F" stroke-opacity="0.706" stroke-width="1.4" stroke-linecap="square" stroke-linejoin="miter"/>
+  <polyline points="54,88 54,93" fill="none" stroke="#C80D1F" stroke-opacity="0.706" stroke-width="1.4" stroke-linecap="square" stroke-linejoin="miter"/>
+  <polyline points="62,88 62,93" fill="none" stroke="#C80D1F" stroke-opacity="0.706" stroke-width="1.4" stroke-linecap="square" stroke-linejoin="miter"/>
+  <polyline points="70,88 70,93" fill="none" stroke="#C80D1F" stroke-opacity="0.706" stroke-width="1.4" stroke-linecap="square" stroke-linejoin="miter"/>
+</svg>

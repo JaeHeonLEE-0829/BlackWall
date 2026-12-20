@@ -5418,6 +5418,7 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
     Assert-True -Condition ($dashboardRun.Output.Contains("button id=dashboard:resume:" + $simPid + " enabled=true")) -Message "dashboard offers the false-positive resume button" | Out-Null
     Assert-True -Condition ($dashboardRun.Output.Contains("button id=dashboard:terminate:" + $simPid + " enabled=true")) -Message "dashboard offers the terminate button" | Out-Null
     Assert-True -Condition ($dashboardRun.Output.Contains("button id=dashboard:host_toggle enabled=true")) -Message "dashboard offers the host isolation toggle" | Out-Null
+    Assert-True -Condition ($dashboardRun.Output.Contains("update id=dashboard:update state=")) -Message "dashboard offers the one-click program update button with its caption" | Out-Null
     # Hardening wave 14: the allowlist action is always in the bar (its id is stable) and is
     # enabled only when the newest incident says a path the user approved is now a different
     # binary. This run's incident is an ordinary freeze, so the button must be *disabled* — a
