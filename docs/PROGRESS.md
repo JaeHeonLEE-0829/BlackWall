@@ -251,6 +251,12 @@ Tier 1(Linux) · Tier 2(`windows-latest`)는 컴파일·단위 테스트·스모
 
 ## 3. 누적 커밋 및 UI·실검증 보고 아카이브
 
+### [2026-12-21 08:35 KST] — **1.2.0** 버전 (PR #33·#34)
+
+- 대시보드 **원클릭 업데이트 버튼**과 **블랙월 사이버펑크 재디자인**(PR #33, `39c1308`, KH-193), **비승격 `--doctor`의 `etw`·`data-dir` 거짓 FAIL 수정**(PR #34, `15349e3`, KH-194)을 포함한 릴리즈. `Cargo.toml`·`Cargo.lock`의 워크스페이스 버전만 1.1.0 → 1.2.0으로 올렸고 기능 코드는 바뀌지 않았다.
+- CI: PR #33 Run 50646127679 PASS, PR #34 Run 50650607829 PASS. Tier 1 `cargo fmt --all -- --check` PASS.
+- 태그 `v1.2.0`을 푸시해 `release.yml`이 `BlackWall-Setup-x64.msi`·`blackwall-app-manifest.json`·`.sig`를 게시한다(`app-update-signing` 환경 승인 뒤).
+
 ### [2026-12-21 01:44 KST] `15349e3` — PR #34: **비승격 `--doctor`의 ETW·data-dir 거짓 FAIL 수정** — 서비스 SCM 상태와 자기 로그로 판정
 
 - **배경**: 사용자 실기 서비스 로그는 `etw_stats pushed=1,351,824 attributed=75,717 tracked_objects=2,418`로 SYSTEM 서비스의 ETW·디코이 워치독이 정상이었는데, 일반 사용자 권한 `blackwall-svc --doctor`와 트레이 대시보드 자가진단이 `etw` = FAIL(`not elevated: opening a Kernel-Process real-time session needs Administrator`)과 `data-dir` = FAIL(`C:\ProgramData\BlackWall is not writable: 액세스가 거부되었습니다. (os error 5)`)을 표시했다. Wave 12(이슈 #8)에서 `%ProgramData%\BlackWall`은 SYSTEM/Administrators 전용 쓰기, Users 읽기 전용으로 잠근 것이 정상이다.
