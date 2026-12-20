@@ -42,9 +42,12 @@
 // are only reachable from the Windows `egui` layer.
 #![cfg_attr(not(windows), allow(dead_code))]
 
+pub mod console;
 pub mod doctor;
 pub mod hint;
 pub mod incident;
+#[cfg(windows)]
+pub mod logo;
 pub mod overview;
 pub mod recover;
 pub mod run;
@@ -72,28 +75,30 @@ pub const DEFAULT_SIZE: [f32; 2] = [880.0, 580.0];
 #[cfg(windows)]
 pub const REFRESH_MS: u64 = 1_000;
 
-/// The approved palette (from the UI mockups the user signed off).
+/// The "dokkaebi" palette (2026-12-20 redesign): near-black, amber accent, terminal green.
 pub mod theme {
     /// Window background.
-    pub const BG: (u8, u8, u8) = (27, 27, 30);
+    pub const BG: (u8, u8, u8) = (11, 11, 13);
     /// Panels and the tab strip.
-    pub const PANEL: (u8, u8, u8) = (36, 37, 42);
+    pub const PANEL: (u8, u8, u8) = (19, 19, 23);
     /// Cards, rows and buttons.
-    pub const CARD: (u8, u8, u8) = (45, 47, 54);
+    pub const CARD: (u8, u8, u8) = (27, 27, 32);
     /// Interactive accents (links, the active tab, the recovery button).
-    pub const ACCENT: (u8, u8, u8) = (74, 144, 226);
+    pub const ACCENT: (u8, u8, u8) = (245, 162, 26);
     /// Healthy.
-    pub const GOOD: (u8, u8, u8) = (62, 196, 125);
+    pub const GOOD: (u8, u8, u8) = (64, 220, 120);
     /// Needs attention.
-    pub const WARN: (u8, u8, u8) = (238, 179, 56);
+    pub const WARN: (u8, u8, u8) = (250, 196, 64);
     /// A threat.
-    pub const BAD: (u8, u8, u8) = (232, 82, 82);
+    pub const BAD: (u8, u8, u8) = (240, 72, 72);
     /// Primary text.
-    pub const TEXT: (u8, u8, u8) = (226, 228, 232);
+    pub const TEXT: (u8, u8, u8) = (234, 234, 238);
     /// Secondary text (labels, hints, paths).
-    pub const MUTED: (u8, u8, u8) = (150, 155, 166);
+    pub const MUTED: (u8, u8, u8) = (138, 138, 150);
     /// Hairline between cards.
-    pub const LINE: (u8, u8, u8) = (58, 60, 68);
+    pub const LINE: (u8, u8, u8) = (46, 46, 54);
+    /// The log console's phosphor green.
+    pub const TERMINAL: (u8, u8, u8) = (51, 255, 102);
 }
 
 /// Colour intent of one status value, badge or button.
@@ -574,12 +579,25 @@ pub fn apply_theme(ctx: &eframe::egui::Context) {
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, rgb(theme::TEXT));
     visuals.widgets.hovered.bg_fill = rgb(theme::LINE);
     visuals.widgets.active.bg_fill = rgb(theme::LINE);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, rgb(theme::ACCENT));
     visuals.selection.bg_fill = rgb(theme::ACCENT).gamma_multiply(0.45);
+    visuals.selection.stroke = Stroke::new(1.0_f32, rgb(theme::ACCENT));
+    visuals.hyperlink_color = rgb(theme::ACCENT);
+    visuals.window_rounding = 10.0.into();
+    for widget in [
+        &mut visuals.widgets.noninteractive,
+        &mut visuals.widgets.inactive,
+        &mut visuals.widgets.hovered,
+        &mut visuals.widgets.active,
+    ] {
+        widget.rounding = 8.0.into();
+    }
     ctx.set_visuals(visuals);
 
     let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = eframe::egui::vec2(8.0, 8.0);
-    style.spacing.button_padding = eframe::egui::vec2(10.0, 6.0);
+    style.spacing.item_spacing = eframe::egui::vec2(10.0, 8.0);
+    style.spacing.button_padding = eframe::egui::vec2(12.0, 6.0);
+    style.spacing.scroll.bar_width = 6.0;
     ctx.set_style(style);
 }
 
@@ -818,6 +836,12 @@ struct DashboardApp {
     footer: Option<String>,
     /// Rate limiter for the balloon a failed `--doctor` earns.
     notifier: crate::notify::NotificationCenter,
+    /// The log console, while it replaces the tab body.
+    console: Option<console::ConsoleView>,
+    /// The unacknowledged alert behind the header's `!`.
+    alert: Option<crate::alert::Alert>,
+    /// When the `!` was pressed (the story card animates from here).
+    story_opened: Option<std::time::Instant>,
 }
 
 #[cfg(windows)]
@@ -855,6 +879,9 @@ impl DashboardApp {
             last_action: None,
             footer: None,
             notifier: crate::notify::NotificationCenter::new(crate::notify::DOCTOR_COOLDOWN),
+            console: None,
+            alert: crate::alert::load_from(&crate::alert::path()),
+            story_opened: None,
         };
         // The cards on the first tab are doctor facts, so the window asks for them once on
         // open. Until the answer arrives the cards say `확인 필요`.
@@ -1283,6 +1310,8 @@ impl eframe::App for DashboardApp {
         self.poll_jobs();
         self.poll_status();
         if self.last_refresh.elapsed().as_millis() as u64 >= REFRESH_MS {
+            // A toast raised while the window is open puts its `!` here within a second.
+            self.alert = crate::alert::load_from(&crate::alert::path());
             self.refresh();
         }
 
@@ -1295,19 +1324,107 @@ impl eframe::App for DashboardApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(TITLE).size(17.0).color(rgb(theme::TEXT)));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    logo::draw(ui, 46.0);
+                    ui.vertical(|ui| {
+                        ui.add_space(2.0);
                         ui.label(
-                            RichText::new("실시간 갱신 · 1s")
-                                .size(12.0)
-                                .color(rgb(theme::MUTED)),
+                            RichText::new("BLACKWALL")
+                                .size(20.0)
+                                .strong()
+                                .extra_letter_spacing(3.0)
+                                .color(rgb(theme::TEXT)),
+                        );
+                        ui.label(
+                            RichText::new("// 보호 상태 대시보드")
+                                .monospace()
+                                .size(11.5)
+                                .color(rgb(theme::ACCENT)),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let open = self.console.is_some();
+                        let green = rgb(theme::TERMINAL);
+                        let console_button = egui::Button::new(
+                            RichText::new(if open {
+                                "✕ 콘솔 닫기"
+                            } else {
+                                "▣ 로그 콘솔"
+                            })
+                            .monospace()
+                            .size(12.5)
+                            .color(green),
+                        )
+                        .min_size(egui::vec2(0.0, 30.0))
+                        .fill(mix(
+                            theme::BG,
+                            theme::TERMINAL,
+                            if open { 0.18 } else { 0.08 },
+                        ))
+                        .stroke(Stroke::new(1.0_f32, green));
+                        if ui
+                            .add(console_button)
+                            .on_hover_text("서비스 로그를 보고 복사합니다")
+                            .clicked()
+                        {
+                            self.console = if open {
+                                None
+                            } else {
+                                Some(console::ConsoleView::open())
+                            };
+                            self.story_opened = None;
+                        }
+                        if self.alert.is_some() {
+                            // A pulsing "!" — the alert the toast announced, not yet read.
+                            let (rect, response) = ui
+                                .allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::click());
+                            let t = ui.input(|i| i.time) as f32;
+                            let pulse = (t * 4.0).sin() * 0.5 + 0.5;
+                            ui.ctx()
+                                .request_repaint_after(std::time::Duration::from_millis(33));
+                            let painter = ui.painter();
+                            painter.circle_filled(
+                                rect.center(),
+                                15.0 + 3.0 * pulse,
+                                rgb(theme::BAD).gamma_multiply(0.25 * (1.0 - pulse)),
+                            );
+                            painter.circle_filled(rect.center(), 13.0, rgb(theme::BAD));
+                            painter.text(
+                                rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "!",
+                                egui::FontId::proportional(18.0),
+                                egui::Color32::WHITE,
+                            );
+                            if response
+                                .on_hover_text(
+                                    "확인이 필요한 일이 있습니다 — 눌러서 무슨 일인지 보기",
+                                )
+                                .clicked()
+                            {
+                                self.console = Some(console::ConsoleView::open());
+                                self.story_opened = Some(std::time::Instant::now());
+                            }
+                        }
+                        ui.label(
+                            RichText::new("● LIVE · 1s")
+                                .monospace()
+                                .size(11.5)
+                                .color(rgb(theme::GOOD)),
                         );
                     });
                 });
+                ui.add_space(6.0);
+                // Amber hairline under the brand row.
+                let (line, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 1.0),
+                    egui::Sense::hover(),
+                );
+                ui.painter()
+                    .rect_filled(line, 0.0, rgb(theme::ACCENT).gamma_multiply(0.55));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     for tab in Tab::ALL {
-                        let active = tab == self.tab;
+                        let active = tab == self.tab && self.console.is_none();
                         let (fill, stroke, text) = if active {
                             (
                                 mix(theme::PANEL, theme::ACCENT, 0.25),
@@ -1325,6 +1442,8 @@ impl eframe::App for DashboardApp {
                                 .rounding(6.0);
                         if ui.add(button).clicked() {
                             self.tab = tab;
+                            self.console = None;
+                            self.story_opened = None;
                         }
                     }
                 });
@@ -1402,6 +1521,22 @@ impl eframe::App for DashboardApp {
                     .inner_margin(Margin::symmetric(16.0, 4.0)),
             )
             .show(ctx, |ui| {
+                if let Some(console) = self.console.as_mut() {
+                    if let (Some(alert), Some(opened)) = (&self.alert, self.story_opened) {
+                        if console::draw_story(ui, alert, opened) {
+                            crate::alert::clear_at(&crate::alert::path());
+                            self.alert = None;
+                            self.story_opened = None;
+                        }
+                        if opened.elapsed().as_secs_f32() < 1.2 {
+                            ctx.request_repaint();
+                        }
+                    }
+                    if console.draw(ui) {
+                        ctx.request_repaint();
+                    }
+                    return;
+                }
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| match self.tab {
@@ -1411,7 +1546,8 @@ impl eframe::App for DashboardApp {
                     });
             });
 
-        // The dashboard is an on-demand view: poll only while it is open.
+        // The dashboard is an on-demand view: poll only while it is open (the console's cursor
+        // blinks at 500 ms, so 250 ms keeps it alive too).
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
     }
 
@@ -1497,13 +1633,14 @@ mod tests {
 
     #[test]
     fn the_palette_matches_the_approved_mockups() {
-        assert_eq!(theme::BG, (27, 27, 30));
-        assert_eq!(theme::PANEL, (36, 37, 42));
-        assert_eq!(theme::CARD, (45, 47, 54));
-        assert_eq!(theme::ACCENT, (74, 144, 226));
-        assert_eq!(theme::GOOD, (62, 196, 125));
-        assert_eq!(theme::WARN, (238, 179, 56));
-        assert_eq!(theme::BAD, (232, 82, 82));
+        assert_eq!(theme::BG, (11, 11, 13));
+        assert_eq!(theme::PANEL, (19, 19, 23));
+        assert_eq!(theme::CARD, (27, 27, 32));
+        assert_eq!(theme::ACCENT, (245, 162, 26));
+        assert_eq!(theme::GOOD, (64, 220, 120));
+        assert_eq!(theme::WARN, (250, 196, 64));
+        assert_eq!(theme::BAD, (240, 72, 72));
+        assert_eq!(theme::TERMINAL, (51, 255, 102));
         assert_eq!(Tone::Good.rgb(), theme::GOOD);
         assert_eq!(Tone::Bad.name(), "bad");
         assert_eq!(Tone::Accent.name(), "accent");
