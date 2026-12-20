@@ -683,8 +683,14 @@ pub(crate) fn audit_view(
                     .filter(|seen| *seen <= pipe_audit::SQUAT_MEMORY_MS);
                 if let Some(seen) = seen {
                     status = status.max(CheckStatus::Warn);
+                    // Only an `ours` verdict proves the stranger left; `busy` can still be it.
+                    let now_state = if verdict == Some(Verdict::Ours) {
+                        "that lane is ours now".to_string()
+                    } else {
+                        format!("the latest check read that lane as {}", record.verdict)
+                    };
                     problems.push(format!(
-                        "another program ({}) answered the {} lane {}; that lane is ours now, \
+                        "another program ({}) answered the {} lane {}; {now_state}, \
                          so check whether that program is still installed",
                         record.last_squat_image.clone().unwrap_or_else(|| record
                             .last_squat_pid
@@ -4662,6 +4668,22 @@ mod tests {
             1_000_000 + crate::pipe_audit::SQUAT_MEMORY_MS + 60_000,
         );
         assert_eq!(status, CheckStatus::Pass, "{detail}");
+        std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
+    }
+
+    #[test]
+    fn a_busy_lane_after_a_sighting_is_not_called_ours() {
+        let env = healthy_env("audit-squat-busy");
+        write_lane_audit(
+            &env,
+            1_000_000,
+            &[("main", "vacant", 0, 3, 2), ("control", "busy", 0, 3, 2)],
+            Some((1_000_000, 5151, r"C:\Temp\grantadmin.exe")),
+        );
+        let (_, detail) = audit_view(&env.data_dir, &[], 1_000_000);
+        assert!(detail.contains("answered the control lane"), "{detail}");
+        assert!(!detail.contains("ours now"), "{detail}");
+        assert!(detail.contains("read that lane as busy"), "{detail}");
         std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
     }
 

@@ -170,7 +170,7 @@ pub enum FileOp {
     Write,
     /// The file or directory was renamed (`RenamePath`, or `SetInformation` rename).
     Rename,
-    /// The file or directory was deleted (`DeletePath`, `NameDelete`).
+    /// The file or directory was deleted (`DeletePath`, `NameDelete` except from System).
     Delete,
 }
 
@@ -321,6 +321,10 @@ pub fn decode_record(record: &EtwRecord) -> Option<KernelEvent> {
             file_object: record.fields.file_object,
             create_options: None,
         }),
+        // `NameDelete` from System (pid 4) is the cache tearing down a name, not a delete: the
+        // file stays (648 of 661 decoy "deletes" on the dev PC, 2026-12-20). A real delete by
+        // anyone still arrives as `DeletePath`.
+        (EtwProvider::KernelFile, FILE_NAME_DELETE_ID) if record.header_pid == 4 => None,
         (EtwProvider::KernelFile, FILE_NAME_CREATE_ID)
         | (EtwProvider::KernelFile, FILE_NAME_DELETE_ID) => Some(KernelEvent::File {
             pid: record.header_pid,
@@ -1708,6 +1712,26 @@ mod tests {
             attributor.is_empty(),
             "an indexer reading a decoy must never be attributed"
         );
+    }
+
+    #[test]
+    fn a_name_teardown_by_system_is_not_a_delete() {
+        let fields = || RawFields {
+            file_name: Some(r"C:\Users\u\Documents\zzz_bw_canary_04.txt".to_string()),
+            ..RawFields::default()
+        };
+        let by_system = etw_record(EtwProvider::KernelFile, FILE_NAME_DELETE_ID, 4, fields());
+        assert!(decode_record(&by_system).is_none());
+        let by_user = etw_record(EtwProvider::KernelFile, FILE_NAME_DELETE_ID, 4242, fields());
+        assert!(matches!(
+            decode_record(&by_user),
+            Some(KernelEvent::File {
+                op: FileOp::Delete,
+                ..
+            })
+        ));
+        let real = etw_record(EtwProvider::KernelFile, FILE_DELETE_PATH_ID, 4, fields());
+        assert!(decode_record(&real).is_some(), "DeletePath keeps every pid");
     }
 
     #[test]
