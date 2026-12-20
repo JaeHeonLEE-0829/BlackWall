@@ -41,12 +41,12 @@ impl ShieldColor {
         }
     }
 
-    /// Base colour of the shield.
+    /// Base colour of the data wall (the status colour).
     const fn rgb(self) -> (u8, u8, u8) {
         match self {
-            ShieldColor::Green => (46, 160, 67),
-            ShieldColor::Red => (200, 40, 40),
-            ShieldColor::Amber => (214, 140, 20),
+            ShieldColor::Green => (46, 245, 150),
+            ShieldColor::Red => (255, 58, 92),
+            ShieldColor::Amber => (255, 176, 32),
         }
     }
 }
@@ -54,50 +54,78 @@ impl ShieldColor {
 /// Icon edge length in pixels (16×16 is the Windows notification-area size).
 pub const ICON_SIZE: u32 = 16;
 
-/// Renders the shield icon as RGBA bytes for `tray_icon::Icon::from_rgba`.
+/// The icon's tile background — pitch black (`#05050A`).
+const TILE_FILL: (u8, u8, u8) = (5, 5, 10);
+/// The icon's tile frame — deep crimson (`#C80D1F`).
+const TILE_EDGE: (u8, u8, u8) = (200, 13, 31);
+
+/// Renders the BlackWall tray icon as RGBA bytes for `tray_icon::Icon::from_rgba`.
 ///
-/// A filled shield with a transparent background: no image asset, no decoder, and the
-/// buffer is 1 KiB, so the icon cannot be what pushes the process over its RAM budget.
+/// Redesign (2026-12-21): a chamfered near-black tile framed in deep crimson holds a sharp
+/// crimson data wall — five vertical slats of different heights, the centre spire tallest
+/// and lit hot — painted in the shield colour: neon emerald when the host is protected,
+/// amber when isolated or unreachable, hot red when a process is frozen. No image asset, no
+/// decoder, and the buffer is 1 KiB, so the icon cannot be what pushes the process over its
+/// RAM budget.
 pub fn render_icon_rgba(color: ShieldColor) -> Vec<u8> {
-    let (red, green, blue) = color.rgb();
+    let base = color.rgb();
+    let hot = lighten(base, 0.45);
     let mut buffer = vec![0u8; (ICON_SIZE * ICON_SIZE * 4) as usize];
 
     for y in 0..ICON_SIZE as i32 {
         for x in 0..ICON_SIZE as i32 {
-            if !inside_shield(x, y) {
+            let Some(pixel) = icon_pixel(x, y, base, hot) else {
                 continue;
-            }
+            };
             let index = ((y as u32 * ICON_SIZE + x as u32) * 4) as usize;
-            buffer[index] = red;
-            buffer[index + 1] = green;
-            buffer[index + 2] = blue;
-            // Slight edge darkening so the shape reads on light and dark taskbars.
-            buffer[index + 3] = if on_border(x, y) { 200 } else { 255 };
+            buffer[index..index + 4].copy_from_slice(&pixel);
         }
     }
 
     buffer
 }
 
-/// `true` when the pixel is part of the shield body.
-fn inside_shield(x: i32, y: i32) -> bool {
-    // Rows 1..=13 form the body; the last three taper to a point at (8, 15).
-    if !(1..=13).contains(&y) {
-        return y == 14 && (x - 8).abs() <= 1;
+/// One pixel of the tray icon, or `None` for transparent.
+fn icon_pixel(x: i32, y: i32, base: (u8, u8, u8), hot: (u8, u8, u8)) -> Option<[u8; 4]> {
+    let inside = (1..=14).contains(&x) && (1..=14).contains(&y);
+    // Chamfer the four corners of the tile.
+    let cut_corner = (x == 1 || x == 14) && (y == 1 || y == 14);
+    if !inside || cut_corner {
+        return None;
     }
-    let half_width = if y <= 8 {
-        7
-    } else {
-        // 7 at row 8, 2 at row 13.
-        let shrink = y - 8;
-        (7 - shrink).max(2)
+    if x == 1 || x == 14 || y == 1 || y == 14 {
+        return Some([TILE_EDGE.0, TILE_EDGE.1, TILE_EDGE.2, 255]);
+    }
+    // The data wall: five vertical slats with one-pixel gaps, tallest in the centre.
+    let slat_top = match x {
+        4 => Some(9),
+        6 => Some(6),
+        8 => Some(3),
+        10 => Some(7),
+        12 => Some(10),
+        _ => None,
     };
-    (x - 8).abs() <= half_width
+    if let Some(top) = slat_top {
+        if (top..=12).contains(&y) {
+            let color = if x == 8 && y <= 5 { hot } else { base };
+            return Some([color.0, color.1, color.2, 255]);
+        }
+    }
+    // The base line the slats rise from.
+    if y == 13 && (3..=12).contains(&x) {
+        return Some([base.0, base.1, base.2, 255]);
+    }
+    // A faint spark above the centre spire.
+    if x == 8 && y == 2 {
+        return Some([base.0, base.1, base.2, 140]);
+    }
+    Some([TILE_FILL.0, TILE_FILL.1, TILE_FILL.2, 255])
 }
 
-/// `true` when the pixel touches the outline of the shield.
-fn on_border(x: i32, y: i32) -> bool {
-    !inside_shield(x - 1, y) || !inside_shield(x + 1, y) || !inside_shield(x, y - 1)
+/// Blends a colour toward white (`t = 0` → unchanged, `t = 1` → white).
+fn lighten((red, green, blue): (u8, u8, u8), t: f32) -> (u8, u8, u8) {
+    let mix = |channel: u8| (f32::from(channel) + (255.0 - f32::from(channel)) * t) as u8;
+    (mix(red), mix(green), mix(blue))
 }
 
 /// Everything the tray currently knows about the service.
@@ -872,23 +900,50 @@ mod tests {
     }
 
     #[test]
-    fn the_icon_buffer_is_a_transparent_16x16_shield() {
+    fn the_icon_buffer_is_a_black_tile_with_a_vertical_data_wall() {
         for color in [ShieldColor::Green, ShieldColor::Amber, ShieldColor::Red] {
             let rgba = render_icon_rgba(color);
             assert_eq!(rgba.len(), (ICON_SIZE * ICON_SIZE * 4) as usize);
-            // Corners are transparent, the middle of the shield is opaque.
-            assert_eq!(rgba[3], 0, "top-left corner must be transparent");
-            let centre = ((8 * ICON_SIZE + 8) * 4) as usize;
-            assert_eq!(rgba[centre + 3], 255, "shield body must be opaque");
-
+            let at = |x: u32, y: u32| -> [u8; 4] {
+                let index = ((y * ICON_SIZE + x) * 4) as usize;
+                [
+                    rgba[index],
+                    rgba[index + 1],
+                    rgba[index + 2],
+                    rgba[index + 3],
+                ]
+            };
+            // The chamfered corners are transparent.
+            assert_eq!(at(0, 0)[3], 0, "top-left corner must be transparent");
+            assert_eq!(at(15, 15)[3], 0, "bottom-right corner must be transparent");
+            // The tile is pitch black with a deep crimson frame.
+            assert_eq!(at(2, 2), [5, 5, 10, 255]);
+            assert_eq!(at(1, 8), [200, 13, 31, 255], "crimson frame");
+            // The centre of the wall carries the status colour, opaque.
             let (red, green, blue) = color.rgb();
-            assert_eq!(&rgba[centre..centre + 3], &[red, green, blue]);
+            assert_eq!(at(8, 8), [red, green, blue, 255]);
+            // The centre spire is the tallest column and its tip is lit hotter.
+            assert_eq!(at(8, 3)[3], 255, "spire reaches the top");
+            assert_ne!(at(8, 3), at(8, 8), "spire tip is lit hot");
+            assert!(at(8, 5)[0] >= at(8, 8)[0], "hot tip is brighter");
+            // Gaps between the slats stay black; the outer slat starts low.
+            assert_eq!(at(7, 8), [5, 5, 10, 255]);
+            assert_eq!(at(4, 8), [5, 5, 10, 255], "outer slat is short");
+            assert_eq!(at(4, 9), [red, green, blue, 255]);
+            // Every slat stands on the base line.
+            for x in [4, 6, 8, 10, 12] {
+                assert_eq!(at(x, 12), [red, green, blue, 255], "slat x={x}");
+            }
+            assert_eq!(at(5, 13), [red, green, blue, 255], "base line");
         }
 
-        // The three colours are actually different.
+        // The three status colours are actually different.
         let green = render_icon_rgba(ShieldColor::Green);
         let red = render_icon_rgba(ShieldColor::Red);
+        let amber = render_icon_rgba(ShieldColor::Amber);
         let centre = ((8 * ICON_SIZE + 8) * 4) as usize;
         assert_ne!(&green[centre..centre + 3], &red[centre..centre + 3]);
+        assert_ne!(&green[centre..centre + 3], &amber[centre..centre + 3]);
+        assert_ne!(&red[centre..centre + 3], &amber[centre..centre + 3]);
     }
 }

@@ -201,6 +201,25 @@ impl eframe::App for Toast {
                     rgb(tone).gamma_multiply(alpha),
                 );
 
+                // Crimson data streams rising on the right of the card (cyberpunk backdrop).
+                for i in 0..14 {
+                    let seed = (i as f32 * 12.9898).sin() * 43_758.547;
+                    let frac = seed - seed.floor();
+                    let x = card.left() + card.width() * (0.42 + 0.56 * frac);
+                    let breathe =
+                        ((self.opened.elapsed().as_secs_f32() * 0.9 + i as f32 * 0.6).sin() * 0.5
+                            + 0.5)
+                            .powi(2);
+                    let a = alpha * (0.05 + 0.16 * breathe) * ((x - card.left()) / card.width());
+                    painter.line_segment(
+                        [
+                            pos2(x, card.top() + card.height() * (0.25 + 0.5 * frac)),
+                            pos2(x, card.bottom() - 2.0),
+                        ],
+                        Stroke::new(1.0_f32, rgb(theme::ACCENT).gamma_multiply(a)),
+                    );
+                }
+
                 // Logo with a pulsing ring.
                 let logo_rect = Rect::from_min_size(card.min + vec2(16.0, 22.0), vec2(64.0, 64.0));
                 painter.circle_stroke(
