@@ -6,11 +6,11 @@
 //! | id | question |
 //! | :--- | :--- |
 //! | `kernel-port` | is `\BlackWallFltPort` reachable (is the signed driver loaded)? |
-//! | `etw` | can this process open the `Kernel-Process` ETW session? |
+//! | `etw` | is the `Kernel-Process` ETW session running — directly when this process is elevated, else from the service's SCM state and its own log (`etw_started` / `etw_stats` / `etw_unavailable`)? |
 //! | `intel-db` | is `blackwall_intel.db` structurally sound? |
 //! | `config-json` | are `allowlist.json` and `registry.json` parseable? |
 //! | `font` | is a Korean font available for the dashboard? |
-//! | `data-dir` | is `%ProgramData%\BlackWall` writable, and are the decoys intact? |
+//! | `data-dir` | is `%ProgramData%\BlackWall` sound, and are the decoys intact? (a standard-user write probe is skipped: the folder is SYSTEM/Administrators-only by design, wave 12) |
 //! | `driver-staging` | is a signed `blackwall_flt.sys` staged in Program Files? |
 //! | `isolation-state` | did a previous run leave the host isolated? |
 //! | `retention` | are the logs and the quarantine within their long-run budget? |
@@ -168,6 +168,13 @@ pub struct DoctorEnv {
     pub platform: String,
     /// Whether this process holds an elevated token.
     pub elevated: bool,
+    /// What the SCM said about the installed `BlackWall` service when this run began.
+    ///
+    /// A standard-user doctor cannot open the `Kernel-Process` ETW session or write into
+    /// `%ProgramData%\BlackWall` itself — the LocalSystem service owns both. This says whether
+    /// that service is actually running, so the checks can report its state instead of this
+    /// process's token (`ServiceState::NotEvaluated` off Windows and in synthetic environments).
+    pub service_state: ServiceState,
     /// Data root (`%ProgramData%\BlackWall`).
     pub data_dir: PathBuf,
     /// `blackwall_intel.db`.
@@ -221,6 +228,7 @@ impl DoctorEnv {
         Self {
             platform: std::env::consts::OS.to_string(),
             elevated: authz::process_is_elevated(),
+            service_state: query_service_state(),
             data_dir: data_dir.clone(),
             intel_db: intel_dir.join(blackwall_intel::DB_FILE_NAME),
             rules_root: intel_dir.join(blackwall_intel::RULES_SUBDIR),
@@ -243,6 +251,150 @@ impl DoctorEnv {
     /// `true` when the checks run on Windows (kernel/ETW/ACL checks are meaningful).
     pub fn is_windows(&self) -> bool {
         self.platform.eq_ignore_ascii_case("windows")
+    }
+}
+
+/// What the SCM says about the installed `BlackWall` service when the doctor starts.
+///
+/// The doctor is often a standard-user process (the tray runs it without elevation), and such
+/// a process can neither open the `Kernel-Process` ETW session nor write into
+/// `%ProgramData%\BlackWall` — and it does not need to: the LocalSystem service owns both.
+/// This is the "is that service running" half of the question; the service's own log is the
+/// other half ([`etw_log_state`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServiceState {
+    /// The service exists and its state is `SERVICE_RUNNING`.
+    Running,
+    /// Installed but not running (`stopped`, `start pending`, …).
+    NotRunning { label: String },
+    /// No service of this name is registered on the host.
+    NotInstalled,
+    /// This platform has no SCM to ask (Linux hosts and synthetic test environments).
+    NotEvaluated,
+    /// The SCM could not be asked, and why.
+    Unknown { detail: String },
+}
+
+/// Turns the SCM's `dwCurrentState` into a [`ServiceState`].
+///
+/// The numbers are the `SERVICE_*` constants (`SERVICE_STOPPED = 1` … `SERVICE_RUNNING = 4`,
+/// `SERVICE_CONTINUE_PENDING = 8`). Kept as plain numbers so the table is tested on Linux.
+pub fn service_state_from_scm(current_state: u32) -> ServiceState {
+    match current_state {
+        4 => ServiceState::Running,
+        1 => ServiceState::NotRunning {
+            label: "stopped".to_string(),
+        },
+        2 => ServiceState::NotRunning {
+            label: "start pending".to_string(),
+        },
+        3 => ServiceState::NotRunning {
+            label: "stop pending".to_string(),
+        },
+        5 => ServiceState::NotRunning {
+            label: "continue pending".to_string(),
+        },
+        6 => ServiceState::NotRunning {
+            label: "pause pending".to_string(),
+        },
+        7 => ServiceState::NotRunning {
+            label: "paused".to_string(),
+        },
+        other => ServiceState::Unknown {
+            detail: format!("the SCM reported state {other}"),
+        },
+    }
+}
+
+/// Reads the SCM state of `BlackWall`.
+///
+/// Interactive users hold `SERVICE_QUERY_STATUS` on a service created with the default service
+/// descriptor, so a standard-user doctor gets a real answer here without elevation.
+#[cfg(windows)]
+pub fn query_service_state() -> ServiceState {
+    service_query::query()
+}
+
+/// No SCM outside Windows.
+#[cfg(not(windows))]
+pub fn query_service_state() -> ServiceState {
+    ServiceState::NotEvaluated
+}
+
+#[cfg(windows)]
+mod service_query {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::ERROR_SERVICE_DOES_NOT_EXIST;
+    use windows::Win32::System::Services::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, SC_MANAGER_CONNECT,
+        SC_STATUS_PROCESS_INFO, SERVICE_QUERY_STATUS, SERVICE_STATUS_PROCESS,
+    };
+
+    use super::{service_state_from_scm, ServiceState};
+    use crate::scm_hardening::SERVICE_NAME;
+
+    pub fn query() -> ServiceState {
+        let wide: Vec<u16> = SERVICE_NAME
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: every handle opened here is closed before returning, and the status struct
+        // is a local the SCM writes into with the size we pass.
+        unsafe {
+            let manager = match OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) {
+                Ok(handle) => handle,
+                Err(err) => {
+                    return ServiceState::Unknown {
+                        detail: format!("cannot open the SCM: {err}"),
+                    }
+                }
+            };
+            let service = match OpenServiceW(manager, PCWSTR(wide.as_ptr()), SERVICE_QUERY_STATUS) {
+                Ok(handle) => handle,
+                Err(err) => {
+                    let _ = CloseServiceHandle(manager);
+                    if err.code().0 as u32 & 0xFFFF == ERROR_SERVICE_DOES_NOT_EXIST.0 & 0xFFFF {
+                        return ServiceState::NotInstalled;
+                    }
+                    return ServiceState::Unknown {
+                        detail: format!("cannot open the {SERVICE_NAME} service: {err}"),
+                    };
+                }
+            };
+            let mut status = SERVICE_STATUS_PROCESS::default();
+            let buffer = std::slice::from_raw_parts_mut(
+                (&mut status as *mut SERVICE_STATUS_PROCESS).cast::<u8>(),
+                std::mem::size_of::<SERVICE_STATUS_PROCESS>(),
+            );
+            let mut needed = 0u32;
+            let result =
+                QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO, Some(buffer), &mut needed);
+            let _ = CloseServiceHandle(service);
+            let _ = CloseServiceHandle(manager);
+            if result.is_err() {
+                return ServiceState::Unknown {
+                    detail: format!("QueryServiceStatusEx({SERVICE_NAME}) failed: {result:?}"),
+                };
+            }
+            service_state_from_scm(status.dwCurrentState.0)
+        }
+    }
+}
+
+/// One sentence about the service's SCM state, shared by the checks that report it.
+fn service_state_sentence(state: &ServiceState) -> String {
+    match state {
+        ServiceState::Running => "the SCM reports the BlackWall service is running".to_string(),
+        ServiceState::NotRunning { label } => {
+            format!("the SCM reports the BlackWall service is {label}")
+        }
+        ServiceState::NotInstalled => "no BlackWall service is installed on this host".to_string(),
+        ServiceState::NotEvaluated => {
+            "the SCM service state was not evaluated on this platform".to_string()
+        }
+        ServiceState::Unknown { detail } => {
+            format!("the SCM service state could not be read ({detail})")
+        }
     }
 }
 
@@ -1016,24 +1168,435 @@ fn check_kernel_port(env: &DoctorEnv) -> CheckResult {
     }
 }
 
-/// 2. ETW real-time session precondition.
+/// How much of the end of one service log file the ETW check reads. The rotation threshold is
+/// 8 MiB and the service keeps three rotated slots, so 32 MiB covers everything the logger can
+/// hold even when it has not rotated yet.
+const ETW_LOG_SCAN_BYTES: u64 = 32 * 1024 * 1024;
+/// How recently the service log must have been written for its ETW lines to count as "now".
+///
+/// The service writes `etw_stats` every 10 s while its detection loop runs (even when ETW is
+/// off), so a file untouched for two minutes is not being written by a running service loop.
+const ETW_LOG_FRESH_WINDOW_MS: u64 = 120_000;
+
+/// What the service's own log says about its ETW session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EtwLogState {
+    /// The newest state line is `etw_started` / `etw_restarted` and the active log is recent.
+    Running {
+        event: &'static str,
+        stats: Option<String>,
+        age_ms: u64,
+    },
+    /// The newest state line is `etw_unavailable`.
+    Unavailable { detail: String },
+    /// The newest state line is `etw_disabled` (`--no-etw`).
+    Disabled { reason: String },
+    /// The newest lifecycle line is `shutdown`: the last service run ended cleanly.
+    Stopped,
+    /// `etw_started` exists, but the log is older than [`ETW_LOG_FRESH_WINDOW_MS`].
+    Stale { event: &'static str, age_ms: u64 },
+    /// No usable evidence: no log, unreadable, or no ETW state line in the scanned tail.
+    Unknown { reason: String },
+}
+
+/// The newest ETW state carried by one scanned log chunk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EtwLogFinding {
+    Running {
+        event: &'static str,
+        stats: Option<String>,
+    },
+    Unavailable {
+        detail: String,
+    },
+    Disabled {
+        reason: String,
+    },
+    Stopped,
+}
+
+/// Reads the service log (and its rotated slots) from newest to oldest and answers what the
+/// service itself last recorded about its ETW session.
+fn etw_log_state(log_file: Option<&Path>, now_ms: u64) -> EtwLogState {
+    let Some(active) = log_file else {
+        return EtwLogState::Unknown {
+            reason: "no service log is configured for this run".to_string(),
+        };
+    };
+    let metadata = match std::fs::metadata(active) {
+        Ok(metadata) => metadata,
+        Err(err) => {
+            return EtwLogState::Unknown {
+                reason: format!(
+                    "the service log at {} cannot be read ({err})",
+                    active.display()
+                ),
+            }
+        }
+    };
+    if !metadata.is_file() {
+        return EtwLogState::Unknown {
+            reason: format!("{} is not a regular file", active.display()),
+        };
+    }
+    let age_ms = modified_age_ms(&metadata, now_ms);
+    let mut candidates = vec![active.to_path_buf()];
+    let keep = blackwall_core::retention::RetentionPolicy::default().log_keep;
+    for slot in 1..=keep {
+        candidates.push(blackwall_core::retention::slot_path(active, slot));
+    }
+    for candidate in candidates {
+        let text = match read_log_tail(&candidate, ETW_LOG_SCAN_BYTES) {
+            Ok(Some(text)) => text,
+            Ok(None) => continue,
+            Err(reason) => {
+                return EtwLogState::Unknown {
+                    reason: format!(
+                        "the service log at {} cannot be read ({reason})",
+                        candidate.display()
+                    ),
+                }
+            }
+        };
+        let Some(finding) = scan_etw_log(&text) else {
+            continue;
+        };
+        return match finding {
+            EtwLogFinding::Running { event, stats } => {
+                if age_ms <= ETW_LOG_FRESH_WINDOW_MS {
+                    EtwLogState::Running {
+                        event,
+                        stats,
+                        age_ms,
+                    }
+                } else {
+                    EtwLogState::Stale { event, age_ms }
+                }
+            }
+            EtwLogFinding::Unavailable { detail } => EtwLogState::Unavailable { detail },
+            EtwLogFinding::Disabled { reason } => EtwLogState::Disabled { reason },
+            EtwLogFinding::Stopped => EtwLogState::Stopped,
+        };
+    }
+    EtwLogState::Unknown {
+        reason: format!(
+            "the service log at {} has no etw_started / etw_unavailable / etw_disabled line (last write {})",
+            active.display(),
+            describe_age(age_ms)
+        ),
+    }
+}
+
+/// Milliseconds since `metadata` was last written, never negative.
+fn modified_age_ms(metadata: &std::fs::Metadata, now_ms: u64) -> u64 {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| now_ms.saturating_sub(duration.as_millis() as u64))
+        .unwrap_or(0)
+}
+
+/// Reads at most `max_bytes` from the end of `path`.
+///
+/// `Ok(None)` is "no such file", a link is refused like every other diagnostic read, and when
+/// the budget starts mid-file the first fragment line is dropped so a half line is never mistaken
+/// for a log event.
+fn read_log_tail(path: &Path, max_bytes: u64) -> Result<Option<String>, String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    match blackwall_core::links::link_at(path) {
+        Ok(Some(kind)) => {
+            return Err(format!(
+                "{}: a {} is not followed",
+                path.display(),
+                kind.name()
+            ))
+        }
+        Ok(None) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.to_string()),
+    }
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.to_string()),
+    };
+    let len = file.metadata().map_err(|err| err.to_string())?.len();
+    let start = len.saturating_sub(max_bytes);
+    if start > 0 {
+        file.seek(SeekFrom::Start(start))
+            .map_err(|err| err.to_string())?;
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|err| err.to_string())?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    if start == 0 {
+        return Ok(Some(text));
+    }
+    match text.find('\n') {
+        Some(offset) => Ok(Some(text[offset + 1..].to_string())),
+        None => Ok(None),
+    }
+}
+
+/// Scans a chunk from its newest line backwards: the first state-changing line wins, and the
+/// newest `etw_stats` line above it becomes the counter summary.
+fn scan_etw_log(text: &str) -> Option<EtwLogFinding> {
+    let mut stats: Option<String> = None;
+    for line in text.lines().rev() {
+        let Some(event) = log_event_name(line) else {
+            continue;
+        };
+        match event {
+            "etw_started" => {
+                return Some(EtwLogFinding::Running {
+                    event: "etw_started",
+                    stats,
+                })
+            }
+            "etw_restarted" => {
+                return Some(EtwLogFinding::Running {
+                    event: "etw_restarted",
+                    stats,
+                })
+            }
+            "etw_unavailable" => {
+                return Some(EtwLogFinding::Unavailable {
+                    detail: log_field(line, "detail").unwrap_or_else(|| "no detail".to_string()),
+                })
+            }
+            "etw_disabled" => {
+                return Some(EtwLogFinding::Disabled {
+                    reason: log_field(line, "reason").unwrap_or_else(|| "--no-etw".to_string()),
+                })
+            }
+            "shutdown" => return Some(EtwLogFinding::Stopped),
+            "etw_stats" if stats.is_none() => stats = summarize_etw_stats(line),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The event name from one `[svc] ... msg="event" ...` line.
+fn log_event_name(line: &str) -> Option<&str> {
+    let needle = "msg=\"";
+    let start = line.find(needle)? + needle.len();
+    let rest = &line[start..];
+    let end = rest.find('"').unwrap_or(rest.len());
+    Some(&rest[..end])
+}
+
+/// One `key=value` or `key="value with spaces"` field from a log line.
+fn log_field(line: &str, key: &str) -> Option<String> {
+    let needle = format!("{key}=");
+    let mut from = 0usize;
+    while let Some(offset) = line[from..].find(&needle) {
+        let at = from + offset;
+        if at == 0 || line.as_bytes()[at - 1] == b' ' {
+            let rest = &line[at + needle.len()..];
+            if let Some(quoted) = rest.strip_prefix('"') {
+                let end = quoted.find('"').unwrap_or(quoted.len());
+                return Some(quoted[..end].to_string());
+            }
+            let end = rest.find(' ').unwrap_or(rest.len());
+            return Some(rest[..end].to_string());
+        }
+        from = at + needle.len();
+    }
+    None
+}
+
+/// `pushed=… attributed=… tracked_objects=…` from an `etw_stats` line.
+fn summarize_etw_stats(line: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    for key in ["pushed", "attributed", "tracked_objects"] {
+        if let Some(value) = log_field(line, key) {
+            parts.push(format!("{key}={value}"));
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
+}
+
+/// 2. ETW real-time session.
+///
+/// Elevated: the precondition text the doctor has always reported (it can open a session).
+/// Standard user: this process cannot open the `Kernel-Process` session, and does not have to —
+/// the LocalSystem service owns the session that actually captures telemetry. The check then
+/// reports the service's own state (SCM) and the service's own log (`etw_started`, `etw_stats`,
+/// `etw_unavailable`, `etw_disabled`, `shutdown`), so a healthy service is a PASS instead of a
+/// false FAIL about the doctor's token:
+///
+/// | service state | service log | status |
+/// | :--- | :--- | :--- |
+/// | running | `etw_started`/`etw_restarted`, log written within 2 min | PASS |
+/// | running | `etw_unavailable` | FAIL — telemetry really is down |
+/// | running | `etw_disabled` or nothing recent | WARN — cannot confirm without elevation |
+/// | stopped / not installed / unknown | any | WARN — nothing is capturing ETW right now (or unknown) |
 fn check_etw(env: &DoctorEnv) -> CheckResult {
+    const ID: &str = "etw";
+    const TITLE: &str = "ETW telemetry";
+    const ELEVATED_HINT: &str = r#"run from an elevated prompt: Start-Process blackwall-svc -Verb RunAs -ArgumentList "--doctor""#;
+
     if !env.is_windows() {
-        return CheckResult::warn("etw", "ETW telemetry", "not evaluated: ETW is Windows-only");
+        return CheckResult::warn(ID, TITLE, "not evaluated: ETW is Windows-only");
     }
     if env.elevated {
-        CheckResult::pass(
-            "etw",
-            "ETW telemetry",
+        return CheckResult::pass(
+            ID,
+            TITLE,
             "elevated token: the Kernel-Process / Kernel-File real-time session can be opened (the service logs etw_started)",
+        );
+    }
+
+    let log = etw_log_state(env.log_file.as_deref(), now_ms());
+    let log_line = |event: &str, stats: &Option<String>, age_ms: u64| {
+        format!(
+            "the service log shows {event}{} (last write {})",
+            stats
+                .as_deref()
+                .map(|stats| format!(" and etw_stats {stats}"))
+                .unwrap_or_default(),
+            describe_age(age_ms)
         )
-    } else {
-        CheckResult::fail(
-            "etw",
-            "ETW telemetry",
-            "not elevated: opening a Kernel-Process real-time session needs Administrator",
+    };
+
+    match log {
+        EtwLogState::Running {
+            event,
+            stats,
+            age_ms,
+        } => {
+            let evidence = log_line(event, &stats, age_ms);
+            match &env.service_state {
+                ServiceState::Running => CheckResult::pass(
+                    ID,
+                    TITLE,
+                    format!(
+                        "the BlackWall service is running; {evidence}; this diagnostic process is not elevated, so it skipped opening its own Kernel-Process session — the service's LocalSystem session is the one that captures telemetry"
+                    ),
+                ),
+                ServiceState::NotEvaluated | ServiceState::Unknown { .. } => CheckResult::pass(
+                    ID,
+                    TITLE,
+                    format!(
+                        "{}; {evidence}; this diagnostic process is not elevated, so it skipped its own ETW open — the service's own log is the evidence",
+                        service_state_sentence(&env.service_state)
+                    ),
+                ),
+                other => CheckResult::warn(
+                    ID,
+                    TITLE,
+                    format!(
+                        "{}; {evidence} — start the service or run the doctor elevated to confirm the ETW session",
+                        service_state_sentence(other)
+                    ),
+                )
+                .with_remediation(ELEVATED_HINT),
+            }
+        }
+        EtwLogState::Unavailable { detail } => match &env.service_state {
+            ServiceState::Running => CheckResult::fail(
+                ID,
+                TITLE,
+                format!(
+                    "the BlackWall service is running, but the newest ETW line in its log is etw_unavailable ({detail}): the Kernel-Process / Kernel-File session is not being captured, so kernel telemetry is down"
+                ),
+            )
+            .with_remediation(
+                "check the service log, then restart the service; to inspect ETW directly from this process, run the doctor from an elevated prompt: Start-Process blackwall-svc -Verb RunAs -ArgumentList \"--doctor\"",
+            ),
+            other => CheckResult::warn(
+                ID,
+                TITLE,
+                format!(
+                    "{}; its log's newest ETW line is etw_unavailable ({detail})",
+                    service_state_sentence(other)
+                ),
+            )
+            .with_remediation(ELEVATED_HINT),
+        },
+        EtwLogState::Disabled { reason } => CheckResult::warn(
+            ID,
+            TITLE,
+            format!(
+                "the service is configured with ETW disabled (etw_disabled: {reason}): only the user-mode watcher and the decoys are running; this non-elevated diagnostic process cannot open a Kernel-Process session itself"
+            ),
         )
-        .with_remediation(r#"run from an elevated prompt: Start-Process blackwall-svc -Verb RunAs -ArgumentList "--doctor""#)
+        .with_remediation(
+            "remove `--no-etw` from the service command line and restart it to restore the Kernel-Process / Kernel-File telemetry",
+        ),
+        EtwLogState::Stopped => match &env.service_state {
+            ServiceState::Running => CheckResult::warn(
+                ID,
+                TITLE,
+                "the SCM reports the BlackWall service is running, but its service log ends with shutdown — run the doctor elevated to check the ETW session directly",
+            )
+            .with_remediation(ELEVATED_HINT),
+            other => CheckResult::warn(
+                ID,
+                TITLE,
+                format!(
+                    "{}; its service log ends with shutdown, so no ETW session is being captured right now (this non-elevated diagnostic process cannot open one itself)",
+                    service_state_sentence(other)
+                ),
+            )
+            .with_remediation(
+                "start the service from an elevated prompt (`net start BlackWall`) and run the doctor again",
+            ),
+        },
+        EtwLogState::Stale { event, age_ms } => CheckResult::warn(
+            ID,
+            TITLE,
+            format!(
+                "{}; the service log's newest ETW line is {event}, but the log was last written {} (older than {} minutes): a running service writes etw_stats every 10 s, so this log does not confirm an ETW session right now",
+                service_state_sentence(&env.service_state),
+                describe_age(age_ms),
+                ETW_LOG_FRESH_WINDOW_MS / 60_000
+            ),
+        )
+        .with_remediation(ELEVATED_HINT),
+        EtwLogState::Unknown { reason } => {
+            let (detail, remediation) = match &env.service_state {
+                ServiceState::NotRunning { label } => (
+                    format!(
+                        "the BlackWall service is {label}; {reason}; this non-elevated diagnostic process cannot open a Kernel-Process session itself"
+                    ),
+                    format!(
+                        "start the service from an elevated prompt: `net start BlackWall` (then run the doctor again), or {ELEVATED_HINT}"
+                    ),
+                ),
+                ServiceState::NotInstalled => (
+                    format!(
+                        "no BlackWall service is installed on this host; {reason}; a non-elevated diagnostic process cannot open a Kernel-Process session itself"
+                    ),
+                    "install BlackWall (the MSI registers and starts the service), or run the doctor from an elevated prompt: Start-Process blackwall-svc -Verb RunAs -ArgumentList \"--doctor\"".to_string(),
+                ),
+                ServiceState::Running => (
+                    format!(
+                        "the BlackWall service is running, but {reason}; a non-elevated diagnostic process cannot open the session itself to check directly"
+                    ),
+                    ELEVATED_HINT.to_string(),
+                ),
+                ServiceState::Unknown { detail } => (
+                    format!("the SCM service state could not be read ({detail}); {reason}"),
+                    ELEVATED_HINT.to_string(),
+                ),
+                ServiceState::NotEvaluated => (
+                    format!(
+                        "the SCM service state was not evaluated here; {reason}; a non-elevated diagnostic process cannot open a Kernel-Process session itself"
+                    ),
+                    ELEVATED_HINT.to_string(),
+                ),
+            };
+            CheckResult::warn(ID, TITLE, detail).with_remediation(remediation)
+        }
     }
 }
 
@@ -1445,32 +2008,67 @@ fn check_font(env: &DoctorEnv) -> CheckResult {
     .with_remediation("install the Korean language pack so %WINDIR%\\Fonts\\malgun.ttf exists")
 }
 
-/// 6. Data directory permissions and decoy integrity.
-fn check_data_dir(env: &DoctorEnv) -> CheckResult {
-    let mut problems = Vec::new();
+/// What the doctor's own write probe of `%ProgramData%\BlackWall` found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DataDirWrite {
+    /// The probe file was created and removed.
+    Writable,
+    /// The folder refused the probe with access denied while this run is a standard-user
+    /// Windows process: `%ProgramData%\BlackWall` is SYSTEM/Administrators full and Users
+    /// read-only by design (hardening wave 12), so the refusal says nothing is wrong here.
+    SkippedNotElevated { error: String },
+    /// The folder cannot be created or written for a reason that is a real fault.
+    Unavailable { detail: String },
+}
 
-    let mut writable = true;
-    if let Err(err) = std::fs::create_dir_all(&env.data_dir) {
-        writable = false;
-        problems.push(format!(
-            "{} cannot be created: {err}",
-            env.data_dir.display()
-        ));
+/// A write-probe error on Windows from a standard-user process is the folder's design, not a
+/// fault: every other combination (elevated, non-Windows, a different error) is a problem.
+fn classify_data_dir_write_error(env: &DoctorEnv, err: &std::io::Error) -> DataDirWrite {
+    if env.is_windows() && !env.elevated && err.kind() == std::io::ErrorKind::PermissionDenied {
+        DataDirWrite::SkippedNotElevated {
+            error: err.to_string(),
+        }
     } else {
-        let probe = env
-            .data_dir
-            .join(format!(".doctor-probe-{}", std::process::id()));
-        match std::fs::write(&probe, b"blackwall") {
-            Ok(()) => {
-                let _ = std::fs::remove_file(&probe);
-            }
-            Err(err) => {
-                writable = false;
-                problems.push(format!("{} is not writable: {err}", env.data_dir.display()));
-            }
+        DataDirWrite::Unavailable {
+            detail: format!("{} is not writable: {err}", env.data_dir.display()),
         }
     }
+}
 
+/// Creates the data folder if missing and writes (then removes) a probe file in it.
+fn probe_data_dir_write(env: &DoctorEnv) -> DataDirWrite {
+    if let Err(err) = std::fs::create_dir_all(&env.data_dir) {
+        return DataDirWrite::Unavailable {
+            detail: format!("{} cannot be created: {err}", env.data_dir.display()),
+        };
+    }
+    let probe = env
+        .data_dir
+        .join(format!(".doctor-probe-{}", std::process::id()));
+    match std::fs::write(&probe, b"blackwall") {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&probe);
+            DataDirWrite::Writable
+        }
+        Err(err) => classify_data_dir_write_error(env, &err),
+    }
+}
+
+/// 6. Data directory permissions and decoy integrity.
+///
+/// A standard user cannot write into `%ProgramData%\BlackWall` on purpose (wave 12), so the
+/// write probe is skipped for a non-elevated Windows run rather than reported as a broken
+/// folder; the verdict then comes from what is still readable (the decoys and the watchdog
+/// health) plus whether the service that owns the folder is running. An elevated process that
+/// is refused, or any other error, is still a FAIL.
+fn check_data_dir(env: &DoctorEnv) -> CheckResult {
+    let write = probe_data_dir_write(env);
+    check_data_dir_with(env, write)
+}
+
+/// The data-folder verdict for a given write-probe result, split out so the standard-user skip
+/// is tested on any platform without needing an ACL-restricted folder.
+fn check_data_dir_with(env: &DoctorEnv, write: DataDirWrite) -> CheckResult {
     // Decoy integrity: the four canonical decoys must exist in every watch folder and
     // still hold their pristine bytes. A decoy whose content changed is evidence, not a
     // configuration error, so it is a WARN.
@@ -1493,20 +2091,42 @@ fn check_data_dir(env: &DoctorEnv) -> CheckResult {
         }
     }
 
-    if !writable {
-        return CheckResult::fail("data-dir", "data directory", problems.join("; "))
-            .with_remediation(
-                "grant SYSTEM and Administrators full control of %ProgramData%\\BlackWall (the installer does this)",
-            );
+    if let DataDirWrite::Unavailable { detail } = &write {
+        return CheckResult::fail("data-dir", "data directory", detail.clone()).with_remediation(
+            "grant SYSTEM and Administrators full control of %ProgramData%\\BlackWall (the installer does this)",
+        );
     }
 
-    let mut detail = format!(
-        "{} is writable; {}/{} decoys intact in {} watch folder(s)",
-        env.data_dir.display(),
-        total - missing.len() - modified.len(),
-        total,
-        env.watch_dirs.len()
-    );
+    let skipped_error = match &write {
+        DataDirWrite::Writable => None,
+        DataDirWrite::SkippedNotElevated { error } => Some(error.as_str()),
+        DataDirWrite::Unavailable { .. } => unreachable!("handled above"),
+    };
+    let service_running = env.service_state == ServiceState::Running;
+
+    let mut detail = match skipped_error {
+        Some(error) => {
+            let state = if service_running {
+                "; the BlackWall service is running".to_string()
+            } else {
+                format!("; {}", service_state_sentence(&env.service_state))
+            };
+            format!(
+                "{} exists; this non-elevated diagnostic process cannot write to it ({error}), so the write probe was skipped — the folder is SYSTEM/Administrators-writable and Users read-only by design{state}; {}/{} decoys intact in {} watch folder(s)",
+                env.data_dir.display(),
+                total - missing.len() - modified.len(),
+                total,
+                env.watch_dirs.len()
+            )
+        }
+        None => format!(
+            "{} is writable; {}/{} decoys intact in {} watch folder(s)",
+            env.data_dir.display(),
+            total - missing.len() - modified.len(),
+            total,
+            env.watch_dirs.len()
+        ),
+    };
     if !missing.is_empty() {
         detail.push_str(&format!(
             "; {} decoy(s) missing (deployed at service start-up)",
@@ -1544,13 +2164,27 @@ fn check_data_dir(env: &DoctorEnv) -> CheckResult {
         }
     }
 
-    if modified.is_empty() && missing.is_empty() && !watchdog_warn {
-        CheckResult::pass("data-dir", "data directory", detail)
-    } else {
-        CheckResult::warn("data-dir", "data directory", detail).with_remediation(
+    if !modified.is_empty() || !missing.is_empty() || watchdog_warn {
+        return CheckResult::warn("data-dir", "data directory", detail).with_remediation(
             "start the service once so it deploys the decoys; a changed decoy means something wrote to it (check the quarantine folder)",
-        )
+        );
     }
+    if skipped_error.is_some() && !service_running {
+        let remediation = match &env.service_state {
+            ServiceState::NotRunning { .. } => {
+                "start the BlackWall service (`net start BlackWall` from an elevated prompt); the write probe is skipped only because this diagnostic process is not elevated".to_string()
+            }
+            ServiceState::NotInstalled => {
+                "install BlackWall (the MSI creates the data folder and locks it to SYSTEM/Administrators), or run the doctor from an elevated prompt".to_string()
+            }
+            _ => {
+                "check that the BlackWall service is running, or run the doctor from an elevated prompt to verify the data folder's write access".to_string()
+            }
+        };
+        return CheckResult::warn("data-dir", "data directory", detail)
+            .with_remediation(remediation);
+    }
+    CheckResult::pass("data-dir", "data directory", detail)
 }
 
 /// How long a self-exit stays worth a WARN: long enough to cover the backoff and the breaker.
@@ -2704,6 +3338,7 @@ mod tests {
         DoctorEnv {
             platform: "unix".to_string(),
             elevated: false,
+            service_state: ServiceState::NotEvaluated,
             data_dir: data.clone(),
             intel_db: data.join("intel").join(blackwall_intel::DB_FILE_NAME),
             rules_root: data.join("intel").join(blackwall_intel::RULES_SUBDIR),
@@ -3336,6 +3971,7 @@ mod tests {
         let env = DoctorEnv {
             platform: "unix".to_string(),
             elevated: false,
+            service_state: ServiceState::NotEvaluated,
             data_dir: blocker.clone(),
             intel_db: blocker.join("intel").join(blackwall_intel::DB_FILE_NAME),
             rules_root: blocker.join("intel").join(blackwall_intel::RULES_SUBDIR),
@@ -3396,16 +4032,384 @@ mod tests {
             "{port:?}"
         );
 
+        // A standard-user doctor with no service state and no service log cannot open ETW
+        // itself and has nothing else to go on: that is a WARN, not a FAIL about its token.
         env.elevated = false;
         let report = check_all(&env);
         let not_elevated = find(&report, "etw");
-        assert_eq!(not_elevated.status, CheckStatus::Fail);
+        assert_eq!(not_elevated.status, CheckStatus::Warn, "{not_elevated:?}");
+        assert!(
+            not_elevated.detail.contains("non-elevated"),
+            "{not_elevated:?}"
+        );
         assert!(not_elevated
             .remediation
             .as_deref()
             .unwrap_or("")
             .contains("RunAs"));
 
+        std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
+    }
+
+    /// A synthetic service log in the exact shape the logger writes.
+    fn write_service_log(path: &Path, lines: &[&str]) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("log dir");
+        }
+        std::fs::write(path, format!("{}\n", lines.join("\n"))).expect("log");
+    }
+
+    fn set_log_age(path: &Path, age: std::time::Duration) {
+        let file = std::fs::File::options()
+            .write(true)
+            .open(path)
+            .expect("open log");
+        file.set_times(std::fs::FileTimes::new().set_modified(std::time::SystemTime::now() - age))
+            .expect("set mtime");
+    }
+
+    fn standard_user_windows_env(name: &str, state: ServiceState) -> DoctorEnv {
+        let mut env = healthy_env(name);
+        env.platform = "windows".to_string();
+        env.elevated = false;
+        env.service_state = state;
+        env
+    }
+
+    #[test]
+    fn scm_states_map_to_the_service_state_table() {
+        assert_eq!(service_state_from_scm(4), ServiceState::Running);
+        assert_eq!(
+            service_state_from_scm(1),
+            ServiceState::NotRunning {
+                label: "stopped".to_string()
+            }
+        );
+        assert!(matches!(
+            service_state_from_scm(2),
+            ServiceState::NotRunning { .. }
+        ));
+        assert!(matches!(
+            service_state_from_scm(99),
+            ServiceState::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn a_standard_user_doctor_credits_the_running_services_etw_session() {
+        let mut env = standard_user_windows_env("etw-service-ok", ServiceState::Running);
+        let log = env.data_dir.join("logs").join("blackwall-svc.log");
+        write_service_log(
+            &log,
+            &[
+                r#"[svc] t=0.100s level=info msg="etw_started" session=BlackWall-Watch providers="Microsoft-Windows-Kernel-Process, Microsoft-Windows-Kernel-File" file_keywords=0x10"#,
+                r#"[svc] t=0.400s level=info msg="ready" watch_dirs=1"#,
+                r#"[svc] t=10.000s level=info msg="etw_stats" pushed=1351824 dropped=0 attributed=75717 canary_writes=0 tracked_objects=2418"#,
+            ],
+        );
+        env.log_file = Some(log);
+
+        let check = check_etw(&env);
+        assert_eq!(check.status, CheckStatus::Pass, "{check:?}");
+        assert!(check.detail.contains("etw_started"), "{}", check.detail);
+        assert!(check.detail.contains("pushed=1351824"), "{}", check.detail);
+        assert!(check.detail.contains("not elevated"), "{}", check.detail);
+        assert!(
+            check.detail.contains("service is running"),
+            "{}",
+            check.detail
+        );
+        assert!(check.remediation.is_none(), "{check:?}");
+
+        let report = check_all(&env);
+        assert_eq!(find(&report, "etw").status, CheckStatus::Pass);
+        assert_eq!(find(&report, "etw").detail, check.detail);
+
+        std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
+    }
+
+    #[test]
+    fn a_running_service_whose_log_says_etw_unavailable_fails() {
+        let mut env = standard_user_windows_env("etw-down", ServiceState::Running);
+        let log = env.data_dir.join("logs").join("blackwall-svc.log");
+        write_service_log(
+            &log,
+            &[
+                r#"[svc] t=0.100s level=info msg="etw_started" session=BlackWall-Watch"#,
+                r#"[svc] t=12.000s level=warn msg="etw_unavailable" detail="EtwNativeError(AccessDenied)""#,
+                r#"[svc] t=20.000s level=info msg="etw_stats" pushed=0 dropped=0 attributed=0 canary_writes=0 tracked_objects=0"#,
+            ],
+        );
+        env.log_file = Some(log);
+
+        let check = check_etw(&env);
+        assert_eq!(check.status, CheckStatus::Fail, "{check:?}");
+        assert!(check.detail.contains("etw_unavailable"), "{}", check.detail);
+        assert!(check.detail.contains("AccessDenied"), "{}", check.detail);
+        assert!(check.remediation.is_some(), "{check:?}");
+        std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
+    }
+
+    #[test]
+    fn the_newest_etw_line_wins_and_a_restart_recovers() {
+        let text = concat!(
+            "[svc] t=1.0s level=info msg=\"etw_started\"\n",
+            "[svc] t=5.0s level=warn msg=\"etw_unavailable\" detail=\"EtwNativeError(AlreadyExist)\"\n",
+            "[svc] t=130.0s level=warn msg=\"etw_restarted\" reason=\"no_records_or_not_running\"\n",
+            "[svc] t=140.0s level=info msg=\"etw_stats\" pushed=12 dropped=0 attributed=3 canary_writes=0 tracked_objects=4\n",
+        );
+        match scan_etw_log(text) {
+            Some(EtwLogFinding::Running { event, stats }) => {
+                assert_eq!(event, "etw_restarted");
+                assert_eq!(
+                    stats.as_deref(),
+                    Some("pushed=12 attributed=3 tracked_objects=4")
+                );
+            }
+            other => panic!("expected a running session: {other:?}"),
+        }
+        let ended = concat!(
+            "[svc] t=0.1s level=info msg=\"etw_started\"\n",
+            "[svc] t=9.0s level=info msg=\"shutdown\" reason=stop_requested\n",
+        );
+        assert_eq!(scan_etw_log(ended), Some(EtwLogFinding::Stopped));
+        assert_eq!(scan_etw_log("not a service log\n"), None);
+    }
+
+    #[test]
+    fn a_stopped_service_is_a_warning_for_a_standard_user_doctor() {
+        let mut env = standard_user_windows_env(
+            "etw-stopped",
+            ServiceState::NotRunning {
+                label: "stopped".to_string(),
+            },
+        );
+        let log = env.data_dir.join("logs").join("blackwall-svc.log");
+        write_service_log(
+            &log,
+            &[
+                r#"[svc] t=0.100s level=info msg="etw_started" session=BlackWall-Watch"#,
+                r#"[svc] t=9.000s level=info msg="shutdown" reason=stop_requested"#,
+            ],
+        );
+        env.log_file = Some(log);
+
+        let check = check_etw(&env);
+        assert_eq!(check.status, CheckStatus::Warn, "{check:?}");
+        assert!(check.detail.contains("stopped"), "{}", check.detail);
+        assert!(check.detail.contains("shutdown"), "{}", check.detail);
+        std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
+    }
+
+    #[test]
+    fn a_stale_or_missing_log_never_passes_and_never_fails_by_itself() {
+        let mut env = standard_user_windows_env("etw-stale", ServiceState::Running);
+        let log = env.data_dir.join("logs").join("blackwall-svc.log");
+        write_service_log(
+            &log,
+            &[
+                r#"[svc] t=0.100s level=info msg="etw_started" session=BlackWall-Watch"#,
+                r#"[svc] t=10.000s level=info msg="etw_stats" pushed=1 dropped=0 attributed=0 canary_writes=0 tracked_objects=1"#,
+            ],
+        );
+        set_log_age(&log, std::time::Duration::from_secs(600));
+        env.log_file = Some(log);
+
+        let stale = check_etw(&env);
+        assert_eq!(stale.status, CheckStatus::Warn, "{stale:?}");
+        assert!(stale.detail.contains("older than"), "{}", stale.detail);
+        assert!(stale.remediation.is_some(), "{stale:?}");
+
+        env.log_file = None;
+        let missing = check_etw(&env);
+        assert_eq!(missing.status, CheckStatus::Warn, "{missing:?}");
+        assert!(
+            missing.detail.contains("no service log"),
+            "{}",
+            missing.detail
+        );
+        std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
+    }
+
+    #[test]
+    fn a_service_running_with_etw_disabled_is_a_warning_with_the_flag_named() {
+        let mut env = standard_user_windows_env("etw-disabled", ServiceState::Running);
+        let log = env.data_dir.join("logs").join("blackwall-svc.log");
+        write_service_log(
+            &log,
+            &[
+                r#"[svc] t=0.100s level=info msg="etw_disabled" reason=--no-etw"#,
+                r#"[svc] t=10.000s level=info msg="etw_stats" pushed=0 dropped=0 attributed=0 canary_writes=0 tracked_objects=0"#,
+            ],
+        );
+        env.log_file = Some(log);
+
+        let check = check_etw(&env);
+        assert_eq!(check.status, CheckStatus::Warn, "{check:?}");
+        assert!(check.detail.contains("etw_disabled"), "{}", check.detail);
+        assert!(check
+            .remediation
+            .as_deref()
+            .unwrap_or("")
+            .contains("--no-etw"));
+        std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
+    }
+
+    #[test]
+    fn a_session_started_before_rotation_is_still_found_in_the_rotated_log() {
+        let mut env = standard_user_windows_env("etw-rotated", ServiceState::Running);
+        let log = env.data_dir.join("logs").join("blackwall-svc.log");
+        let rotated = blackwall_core::retention::slot_path(&log, 1);
+        write_service_log(
+            &rotated,
+            &[
+                r#"[svc] t=0.100s level=info msg="etw_started" session=BlackWall-Watch"#,
+                r#"[svc] t=10.000s level=info msg="etw_stats" pushed=2 dropped=0 attributed=0 canary_writes=0 tracked_objects=1"#,
+            ],
+        );
+        write_service_log(
+            &log,
+            &[
+                r#"[svc] t=20.000s level=info msg="etw_stats" pushed=3 dropped=0 attributed=1 canary_writes=0 tracked_objects=2"#,
+            ],
+        );
+        env.log_file = Some(log);
+
+        let check = check_etw(&env);
+        assert_eq!(check.status, CheckStatus::Pass, "{check:?}");
+        assert!(check.detail.contains("etw_started"), "{}", check.detail);
+        std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
+    }
+
+    #[test]
+    fn a_standard_user_write_probe_denial_is_classified_as_skipped_only_on_windows() {
+        let mut env = healthy_env("data-probe-class");
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        env.platform = "unix".to_string();
+        env.elevated = false;
+        assert!(matches!(
+            classify_data_dir_write_error(&env, &denied),
+            DataDirWrite::Unavailable { .. }
+        ));
+        env.platform = "windows".to_string();
+        assert!(matches!(
+            classify_data_dir_write_error(&env, &denied),
+            DataDirWrite::SkippedNotElevated { .. }
+        ));
+        env.elevated = true;
+        assert!(matches!(
+            classify_data_dir_write_error(&env, &denied),
+            DataDirWrite::Unavailable { .. }
+        ));
+        env.elevated = false;
+        let other = std::io::Error::from(std::io::ErrorKind::StorageFull);
+        assert!(matches!(
+            classify_data_dir_write_error(&env, &other),
+            DataDirWrite::Unavailable { .. }
+        ));
+        std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
+    }
+
+    #[test]
+    fn a_locked_data_folder_with_a_running_service_is_a_pass_for_a_standard_user() {
+        let env = standard_user_windows_env("data-skip-running", ServiceState::Running);
+        let check = check_data_dir_with(
+            &env,
+            DataDirWrite::SkippedNotElevated {
+                error: "액세스가 거부되었습니다. (os error 5)".to_string(),
+            },
+        );
+        assert_eq!(check.status, CheckStatus::Pass, "{check:?}");
+        assert!(check.detail.contains("non-elevated"), "{}", check.detail);
+        assert!(
+            check.detail.contains("write probe was skipped"),
+            "{}",
+            check.detail
+        );
+        assert!(
+            check.detail.contains("service is running"),
+            "{}",
+            check.detail
+        );
+        assert!(
+            check.detail.contains("decoys intact in 1 watch folder(s)"),
+            "{}",
+            check.detail
+        );
+        assert!(check.remediation.is_none(), "{check:?}");
+        std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
+    }
+
+    #[test]
+    fn a_locked_data_folder_without_a_running_service_warns_for_a_standard_user() {
+        let env = standard_user_windows_env(
+            "data-skip-stopped",
+            ServiceState::NotRunning {
+                label: "stopped".to_string(),
+            },
+        );
+        let check = check_data_dir_with(
+            &env,
+            DataDirWrite::SkippedNotElevated {
+                error: "access denied (os error 5)".to_string(),
+            },
+        );
+        assert_eq!(check.status, CheckStatus::Warn, "{check:?}");
+        assert!(check.detail.contains("stopped"), "{}", check.detail);
+        assert!(check
+            .remediation
+            .as_deref()
+            .unwrap_or("")
+            .contains("net start BlackWall"));
+        std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
+    }
+
+    #[test]
+    fn a_modified_or_missing_decoy_still_warns_when_the_write_probe_was_skipped() {
+        let env = standard_user_windows_env("data-skip-decoy", ServiceState::Running);
+        let decoy = env.watch_dirs[0].join("!00_bw_canary_01.docx");
+        std::fs::write(&decoy, b"PK\x03\x04payload written by something").expect("write");
+        let check = check_data_dir_with(
+            &env,
+            DataDirWrite::SkippedNotElevated {
+                error: "access denied (os error 5)".to_string(),
+            },
+        );
+        assert_eq!(check.status, CheckStatus::Warn, "{check:?}");
+        assert!(
+            check.detail.contains("differ from the pristine content"),
+            "{}",
+            check.detail
+        );
+
+        std::fs::remove_file(env.watch_dirs[0].join("zzz_bw_canary_03.pdf")).expect("remove");
+        let missing = check_data_dir_with(
+            &env,
+            DataDirWrite::SkippedNotElevated {
+                error: "access denied (os error 5)".to_string(),
+            },
+        );
+        assert_eq!(missing.status, CheckStatus::Warn, "{missing:?}");
+        assert!(missing.detail.contains("missing"), "{}", missing.detail);
+        std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
+    }
+
+    #[test]
+    fn an_elevated_or_other_write_failure_is_still_a_failure() {
+        let env = standard_user_windows_env("data-unavailable", ServiceState::Running);
+        let check = check_data_dir_with(
+            &env,
+            DataDirWrite::Unavailable {
+                detail: "C:\\ProgramData\\BlackWall is not writable: access denied (os error 5)"
+                    .to_string(),
+            },
+        );
+        assert_eq!(check.status, CheckStatus::Fail, "{check:?}");
+        assert!(check
+            .remediation
+            .as_deref()
+            .unwrap_or("")
+            .contains("SYSTEM and Administrators"));
         std::fs::remove_dir_all(env.data_dir.parent().expect("root")).ok();
     }
 

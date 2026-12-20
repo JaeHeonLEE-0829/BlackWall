@@ -213,6 +213,7 @@
 | [KH-191](#kh-191-감사-판정이-ours가-아니면-이제-우리-레인이라고-말하지-마라--busy를-만난-스모크-간헐-실패) | 감사 판정이 `ours`가 아니면 "이제 우리 레인"이라고 말하지 마라 — `busy`를 만난 스모크 간헐 실패 | `crates/blackwall-svc/src/doctor.rs`(`audit_view`), `scripts/ci-smoke-windows.ps1`(0e-b) | `#rust` `#ci` `#security` | 2026-12-20 |
 | [KH-192](#kh-192-알림-토스트와-로그-콘솔은-대시보드처럼-자식-프로세스로--알림-본문은-파일로-넘겨라) | 알림 토스트와 로그 콘솔은 대시보드처럼 자식 프로세스로 — 알림 본문은 파일로 넘겨라 | `crates/blackwall-tray/src/{toast,alert}.rs`, `dashboard/{console,logo}.rs` | `#ui` `#egui` `#rust` | 2026-12-20 |
 | [KH-193](#kh-193-원클릭-업데이트-버튼은-승격-자식의-표준출력-대신-app_updatejson과-종료-코드로-말하게-하라--사이버펑크-블랙월-테마와-데이터-프리미티브-로고) | 원클릭 업데이트 버튼은 승격 자식의 표준출력 대신 `app_update.json`과 종료 코드로 말하게 하라 — 사이버펑크 블랙월 테마와 데이터 프리미티브 로고 | `crates/blackwall-tray/src/dashboard/{update,logo}.rs`, `dashboard.rs`(테마·배경 스트림), `model.rs`(트레이 아이콘), `scripts/{preview-logo.py,ci-smoke-windows.ps1}` | `#ui` `#egui` `#updater` `#rust` | 2026-12-21 |
+| [KH-194](#kh-194-비승격-doctor의-etw데이터-폴더-fail은-진단-프로세스의-토큰을-보호-실패로-읽은-것이다--서비스-scm-상태와-자기-로그로-답하라) | 비승격 `--doctor`의 ETW·데이터 폴더 FAIL은 진단 프로세스의 토큰을 보호 실패로 읽은 것이다 — 서비스 SCM 상태와 자기 로그로 답하라 | `crates/blackwall-svc/src/doctor.rs`, `support_bundle.rs` | `#doctor` `#windows-api` `#security` `#rust` | 2026-12-21 |
 
 ---
 
@@ -2882,3 +2883,17 @@
   - **로고·아이콘**: 로고는 `Prim::{Rect,Line,Circle}` 데이터(`logo::emblem()`)로 두고 egui 페인터·SVG(`logo::svg()`)·JSON-Pillow 미리보기(`scripts/preview-logo.py`)가 **같은 목록**을 그린다. 트레이 아이콘은 16×16 RGBA 픽셀(모서리 챔퍼 + `#C80D1F` 프레임 + 5개 수직 슬랫의 데이터 장벽, 중심 첨탑이 가장 높고 밝다)이고 상태 색(네온 에메랄드/앰버/핫 레드)만 바뀐다.
   - **미리보기 산출물**: `cargo test -p blackwall-tray preview_artifacts -- --ignored --nocapture` → `python3 scripts/preview-logo.py` → `docs/reports/screenshots/20261221_blackwall_logo.svg|png`, `20261221_blackwall_tray_icons.png`. `preview-dashboard.py`는 새 팔레트·헤더 로고·업데이트 카드를 그려 `20261221_blackwall_dashboard_overview_preview.png`를 만든다(여전히 실제 egui 캡처가 아니다 — `[PENDING_WINDOWS_UI_CAPTURE]`).
 - **재발 방지 주의사항**: 승격 자식(`ShellExecuteExW runas`)에게는 stdout을 기대하지 마라 — 파일(상태 문서) + 종료 코드 + 승격 결과(`Declined`/`TimedOut`) 세 가지로 분기하라. 같은 상태 파일을 UI가 폴링할 때는 **내가 읽은 마지막 키**와 비교해 새 기록만 받아라. `cargo clippy --workspace --all-targets -- -D warnings`의 게이트는 Windows 타깃이다(로컬 Linux는 `--target x86_64-pc-windows-msvc`로, 호스트 Linux clippy는 기존 `alert.rs`/`notify.rs`의 비-Windows dead_code로 원래부터 실패한다). `dashboard/logo.rs`를 Linux 테스트에서도 쓰려면 egui 의존(`draw`/`paint`)만 `#[cfg(windows)]`로 가두고 프리미티브·SVG는 공용으로 둔다.
+
+### [KH-194] 비승격 `--doctor`의 ETW·데이터 폴더 FAIL은 진단 프로세스의 토큰을 보호 실패로 읽은 것이다 — 서비스 SCM 상태와 자기 로그로 답하라
+
+- **작성일**: 2026-12-21
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/doctor.rs`(`ServiceState`·`query_service_state`·`etw_log_state`·`check_etw`·`DataDirWrite`·`check_data_dir_with`), `crates/blackwall-svc/src/support_bundle.rs`
+- **태그**: `#doctor` `#windows-api` `#security` `#rust`
+- **상황 / 증상**: 사용자의 실기 서비스 로그는 `etw_stats pushed=1,351,824 attributed=75,717 tracked_objects=2,418`로 SYSTEM 서비스의 ETW와 디코이 워치독이 정상이었는데, 일반 사용자 권한 `--doctor`와 트레이 대시보드 자가진단은 `etw` = FAIL(`"not elevated: opening a Kernel-Process real-time session needs Administrator"`)과 `data-dir` = FAIL(`"C:\ProgramData\BlackWall is not writable: 액세스가 거부되었습니다. (os error 5)"`)을 띄웠다.
+- **원인**: 두 검사 모두 "진단 프로세스 자체"의 권한을 봤다. 실제 ETW 세션과 데이터 폴더 쓰기는 LocalSystem 서비스가 소유한다. 게다가 Wave 12(이슈 #8)에서 `%ProgramData%\BlackWall`을 SYSTEM/Administrators 전용 쓰기, Users 읽기 전용으로 잠갔기 때문에 표준 사용자는 원래 쓸 수 없다 — 정상 동작이 FAIL로 보였다.
+- **검증된 해결책**:
+  - **서비스 상태**: `ServiceState`와 `query_service_state()` — `OpenSCManagerW(SC_MANAGER_CONNECT)` → `OpenServiceW(SERVICE_QUERY_STATUS)` → `QueryServiceStatusEx`(대화형 사용자에게 기본 허용되는 읽기 권한). Linux·합성 환경은 `NotEvaluated`, 매핑은 순수 함수 `service_state_from_scm`.
+  - **`etw`**: 승격이면 기존 문구 그대로 PASS. 비승격이면 서비스 로그(활성 + `.1..3` 회전 슬롯)의 끝에서 최신 상태 줄을 찾는다 — `etw_started`/`etw_restarted` → Running(위쪽의 최신 `etw_stats`에서 `pushed/attributed/tracked_objects` 요약), `etw_unavailable` → Unavailable, `etw_disabled` → Disabled, `shutdown` → Stopped. 활성 로그 mtime이 120초 이내(서비스는 10초마다 `etw_stats`를 쓴다)이고 서비스가 Running이면 PASS, Running인데 `etw_unavailable`이면 FAIL, 중지·미설치·오래된 로그·로그 없음은 WARN. `etw_stats`는 ETW가 꺼져 있어도 찍히므로 단독 가동 근거로 쓰지 않는다.
+  - **`data-dir`**: 쓰기 프로브가 Windows + 비승격 + `PermissionDenied`일 때만 `SkippedNotElevated`, 그 외(승격인데 거부, Linux, 다른 오류)는 FAIL. 스킵 시에는 디코이 무결성·워치독 상태·`ServiceState`로 판정: Running + 이상 없음 → PASS(문구에 비승격이라 프로브를 건너뛴 사실과 서비스 가동을 명시), 중지/미설치/미확인 또는 디코이 변조·누락 → WARN, `create_dir_all` 실패나 승격 거부 → FAIL. 판정은 `check_data_dir_with(env, DataDirWrite)`로 분리해 ACL 없는 어느 플랫폼에서도 테스트한다.
+  - **테스트 13건 추가**(총 1378): SCM 매핑, 비승격 PASS(unavailable/disabled/stopped/stale/missing/rotated/restart), 쓰기 거부 분류, 스킵 PASS/WARN, 디코이 변조·누락, 승격/기타 오류 FAIL.
+- **재발 방지 주의사항**: `--doctor`의 검사 대상은 "진단 프로세스가 할 수 있나"가 아니라 "지금 보호가 되고 있나"다(KH-090 연장). 서비스가 소유한 자원은 서비스의 SCM 상태와 서비스가 스스로 남긴 기록으로 판정하고, 진단 프로세스의 토큰은 "직접 확인을 건너뛰었다"는 설명으로만 쓴다. 로그의 `etw_stats`처럼 설정과 무관하게 찍히는 줄을 가동 증거로 쓰지 마라 — 상태를 바꾸는 줄(`etw_started`/`etw_unavailable`/`etw_disabled`/`shutdown`)의 최신 것만 믿어라. Windows 전용 SCM 호출은 `#[cfg(windows)] service_query`로 가두고 매핑은 순수 함수로 Linux에서도 테스트한다.

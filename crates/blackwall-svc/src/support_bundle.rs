@@ -1775,6 +1775,7 @@ mod tests {
         let mut doctor = DoctorEnv {
             platform: std::env::consts::OS.to_string(),
             elevated: false,
+            service_state: crate::doctor::ServiceState::NotEvaluated,
             data_dir: data.clone(),
             intel_db: intel.join(blackwall_intel::DB_FILE_NAME),
             rules_root: rules.clone(),
