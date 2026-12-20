@@ -56,6 +56,8 @@ pub enum Command {
     /// This is the child the tray starts for `[보호 상태 열기]`: the OpenGL driver's memory is
     /// only returned when its process exits, so the window never lives in the tray (#27).
     Dashboard(Tab),
+    /// Show the pending alert as a toast in this process (`--toast`; the tray's child).
+    Toast,
     /// Print the on-demand dashboard view model as text (no window).
     PrintDashboard,
     /// Run the recovery wizard's dry run and print its view model (`--print-recover <DIR>`).
@@ -172,6 +174,7 @@ USAGE:
     blackwall-tray --dashboard [--tab overview|recover|doctor]
                                          Open the dashboard window in this process (what the
                                          tray starts as a child); exits when the window closes
+    blackwall-tray --toast               Show the pending alert as a toast (the tray's child)
     blackwall-tray --print-recover <DIR> [--scan-dir <DIR>] [--on-conflict rename|skip|overwrite]
                                          Run the recovery dry run and print its view model
     blackwall-tray --print-doctor        Run --doctor and print its view model
@@ -265,6 +268,7 @@ where
             "--print-menu" => set_once(&mut command, Command::PrintMenu, &flag)?,
             "--print-dashboard" => set_once(&mut command, Command::PrintDashboard, &flag)?,
             "--dashboard" => set_once(&mut command, Command::Dashboard(Tab::Overview), &flag)?,
+            "--toast" => set_once(&mut command, Command::Toast, &flag)?,
             "--tab" => {
                 let value = take_value(&flag, inline, &mut iter)?;
                 tab = Some(Tab::from_id(&value).ok_or_else(|| {

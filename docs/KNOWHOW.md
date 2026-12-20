@@ -209,6 +209,9 @@
 | [KH-187](#kh-187-etag는-릴리즈를-알리거나-설치를-시작한-뒤에만-저장하라--304가-정책-전환과-실패-재시도를-가리지-않게-하라) | ETag는 릴리즈를 알리거나 설치를 시작한 뒤에만 저장하라 — `304`가 정책 전환과 실패 재시도를 가리지 않게 하라 | `crates/blackwall-intel/src/app_update.rs`(`remember`·`forget`), `crates/blackwall-svc/src/app_update.rs`(`cycle`) | `#updater` `#security` `#rust` | 2026-12-16 |
 | [KH-188](#kh-188-같은-파일을-읽는-경로가-둘이면-먼저-읽은-쪽이-받아들인-보고서도-로그로-가야-한다--fast-path가-버린-allowlist-재적재) | 같은 파일을 읽는 경로가 둘이면 먼저 읽은 쪽이 받아들인 보고서도 로그로 가야 한다 — fast path가 버린 allowlist 재적재 | `crates/blackwall-svc/src/allowlist.rs`(`pending_reloads`·`note_reload`·`take_reload_notices`·`MAX_PENDING_RELOADS`), `crates/blackwall-svc/src/action_service.rs`(`refresh_allowlist`) | `#rust` `#security` `#vm-test` | 2026-12-16 |
 | [KH-189](#kh-189-재시작-동작이-든-복구-사다리는-service_start-권한이-있는-핸들로만-쓸-수-있다--설치된-서비스에서만-보이는-apply_failed) | 재시작 동작이 든 복구 사다리는 `SERVICE_START` 권한이 있는 핸들로만 쓸 수 있다 — 설치된 서비스에서만 보이는 `apply_failed` | `crates/blackwall-svc/src/scm_hardening.rs`(`imp::apply`) | `#rust` `#windows-api` `#host-verify` | 2026-12-19 |
+| [KH-190](#kh-190-kernel-file-namedelete11는-삭제가-아니다--system-pid-4의-이름-캐시-정리를-미끼-삭제로-읽지-마라) | `Kernel-File` `NameDelete`(11)는 삭제가 아니다 — System(pid 4)의 이름 캐시 정리를 미끼 삭제로 읽지 마라 | `crates/blackwall-svc/src/etw.rs`(`decode_record`) | `#etw` `#rust` `#host-verify` | 2026-12-20 |
+| [KH-191](#kh-191-감사-판정이-ours가-아니면-이제-우리-레인이라고-말하지-마라--busy를-만난-스모크-간헐-실패) | 감사 판정이 `ours`가 아니면 "이제 우리 레인"이라고 말하지 마라 — `busy`를 만난 스모크 간헐 실패 | `crates/blackwall-svc/src/doctor.rs`(`audit_view`), `scripts/ci-smoke-windows.ps1`(0e-b) | `#rust` `#ci` `#security` | 2026-12-20 |
+| [KH-192](#kh-192-알림-토스트와-로그-콘솔은-대시보드처럼-자식-프로세스로--알림-본문은-파일로-넘겨라) | 알림 토스트와 로그 콘솔은 대시보드처럼 자식 프로세스로 — 알림 본문은 파일로 넘겨라 | `crates/blackwall-tray/src/{toast,alert}.rs`, `dashboard/{console,logo}.rs` | `#ui` `#egui` `#rust` | 2026-12-20 |
 
 ---
 
@@ -2827,3 +2830,38 @@
 - **원인**: `OpenServiceW`를 `SERVICE_CHANGE_CONFIG`만으로 열었다. `ChangeServiceConfig2W(SERVICE_CONFIG_FAILURE_ACTIONS)`는 목록에 `SC_ACTION_RESTART`가 있으면 핸들에 `SERVICE_START`도 요구한다(없으면 `ERROR_ACCESS_DENIED`).
 - **검증된 해결책**: `SERVICE_CHANGE_CONFIG | SERVICE_START`로 연다. 같은 실기에서 고친 빌드의 `--service-hardening` → `status=applied`, `--verify` → `status=verified matches=true`, `sc qfailure` → 5/15/30/60/300초 다섯 단계.
 - **재발 방지 주의사항**: SCM 설정 API는 "바꾸려는 내용"에 따라 추가 접근 권한을 요구한다. 서비스가 설치된 곳에서만 도는 경로는 `not_installed`가 아닌 답을 VM/실기에서 한 번은 확인한다.
+
+### [KH-190] `Kernel-File` `NameDelete`(11)는 삭제가 아니다 — System(pid 4)의 이름 캐시 정리를 미끼 삭제로 읽지 마라
+
+- **작성일**: 2026-12-20
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/etw.rs`(`decode_record`)
+- **태그**: `#etw` `#rust` `#host-verify`
+- **상황 / 증상**: 1.0.0 실기 로그에서 `etw_canary_write ... operation=delete` 661건 중 648건이 `pid=4`(System)였고, 해당 미끼 파일은 모두 그대로 있었다. 동결은 없었지만 미끼 삭제 신호가 스코어러로 들어가고 있었다.
+- **원인**: `NameDelete`(11)는 커널이 FileKey ↔ 이름 매핑(이름 캐시)을 거둘 때 나오는 이벤트이고 실제 삭제가 아니다. 그 정리는 주로 System 워커가 한다. 실제 삭제는 `DeletePath`(26)로 따로 온다.
+- **검증된 해결책**: `header_pid == 4`인 `NameDelete`는 `decode_record`에서 버린다. 사용자 프로세스의 `NameDelete`와 모든 pid의 `DeletePath`는 그대로 둔다. 단위 테스트 `a_name_teardown_by_system_is_not_a_delete`를 추가했다.
+- **재발 방지 주의사항**: ETW 이벤트 이름만 보고 의미를 정하지 말고, 실기 로그에서 "그 이벤트 뒤에 파일이 실제로 바뀌었는가"를 대조하라. 사용자 모드 랜섬웨어는 pid 4로 동작할 수 없다.
+
+### [KH-191] 감사 판정이 `ours`가 아니면 "이제 우리 레인"이라고 말하지 마라 — `busy`를 만난 스모크 간헐 실패
+
+- **작성일**: 2026-12-20
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/doctor.rs`(`audit_view`), `scripts/ci-smoke-windows.ps1`(0e-b)
+- **태그**: `#rust` `#ci` `#security`
+- **상황 / 증상**: CI 50526598712의 1차 시도에서 스모크 검사 `the audit record names the lane a stranger answered`가 실패했다. 재실행에서는 통과했다.
+- **원인**: 감사 주기에 가짜 서버의 인스턴스가 모두 응답 중이면 판정이 `impostor`가 아니라 `busy`가 된다. 이때 doctor는 사칭 이력 문장을 쓰는데, 그 문장이 판정과 상관없이 "that lane is ours now"라고 했다. 가짜가 아직 이름을 쥐고 있는데 거짓 보고를 한 것이다. 스모크는 `impostor` 문장만 기대했다.
+- **검증된 해결책**: "ours now"는 판정이 `Ours`일 때만 쓰고, 나머지는 "the latest check read that lane as <verdict>"로 쓴다. 스모크는 두 문장(`answering the control lane at runtime` 또는 `answered the control lane`)을 모두 받는다. 단위 테스트 `a_busy_lane_after_a_sighting_is_not_called_ours`를 추가했다.
+- **재발 방지 주의사항**: 경합 상대가 있는 검사는 판정이 어느 쪽으로 나와도 같은 사실을 확인하도록 써라(KH-188 ⑤). 상태를 말하는 문장은 그 상태를 증명한 판정에서만 나와야 한다.
+
+### [KH-192] 알림 토스트와 로그 콘솔은 대시보드처럼 자식 프로세스로 — 알림 본문은 파일로 넘겨라
+
+- **작성일**: 2026-12-20
+- **관련 크레이트/파일**: `crates/blackwall-tray/src/toast.rs`, `src/alert.rs`, `src/dashboard/console.rs`, `src/dashboard/logo.rs`, `src/notify.rs`(`ToastSink`)
+- **태그**: `#ui` `#egui` `#rust`
+- **상황 / 증상**: 1.1.0에서 셸 풍선을 블랙월 토스트(오른쪽 아래, 슬라이드 인, 로고, 12초)로 바꾸고, 대시보드 헤더에 미확인 알림 `!`, 설명 카드, 초록 터미널 로그 콘솔(최근 500줄, 전체 복사)을 넣었다.
+- **검증된 해결책**:
+  - 토스트는 `blackwall-tray --toast` 자식 프로세스다. GL 컨텍스트 메모리는 프로세스가 끝나야 돌아오기 때문이다(#27). 트레이 상주 예산을 지킨다.
+  - 알림 본문은 명령줄이 아니라 `%LOCALAPPDATA%\BlackWall\state\pending_alert.json`으로 넘긴다. 토스트를 닫아도 대시보드의 `!`가 같은 파일을 읽어 남아 있고, `✔ 확인 완료`가 파일을 지운다.
+  - 토스트를 띄우지 못하면 `ToastSink`가 기존 셸 풍선으로 되돌아간다.
+  - 창은 `with_visible(false)`로 만든 뒤 첫 프레임에서 `SPI_GETWORKAREA`(물리 픽셀 / `pixels_per_point`)의 오른쪽 아래로 옮기고 보인다. 투명 창은 `App::clear_color`가 `[0.0; 4]`를 돌려줘야 한다. 슬라이드는 창을 움직이지 않고 창 안의 카드를 움직인다.
+  - 로그는 `%ProgramData%\BlackWall\logs\blackwall-svc.log`의 마지막 256KB만 읽는다(Users 읽기 권한).
+  - 로고는 이미지 없이 `egui::Painter` 도형으로 그린다(어떤 DPI에서도 선명하고, 바이너리 자산이 없다).
+- **재발 방지 주의사항**: 토스트가 연 대시보드는 트레이가 추적하는 자식이 아니므로 드물게 창이 두 개 뜰 수 있다. 로컬 `cargo test -p blackwall-svc`의 `acl_tests` 3건과 `a_healthy_linux_host_reports_only_warnings`는 비관리자 Windows 호스트에서 원래부터 실패한다(1.0.0 코드에서도 동일). CI가 게이트다. **블랙월이 설치된 호스트에서 `blackwall-svc` 테스트를 돌리지 마라**: 테스트가 `%TEMP%`에서 미끼 파일을 `.locked`로 바꾸므로 설치된 서비스가 테스트 바이너리를 랜섬웨어로 탐지해 동결한다(2026-12-20: 42ms 탐지, 22ms 동결). 그러면 `cargo test`는 끝나지 않는다. 테스트 프로세스를 종료해도 동결 기록은 남는다. egui 기본 글꼴과 맑은 고딕에는 `✕ ⧉ ⟳ ▣` 글리프가 없어 네모로 나온다. `×`를 쓰거나 선으로 그려라(`✔ ⚠ › ●`는 나온다).

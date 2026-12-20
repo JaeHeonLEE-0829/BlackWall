@@ -2078,7 +2078,9 @@ Set-Content -LiteralPath $CountPath -Value ("done " + [string]$served) -Encoding
             # Hardening wave 20: the same check also reads the service's own audit record, so a
             # stranger that answered a minute ago and left is still visible here.
             Assert-True -Condition ($squatPipeDetail.Contains("audit:")) -Message ("the pipe check reports the runtime audit too: " + $squatPipeDetail) | Out-Null
-            Assert-True -Condition ($squatPipeDetail.Contains("answering the control lane at runtime")) -Message ("the audit record names the lane a stranger answered: " + $squatPipeDetail) | Out-Null
+            # The audit cycle may read the squatted lane as `impostor` or, when every instance is
+            # mid-reply, `busy`; both name the lane, in two sentences (CI 50526598712 attempt 1).
+            Assert-True -Condition ($squatPipeDetail.Contains("answering the control lane at runtime") -or $squatPipeDetail.Contains("answered the control lane")) -Message ("the audit record names the lane a stranger answered: " + $squatPipeDetail) | Out-Null
         }
 
         # (c) A service started now logs the squatter and serves the free lane.

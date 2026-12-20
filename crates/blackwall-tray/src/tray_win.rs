@@ -93,7 +93,7 @@ pub fn run() -> ExitCode {
     let mut center = NotificationCenter::default();
     // A restarted service is a new session; this is what tells the tray so.
     let mut tracker = ReconnectTracker::new();
-    let sink = notify::BalloonSink;
+    let sink = notify::ToastSink;
     // The dashboard window lives in a child process (#27); this is the one that is open.
     let mut dashboard_child: Option<std::process::Child> = None;
 

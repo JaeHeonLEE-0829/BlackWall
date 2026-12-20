@@ -73,6 +73,15 @@ pub enum NotificationKind {
 }
 
 impl NotificationKind {
+    /// Every kind (the alert file stores the name and reads it back through this).
+    pub const ALL: [NotificationKind; 5] = [
+        Self::ThreatFrozen,
+        Self::IsolationCleared,
+        Self::ProtectionLost,
+        Self::DoctorFailed,
+        Self::AppUpdateAvailable,
+    ];
+
     /// Stable name for `--print-notify` and the tests.
     pub const fn name(self) -> &'static str {
         match self {
@@ -909,8 +918,27 @@ mod balloon {
     }
 }
 
+/// The tray's sink: stores the alert and raises the BlackWall toast (a child process, like
+/// the dashboard). The shell balloon is the fallback when the toast cannot start.
 #[cfg(windows)]
-pub use balloon::BalloonSink;
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ToastSink;
+
+#[cfg(windows)]
+impl Sink for ToastSink {
+    fn show(&self, note: &Notification) -> Result<(), String> {
+        let alert = crate::alert::Alert::from_note(note, crate::alert::now_ms());
+        let toast = crate::alert::save_to(&crate::alert::path(), &alert)
+            .and_then(|()| crate::toast::spawn_child());
+        match toast {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                eprintln!("[tray] toast_unavailable detail={err} -> balloon");
+                balloon::show(note)
+            }
+        }
+    }
+}
 
 /// Handles shell restarts seen by the toast window; `None` when there were none.
 ///

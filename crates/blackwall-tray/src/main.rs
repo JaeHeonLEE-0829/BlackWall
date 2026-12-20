@@ -30,6 +30,7 @@
 //! a file instead of stdout: a GUI-launched tool has no console to redirect, and a caller
 //! that polls for a report should not have to own the child's stdout pipe.
 
+mod alert;
 mod close_window;
 mod dashboard;
 mod elevate;
@@ -42,6 +43,8 @@ mod pipe_client;
 mod reconnect;
 mod taskbar;
 
+#[cfg(windows)]
+mod toast;
 #[cfg(windows)]
 mod tray_win;
 
@@ -118,6 +121,7 @@ fn main() -> ExitCode {
         Command::Action(action) => send_action(&mut report, action),
         Command::Tray => return run_tray(),
         Command::Dashboard(tab) => return run_dashboard(*tab),
+        Command::Toast => return run_toast(),
     };
 
     match options.out.as_deref() {
@@ -730,6 +734,24 @@ fn run_dashboard(tab: dashboard::Tab) -> ExitCode {
             eprintln!("[tray] dashboard: {err}");
             ExitCode::from(EXIT_UNAVAILABLE)
         }
+    }
+}
+
+/// Shows the pending alert as a toast and exits when it is gone (`--toast`, the tray's child).
+fn run_toast() -> ExitCode {
+    #[cfg(windows)]
+    {
+        release_own_console();
+        if let Err(err) = toast::run() {
+            eprintln!("[tray] toast: {err}");
+            return ExitCode::from(EXIT_UNAVAILABLE);
+        }
+        ExitCode::SUCCESS
+    }
+    #[cfg(not(windows))]
+    {
+        eprintln!("[tray] the toast is Windows-only");
+        ExitCode::from(EXIT_UNAVAILABLE)
     }
 }
 
