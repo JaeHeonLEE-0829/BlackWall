@@ -150,6 +150,16 @@ pub const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
 /// `FILE_OPEN_IF=3`, `FILE_OVERWRITE=4`, `FILE_OVERWRITE_IF=5`) create or replace a file rather
 /// than reading an existing document, so they must not count toward `MassUniqueRead`.
 pub const FILE_OPEN_DISPOSITION: u32 = 1;
+/// `FILE_NON_DIRECTORY_FILE` in the ZwCreateFile options (low 24 bits): set by normal
+/// Win32 data-read `CreateFileW` (`File::open` = `0x0100_0060`), omitted by metadata/rename
+/// opens such as `MoveFileExW`.
+pub const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
+/// `FILE_DELETE_ON_CLOSE` in the ZwCreateFile options (low 24 bits).
+pub const FILE_DELETE_ON_CLOSE: u32 = 0x0000_1000;
+/// `FILE_OPEN_REPARSE_POINT` in the ZwCreateFile options (low 24 bits): set by
+/// `MoveFileExW` (rename), `DeleteFileW` (delete), and symlink metadata probes, never by
+/// ordinary data-read `File::open`.
+pub const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 /// Bits that mark a *write* open in a mock/legacy `CreateOptions` field. Only `GENERIC_WRITE`
 /// is used: the low access bits collide with real create options (`FILE_WRITE_DATA` 0x2 is
 /// FILE_WRITE_THROUGH, `FILE_APPEND_DATA` 0x4 is FILE_SEQUENTIAL_ONLY).
@@ -1353,7 +1363,10 @@ impl EtwProcessor {
                 if *op == FileOp::Create {
                     if let Some(options) = create_options {
                         let disposition = options >> 24;
-                        if options & FILE_DIRECTORY_FILE == 0
+                        let non_read_flags =
+                            FILE_DIRECTORY_FILE | FILE_DELETE_ON_CLOSE | FILE_OPEN_REPARSE_POINT;
+                        if options & non_read_flags == 0
+                            && options & FILE_NON_DIRECTORY_FILE != 0
                             && disposition == FILE_OPEN_DISPOSITION
                         {
                             return EtwOutcome::FileRead {
@@ -2453,6 +2466,59 @@ mod tests {
                 processor.on_record(&create, 1_200 + idx as u64),
                 EtwOutcome::Ignored("file_open"),
                 "disposition={disposition} must not emit FileRead"
+            );
+        }
+
+        // Rename/delete/metadata opens use FILE_OPEN too, but carry reparse/delete-on-close
+        // flags or omit FILE_NON_DIRECTORY_FILE (caught live on CI run 50850824769).
+        for (idx, options) in [
+            0x0120_0020u32, // MoveFileExW: FILE_OPEN | FILE_OPEN_REPARSE_POINT | SYNCHRONOUS_IO_NONALERT
+            0x0120_0060u32, // DeleteFileW: FILE_OPEN | FILE_OPEN_REPARSE_POINT | FILE_NON_DIRECTORY_FILE
+            0x0100_1060u32, // FILE_DELETE_ON_CLOSE
+            0x0100_0020u32, // Metadata-only open without FILE_NON_DIRECTORY_FILE
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let meta_open = etw_record(
+                EtwProvider::KernelFile,
+                FILE_CREATE_ID,
+                80,
+                RawFields {
+                    file_name: Some(format!(r"\Device\HarddiskVolume3\docs\meta_{idx}.txt")),
+                    file_object: Some(0xA0 + idx as u64),
+                    create_options: Some(options),
+                    ..RawFields::default()
+                },
+            );
+            assert_eq!(
+                processor.on_record(&meta_open, 1_300 + idx as u64),
+                EtwOutcome::Ignored("file_open"),
+                "options=0x{options:08x} must not emit FileRead"
+            );
+        }
+
+        // Both sync (0x0100_0060) and async (0x0100_0040) File::open still emit FileRead.
+        for (idx, options) in [0x0100_0060u32, 0x0100_0040u32].into_iter().enumerate() {
+            let path = format!(r"\Device\HarddiskVolume3\docs\read_{idx}.docx");
+            let read_open = etw_record(
+                EtwProvider::KernelFile,
+                FILE_CREATE_ID,
+                81,
+                RawFields {
+                    file_name: Some(path.clone()),
+                    file_object: Some(0xB0 + idx as u64),
+                    create_options: Some(options),
+                    ..RawFields::default()
+                },
+            );
+            assert_eq!(
+                processor.on_record(&read_open, 1_400 + idx as u64),
+                EtwOutcome::FileRead {
+                    pid: 81,
+                    path: PathBuf::from(path),
+                },
+                "options=0x{options:08x} must emit FileRead"
             );
         }
     }

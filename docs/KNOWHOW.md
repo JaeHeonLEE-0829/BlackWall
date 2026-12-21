@@ -3183,4 +3183,16 @@
 - **상황 / 증상**: Run `50847241745`에서 새로 추가한 실기 스모크 `benign-workloads`(`pid=7692`)가 `signals=exfil_outbound_confirmed,mass_unique_read score=110`으로 동결됐다. `svc-*.log` 확인 결과 `.venv`/`.git` 읽기를 시작하기도 전(`t=89.966s`)에 원자적 저장 30건(`.tmp`)과 동일 확장자 리네임 30건(`.txt`)의 `std::fs::write` 호출만으로 이미 `score=45`(`MassUniqueRead`)가 기록됐다. 원인: `etw.rs`가 `FILE_CREATE_ID`의 비디렉터리(`options & FILE_DIRECTORY_FILE == 0`) 이벤트 **전부**를 `EtwOutcome::FileRead`로 넘겨, 새 파일을 만드는 `FILE_CREATE`(2)·`FILE_OVERWRITE_IF`(5)까지 기존 파일 읽기로 집계했기 때문.
 - **검증된 해결책**: `etw.rs`에 `FILE_OPEN_DISPOSITION = 1`을 추가하고 `(options >> 24) == FILE_OPEN_DISPOSITION`일 때만 `EtwOutcome::FileRead`를 발행한다. `FILE_SUPERSEDE`(0)·`FILE_CREATE`(2)·`FILE_OPEN_IF`(3)·`FILE_OVERWRITE`(4)·`FILE_OVERWRITE_IF`(5)는 무시하고 단위 테스트로 고정했으며, 기존 파일 읽기(`File::open` = `OPEN_EXISTING` = `FILE_OPEN`) 기반 `agent-exfil`은 그대로 탐지된다.
 - **재발 방지 주의사항**: Windows `Kernel-File` `Create`의 `CreateOptions`는 상위 8비트가 `CreateDisposition`, 하위 24비트가 옵션 플래그다. "기존 파일 열기" 휴리스틱에는 반드시 상위 바이트 `FILE_OPEN`(1) 조건을 걸어라.
+
+### [KH-215] `MoveFileExW`·`DeleteFileW`도 `FILE_OPEN(1)`을 쓰므로 `FILE_NON_DIRECTORY_FILE`·리파스/삭제 플래그까지 걸러라 — 스모크 기준선은 변경 전에 측정
+
+- **작성일**: 2026-12-22
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/etw.rs`, `crates/blackwall-svc/src/runtime.rs`(`note_read_open`), `scripts/ci-smoke-windows.ps1`(Step 16b)
+- **태그**: `#etw` `#windows-api` `#false-positive` `#ci`
+- **상황 / 증상**: ① Run `50850824769`에서 `KH-214` 이후에도 `benign-workloads`(`pid=8720`)가 Step 3 직전(`t=90.676s`)에 여전히 `score=45`(`MassUniqueRead`)를 찍고 동결됐다. `std::fs::rename`(`MoveFileExW`) 60건(원자적 저장 30 + 동일 확장자 리네임 30)이 `CreateDisposition=FILE_OPEN(1)` + `FILE_OPEN_REPARSE_POINT(0x0020_0000)`(`FILE_NON_DIRECTORY_FILE` 미포함)로 열리면서 `EtwOutcome::FileRead`로 집계됐기 때문. 또한 `note_read_open`이 `.tmp`/`.part`/`.crdownload`/`.swp` 등 임시 확장자를 거르지 않았다. ② 같은 실행의 Step 16b는 서비스가 실제로 `t=151.943s msg="allowlist_reloaded" entries=0 added=0 removed=1 reloads=6`을 기록했는데도 실패했다 — `$reloadsBefore`를 `--allowlist-remove` **실행 뒤**에 세어 이미 반영된 `reloads=6`을 기준선에 포함시켰기 때문.
+- **검증된 해결책**:
+  - `etw.rs`: `EtwOutcome::FileRead` 조건을 `disposition == FILE_OPEN_DISPOSITION (1)` && `options & FILE_NON_DIRECTORY_FILE != 0` && `options & (FILE_DIRECTORY_FILE | FILE_DELETE_ON_CLOSE | FILE_OPEN_REPARSE_POINT) == 0`으로 강화(`MoveFileExW` `0x0120_0020`, `DeleteFileW` `0x0120_0060`, `FILE_DELETE_ON_CLOSE` `0x0100_1060`, 메타데이터 열기 `0x0100_0020` 차단; 동기 `0x0100_0060`·비동기 `0x0100_0040` `File::open` 통과 단위 테스트 고정).
+  - `runtime.rs::note_read_open`: `high_entropy::is_temp_extension(path)` 조기 제외 추가.
+  - `ci-smoke-windows.ps1` Step 16b: `$reloadsBefore` 스냅샷을 `--allowlist-remove` 호출 **직전**으로 이동.
+- **재발 방지 주의사항**: Windows ETW `FILE_CREATE`에서 `File::open`과 `MoveFileExW`/`DeleteFileW`를 구분하려면 `CreateDisposition`뿐 아니라 `FILE_NON_DIRECTORY_FILE`/`FILE_OPEN_REPARSE_POINT`/`FILE_DELETE_ON_CLOSE` 비트를 함께 검사하라. CI 스모크의 로그 카운트 기준선은 항상 외부 변경 명령 실행 전에 캡처한다.
 - **재발 방지 주의사항**: 보안 에이전트가 상주하는 개발 PC에서 자기 제품의 단위 테스트를 돌릴 때는 테스트가 디코이 파일명을 디스크에 생성하는지 먼저 확인하라. 헬퍼 바이너리(`language_server.exe`) 신뢰 경계는 반드시 제품 전용 하위 경로까지 좁혀 스푸핑을 막는다.

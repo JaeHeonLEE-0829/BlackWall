@@ -6493,6 +6493,16 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
         }
         Assert-True -Condition (-not [string]::IsNullOrWhiteSpace($allowImage)) -Message "the allowlist names an image to remove" | Out-Null
         if (-not [string]::IsNullOrWhiteSpace($allowImage)) {
+            # Count the reload lines already in the log *before* the external removal runs:
+            # this step runs after other removals in the same log (13b, wave 19), and the
+            # running service can adopt the edit before the polling loop even starts.
+            $reloadsBefore = 0
+            if (Test-Path $svcLog) {
+                $textBefore = Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue
+                if ($null -ne $textBefore) {
+                    $reloadsBefore = ([regex]::Matches($textBefore, 'msg="allowlist_reloaded"')).Count
+                }
+            }
             $liveRemove = Invoke-Svc -SvcArgs @("--allowlist-remove", $allowImage, "--allowlist-file", $allowlistPath, "--json") -Label "allowlist-remove-live"
             Write-Summary ("[smoke] removal while the service runs: exit=" + $liveRemove.ExitCode + " | " + ($liveRemove.Output -replace "`r?`n", " | "))
             Assert-True -Condition ($liveRemove.ExitCode -eq 0) -Message ("the removal exits 0 while the service holds the file (got " + $liveRemove.ExitCode + ")") | Out-Null
@@ -6502,17 +6512,6 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
 
             # The service notices on its next event or status read. Poll for the log line rather
             # than sleeping a fixed time: what is asserted is that it happens, not how fast.
-            #
-            # Count the reload lines already in the log first: this step runs after other
-            # removals in the same log (13b, wave 19), and the *first* `removed=1` line belongs
-            # to one of those — the answer is the newest line after this removal, not the oldest.
-            $reloadsBefore = 0
-            if (Test-Path $svcLog) {
-                $textBefore = Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue
-                if ($null -ne $textBefore) {
-                    $reloadsBefore = ([regex]::Matches($textBefore, 'msg="allowlist_reloaded"')).Count
-                }
-            }
             $reloadDeadline = (Get-Date).AddSeconds(20)
             $reloaded = $false
             $reloadLine = ""

@@ -600,6 +600,7 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
         if self.protected.contains(&pid.as_u32())
             || !self.is_protected_path(path)
             || blackwall_core::high_entropy::is_dev_or_cache_path(path)
+            || blackwall_core::high_entropy::is_temp_extension(path)
         {
             return None;
         }
