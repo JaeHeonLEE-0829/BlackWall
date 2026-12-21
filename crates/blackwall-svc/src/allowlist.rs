@@ -3637,7 +3637,7 @@ mod tests {
 
         // External addition of one entry.
         let added_doc = serde_json::json!({
-            "schema_version": 1,
+            "version": 1,
             "entries": [
                 { "image_path": r"C:\Apps\keep.exe", "added_at_ms": 10 },
                 { "image_path": r"C:\Apps\ext_added.exe", "added_at_ms": 20 }
