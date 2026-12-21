@@ -6085,13 +6085,21 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
         $script:simProcess = Start-Process -FilePath $simExe -ArgumentList (ConvertTo-ArgumentLine $msArgs) -PassThru -NoNewWindow -RedirectStandardOutput $msOut -RedirectStandardError $msErr
         if ($null -eq $script:simProcess) { throw "failed to start blackwall-sim (multi-spawn)" }
         $msPid = $script:simProcess.Id
+        $msBefore = ""
+        if (Test-Path $svcLog) { $msBefore = [string](Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue) }
+        if ($null -eq $msBefore) { $msBefore = "" }
         $msFrozen = $false
         $msDeadline = (Get-Date).AddSeconds(25)
         while ((Get-Date) -lt $msDeadline) {
             if ($script:simProcess.HasExited) { break }
             if (Test-Path $svcLog) {
-                $msText = Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue
-                if ($null -ne $msText -and $msText.Contains('msg="detection" pid=' + $msPid)) { $msFrozen = $true; break }
+                $msText = [string](Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue)
+                if ($null -ne $msText -and $msText.Length -gt $msBefore.Length) {
+                    $msDelta = $msText.Substring($msBefore.Length)
+                    # The detection pid is the worker that wrote the decoy; the Attack Root
+                    # is the parent simulator. Either way a detection after our start is ours.
+                    if ($msDelta.Contains('msg="detection" pid=')) { $msFrozen = $true; break }
+                }
             }
             Start-Sleep -Milliseconds 200
         }

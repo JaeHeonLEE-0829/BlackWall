@@ -35,6 +35,9 @@ pub fn run_multi_spawn_worker(
     run_seconds: u64,
 ) -> Result<(), String> {
     let specs = crate::scenario::canary_targets(target);
+    // Give the parent a moment to spawn and report all workers before the first canary write
+    // triggers the freeze; otherwise the parent could be suspended after one child.
+    std::thread::sleep(Duration::from_millis(800));
     let deadline = Instant::now() + Duration::from_secs(run_seconds.max(1));
     let mut round = 0u64;
     println!(
