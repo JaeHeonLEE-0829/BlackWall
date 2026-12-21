@@ -281,6 +281,12 @@ mod imp {
             let image = (!row.image.as_os_str().is_empty()).then_some(row.image.as_path());
             table.note_process(row.pid, row.parent, row.created_100ns, image, now);
         }
+        // Phase 4: protected PIDs (the service, and harness PIDs passed with --protect-pid)
+        // are trust boundaries — the upward walk stops below them instead of freezing the
+        // harness / shell that launched the attack simulator.
+        for pid in protected {
+            table.mark_boundary_pid(*pid);
+        }
 
         let Some(root_key) = table.latest_key_for_pid(root.as_u32(), u64::MAX) else {
             return Err(OsError::new(

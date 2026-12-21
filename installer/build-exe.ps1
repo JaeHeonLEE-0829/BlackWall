@@ -116,31 +116,34 @@ function Quote-Argument {
 
 function Invoke-ProcessCaptured {
     # Runs a child process and returns Output (stdout + stderr) and ExitCode.
-    # Start-Process with redirected files, not `& ... 2>&1`: under $ErrorActionPreference =
-    # "Stop" Windows PowerShell 5.1 turns a child's stderr into a terminating error (issue #15).
+    # System.Diagnostics.Process directly (no Start-Process, no `& ... 2>&1`): under
+    # $ErrorActionPreference = "Stop" Windows PowerShell 5.1 turns a child's stderr into a
+    # terminating error (issue #15), and the async readers keep large logs from deadlocking.
     param([string]$FilePath, [string[]]$Arguments, [int]$TimeoutMs = 1200000)
-    $outFile = [System.IO.Path]::GetTempFileName()
-    $errFile = [System.IO.Path]::GetTempFileName()
-    try {
-        $argLine = (($Arguments | ForEach-Object { Quote-Argument ([string]$_) }) -join " ")
-        $proc = Start-Process -FilePath $FilePath -ArgumentList $argLine -PassThru -NoNewWindow -RedirectStandardOutput $outFile -RedirectStandardError $errFile
-        if (-not $proc.WaitForExit($TimeoutMs)) {
-            try { $proc.Kill() } catch { }
-            $proc.WaitForExit(5000) | Out-Null
-        }
-        $proc.Refresh()
-        $stdout = ""
-        $stderr = ""
-        if (Test-Path -LiteralPath $outFile) { $stdout = [string](Get-Content -LiteralPath $outFile -Raw -ErrorAction SilentlyContinue) }
-        if (Test-Path -LiteralPath $errFile) { $stderr = [string](Get-Content -LiteralPath $errFile -Raw -ErrorAction SilentlyContinue) }
-        $captured = New-Object psobject
-        $captured | Add-Member -MemberType NoteProperty -Name Output -Value (($stdout + $stderr).Trim())
-        $captured | Add-Member -MemberType NoteProperty -Name ExitCode -Value $proc.ExitCode
-        return $captured
-    } finally {
-        Remove-Item -LiteralPath $outFile -Force -ErrorAction SilentlyContinue
-        Remove-Item -LiteralPath $errFile -Force -ErrorAction SilentlyContinue
+    $argLine = (($Arguments | ForEach-Object { Quote-Argument ([string]$_) }) -join " ")
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $FilePath
+    $psi.Arguments = $argLine
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    $null = $proc.Start()
+    $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+    $stderrTask = $proc.StandardError.ReadToEndAsync()
+    if (-not $proc.WaitForExit($TimeoutMs)) {
+        try { $proc.Kill() } catch { }
+        $null = $proc.WaitForExit(5000)
     }
+    $proc.WaitForExit()
+    $stdout = [string]$stdoutTask.Result
+    $stderr = [string]$stderrTask.Result
+    $captured = New-Object psobject
+    $captured | Add-Member -MemberType NoteProperty -Name Output -Value (($stdout + $stderr).Trim())
+    $captured | Add-Member -MemberType NoteProperty -Name ExitCode -Value $proc.ExitCode
+    return $captured
 }
 
 # 1. Get the MSI.

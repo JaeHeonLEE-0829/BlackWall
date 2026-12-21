@@ -468,7 +468,15 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
             exclusions: ExclusionTable::for_this_process(),
             weak: WeakSignalGuard::new(),
             upgrade_marker: None,
-            lineage: LineageTable::new(default_system_root()),
+            lineage: {
+                let mut lineage = LineageTable::new(default_system_root());
+                // Phase 4: protected PIDs (service + --protect-pid harness PIDs) are trust
+                // boundaries on the upward lineage walk.
+                for pid in &config.protected_pids {
+                    lineage.mark_boundary_pid(*pid);
+                }
+                lineage
+            },
             exfil: ExfilReadTracker::new(),
             sockets: Box::new(NoSockets),
             loopback_test_port: None,

@@ -316,6 +316,11 @@ pub struct LineageTable {
     ttl_ms: u64,
     entries: HashMap<ProcessKey, LineageEntry>,
     order: VecDeque<ProcessKey>,
+    /// PIDs that are never crossed on the upward walk (the service itself and the harness /
+    /// protected processes it was told to leave alone). Phase 4: they are trust boundaries,
+    /// so an attacker spawned from a protected shell is its own Attack Root rather than
+    /// dragging the harness into the frozen tree.
+    boundary_pids: Vec<u32>,
 }
 
 impl LineageTable {
@@ -339,7 +344,21 @@ impl LineageTable {
             ttl_ms,
             entries: HashMap::new(),
             order: VecDeque::new(),
+            boundary_pids: Vec::new(),
         }
+    }
+
+    /// Marks `pid` as an un-crossable boundary (never frozen, walk stops below it).
+    pub fn mark_boundary_pid(&mut self, pid: u32) {
+        if pid == 0 || self.boundary_pids.contains(&pid) || self.boundary_pids.len() >= 64 {
+            return;
+        }
+        self.boundary_pids.push(pid);
+    }
+
+    /// `true` when `pid` was marked as a boundary.
+    pub fn is_boundary_pid(&self, pid: u32) -> bool {
+        self.boundary_pids.contains(&pid)
     }
 
     /// The OS system root this table classifies against.
@@ -477,8 +496,12 @@ impl LineageTable {
         Some(parent)
     }
 
-    /// Classifies the image of a key (unknown images are untrusted).
+    /// Classifies the image of a key (unknown images are untrusted; marked boundary PIDs are
+    /// trust boundaries whatever their image).
     pub fn class_of(&self, key: ProcessKey) -> TrustClass {
+        if self.boundary_pids.contains(&key.pid) {
+            return TrustClass::TrustBoundary;
+        }
         match self.image_of(key) {
             Some(image) => classify_image(image, &self.system_root),
             None => TrustClass::Untrusted,
@@ -513,12 +536,13 @@ impl LineageTable {
             let parent_class = self.class_of(parent);
             if parent_class.is_never_suspend() {
                 let parent_image = self.image_of(parent).unwrap_or(Path::new(""));
+                let protected_boundary = self.boundary_pids.contains(&parent.pid);
                 return AttackRoot {
                     root: Some(current),
                     image_path: self.image_of(current).map(Path::to_path_buf),
                     boundary: Some(parent),
                     boundary_class: Some(parent_class),
-                    spawn_broker_boundary: is_spawn_broker(parent_image),
+                    spawn_broker_boundary: !protected_boundary && is_spawn_broker(parent_image),
                     walked: walked + 1,
                 };
             }
@@ -793,6 +817,38 @@ mod tests {
         assert_eq!(root.boundary, Some(ProcessKey::new(800, 100)));
         assert!(root.spawn_broker_boundary);
         assert!(root.boundary_class.unwrap().is_never_suspend());
+    }
+
+    #[test]
+    fn a_marked_boundary_pid_stops_the_upward_walk() {
+        let mut table = table();
+        // A harness shell (untrusted image) that was passed with --protect-pid: it is a
+        // boundary, so the simulator it launched is its own Attack Root, not the harness.
+        add(
+            &mut table,
+            800,
+            4,
+            50,
+            r"C:\Program Files\PowerShell\7\pwsh.exe",
+        );
+        add(&mut table, 801, 800, 100, r"C:\Temp\blackwall-sim.exe");
+        table.mark_boundary_pid(800);
+
+        let root = table.resolve_attack_root(ProcessKey::new(801, 100));
+        assert_eq!(root.root, Some(ProcessKey::new(801, 100)));
+        assert_eq!(root.boundary, Some(ProcessKey::new(800, 50)));
+        assert_eq!(root.boundary_class, Some(TrustClass::TrustBoundary));
+        assert!(!root.spawn_broker_boundary);
+        assert_eq!(root.walked, 1);
+        // The protected process itself is never frozen.
+        let boundary = table.resolve_attack_root(ProcessKey::new(800, 50));
+        assert_eq!(boundary.root, None);
+        assert_eq!(boundary.boundary_class, Some(TrustClass::TrustBoundary));
+        // A protected PID that is also a broker name stays reported as a plain boundary.
+        assert_eq!(
+            table.class_of(ProcessKey::new(800, 50)),
+            TrustClass::TrustBoundary
+        );
     }
 
     #[test]
