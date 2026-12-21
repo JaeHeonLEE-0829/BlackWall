@@ -597,7 +597,10 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
     ) -> Option<EventVerdict> {
         let translated = dos_path(path);
         let path = translated.as_path();
-        if self.protected.contains(&pid.as_u32()) || !self.is_protected_path(path) {
+        if self.protected.contains(&pid.as_u32())
+            || !self.is_protected_path(path)
+            || blackwall_core::high_entropy::is_dev_or_cache_path(path)
+        {
             return None;
         }
         // Cheap image lookup first: every file create on the machine reaches here with a
@@ -741,6 +744,10 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
         let translated = dos_path(path);
         let path = translated.as_path();
         if self.protected.contains(&pid.as_u32()) || !self.is_protected_path(path) {
+            return None;
+        }
+        if blackwall_core::high_entropy::is_dev_or_cache_path(path) {
+            self.header_guard.forget(path);
             return None;
         }
         let writer_image = self.image_for(pid, now_ms);
@@ -4811,5 +4818,279 @@ mod tests {
         }
         assert!(matches!(last, Some(EventVerdict::Frozen(_))));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // --------------------------------------------------- Wave A scenario regression suite
+
+    #[test]
+    fn scenario_maplestory_dwarfaxe_recycled_file_object_and_pristine_canary() {
+        let dir = quarantine_root("sc_dwarfaxe_replay");
+        let canary_spec = blackwall_core::canary::default_set()[0];
+        let canary_path = dir.join(canary_spec.file_name());
+        std::fs::write(
+            &canary_path,
+            blackwall_core::canary::generate_content(canary_spec),
+        )
+        .expect("canary");
+
+        let attributor = Arc::new(crate::etw::FileAttributor::new());
+        let recent = Arc::new(crate::etw::RecentProcessTable::new());
+        let mut processor = crate::etw::EtwProcessor::new(attributor, recent);
+
+        // Explorer opens the decoy on FileObject 0xCAFE.
+        let open = crate::etw::EtwRecord {
+            provider: crate::etw::EtwProvider::KernelFile,
+            event_id: crate::etw::FILE_CREATE_ID,
+            header_pid: 4000,
+            at_ms: 1_000,
+            fields: crate::etw::RawFields {
+                file_name: Some(canary_path.display().to_string()),
+                file_object: Some(0xCAFE),
+                ..crate::etw::RawFields::default()
+            },
+        };
+        let _ = processor.on_record(&open, 1_000);
+
+        // DwarfAxe.exe (different PID 22412) writes using a recycled address before Close.
+        let write = crate::etw::EtwRecord {
+            provider: crate::etw::EtwProvider::KernelFile,
+            event_id: crate::etw::FILE_WRITE_ID,
+            header_pid: 22412,
+            at_ms: 1_010,
+            fields: crate::etw::RawFields {
+                file_object: Some(0xCAFE),
+                ..crate::etw::RawFields::default()
+            },
+        };
+        assert_eq!(
+            processor.on_record(&write, 1_010),
+            crate::etw::EtwOutcome::Ignored("unnamed_file_event")
+        );
+        // Even if resolved via another path, the decoy double-guard proves it is pristine.
+        assert!(crate::canary_guard::is_pristine_decoy(&canary_path));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn scenario_dev_uv_cargo_git_storm_with_public_socket_and_quoted_recovery_cmd_is_clean() {
+        let dir = quarantine_root("sc_dev_storm");
+        let log = CallLog::new();
+        let control = MockProcessControl::with_log(log.clone());
+        let image = dir.join("uv.exe");
+        control.set_tree(vec![ProcessInfo::root(901, image.clone(), 1)]);
+        let mut runtime = Runtime::new(
+            RuntimeConfig::new(dir.clone()),
+            control,
+            MockNetworkIsolator::with_log(log.clone()),
+            Box::new(NoFastPathFilter),
+        );
+        runtime.set_protected_roots(vec![dir.clone()]);
+        runtime.note_process(901, 4, 100, Some(&image), 0);
+
+        let mut endpoints = HashMap::new();
+        endpoints.insert(901, vec![endpoint(901, "151.101.1.63", 443)]);
+        let disconnected = Arc::new(std::sync::Mutex::new(Vec::new()));
+        runtime.set_socket_inspector(Box::new(FakeSockets {
+            endpoints,
+            disconnected: disconnected.clone(),
+        }));
+
+        // 100 unique reads inside .venv, .git, target/debug, node_modules -> zero counts.
+        for index in 0..100u32 {
+            let sub = match index % 4 {
+                0 => r"project\.venv\Lib\site-packages",
+                1 => r"project\.git\objects",
+                2 => r"project\target\debug\deps",
+                _ => r"project\node_modules\pkg",
+            };
+            let path = dir.join(sub).join(format!("item_{index}.dat"));
+            assert!(runtime
+                .note_read_open(ProcessId(901), &path, 1_000 + u64::from(index))
+                .is_none());
+            let event = FileEvent {
+                path: dir.join(sub).join(format!("out_{index}.staged")),
+                action: FileAction::Renamed,
+                at_ms: 1_200 + u64::from(index),
+                pid: Some(ProcessId(901)),
+                old_path: Some(path),
+            };
+            assert!(runtime
+                .note_file_activity(&event, 1_200 + u64::from(index))
+                .is_none());
+        }
+        assert!(runtime.check_exfil_suspects(2_000).is_empty());
+        assert_eq!(
+            crate::etw::detect_recovery_disable(
+                r#"git commit -m "fix vssadmin delete shadows /all false positive""#
+            ),
+            None
+        );
+        assert!(runtime.alerts().is_empty());
+        assert!(runtime.frozen_records().is_empty());
+        assert!(disconnected.lock().expect("lock").is_empty());
+        assert!(log.calls().is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn scenario_backup_lan_nas_sync_over_rfc1918_and_ipv6_ula_is_never_frozen() {
+        let dir = quarantine_root("sc_nas_backup");
+        let log = CallLog::new();
+        let control = MockProcessControl::with_log(log.clone());
+        let image = dir.join("rclone.exe");
+        control.set_tree(vec![ProcessInfo::root(902, image.clone(), 1)]);
+        let mut runtime = Runtime::new(
+            RuntimeConfig::new(dir.clone()),
+            control,
+            MockNetworkIsolator::with_log(log.clone()),
+            Box::new(NoFastPathFilter),
+        );
+        runtime.set_protected_roots(vec![dir.clone()]);
+        runtime.note_process(902, 4, 100, Some(&image), 0);
+
+        let mut endpoints = HashMap::new();
+        endpoints.insert(
+            902,
+            vec![
+                endpoint(902, "192.168.1.50", 445),
+                endpoint(902, "10.0.0.20", 443),
+                endpoint(902, "172.30.1.93", 8443),
+                endpoint(902, "fd12:3456:789a::1", 443),
+            ],
+        );
+        let disconnected = Arc::new(std::sync::Mutex::new(Vec::new()));
+        runtime.set_socket_inspector(Box::new(FakeSockets {
+            endpoints,
+            disconnected: disconnected.clone(),
+        }));
+
+        for index in 0..100u32 {
+            let _ = runtime.note_read_open(
+                ProcessId(902),
+                &dir.join(format!("backup_{index}.docx")),
+                1_000 + u64::from(index),
+            );
+        }
+        assert!(runtime.check_exfil_suspects(2_000).is_empty());
+        assert!(runtime.frozen_records().is_empty());
+        assert!(disconnected.lock().expect("lock").is_empty());
+        assert!(log.calls().is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn scenario_korean_av_and_cloud_sync_real_roots_ignored_while_spoofs_freeze() {
+        let dir = quarantine_root("sc_korean_av_spoof");
+        let log = CallLog::new();
+        let control = MockProcessControl::with_log(log.clone());
+        control.set_tree(vec![
+            ProcessInfo::root(910, r"C:\Program Files\AhnLab\V3Lite\V3Svc.exe", 1),
+            ProcessInfo::root(911, r"C:\Program Files\Naver\MYBOX\MyBox.exe", 2),
+            ProcessInfo::root(912, r"C:\Users\me\Downloads\MyBox.exe", 3),
+            ProcessInfo::root(913, r"C:\Users\Public\V3Svc.exe", 4),
+        ]);
+        let mut runtime = Runtime::new(
+            RuntimeConfig::new(dir.clone()),
+            control,
+            MockNetworkIsolator::with_log(log.clone()),
+            Box::new(NoFastPathFilter),
+        );
+        assert_eq!(
+            runtime.on_file_event(&canary_event(910), 1_000),
+            EventVerdict::Ignored("excluded_security_product")
+        );
+        assert_eq!(
+            runtime.on_file_event(&canary_event(911), 1_010),
+            EventVerdict::Ignored("excluded_cloud_sync")
+        );
+        assert!(matches!(
+            runtime.on_file_event(&canary_event(912), 1_020),
+            EventVerdict::Frozen(_)
+        ));
+        assert!(matches!(
+            runtime.on_file_event(&canary_event(913), 1_030),
+            EventVerdict::Frozen(_)
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn scenario_etw_name_delete_pid4_and_paging_flush_interleaved_with_cross_pid_reuse() {
+        let attributor = Arc::new(crate::etw::FileAttributor::new());
+        let recent = Arc::new(crate::etw::RecentProcessTable::new());
+        let mut processor = crate::etw::EtwProcessor::new(attributor.clone(), recent);
+
+        // NameDelete from System (PID 4) is dropped entirely.
+        let name_del = crate::etw::EtwRecord {
+            provider: crate::etw::EtwProvider::KernelFile,
+            event_id: crate::etw::FILE_NAME_DELETE_ID,
+            header_pid: 4,
+            at_ms: 1_000,
+            fields: crate::etw::RawFields {
+                file_name: Some(r"C:\Users\me\Documents\!00_bw_canary_01.docx".to_string()),
+                ..crate::etw::RawFields::default()
+            },
+        };
+        assert_eq!(
+            processor.on_record(&name_del, 1_000),
+            crate::etw::EtwOutcome::Ignored("provider_event_not_used")
+        );
+
+        // Real writer PID 5000 opens and writes a document, then PID 4 flushes it.
+        for i in 0..20u64 {
+            let path = format!(r"C:\BlackWallSandbox\doc_{i}.txt");
+            let obj = 0xA000 + i;
+            let create = crate::etw::EtwRecord {
+                provider: crate::etw::EtwProvider::KernelFile,
+                event_id: crate::etw::FILE_CREATE_ID,
+                header_pid: 5000,
+                at_ms: 2_000 + i,
+                fields: crate::etw::RawFields {
+                    file_name: Some(path.clone()),
+                    file_object: Some(obj),
+                    ..crate::etw::RawFields::default()
+                },
+            };
+            let _ = processor.on_record(&create, 2_000 + i);
+            let write_real = crate::etw::EtwRecord {
+                provider: crate::etw::EtwProvider::KernelFile,
+                event_id: crate::etw::FILE_WRITE_ID,
+                header_pid: 5000,
+                at_ms: 2_010 + i,
+                fields: crate::etw::RawFields {
+                    file_object: Some(obj),
+                    ..crate::etw::RawFields::default()
+                },
+            };
+            let _ = processor.on_record(&write_real, 2_010 + i);
+            // Cross-PID write on same FileObject rejected.
+            let write_other = crate::etw::EtwRecord {
+                provider: crate::etw::EtwProvider::KernelFile,
+                event_id: crate::etw::FILE_WRITE_ID,
+                header_pid: 6000,
+                at_ms: 2_015 + i,
+                fields: crate::etw::RawFields {
+                    file_object: Some(obj),
+                    ..crate::etw::RawFields::default()
+                },
+            };
+            assert_eq!(
+                processor.on_record(&write_other, 2_015 + i),
+                crate::etw::EtwOutcome::Ignored("unnamed_file_event")
+            );
+            // System PID 4 flush must not overwrite PID 5000 in FileAttributor.
+            let flush = crate::etw::EtwRecord {
+                provider: crate::etw::EtwProvider::KernelFile,
+                event_id: crate::etw::FILE_WRITE_ID,
+                header_pid: 4,
+                at_ms: 2_020 + i,
+                fields: crate::etw::RawFields {
+                    file_name: Some(path.clone()),
+                    ..crate::etw::RawFields::default()
+                },
+            };
+            let _ = processor.on_record(&flush, 2_020 + i);
+            assert_eq!(attributor.lookup(Path::new(&path), 2_025 + i), Some(5000));
+        }
     }
 }

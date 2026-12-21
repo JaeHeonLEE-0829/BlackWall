@@ -107,7 +107,7 @@ param(
     [ValidateSet("debug", "release")]
     [string]$Configuration = "release",
 
-    [int]$TimeoutSec = 150,
+    [int]$TimeoutSec = 190,
     [int]$StartupTimeoutSec = 30,
     [int]$FreezeTimeoutSec = 35,
 
@@ -5996,8 +5996,10 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
             "--watchdog-report-dir", $watchdogReportDir,
             "--run-seconds", "30"
         )
-        Write-Summary ("[smoke] starting watchdog scenario: " + $simExe + " " + ($watchArgs -join " "))
-        $script:simProcess = Start-Process -FilePath $simExe -ArgumentList (ConvertTo-ArgumentLine $watchArgs) -PassThru -NoNewWindow -RedirectStandardOutput $watchSimOut -RedirectStandardError $watchSimErr
+        $watchSimExe = Join-Path $SandboxDir "bw-wd-sim.exe"
+        Copy-Item -Path $simExe -Destination $watchSimExe -Force
+        Write-Summary ("[smoke] starting watchdog scenario: " + $watchSimExe + " " + ($watchArgs -join " "))
+        $script:simProcess = Start-Process -FilePath $watchSimExe -ArgumentList (ConvertTo-ArgumentLine $watchArgs) -PassThru -NoNewWindow -RedirectStandardOutput $watchSimOut -RedirectStandardError $watchSimErr
         if ($null -eq $script:simProcess) {
             throw "failed to start blackwall-sim (watchdog scenario)"
         }
@@ -6087,6 +6089,76 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
         if ($null -eq $phase4Text) { $phase4Text = "" }
         $fltConnected = $phase4Text.Contains('msg="flt_port_connected"')
         Write-Summary ("[smoke] phase4: minifilter connected=" + $fltConnected + " loopback_test_port=" + $exfilTestPort)
+
+        # (0) benign-workloads: atomic saves, same-ext renames, PNG->JPEG/WebP/ZSTD/GZIP,
+        #     SQLite tx, .venv/.git churn + TCP stream, benign containers, read-only canary.
+        #     Must complete cleanly (exit 0) with zero detection lines for its PID.
+        $benignSinkJob = Start-Job -ScriptBlock {
+            param([int]$port)
+            $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, $port)
+            $total = 0
+            try {
+                $listener.Start()
+                $deadline = (Get-Date).AddSeconds(40)
+                while ((Get-Date) -lt $deadline) {
+                    if ($listener.Pending()) {
+                        $client = $listener.AcceptTcpClient()
+                        try {
+                            $stream = $client.GetStream()
+                            $stream.ReadTimeout = 500
+                            $buffer = New-Object byte[] 8192
+                            while ($client.Connected) {
+                                try {
+                                    $n = $stream.Read($buffer, 0, $buffer.Length)
+                                    if ($n -le 0) { break }
+                                    $total += $n
+                                } catch { break }
+                            }
+                        } catch { } finally { $client.Close() }
+                    } else {
+                        Start-Sleep -Milliseconds 50
+                    }
+                }
+            } finally {
+                try { $listener.Stop() } catch { }
+            }
+            Write-Output ("benign sink bytes=" + $total)
+        } -ArgumentList $exfilTestPort
+        Start-Sleep -Milliseconds 500
+        $benignSimExe = Join-Path $SandboxDir "bw-p4-benign-sim.exe"
+        Copy-Item -Path $simExe -Destination $benignSimExe -Force
+        $benignOut = Join-Path $artifactsDir ("benign-stdout-" + $stamp + ".log")
+        $benignErr = Join-Path $artifactsDir ("benign-stderr-" + $stamp + ".log")
+        $benignArgs = @("--target-dir", $SandboxDir, "--scenario", "benign-workloads", "--exfil-port", ([string]$exfilTestPort))
+        $benignBefore = ""
+        if (Test-Path $svcLog) { $benignBefore = [string](Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue) }
+        if ($null -eq $benignBefore) { $benignBefore = "" }
+        Write-Summary ("[smoke] phase4 benign-workloads: " + $benignSimExe + " " + ($benignArgs -join " "))
+        $script:simProcess = Start-Process -FilePath $benignSimExe -ArgumentList (ConvertTo-ArgumentLine $benignArgs) -PassThru -NoNewWindow -RedirectStandardOutput $benignOut -RedirectStandardError $benignErr
+        if ($null -eq $script:simProcess) { throw "failed to start blackwall-sim (benign-workloads)" }
+        $benignPid = $script:simProcess.Id
+        $null = $script:simProcess.Handle
+        $benignExited = $script:simProcess.WaitForExit(30000)
+        $benignExit = -1
+        if ($benignExited) { $script:simProcess.Refresh(); $benignExit = $script:simProcess.ExitCode }
+        if (Test-Path $benignOut) { Show-LogTail -Path $benignOut }
+        $benignDelta = ""
+        if (Test-Path $svcLog) {
+            $benignText = [string](Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue)
+            if ($null -ne $benignText -and $benignText.Length -gt $benignBefore.Length) {
+                $benignDelta = $benignText.Substring($benignBefore.Length)
+            }
+        }
+        $benignDetected = $benignDelta.Contains('msg="detection" pid=' + $benignPid)
+        Assert-True -Condition ($benignExited -and $benignExit -eq 0) -Message ("phase4 benign-workloads: exited cleanly without freeze (exit=" + $benignExit + ", pid=" + $benignPid + ")") | Out-Null
+        Assert-True -Condition (-not $benignDetected) -Message ("phase4 benign-workloads: zero detection lines for pid " + $benignPid) | Out-Null
+        if (-not $benignExited) { Stop-Process -Id $benignPid -Force -ErrorAction SilentlyContinue }
+        $script:simProcess = $null
+        Stop-Job -Job $benignSinkJob -ErrorAction SilentlyContinue
+        try { $benignSinkOut = Receive-Job -Job $benignSinkJob -ErrorAction SilentlyContinue } catch { $benignSinkOut = $null }
+        Remove-Job -Job $benignSinkJob -Force -ErrorAction SilentlyContinue
+        if ($null -ne $benignSinkOut) { Write-Summary ("[smoke] phase4 benign-workloads sink: " + (($benignSinkOut | Out-String).Trim())) }
+        Start-Sleep -Milliseconds 300
 
         # (1) multi-spawn: the parent spawns 3 workers; the whole tree is frozen together.
         $msOut = Join-Path $artifactsDir ("multispawn-stdout-" + $stamp + ".log")
@@ -6294,7 +6366,7 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
         # The false-positive resumes above wrote the Phase 4 simulator copies into
         # allowlist.json. Remove those entries again so the later live-removal check (16b)
         # starts from the same single-entry allowlist it had before Phase 4.
-        foreach ($p4Name in @("bw-p4-ms-sim.exe", "bw-p4-rc-sim.exe", "bw-p4-exfil-sim.exe", "bw-p4-hc-sim.exe")) {
+        foreach ($p4Name in @("bw-wd-sim.exe", "bw-p4-ms-sim.exe", "bw-p4-rc-sim.exe", "bw-p4-exfil-sim.exe", "bw-p4-hc-sim.exe")) {
             $p4Image = Join-Path $SandboxDir $p4Name
             $p4Clean = Invoke-Svc -SvcArgs @("--allowlist-remove", $p4Image, "--allowlist-file", $allowlistPath, "--json") -Label ("phase4-allowlist-cleanup-" + $p4Name) -TimeoutMs 15000
             Write-Summary ("[smoke] phase4 allowlist cleanup " + $p4Name + ": exit=" + $p4Clean.ExitCode)

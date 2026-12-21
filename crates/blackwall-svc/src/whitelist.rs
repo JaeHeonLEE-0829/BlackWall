@@ -176,7 +176,29 @@ impl ServiceFastPathFilter {
     pub const ALLOWLISTED_REASON: &'static str = "user_allowlisted";
 }
 
-/// Verifies the Authenticode signature of an executable.
+/// `true` when `image` is a dual-use LOLBin, recovery utility, or installer that must **never**
+/// be skipped via the Windows catalog signature fallback.
+///
+/// Embedded signatures are still checked via `WTD_CHOICE_FILE`; denying the catalog fallback
+/// here guarantees system LOLBins (`cmd.exe`, `powershell.exe`, `curl.exe`, ...) and recovery
+/// tools (`vssadmin.exe`, `bcdedit.exe`, ...) remain evaluable inside an attack tree.
+pub fn is_catalog_bypass_denied(image: &Path) -> bool {
+    let name = blackwall_core::lineage::image_basename(image);
+    blackwall_core::lineage::LOLBINS.contains(&name.as_str())
+        || matches!(
+            name.as_str(),
+            "vssadmin.exe"
+                | "wmic.exe"
+                | "wbadmin.exe"
+                | "bcdedit.exe"
+                | "diskshadow.exe"
+                | "cipher.exe"
+                | "msiexec.exe"
+        )
+}
+
+/// Verifies the Authenticode signature of an executable (embedded, with catalog fallback for
+/// non-LOLBin OS/platform binaries).
 pub fn verify_authenticode(image: &Path) -> Verdict {
     let image = crate::runtime::dos_path(image);
     #[cfg(windows)]
@@ -202,17 +224,68 @@ mod imp {
     use std::path::Path;
 
     use windows::core::{GUID, PCWSTR};
-    use windows::Win32::Foundation::{HANDLE, HWND};
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
+    use windows::Win32::Security::Cryptography::Catalog::{
+        CryptCATAdminAcquireContext2, CryptCATAdminCalcHashFromFileHandle2,
+        CryptCATAdminEnumCatalogFromHash, CryptCATAdminReleaseCatalogContext,
+        CryptCATAdminReleaseContext, CryptCATCatalogInfoFromContext, CATALOG_INFO,
+    };
     use windows::Win32::Security::WinTrust::{
-        WinVerifyTrustEx, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_DATA_PROVIDER_FLAGS,
-        WINTRUST_FILE_INFO, WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_FILE, WTD_REVOKE_NONE,
-        WTD_SAFER_FLAG, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+        WinVerifyTrustEx, WINTRUST_CATALOG_INFO, WINTRUST_DATA, WINTRUST_DATA_0,
+        WINTRUST_DATA_PROVIDER_FLAGS, WINTRUST_FILE_INFO, WTD_CACHE_ONLY_URL_RETRIEVAL,
+        WTD_CHOICE_CATALOG, WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_SAFER_FLAG,
+        WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+    };
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        OPEN_EXISTING,
     };
 
     use super::Verdict;
 
     /// `WINTRUST_ACTION_GENERIC_VERIFY_V1`.
     const GENERIC_VERIFY_V1: GUID = GUID::from_u128(0x00aa_c56b_cd44_11d0_8cc2_00c0_4fc2_95ee);
+    /// `DRIVER_ACTION_VERIFY` (standard catalog subsystem GUID).
+    const DRIVER_ACTION_VERIFY: GUID = GUID::from_u128(0xf750_e6c3_38ee_11d1_85e5_00c0_4fc2_95ee);
+
+    struct OwnedHandle(HANDLE);
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                // SAFETY: handle owned by this guard.
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct CatAdmin(isize);
+    impl Drop for CatAdmin {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                // SAFETY: context acquired from CryptCATAdminAcquireContext2.
+                unsafe {
+                    let _ = CryptCATAdminReleaseContext(self.0, 0);
+                }
+            }
+        }
+    }
+
+    struct CatInfo {
+        admin: isize,
+        info: isize,
+    }
+    impl Drop for CatInfo {
+        fn drop(&mut self) {
+            if self.info != 0 {
+                // SAFETY: catalog context returned by CryptCATAdminEnumCatalogFromHash.
+                unsafe {
+                    let _ = CryptCATAdminReleaseCatalogContext(self.admin, self.info, 0);
+                }
+            }
+        }
+    }
 
     pub fn verify(image: &Path) -> Verdict {
         if !image.is_file() {
@@ -263,10 +336,150 @@ mod imp {
 
         let _ = status;
         if status == 0 {
-            Verdict::Signed
-        } else {
-            Verdict::Unsigned
+            return Verdict::Signed;
         }
+        if super::is_catalog_bypass_denied(image) {
+            return Verdict::Unsigned;
+        }
+        verify_catalog(image, &wide)
+    }
+
+    fn verify_catalog(image: &Path, image_wide: &[u16]) -> Verdict {
+        let _ = image;
+        // SAFETY: read-only open with full sharing so live binaries are never locked.
+        let Ok(file_handle) = (unsafe {
+            CreateFileW(
+                PCWSTR(image_wide.as_ptr()),
+                FILE_GENERIC_READ.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                Default::default(),
+                None,
+            )
+        }) else {
+            return Verdict::Unsigned;
+        };
+        let file = OwnedHandle(file_handle);
+
+        for alg in ["SHA256", "SHA1"] {
+            if verify_catalog_with_alg(&file.0, image_wide, alg) {
+                return Verdict::Signed;
+            }
+        }
+        Verdict::Unsigned
+    }
+
+    fn verify_catalog_with_alg(file: &HANDLE, image_wide: &[u16], alg: &str) -> bool {
+        let mut alg_wide: Vec<u16> = alg.encode_utf16().collect();
+        alg_wide.push(0);
+
+        let mut admin_raw: isize = 0;
+        // SAFETY: valid out-pointer and NUL-terminated algorithm name.
+        let acquired = unsafe {
+            CryptCATAdminAcquireContext2(
+                &mut admin_raw,
+                Some(&DRIVER_ACTION_VERIFY),
+                PCWSTR(alg_wide.as_ptr()),
+                None,
+                0,
+            )
+        };
+        if acquired.is_err() || admin_raw == 0 {
+            return false;
+        }
+        let admin = CatAdmin(admin_raw);
+
+        let mut hash_len: u32 = 0;
+        // Sizing call: populates `hash_len`.
+        // SAFETY: valid admin context and file handle.
+        let _ =
+            unsafe { CryptCATAdminCalcHashFromFileHandle2(admin.0, *file, &mut hash_len, None, 0) };
+        if hash_len == 0 || hash_len > 128 {
+            return false;
+        }
+        let mut hash = vec![0u8; hash_len as usize];
+        // SAFETY: `hash` buffer is exactly `hash_len` bytes.
+        let hashed = unsafe {
+            CryptCATAdminCalcHashFromFileHandle2(
+                admin.0,
+                *file,
+                &mut hash_len,
+                Some(hash.as_mut_ptr()),
+                0,
+            )
+        };
+        if hashed.is_err() {
+            return false;
+        }
+        hash.truncate(hash_len as usize);
+
+        // SAFETY: `hash` is valid for its full slice length.
+        let info_raw = unsafe { CryptCATAdminEnumCatalogFromHash(admin.0, &hash, 0, None) };
+        if info_raw == 0 {
+            return false;
+        }
+        let info = CatInfo {
+            admin: admin.0,
+            info: info_raw,
+        };
+
+        let mut cat_info = CATALOG_INFO {
+            cbStruct: std::mem::size_of::<CATALOG_INFO>() as u32,
+            wszCatalogFile: [0u16; 260],
+        };
+        // SAFETY: valid catalog info handle and correctly sized out-struct.
+        if unsafe { CryptCATCatalogInfoFromContext(info.info, &mut cat_info, 0) }.is_err() {
+            return false;
+        }
+
+        let mut member_tag = String::with_capacity(hash.len() * 2);
+        for byte in &hash {
+            member_tag.push_str(&format!("{byte:02X}"));
+        }
+        let mut member_wide: Vec<u16> = member_tag.encode_utf16().collect();
+        member_wide.push(0);
+
+        let mut catalog_data = WINTRUST_CATALOG_INFO {
+            cbStruct: std::mem::size_of::<WINTRUST_CATALOG_INFO>() as u32,
+            dwCatalogVersion: 0,
+            pcwszCatalogFilePath: PCWSTR(cat_info.wszCatalogFile.as_ptr()),
+            pcwszMemberTag: PCWSTR(member_wide.as_ptr()),
+            pcwszMemberFilePath: PCWSTR(image_wide.as_ptr()),
+            hMemberFile: *file,
+            pbCalculatedFileHash: hash.as_mut_ptr(),
+            cbCalculatedFileHash: hash.len() as u32,
+            pcCatalogContext: std::ptr::null_mut(),
+            hCatAdmin: admin.0,
+        };
+
+        let mut data = WINTRUST_DATA {
+            cbStruct: std::mem::size_of::<WINTRUST_DATA>() as u32,
+            pPolicyCallbackData: std::ptr::null_mut(),
+            pSIPClientData: std::ptr::null_mut(),
+            dwUIChoice: WTD_UI_NONE,
+            fdwRevocationChecks: WTD_REVOKE_NONE,
+            dwUnionChoice: WTD_CHOICE_CATALOG,
+            Anonymous: WINTRUST_DATA_0 {
+                pCatalog: &mut catalog_data,
+            },
+            dwStateAction: WTD_STATEACTION_VERIFY,
+            hWVTStateData: HANDLE::default(),
+            pwszURLReference: windows::core::PWSTR::null(),
+            dwProvFlags: WTD_CACHE_ONLY_URL_RETRIEVAL,
+            dwUIContext: Default::default(),
+            pSignatureSettings: std::ptr::null_mut(),
+        };
+
+        let mut action = GENERIC_VERIFY_V1;
+        // SAFETY: all referenced structs and buffers remain live across verify & close.
+        let status = unsafe { WinVerifyTrustEx(HWND::default(), &mut action, &mut data) };
+        data.dwStateAction = WTD_STATEACTION_CLOSE;
+        // SAFETY: same live structures for cleanup state transition.
+        unsafe {
+            let _ = WinVerifyTrustEx(HWND::default(), &mut action, &mut data);
+        }
+        status == 0
     }
 }
 
@@ -416,5 +629,44 @@ mod tests {
         assert!(allowlist.mismatch_count() >= 1);
         assert!(allowlist.take_mismatch_notice().is_some());
         std::fs::remove_dir_all(path.parent().expect("parent")).ok();
+    }
+
+    #[test]
+    fn catalog_bypass_denies_all_lolbins_recovery_tools_and_msiexec() {
+        for name in blackwall_core::lineage::LOLBINS {
+            let path = Path::new(r"C:\Windows\System32").join(name);
+            assert!(is_catalog_bypass_denied(&path), "{name}");
+        }
+        for name in [
+            "vssadmin.exe",
+            "wmic.exe",
+            "wbadmin.exe",
+            "bcdedit.exe",
+            "diskshadow.exe",
+            "cipher.exe",
+            "msiexec.exe",
+        ] {
+            let path = Path::new(r"C:\Windows\System32").join(name);
+            assert!(is_catalog_bypass_denied(&path), "{name}");
+        }
+        assert!(!is_catalog_bypass_denied(Path::new(
+            r"C:\Windows\System32\svchost.exe"
+        )));
+        assert!(!is_catalog_bypass_denied(Path::new(
+            r"C:\ProgramData\Microsoft\Windows Defender\Platform\MsMpEng.exe"
+        )));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn catalog_signed_os_binary_is_signed_while_lolbin_is_not_bypassed() {
+        let svchost = Path::new(r"C:\Windows\System32\svchost.exe");
+        if svchost.is_file() {
+            assert_eq!(verify_authenticode(svchost), Verdict::Signed);
+        }
+        let cmd = Path::new(r"C:\Windows\System32\cmd.exe");
+        if cmd.is_file() {
+            assert_ne!(verify_authenticode(cmd), Verdict::Signed);
+        }
     }
 }

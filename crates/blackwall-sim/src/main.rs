@@ -55,6 +55,8 @@ pub enum Scenario {
     AgentExfil,
     /// Phase 4: destroy only the first 4 KiB magic of four valid container files.
     HeaderCorrupt,
+    /// Benign everyday workloads (must complete with exit 0 and zero detections).
+    BenignWorkloads,
 }
 
 impl Scenario {
@@ -67,6 +69,7 @@ impl Scenario {
             Self::ReadCanary => "read-canary",
             Self::AgentExfil => "agent-exfil",
             Self::HeaderCorrupt => "header-corrupt",
+            Self::BenignWorkloads => "benign-workloads",
         }
     }
 }
@@ -226,6 +229,10 @@ fn run() -> Result<ExitCode, String> {
             println!("[sim] NOT_FROZEN: header-corrupt finished without being suspended");
             return Ok(ExitCode::from(EXIT_NOT_FROZEN));
         }
+        Scenario::BenignWorkloads => {
+            phase4_scenarios::run_benign_workloads(&target, options.exfil_port)?;
+            return Ok(ExitCode::SUCCESS);
+        }
         Scenario::Encrypt | Scenario::Watchdog => {}
     }
 
@@ -379,9 +386,12 @@ where
                     "header-corrupt" | "header_corrupt" | "headercorrupt" => {
                         Scenario::HeaderCorrupt
                     }
+                    "benign-workloads" | "benign_workloads" | "benignworkloads" => {
+                        Scenario::BenignWorkloads
+                    }
                     other => {
                         return Err(format!(
-                            "unknown scenario '{other}' (encrypt, watchdog, multi-spawn, read-canary, agent-exfil, header-corrupt)"
+                            "unknown scenario '{other}' (encrypt, watchdog, multi-spawn, read-canary, agent-exfil, header-corrupt, benign-workloads)"
                         ))
                     }
                 };
@@ -521,6 +531,7 @@ mod tests {
             ("read-canary", Scenario::ReadCanary),
             ("agent-exfil", Scenario::AgentExfil),
             ("header-corrupt", Scenario::HeaderCorrupt),
+            ("benign-workloads", Scenario::BenignWorkloads),
         ] {
             let options = parse_args(&["--mode", name]).expect("parse");
             assert_eq!(options.scenario, expected);

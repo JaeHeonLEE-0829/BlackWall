@@ -1320,7 +1320,9 @@ impl EtwProcessor {
                         // has no DesiredAccess bits, so on Windows this comes from `Write`
                         // modification records instead).
                         if create_options.is_some_and(|options| options & WRITE_ACCESS_MASK != 0) {
-                            self.attributor.record(path, *pid, now_ms);
+                            if *pid > 4 {
+                                self.attributor.record(path, *pid, now_ms);
+                            }
                             return EtwOutcome::Attributed {
                                 pid: *pid,
                                 path: path.clone(),
@@ -1354,7 +1356,9 @@ impl EtwProcessor {
                 if !op.is_modification() {
                     return EtwOutcome::Ignored("file_open");
                 }
-                self.attributor.record(&resolved, *pid, now_ms);
+                if *pid > 4 {
+                    self.attributor.record(&resolved, *pid, now_ms);
+                }
                 if canary::is_canary_path(&resolved) {
                     EtwOutcome::CanaryTouched {
                         pid: *pid,
@@ -2917,6 +2921,55 @@ mod tests {
         assert_eq!(
             detect_recovery_disable(r#"powershell.exe -Command "wbadmin delete catalog -quiet""#),
             Some(RecoveryDisable::WbadminDeleteCatalog)
+        );
+    }
+
+    #[test]
+    fn system_pid_four_write_does_not_clobber_real_writer_attribution() {
+        let attributor = Arc::new(FileAttributor::new());
+        let recent = Arc::new(RecentProcessTable::new());
+        let mut processor = EtwProcessor::new(attributor.clone(), recent);
+
+        let create = etw_record(
+            EtwProvider::KernelFile,
+            FILE_CREATE_ID,
+            4242,
+            RawFields {
+                file_name: Some(r"C:\BlackWallSandbox\report.docx".to_string()),
+                file_object: Some(0x9001),
+                ..RawFields::default()
+            },
+        );
+        processor.on_record(&create, 1_000);
+        let real_write = etw_record(
+            EtwProvider::KernelFile,
+            FILE_WRITE_ID,
+            4242,
+            RawFields {
+                file_object: Some(0x9001),
+                ..RawFields::default()
+            },
+        );
+        processor.on_record(&real_write, 1_010);
+        assert_eq!(
+            attributor.lookup(Path::new(r"C:\BlackWallSandbox\report.docx"), 1_015),
+            Some(4242)
+        );
+
+        let sys_write = etw_record(
+            EtwProvider::KernelFile,
+            FILE_WRITE_ID,
+            4,
+            RawFields {
+                file_name: Some(r"C:\BlackWallSandbox\report.docx".to_string()),
+                ..RawFields::default()
+            },
+        );
+        processor.on_record(&sys_write, 1_020);
+        assert_eq!(
+            attributor.lookup(Path::new(r"C:\BlackWallSandbox\report.docx"), 1_025),
+            Some(4242),
+            "System PID 4 paging flush must not replace real writer PID"
         );
     }
 }

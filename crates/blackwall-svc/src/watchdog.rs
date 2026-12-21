@@ -813,12 +813,19 @@ impl RecentProcessAttributor {
 impl KillAttributor for RecentProcessAttributor {
     fn attribute(&self, decoy: &DecoySpec, detected_at_ms: u64) -> KillAttribution {
         let since = detected_at_ms.saturating_sub(self.window_ms);
+        let self_pid = std::process::id();
         let candidates: Vec<u32> = self
             .recent
             .candidates(since, detected_at_ms)
             .into_iter()
+            .filter(|entry| {
+                entry.pid != decoy.pid
+                    && entry.pid != 0
+                    && entry.pid != 4
+                    && entry.pid != self_pid
+                    && !decoy::is_decoy_image(&entry.image)
+            })
             .map(|entry| entry.pid)
-            .filter(|pid| *pid != decoy.pid && *pid != 0 && *pid != 4)
             .collect();
         match candidates.len() {
             0 => KillAttribution::Unknown,
@@ -1662,5 +1669,33 @@ mod tests {
             .is_err());
         assert!(spawner.spawn(1, &dir.join("blackwall-wd-9.exe")).is_err());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn recent_process_attributor_skips_self_pid_and_sibling_decoys() {
+        let recent = Arc::new(RecentProcessTable::new());
+        let self_pid = std::process::id();
+        recent.record(
+            self_pid,
+            PathBuf::from(r"C:\Program Files\BlackWall\blackwall-svc.exe"),
+            9_500,
+        );
+        recent.record(
+            777,
+            PathBuf::from(r"C:\ProgramData\BlackWall\Quarantine\watchdogs\blackwall-wd-2.exe"),
+            9_600,
+        );
+        let decoy = DecoySpec::new(1, 500, "blackwall-wd-1.exe");
+        let attributor = RecentProcessAttributor::new(recent.clone());
+        assert_eq!(
+            attributor.attribute(&decoy, 10_000),
+            KillAttribution::Unknown
+        );
+
+        recent.record(888, PathBuf::from(r"C:\Temp\attacker.exe"), 9_700);
+        assert_eq!(
+            attributor.attribute(&decoy, 10_000),
+            KillAttribution::Unique(888)
+        );
     }
 }

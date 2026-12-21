@@ -251,6 +251,32 @@ Tier 1(Linux) · Tier 2(`windows-latest`)는 컴파일·단위 테스트·스모
 
 ## 3. 누적 커밋 및 UI·실검증 보고 아카이브
 
+### [2026-12-22 01:33 KST] — **1.3.2 준비 (Wave A)**: 카탈로그 서명·개발/캐시/런처 경계·오탐 매트릭스·정상 워크로드 CI 스모크 (`driver/` 미변경)
+
+- **선행 CI Run `50833818239` (`d89bb5b`) 분석**:
+  - `Linux Core Tests & Windows Cross-Check`: PASS.
+  - `Windows Native Build, Test & Smoke`: `fmt`·`clippy`·전체 워크스페이스 테스트·릴리즈 빌드·MSI·Phase 4 공격 시나리오 4종(`multi-spawn`, `read-canary`, `agent-exfil`, `header-corrupt`) 전부 PASS.
+  - 유일한 실패 2건은 Step 16(`watchdog`)이 Step 13에서 이미 `allowlist.json`에 올라간 `$simExe`를 실행해 `user_allowlisted`로 무시된 충돌 — 오히려 `d89bb5b`의 OS 해소 경로 기반 허용 목록 재검사가 실기에서 정상 동작함을 입증.
+- **Wave A 주요 변경점**:
+  - `scripts/ci-smoke-windows.ps1`: `[int]$TimeoutSec` `150`→`190`, Step 16(`watchdog`)이 비허용목록 복사본 `bw-wd-sim.exe`를 실행하고 정리 목록에 포함, Step 16-ter `(0) benign-workloads` 실기 정상 워크로드 스모크 추가(`KH-212`).
+  - `crates/blackwall-core/src/high_entropy.rs` · `crates/blackwall-svc/src/runtime.rs`: `is_dev_or_cache_path`(디렉터리 세그먼트 24종·메타데이터 3종·빌드 확장자 7종, `\temp\`·`\tmp\` 의도적 제외)를 `WeakSignalGuard::note_rename`·`note_read_open`·`note_file_write_event`의 약한/휴리스틱 신호에만 적용(`KH-210`).
+  - `crates/blackwall-core/src/lineage.rs`: 브라우저·게임 런처·메신저·Claude·Unity Hub 16종 + 공식 `AppData\Local\...` 경로 7종 추가, `antigravity\resources\bin\language_server.exe`(및 `language_server_windows_x64.exe`) 전용 경로 신뢰 경계 추가(`C:\Temp\`·타 `Programs\evil\` 차단)(`KH-210`·`KH-213`).
+  - `Cargo.toml` · `crates/blackwall-svc/src/whitelist.rs`: `Win32_Security_Cryptography_Catalog` 추가 및 `verify_catalog` 폴백 구현(`is_catalog_bypass_denied`로 `LOLBINS`·`vssadmin`/`wmic`/`wbadmin`/`bcdedit`/`diskshadow`/`cipher`/`msiexec` 거부, RAII 가드, `svchost.exe == Signed`/`cmd.exe != Signed` Windows 테스트)(`KH-211`).
+  - `crates/blackwall-svc/src/watchdog.rs` · `crates/blackwall-svc/src/etw.rs`: `RecentProcessAttributor`에서 자기 PID·디코이 이미지 및 `pid <= 4` 필터링.
+  - `crates/blackwall-core/tests/false_positive_matrix.rs`: IP/네트워크·파일 워크로드·Safetensors 10,000시드 오매칭 상한·벤나인 포맷 전환 10종·적대적 탐지 불변식·런처/IDE 계보 및 스푸핑 방지(`language_server.exe` 포함)·5,000 이벤트 퍼즈 통합 테스트.
+  - `crates/blackwall-svc/src/runtime.rs`: 서비스 수준 시나리오 테스트 5종(`scenario_maplestory_dwarfaxe_*`, `scenario_dev_uv_cargo_git_storm_*`, `scenario_backup_lan_nas_sync_*`, `scenario_korean_av_and_cloud_sync_*`, `scenario_etw_name_delete_*`).
+  - `crates/blackwall-sim/src/{phase4_scenarios.rs,main.rs}`: `--scenario benign-workloads` 추가(원자적 저장 30·동일 확장자 리네임 30·포맷 변환 4·SQLite 갱신 5·`.venv`/`.git` 60읽기+25리네임+TCP·정상 컨테이너 8·카나리 읽기 전용 열기).
+- **로컬 안전 검증 (제로-카나리 필터, 라이브 1.3.1 보호 간섭 회피, `driver/` 미변경)**:
+  - `cargo fmt --all -- --check`: PASS
+  - `cargo clippy -p blackwall-core -p blackwall-svc -p blackwall-sim --all-targets -- -D warnings`: PASS (0 warnings)
+  - `cargo test -p blackwall-core --test false_positive_matrix`: PASS (7 passed, 0 failed)
+  - `cargo test -p blackwall-core --lib -- exfil high_entropy lineage scorer read_canary`: PASS (60 passed, 0 failed)
+  - `cargo test -p blackwall-sim -- the_dummy_magics the_header_corruption`: PASS (2 passed, 0 failed)
+  - `blackwall-svc`: 컴파일 성공(미서명 디버그 테스트 바이너리 실행은 호스트 Windows Defender가 `os error 225` / `ThreatID 2147807749`로 차단 — 2026-12-19·12-20에도 동일 발생; Defender 설정은 변경하지 않고 Tier 2 Windows CI에서 전체 실행 검증).
+  - 라이브 `BlackWall 1.3.1` 로그 확인: `frozen=0 alerts=0/0 canary_writes=0 canary_unconfirmed=0` (호스트 간섭 없음).
+- **신규 노하우**: `KH-210`~`KH-213`
+- **Tier 2 Windows CI**: 푸시 후 갱신 예정. (`driver_changed=false`, `v1.3.2` 태그는 아직 생성하지 않음 — 소유자 판단)
+
 ### [2026-12-22 00:26 KST] — **1.3.2 준비**: 유저모드 전면 오탐 하드닝 (`driver/` 미변경)
 
 - **배경**: 1.3.1 배포 뒤 실사용 환경(브라우저·게임·개발 도구·사설망·국내 백신/클라우드·원자적 저장)에서 발생할 수 있는 오탐 경로를 코드 전반에서 전수 점검해 유저모드(`blackwall-core`, `blackwall-svc`)만으로 봉쇄. `driver/`는 전혀 건드리지 않아 다음 릴리즈(`v1.3.2`) 시 `driver_changed=false`로 `auto` 자동 업데이트가 그대로 동작한다.

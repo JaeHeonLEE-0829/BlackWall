@@ -229,6 +229,9 @@
 | [KH-207](#kh-207-호출자-image만으로-서명제외를-판정하지-말고-os-해소-경로에서-다시-검사하라--wfp-appid-시스템-가드) | 호출자 `image`만으로 서명·제외를 판정하지 말고 OS 해소 경로에서 다시 검사하라 — WFP `AppId` 시스템 가드 | `crates/blackwall-svc/src/{runtime,main,whitelist,exclusions,freezer,wfp}.rs` | `#security` `#wfp` `#windows-api` | 2026-12-22 |
 | [KH-208](#kh-208-헤더-파괴리네임-버스트신뢰-경계는-실사용-포맷과-원자적-저장을-먼저-걸러라) | 헤더 파괴·리네임 버스트·신뢰 경계는 실사용 포맷(벤나인 매직)·원자적 저장(`.tmp`)·설치된 IDE/터미널을 먼저 걸러라 | `crates/blackwall-core/src/{high_entropy,lineage}.rs` | `#security` `#rust` | 2026-12-22 |
 | [KH-209](#kh-209-etw-fileobject-pid-결속비실행-cli-호스트-제외와-워처-filetime약한-귀속-캐시-수정) | ETW `FileObject` PID 결속·비실행 CLI 호스트 제외와 워처 `FILETIME`·약한 귀속 캐시 수정 | `crates/blackwall-svc/src/{etw,watcher,main}.rs` | `#etw` `#windows-api` `#security` | 2026-12-22 |
+| [KH-210](#kh-210-개발빌드캐시-경로는-약한-신호에서만-제외하고-브라우저런처는-설치-경로-이중-조건으로-신뢰-경계에-포함하라) | 개발·빌드·캐시 경로는 약한 신호에서만 제외하고, 브라우저·런처는 설치 경로 이중 조건으로 신뢰 경계에 포함하라 | `crates/blackwall-core/src/{high_entropy,lineage}.rs`, `crates/blackwall-svc/src/runtime.rs` | `#security` `#rust` | 2026-12-22 |
+| [KH-211](#kh-211-windows-카탈로그-서명-폴백은-lolbins복구-도구msiexec를-거부한-채-사용하라) | Windows 카탈로그 서명 폴백은 LOLBins·복구 도구·`msiexec.exe`를 거부한 채 사용하라 | `Cargo.toml`, `crates/blackwall-svc/src/whitelist.rs` | `#windows-api` `#security` `#rust` | 2026-12-22 |
+| [KH-212](#kh-212-오탐-방어-회귀는-정상-워크로드-시뮬레이터benign-workloads와-비허용목록-복사본으로-ci에서-실증하라) | 오탐 방어 회귀는 정상 워크로드 시뮬레이터(`benign-workloads`)와 비허용목록 복사본으로 CI에서 실증하라 | `crates/blackwall-sim/src/{main,phase4_scenarios}.rs`, `scripts/ci-smoke-windows.ps1`, `crates/blackwall-core/tests/false_positive_matrix.rs` | `#tooling` `#vm-test` `#security` | 2026-12-22 |
 
 ---
 
@@ -3128,3 +3131,47 @@
   - `watcher.rs`: `filetime_100ns_to_unix_ms`로 에포크 오프셋 차감 및 단위 테스트 고정. `Correlator::attribute`는 `is_conclusive_attribution(method)`일 때만 `self.recent` 캐시. `SYSTEM_IMAGE_NAMES` 보강 + `recent_non_system_processes`에 `ExclusionTable` 적용. `start_watching`에서 `FILE_NOTIFY_CHANGE_ATTRIBUTES` 제거 및 `WeakAttributionGate` 적용(`canary_weak_attribution action=withheld`).
   - `main.rs`: 워처 `FileAction::Modified` 카나리 이벤트에도 `canary_guard::is_pristine_decoy` 이중 가드 적용(`watcher_canary_write_unconfirmed`).
 - **재발 방지 주의사항**: Windows `FILETIME`을 Unix ms로 바꿀 때는 항상 `116_444_736_000_000_000`을 빼고 `saturating_sub` 후 `10_000`으로 나눠라. 약한 귀속 결과는 절대 버스트 캐시에 넣지 마라.
+
+### [KH-210] 개발·빌드·캐시 경로는 약한 신호에서만 제외하고, 브라우저·런처는 설치 경로 이중 조건으로 신뢰 경계에 포함하라
+
+- **작성일**: 2026-12-22
+- **관련 크레이트/파일**: `crates/blackwall-core/src/{high_entropy.rs,lineage.rs}`, `crates/blackwall-svc/src/runtime.rs`
+- **태그**: `#security` `#rust`
+- **상황 / 증상**: ① `Documents` 아래의 개발 프로젝트(`.git`, `.venv`, `node_modules`, `target/debug`, `.cargo`)나 브라우저/GPU 캐시(`Code Cache`, `GPUCache`, `DXCache`)는 수십~수백 개의 파일을 빠르게 읽고 리네임해 `MassUniqueRead`·`MassModifyOrExtChange`·`HeaderDestruction` 오탐을 부른다. ② Chrome/Edge/Brave/Firefox/Whale/Steam/Discord/KakaoTalk/Claude/Unity Hub 같은 상주 런처가 자식 프로세스를 띄우면 신뢰 경계가 없어 런처 전체 트리가 공격 루트로 묶일 수 있었다.
+- **검증된 해결책**:
+  - `high_entropy.rs::is_dev_or_cache_path`: 디렉터리 세그먼트 24종·메타데이터(`desktop.ini`, `Thumbs.db`, `.DS_Store`)·빌드 확장자(`.pyc`, `.rlib`, `.rmeta`, `.pdb`, `.ilk`, `.lnk`)를 검사하되 **`\temp\`·`\tmp\`는 의도적으로 제외**(테스트 샌드박스 경로 보호). `WeakSignalGuard::note_rename`과 `runtime.rs::{note_read_open, note_file_write_event}`의 약한/휴리스틱 신호에만 적용하고 확정 신호(카나리·디코이 살해·복구 무력화·볼륨 변조·YARA/해시)는 절대 제외하지 않는다.
+  - `lineage.rs`: `INSTALLED_HOST_IMAGES`에 브라우저·게임 런처·메신저·Claude·Unity Hub 16종 추가, `is_installed_app_dir`에 각 공식 `AppData\Local\...` 경로만 허용(`\temp\`, `\downloads\`, `\public\`, `\.local\bin\` 금지).
+- **재발 방지 주의사항**: 경로 기반 휴리스틱 제외를 추가할 때는 절대 `\temp\`를 넣지 말고 확정 신호 경로에서는 호출하지 마라.
+
+### [KH-211] Windows 카탈로그 서명 폴백은 LOLBins·복구 도구·`msiexec.exe`를 거부한 채 사용하라
+
+- **작성일**: 2026-12-22
+- **관련 크레이트/파일**: `Cargo.toml`, `crates/blackwall-svc/src/whitelist.rs`
+- **태그**: `#windows-api` `#security` `#rust`
+- **상황 / 증상**: `svchost.exe`, `notepad.exe`, `cmd.exe` 등 많은 Windows 기본 바이너리는 내장 서명이 아니라 카탈로그(`.cat`) 서명(`SignatureType=Catalog`)이라 `WTD_CHOICE_FILE` 단독 검증이 `Unsigned`로 떨어졌다(실기 확인: 2026-12-22 호스트에서 `svchost.exe`/`cmd.exe`/`notepad.exe` 모두 `Status=Valid IsOS=True SigType=Catalog`). 그렇다고 무조건 카탈로그 서명을 통과시키면 공격 트리의 LOLBins(`cmd.exe`, `powershell.exe`, `curl.exe`, ...)까지 스킵된다.
+- **검증된 해결책**: `Cargo.toml`에 `Win32_Security_Cryptography_Catalog` 추가 후, `whitelist.rs::imp::verify`에서 `WTD_CHOICE_FILE` 실패 시 **`!is_catalog_bypass_denied(image)`** 일 때만 `CryptCATAdminAcquireContext2(DRIVER_ACTION_VERIFY, SHA256→SHA1)` → `CryptCATAdminCalcHashFromFileHandle2` → `CryptCATAdminEnumCatalogFromHash` → `CryptCATCatalogInfoFromContext` → `WinVerifyTrustEx(WTD_CHOICE_CATALOG, WTD_CACHE_ONLY_URL_RETRIEVAL)` 순으로 검증하고 RAII 가드로 모든 핸들을 정리한다. `LOLBINS` 전체와 `vssadmin.exe`·`wmic.exe`·`wbadmin.exe`·`bcdedit.exe`·`diskshadow.exe`·`cipher.exe`·`msiexec.exe`는 카탈로그 폴백을 거부한다.
+- **재발 방지 주의사항**: 카탈로그 서명 우회를 열 때는 반드시 이중 용도 LOLBin/복구 도구/인스톨러를 차단 목록에 묶어 두고, `windows-latest` 실기 테스트로 `svchost.exe == Signed`와 `cmd.exe != Signed`를 동시에 고정하라.
+
+### [KH-212] 오탐 방어 회귀는 정상 워크로드 시뮬레이터(`benign-workloads`)와 비허용목록 복사본으로 CI에서 실증하라
+
+- **작성일**: 2026-12-22
+- **관련 크레이트/파일**: `crates/blackwall-sim/src/{main.rs,phase4_scenarios.rs}`, `scripts/ci-smoke-windows.ps1`, `crates/blackwall-core/tests/false_positive_matrix.rs`
+- **태그**: `#tooling` `#vm-test` `#security`
+- **상황 / 증상**: Run `50833818239`에서 `d89bb5b`의 `score_and_respond` 수정으로 `allowlist.json`이 OS 해소 경로에도 정상 적용되자, Step 13에서 이미 허용 목록에 올라간 `$simExe`를 그대로 실행하던 Step 16(`watchdog`)이 `user_allowlisted`로 무시되어 실패했다(오히려 수정이 정상 동작한다는 반증). 또, "공격은 잡는다"는 스모크는 있어도 "일상 작업 7종은 안 잡는다"는 실기 스모크는 없었다.
+- **검증된 해결책**:
+  - `ci-smoke-windows.ps1` Step 16이 비허용목록 복사본(`bw-wd-sim.exe`)을 실행하고 Phase 4 끝 정리 루프에서 제거하게 수정. 메인 서비스 `--max-seconds`를 150 → 190초로 여유 확보.
+  - `blackwall-sim --scenario benign-workloads` 추가: 원자적 저장 30건·동일 확장자 리네임 30건·PNG→JPEG/WebP/ZSTD/GZIP 변환 4건·SQLite 트랜잭션 5건·`.venv`/`.git` 60읽기+25리네임+TCP 스트림·정상 컨테이너 8종·카나리 읽기 전용 열기를 실행하고 종료 코드 `0`과 `msg="detection" pid=` **0건**을 CI가 단언.
+  - `crates/blackwall-core/tests/false_positive_matrix.rs`로 IP 매트릭스·파일 매트릭스·Safetensors 랜덤 오매칭 상한·벤나인 전환 10종·런처 계보·5,000 이벤트 퍼즈를 상시 검증.
+- **재발 방지 주의사항**: 허용 목록을 건드리는 스모크 단계 뒤의 공격 시뮬레이션은 반드시 별도 경로 복사본을 실행하고 끝에 정리하라. 정상 워크로드 스모크의 sink job은 `KH-204` 규칙대로 `Stop-Job` 후 `Receive-Job`으로 회수한다.
+
+### [KH-213] 실기 BlackWall 1.3.1이 도는 호스트에서 카나리 생성 테스트 금지 — `language_server.exe` 신뢰 경계 포함
+
+- **작성일**: 2026-12-22
+- **관련 크레이트/파일**: `crates/blackwall-core/src/lineage.rs`, `crates/blackwall-core/tests/false_positive_matrix.rs`, `docs/PROGRESS.md`
+- **태그**: `#safety` `#testing` `#lineage`
+- **상황 / 증상**: 실시간 `BlackWall 1.3.1`이 동작 중인 개발 PC에서 필터 없는 `cargo test -p blackwall-core`를 실행하자, `%TEMP%` 아래에 `!00_bw_canary_01.docx`를 생성하는 단위 테스트들이 실제 서비스(`etw_canary_write` → `detection score=100`)에 걸렸고, `1.3.1`에는 `outside_protected_roots` 가드와 `Antigravity.exe`/`claude.exe`/`language_server.exe` 신뢰 경계가 없어 `blackwall_core-*.exe` → `cargo.exe` → `powershell.exe` → `language_server.exe` → `Antigravity.exe` 트리 전체가 동결(`frozen=3/4`)되며 에이전트가 먹통이 됐다.
+- **검증된 해결책**:
+  - **로컬 테스트 안전 수칙**: `BlackWall 1.3.1`이 켜진 PC에서는 `cargo test --workspace`, 필터 없는 `cargo test -p blackwall-core`/`blackwall-svc`/`blackwall-sim`, `canary::tests`, `canary_guard`, `decoy_guard`, `scenario_maplestory_dwarfaxe`, `benign_workloads_complete_cleanly_inside_temp_sandbox`를 **절대 실행하지 않는다**. 디스크에 `*bw_canary*` 파일을 쓰지 않는 필터링 테스트만 로컬에서 실행하고(`frozen=0` 확인), 전체 워크스페이스 테스트·스모크는 GitHub Actions `windows-latest`에서 실행한다.
+  - **`language_server.exe` 신뢰 경계 보강**: `lineage.rs::classify_image`에서 `language_server.exe`/`language_server_windows_x64.exe`를 `\appdata\local\programs\antigravity\resources\bin\` 또는 `\program files\antigravity\resources\bin\` 경로에 한해 `TrustClass::TrustBoundary`로 보호해(`C:\Temp\`·타 `Programs\evil\` 경로는 여전히 `Untrusted`), 하위 빌드/테스트 프로세스의 오탐이 IDE 서버 자체로 번지지 않게 막았다.
+  - **로컬 Defender 오탐 메모**: 이 호스트에서는 Windows Defender가 미서명 디버그 `target\debug\build\blackwall-svc\...\blackwall_svc-*.exe` 실행을 반복 차단한다(`os error 225`, `ThreatID 2147807749` — 2026-12-19·12-20에도 동일 발생). Defender 제외를 건드리지 말고 로컬에서는 `cargo test -p blackwall-svc --no-run`(및 `clippy --all-targets`)으로 컴파일만 확인하고 실제 실행 검증은 Tier 2 GitHub Actions `windows-latest`에서 수행한다.
+- **재발 방지 주의사항**: 보안 에이전트가 상주하는 개발 PC에서 자기 제품의 단위 테스트를 돌릴 때는 테스트가 디코이 파일명을 디스크에 생성하는지 먼저 확인하라. 헬퍼 바이너리(`language_server.exe`) 신뢰 경계는 반드시 제품 전용 하위 경로까지 좁혀 스푸핑을 막는다.

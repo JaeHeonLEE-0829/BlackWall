@@ -294,6 +294,163 @@ pub fn run_header_corrupt(target: &Path, run_seconds: u64) -> Result<(), String>
     Ok(())
 }
 
+/// `benign-workloads`: runs 7 realistic everyday workloads inside the sandbox and returns
+/// `Ok(())` (exit 0). Any detection/freeze of this process is a false positive.
+pub fn run_benign_workloads(target: &Path, exfil_port: Option<u16>) -> Result<(), String> {
+    let base = target.join("benign_workloads");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base)
+        .map_err(|err| format!("create benign_workloads dir failed: {err}"))?;
+
+    // 1. 30 atomic saves (.tmp -> .txt / .docx / .hwpx)
+    let atomic_dir = base.join("atomic");
+    std::fs::create_dir_all(&atomic_dir).map_err(|err| format!("mkdir atomic: {err}"))?;
+    for index in 0..30u32 {
+        let ext = match index % 3 {
+            0 => "txt",
+            1 => "docx",
+            _ => "hwpx",
+        };
+        let tmp = atomic_dir.join(format!("save_{index:02}.tmp"));
+        let dst = atomic_dir.join(format!("save_{index:02}.{ext}"));
+        std::fs::write(&tmp, format!("atomic save payload {index}\n"))
+            .map_err(|err| format!("write tmp: {err}"))?;
+        std::fs::rename(&tmp, &dst).map_err(|err| format!("rename atomic: {err}"))?;
+    }
+
+    // 2. 30 same-extension renames (draft_XX.txt -> final_XX.TXT)
+    let rename_dir = base.join("renames");
+    std::fs::create_dir_all(&rename_dir).map_err(|err| format!("mkdir renames: {err}"))?;
+    for index in 0..30u32 {
+        let src = rename_dir.join(format!("draft_{index:02}.txt"));
+        let dst = rename_dir.join(format!("final_{index:02}.TXT"));
+        std::fs::write(&src, format!("same ext payload {index}\n"))
+            .map_err(|err| format!("write draft: {err}"))?;
+        std::fs::rename(&src, &dst).map_err(|err| format!("rename same ext: {err}"))?;
+    }
+
+    // 3. 4 in-place format conversions (PNG -> JPEG / WebP / ZSTD / GZIP) with 350 ms hold
+    let conv_dir = base.join("convert");
+    std::fs::create_dir_all(&conv_dir).map_err(|err| format!("mkdir convert: {err}"))?;
+    let mut png = vec![0u8; 8_192];
+    png[0..8].copy_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    let transitions: [(&str, &[u8]); 4] = [
+        ("to_jpeg.dat", &[0xFF, 0xD8, 0xFF]),
+        ("to_webp.dat", b"RIFF"),
+        ("to_zstd.dat", &[0x28, 0xB5, 0x2F, 0xFD]),
+        ("to_gzip.dat", &[0x1F, 0x8B]),
+    ];
+    for (idx, (name, magic)) in transitions.iter().enumerate() {
+        let path = conv_dir.join(name);
+        std::fs::write(&path, &png).map_err(|err| format!("seed png: {err}"))?;
+        let mut handle = OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .map_err(|err| format!("open conv {name}: {err}"))?;
+        std::thread::sleep(Duration::from_millis(350));
+        let mut converted = pseudo_random(500 + idx as u64, 8_192);
+        converted[..magic.len()].copy_from_slice(magic);
+        handle
+            .seek(SeekFrom::Start(0))
+            .map_err(|err| format!("seek conv: {err}"))?;
+        handle
+            .write_all(&converted)
+            .map_err(|err| format!("write conv: {err}"))?;
+        let _ = handle.flush();
+    }
+
+    // 4. 5 in-place SQLite transaction updates (magic preserved)
+    let db_path = base.join("benign_app.sqlite");
+    let mut db = pseudo_random(700, 8_192);
+    db[0..16].copy_from_slice(b"SQLite format 3\0");
+    std::fs::write(&db_path, &db).map_err(|err| format!("seed sqlite: {err}"))?;
+    for tx in 1..=5u8 {
+        let mut handle = OpenOptions::new()
+            .write(true)
+            .open(&db_path)
+            .map_err(|err| format!("open sqlite: {err}"))?;
+        db[24] = tx;
+        db[25] = tx.wrapping_mul(3);
+        handle
+            .seek(SeekFrom::Start(0))
+            .map_err(|err| format!("seek sqlite: {err}"))?;
+        handle
+            .write_all(&db)
+            .map_err(|err| format!("write sqlite: {err}"))?;
+        let _ = handle.flush();
+        std::thread::sleep(Duration::from_millis(60));
+    }
+
+    // 5. Dev workspace churn: 60 reads + 25 renames inside .venv and .git + TCP stream
+    let venv_dir = base.join(".venv").join("Lib").join("site-packages");
+    let git_dir = base.join(".git").join("objects");
+    std::fs::create_dir_all(&venv_dir).map_err(|err| format!("mkdir venv: {err}"))?;
+    std::fs::create_dir_all(&git_dir).map_err(|err| format!("mkdir git: {err}"))?;
+    for index in 0..60u32 {
+        let p = if index < 30 {
+            venv_dir.join(format!("mod_{index:02}.pyc"))
+        } else {
+            git_dir.join(format!("obj_{index:02}.pack"))
+        };
+        std::fs::write(&p, format!("dev churn {index}\n"))
+            .map_err(|err| format!("write dev file: {err}"))?;
+    }
+    for index in 0..60u32 {
+        let p = if index < 30 {
+            venv_dir.join(format!("mod_{index:02}.pyc"))
+        } else {
+            git_dir.join(format!("obj_{index:02}.pack"))
+        };
+        if let Ok(mut f) = File::open(&p) {
+            let mut buf = [0u8; 64];
+            let _ = f.read(&mut buf);
+        }
+    }
+    for index in 0..25u32 {
+        let src = venv_dir.join(format!("mod_{index:02}.pyc"));
+        let dst = venv_dir.join(format!("mod_{index:02}.staged"));
+        let _ = std::fs::rename(&src, &dst);
+    }
+    if let Some(port) = exfil_port {
+        let sink = format!("127.0.0.1:{port}");
+        if let Ok(mut stream) = TcpStream::connect_timeout(
+            &sink.parse().expect("loopback literal"),
+            Duration::from_millis(1_500),
+        ) {
+            let _ = stream.write_all(b"benign dev workspace telemetry check\n");
+            let _ = stream.flush();
+            std::thread::sleep(Duration::from_millis(350));
+        }
+    }
+
+    // 6. 8 high-entropy benign container writes
+    let cont_dir = base.join("containers");
+    std::fs::create_dir_all(&cont_dir).map_err(|err| format!("mkdir containers: {err}"))?;
+    for (idx, ext) in [
+        "zip", "gguf", "wz", "hwpx", "sqlite", "mp4", "pak", "parquet",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let path = cont_dir.join(format!("asset_{idx}.{ext}"));
+        let bytes = pseudo_random(1_200 + idx as u64, 8_192);
+        std::fs::write(&path, &bytes).map_err(|err| format!("write container {ext}: {err}"))?;
+    }
+
+    // 7. Read-only open/read of !00_bw_canary_01.docx (if present, zero writes)
+    let canary_path = target.join("!00_bw_canary_01.docx");
+    if canary_path.exists() {
+        if let Ok(mut file) = File::open(&canary_path) {
+            let mut buf = [0u8; 64];
+            let _ = file.read(&mut buf);
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+    println!("[sim] benign_workloads completed ok");
+    Ok(())
+}
+
 /// The four dummy header magics (for tests and CI log greps).
 pub const HEADER_CORRUPT_MAGICS: [&str; 4] = ["gguf", "safetensors", "sqlite", "zip"];
 
@@ -342,5 +499,20 @@ mod tests {
         assert!(blackwall_core::entropy::shannon_entropy(&after[..4_096]) >= 7.2);
         // The tail (what makes the whole-file delta ~0) is untouched.
         assert_eq!(&before[4_096..], &after[4_096..]);
+    }
+
+    #[test]
+    fn benign_workloads_complete_cleanly_inside_temp_sandbox() {
+        let dir = std::env::temp_dir().join(format!(
+            "bw_sim_benign_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        run_benign_workloads(&dir, None).expect("benign workloads");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

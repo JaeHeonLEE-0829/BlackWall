@@ -157,6 +157,22 @@ pub const INSTALLED_HOST_IMAGES: &[&str] = &[
     "alacritty.exe",
     "windowsterminal.exe",
     "openconsole.exe",
+    "chrome.exe",
+    "msedge.exe",
+    "brave.exe",
+    "firefox.exe",
+    "whale.exe",
+    "opera.exe",
+    "vivaldi.exe",
+    "steam.exe",
+    "riotclientservices.exe",
+    "epicgameslauncher.exe",
+    "battle.net.exe",
+    "kakaotalk.exe",
+    "discord.exe",
+    "slack.exe",
+    "claude.exe",
+    "unity hub.exe",
 ];
 
 fn is_installed_app_dir(normalized: &str) -> bool {
@@ -164,6 +180,13 @@ fn is_installed_app_dir(normalized: &str) -> bool {
         || normalized.contains("\\program files (x86)\\")
         || normalized.contains("\\appdata\\local\\programs\\")
         || normalized.contains("\\appdata\\local\\jetbrains\\toolbox\\apps\\")
+        || normalized.contains("\\appdata\\local\\anthropicclaude\\")
+        || normalized.contains("\\appdata\\local\\discord\\")
+        || normalized.contains("\\appdata\\local\\slack\\")
+        || normalized.contains("\\appdata\\local\\google\\chrome\\")
+        || normalized.contains("\\appdata\\local\\bravesoftware\\")
+        || normalized.contains("\\appdata\\local\\vivaldi\\")
+        || normalized.contains("\\appdata\\local\\naver\\naver whale\\")
 }
 
 /// Layer A boundaries whose child was spawned *through* a broker (`WmiPrvSE` → `cmd.exe`,
@@ -295,6 +318,17 @@ pub fn classify_image(image: &Path, system_root: &Path) -> TrustClass {
     if INSTALLED_HOST_IMAGES.contains(&name.as_str()) {
         let text = normalize_path(image);
         if is_installed_app_dir(&text) {
+            return TrustClass::TrustBoundary;
+        }
+    }
+    if matches!(
+        name.as_str(),
+        "language_server.exe" | "language_server_windows_x64.exe"
+    ) {
+        let text = normalize_path(image);
+        if text.contains("\\appdata\\local\\programs\\antigravity\\resources\\bin\\")
+            || text.contains("\\program files\\antigravity\\resources\\bin\\")
+        {
             return TrustClass::TrustBoundary;
         }
     }

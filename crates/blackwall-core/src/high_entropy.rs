@@ -228,6 +228,69 @@ pub fn is_temp_extension(path: &Path) -> bool {
     TEMP_EXTENSIONS.contains(&extension.as_str())
 }
 
+const DEV_OR_CACHE_SEGMENTS: &[&str] = &[
+    r"\.git\",
+    r"\node_modules\",
+    r"\.venv\",
+    r"\venv\",
+    r"\__pycache__\",
+    r"\target\debug\",
+    r"\target\release\",
+    r"\.cargo\",
+    r"\.rustup\",
+    r"\.pytest_cache\",
+    r"\.mypy_cache\",
+    r"\.ruff_cache\",
+    r"\.next\",
+    r"\.nuxt\",
+    r"\.gradle\",
+    r"\.idea\",
+    r"\.vscode\",
+    r"\.vs\",
+    r"\code cache\",
+    r"\gpucache\",
+    r"\shadercache\",
+    r"\grshadercache\",
+    r"\dxcache\",
+    r"\crashpad\",
+];
+
+const DEV_OR_CACHE_BASENAMES: &[&str] = &["desktop.ini", "thumbs.db", ".ds_store"];
+
+const DEV_OR_CACHE_EXTENSIONS: &[&str] = &["pyc", "pyo", "rlib", "rmeta", "pdb", "ilk", "lnk"];
+
+/// `true` when `path` lives inside a developer build/VCS/virtualenv or browser/GPU cache
+/// directory, or is a known metadata/build-artifact file.
+///
+/// Only suppresses weak/heuristic signals (rename bursts, unique-read exfil counts, header
+/// magic tracking). Never used for definitive signals (canaries, watchdog kills, recovery
+/// disable commands, volume tamper, YARA/hash matches).
+pub fn is_dev_or_cache_path(path: &Path) -> bool {
+    let normalized = crate::lineage::normalize_path(path);
+    if normalized.is_empty() {
+        return false;
+    }
+    if DEV_OR_CACHE_SEGMENTS
+        .iter()
+        .any(|segment| normalized.contains(segment))
+    {
+        return true;
+    }
+    let basename = normalized
+        .rsplit('\\')
+        .next()
+        .unwrap_or(normalized.as_str());
+    if DEV_OR_CACHE_BASENAMES.contains(&basename) {
+        return true;
+    }
+    if let Some((_, ext)) = basename.rsplit_once('.') {
+        if DEV_OR_CACHE_EXTENSIONS.contains(&ext) {
+            return true;
+        }
+    }
+    false
+}
+
 /// `true` when a write to `path` produces high entropy *by design*.
 ///
 /// The extension is compared case-insensitively and only the last component counts:
@@ -412,6 +475,11 @@ impl WeakSignalGuard {
             // event look like a mass modification.
             return RenameVerdict::Ignored {
                 reason: "canary_rename",
+            };
+        }
+        if is_dev_or_cache_path(new) {
+            return RenameVerdict::Ignored {
+                reason: "dev_or_cache_path",
             };
         }
         if is_benign_container(new) {
