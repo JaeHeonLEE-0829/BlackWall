@@ -197,6 +197,27 @@ impl<C: ProcessControl + Send, N: NetworkIsolator + Send> ServiceState<C, N> {
         }
     }
 
+    /// Phase 4 (Task 4-3): one data-read open from ETW (Gate 1).
+    pub fn on_read_open(
+        &self,
+        pid: blackwall_core::traits::ProcessId,
+        path: &std::path::Path,
+        now_ms: u64,
+    ) -> Option<EventVerdict> {
+        match self.runtime.lock() {
+            Ok(mut runtime) => runtime.note_read_open(pid, path, now_ms),
+            Err(_) => None,
+        }
+    }
+
+    /// Phase 4 (Task 4-3): periodic Gate 2 sweep over `ExfilSuspect` trees.
+    pub fn check_exfil_suspects(&self, now_ms: u64) -> Vec<EventVerdict> {
+        match self.runtime.lock() {
+            Ok(mut runtime) => runtime.check_exfil_suspects(now_ms),
+            Err(_) => Vec::new(),
+        }
+    }
+
     /// Feeds one behavioural signal from the ETW consumer into the detector.
     /// Feeds one ordinary file event to the weak-signal guard (renames and canary touches).
     ///

@@ -55,6 +55,7 @@ mod recover_cli;
 mod runtime;
 mod scm_hardening;
 mod shutdown;
+mod sockets;
 mod space_probe;
 mod support_bundle;
 mod watchdog;
@@ -1669,6 +1670,10 @@ pub(crate) fn run_service_loop(
         filter,
     );
     runtime.set_allowlist(allowlist.clone());
+    // Phase 4 (Task 4-3): socket table for the exfiltration gate and the CI loopback hook.
+    runtime.set_socket_inspector(Box::new(sockets::PlatformSocketInspector));
+    runtime.set_exfil_loopback_port(options.test_exfil_loopback_port);
+    runtime.set_protected_roots(decoy_dirs.clone());
 
     // 3b. Threat intelligence: Bloom filter in front of the SQLite IOC store, plus the
     //     compiled `yara-x` rule bundle. A damaged or unreadable database is repaired (a
@@ -1976,6 +1981,7 @@ pub(crate) fn run_service_loop(
     let mut stop_reason = "stop_requested";
     let mut last_watchdog_poll = Instant::now();
     let mut last_etw_stats = Instant::now();
+    let mut last_exfil_sweep = Instant::now();
     #[cfg(windows)]
     let mut etw_stall = etw::StallWatch::default();
     // Cheap watches: a 200-byte marker file every 2 s, a retention pass every 6 h.
@@ -2177,6 +2183,16 @@ pub(crate) fn run_service_loop(
             handle_etw_outcome(&logger, &state, &config, outcome, now);
         }
         etw_processor.prune(etw::now_ms());
+
+        // Phase 4 (Task 4-3), Gate 2 sweep: an ExfilSuspect tree that opens an external
+        // socket after its 50-file read is caught here. Cheap (an empty suspect list returns
+        // at once); throttled so GetExtendedTcpTable is not called on every tick.
+        if last_exfil_sweep.elapsed() >= Duration::from_millis(250) {
+            last_exfil_sweep = Instant::now();
+            for verdict in state.check_exfil_suspects(now_ms()) {
+                log_verdict(&logger, &verdict);
+            }
+        }
 
         // Observability for the ETW path: a wrong field name or a keyword mismatch shows up
         // as "pushed but never attributed", which is invisible without a counter (KH-027).
@@ -2985,6 +3001,11 @@ fn handle_etw_outcome(
         }
         EtwOutcome::ProcessStopped { pid } => {
             state.note_process_exit(pid);
+        }
+        EtwOutcome::FileRead { pid, path } => {
+            if let Some(verdict) = state.on_read_open(ProcessId(pid), &path, now) {
+                log_verdict(logger, &verdict);
+            }
         }
         EtwOutcome::CanaryTouched { pid, path, op } => {
             logger.info(

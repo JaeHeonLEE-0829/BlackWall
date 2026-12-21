@@ -29,9 +29,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use blackwall_core::canary;
+use blackwall_core::exfil::{
+    is_external_endpoint, ExfilReadTracker, NoSockets, ReadVerdict, SocketInspector,
+};
 use blackwall_core::high_entropy::{RenameVerdict, WeakSignalGuard};
 use blackwall_core::ipc::{AlertEvent, FrozenProcess, SignalHit, StatusSnapshot, UserAction};
-use blackwall_core::lineage::{AttackRoot, LineageTable, ProcessKey};
+use blackwall_core::lineage::{is_system_binary, AttackRoot, LineageTable, ProcessKey};
 use blackwall_core::pipeline::{DefenderPipeline, ResponseOutcome, FAST_DUMP_FILE};
 use blackwall_core::scorer::{BehavioralScorer, ScoreSnapshot, Severity, Signal};
 use blackwall_core::traits::{
@@ -408,6 +411,14 @@ pub struct Runtime<C: ProcessControl, N: NetworkIsolator> {
     /// `ProcessStop` and Toolhelp snapshots. Gives every worker of one attack tree the same
     /// `ProcessGroupId` (its Attack Root's pid) so split signals sum into one group score.
     lineage: LineageTable,
+    /// Phase 4: fixed-size per-tree distinct-read tracker (Gate 1 of the exfiltration gate).
+    exfil: ExfilReadTracker,
+    /// Phase 4: OS socket view for Gate 2 (`GetExtendedTcpTable` / `SetTcpEntry` on Windows).
+    sockets: Box<dyn SocketInspector>,
+    /// Phase 4 CI hook: `127.0.0.1:<port>` is scored as external when set.
+    loopback_test_port: Option<u16>,
+    /// Phase 4: folders whose files count for the distinct-read tracker.
+    protected_roots: Vec<PathBuf>,
 }
 
 impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
@@ -453,7 +464,159 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
             weak: WeakSignalGuard::new(),
             upgrade_marker: None,
             lineage: LineageTable::new(default_system_root()),
+            exfil: ExfilReadTracker::new(),
+            sockets: Box::new(NoSockets),
+            loopback_test_port: None,
+            protected_roots: Vec::new(),
         }
+    }
+
+    /// Phase 4: installs the OS socket inspector used by the exfiltration gate.
+    pub fn set_socket_inspector(&mut self, inspector: Box<dyn SocketInspector>) {
+        self.sockets = inspector;
+    }
+
+    /// Phase 4 CI hook: treats `127.0.0.1:<port>` as an external outbound destination.
+    pub fn set_exfil_loopback_port(&mut self, port: Option<u16>) {
+        self.loopback_test_port = port;
+    }
+
+    /// Phase 4: folders whose files count for the distinct-read tracker (`watch_dirs`).
+    pub fn set_protected_roots(&mut self, roots: Vec<PathBuf>) {
+        self.protected_roots = roots;
+    }
+
+    fn is_protected_path(&self, path: &Path) -> bool {
+        let text = path
+            .to_string_lossy()
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        self.protected_roots.iter().any(|root| {
+            let root = root
+                .to_string_lossy()
+                .replace('/', "\\")
+                .to_ascii_lowercase();
+            let root = root.trim_end_matches('\\');
+            !root.is_empty() && (text == root || text.starts_with(&format!("{root}\\")))
+        })
+    }
+
+    /// Phase 4 (Task 4-3), Gate 1: one data-read open by `pid` of `path` inside the window.
+    ///
+    /// Counts only protected-folder files by non-excluded processes. When the tree reads its
+    /// 50th distinct file inside the window, `MassUniqueRead` (+45, once per group per
+    /// window) is recorded and Gate 2 runs at once. Returns `Some` only when something scored.
+    pub fn note_read_open(
+        &mut self,
+        pid: ProcessId,
+        path: &Path,
+        now_ms: u64,
+    ) -> Option<EventVerdict> {
+        if self.protected.contains(&pid.as_u32()) || !self.is_protected_path(path) {
+            return None;
+        }
+        let root = self.describe_process(pid, now_ms);
+        if self.filter.skip_reason(pid, &root.image_path).is_some() {
+            return None;
+        }
+        if self.exclusion_for(&root.image_path, now_ms).is_some() {
+            return None;
+        }
+        let group = self.group_for(pid.as_u32());
+        let verdict = self
+            .exfil
+            .note_read(group.as_u64(), pid.as_u32(), path, now_ms);
+        match verdict {
+            ReadVerdict::MassUniqueRead { distinct } => {
+                let snapshot =
+                    self.scorer
+                        .record(pid.as_u32(), group, Signal::MassUniqueRead, now_ms);
+                if let Some(verdict) = self.evaluate_exfil_group(group, now_ms) {
+                    return Some(verdict);
+                }
+                Some(EventVerdict::Watched {
+                    pid: pid.as_u32(),
+                    score: snapshot.score.max(45).min(distinct.saturating_mul(0) + 45),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Phase 4 (Task 4-3), Gate 2: for an `ExfilSuspect` tree, ask the OS about every member's
+    /// sockets. An active external session scores `ExfilOutboundConfirmed` (+65 → 110
+    /// critical), tears the TCP session down (`SetTcpEntry`), adds the WFP remote-IP block
+    /// (and an image block only for non-system binaries) and freezes the tree.
+    fn evaluate_exfil_group(&mut self, group: ProcessGroupId, now_ms: u64) -> Option<EventVerdict> {
+        if !self.exfil.is_suspect(group.as_u64(), now_ms) {
+            return None;
+        }
+        let mut pids = self.lineage.pids_in_group(group.as_u64());
+        if pids.is_empty() {
+            if let Some((_, pid)) = self
+                .exfil
+                .suspects(now_ms)
+                .into_iter()
+                .find(|(candidate, _)| *candidate == group.as_u64())
+            {
+                pids.push(pid);
+            }
+        }
+        for pid in pids {
+            let endpoints = self.sockets.active_remote(pid);
+            let Some(endpoint) = endpoints
+                .into_iter()
+                .find(|endpoint| is_external_endpoint(endpoint, self.loopback_test_port))
+            else {
+                continue;
+            };
+            // Priority 0: cut the open TCP stream now, then block the remote IP.
+            let _ = self.sockets.disconnect_external(pid);
+            let root = self.describe_process(ProcessId(pid), now_ms);
+            let system_root = self.lineage.system_root().to_path_buf();
+            let app_id = if !root.image_path.as_os_str().is_empty()
+                && !is_system_binary(&root.image_path, &system_root)
+            {
+                Some(root.image_path.clone())
+            } else {
+                None
+            };
+            let _ = self.pipeline.isolator().block_remote_endpoint(
+                ProcessId(pid),
+                endpoint.remote,
+                app_id.as_deref(),
+            );
+
+            let snapshot = self
+                .scorer
+                .record(pid, group, Signal::ExfilOutboundConfirmed, now_ms);
+            let snapshot = self.with_group_total(snapshot, now_ms);
+            if snapshot.severity == Severity::Critical {
+                return Some(self.respond_critical(
+                    ProcessId(pid),
+                    &root,
+                    &snapshot,
+                    &Trigger::Signal(Signal::ExfilOutboundConfirmed),
+                    now_ms,
+                    now_ms,
+                ));
+            }
+        }
+        None
+    }
+
+    /// Phase 4: periodic Gate 2 sweep over `ExfilSuspect` trees (a tree can read 50 files and
+    /// open its socket seconds later). Cheap when there is no suspect.
+    pub fn check_exfil_suspects(&mut self, now_ms: u64) -> Vec<EventVerdict> {
+        self.exfil.purge(now_ms);
+        let suspects = self.exfil.suspects(now_ms);
+        let mut verdicts = Vec::new();
+        for (group, _) in suspects {
+            if let Some(verdict) = self.evaluate_exfil_group(ProcessGroupId(group), now_ms) {
+                verdicts.push(verdict);
+            }
+        }
+        verdicts
     }
 
     /// Records a process start in the lineage table (ETW `ProcessStart` / snapshot).
@@ -3540,6 +3703,193 @@ mod tests {
         assert_eq!(lineage[1]["role"], serde_json::json!("primary_offender"));
         assert_eq!(lineage[1]["ppid"], serde_json::json!(810));
         assert!(lineage[1]["sha256"].is_string());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    struct FakeSockets {
+        endpoints: HashMap<u32, Vec<blackwall_core::exfil::SocketEndpoint>>,
+        disconnected: Arc<std::sync::Mutex<Vec<u32>>>,
+    }
+
+    impl blackwall_core::exfil::SocketInspector for FakeSockets {
+        fn active_remote(&self, pid: u32) -> Vec<blackwall_core::exfil::SocketEndpoint> {
+            self.endpoints.get(&pid).cloned().unwrap_or_default()
+        }
+
+        fn disconnect_external(&self, pid: u32) -> usize {
+            self.disconnected.lock().expect("lock").push(pid);
+            1
+        }
+    }
+
+    fn endpoint(pid: u32, ip: &str, port: u16) -> blackwall_core::exfil::SocketEndpoint {
+        blackwall_core::exfil::SocketEndpoint {
+            pid,
+            remote: ip.parse().expect("ip"),
+            remote_port: port,
+            active_outbound: true,
+        }
+    }
+
+    #[test]
+    fn mass_unique_read_alone_stays_normal_and_never_freezes_developer_tools() {
+        let dir = quarantine_root("exfil_alone");
+        let control = MockProcessControl::with_log(CallLog::new());
+        let image = dir.join("cargo.exe");
+        std::fs::write(&image, b"MZ-dev-tool").expect("image");
+        control.set_tree(vec![ProcessInfo::root(900, image.clone(), 1)]);
+        let isolator = MockNetworkIsolator::default();
+        let mut runtime = Runtime::new(
+            RuntimeConfig::new(dir.clone()),
+            control,
+            isolator,
+            Box::new(NoFastPathFilter),
+        );
+        runtime.set_protected_roots(vec![dir.clone()]);
+        let mut last = None;
+        for index in 0..200u32 {
+            if let Some(verdict) = runtime.note_read_open(
+                ProcessId(900),
+                &dir.join(format!("src_{index}.rs")),
+                1_000 + u64::from(index),
+            ) {
+                assert!(last.is_none(), "the +45 signal is recorded once per window");
+                last = Some(verdict);
+            }
+        }
+        let verdict = last.expect("the 50th file scored MassUniqueRead");
+        assert!(
+            matches!(
+                verdict,
+                EventVerdict::Watched {
+                    pid: 900,
+                    score: 45
+                }
+            ),
+            "{verdict:?}"
+        );
+        assert_eq!(
+            runtime.score(900, 2_000),
+            45,
+            "capped at one +45 per window"
+        );
+        assert!(runtime.frozen_records().is_empty(), "no socket, no freeze");
+        assert!(runtime.check_exfil_suspects(2_000).is_empty());
+        // A read outside the protected roots is not counted at all.
+        assert!(runtime
+            .note_read_open(ProcessId(900), Path::new(r"C:\Other\secret.txt"), 2_100)
+            .is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_reading_parent_plus_a_connected_child_is_exfil_and_is_frozen_as_one_tree() {
+        let dir = quarantine_root("exfil_tree");
+        let log = CallLog::new();
+        let control = MockProcessControl::with_log(log.clone());
+        let parent_image = dir.join("python.exe");
+        std::fs::write(&parent_image, b"MZ-parent-agent").expect("parent");
+        let child_image = dir.join("curl.exe");
+        std::fs::write(&child_image, b"MZ-child-curl").expect("child");
+        let mut parent = ProcessInfo::root(500, parent_image, 1);
+        parent.parent = Some(ProcessId(400));
+        let mut child = ProcessInfo::root(501, child_image.clone(), 2);
+        child.parent = Some(ProcessId(500));
+        child.group = ProcessGroupId::for_pid(500);
+        control.set_tree(vec![parent, child]);
+        let isolator = MockNetworkIsolator::with_log(log.clone());
+        let mut runtime = Runtime::new(
+            RuntimeConfig::new(dir.clone()),
+            control,
+            isolator,
+            Box::new(NoFastPathFilter),
+        );
+        runtime.set_system_root(r"C:\Windows");
+        runtime.set_protected_roots(vec![dir.clone()]);
+        runtime.note_process(400, 4, 100, Some(Path::new(r"C:\Windows\explorer.exe")), 0);
+        runtime.note_process(500, 400, 200, Some(Path::new(r"C:\Users\me\python.exe")), 0);
+        runtime.note_process(501, 500, 300, Some(&child_image), 0);
+
+        let mut child_endpoints = HashMap::new();
+        // The child (curl) holds the external session; the parent did the reading.
+        child_endpoints.insert(501, vec![endpoint(501, "203.0.113.9", 443)]);
+        let disconnected = Arc::new(std::sync::Mutex::new(Vec::new()));
+        runtime.set_socket_inspector(Box::new(FakeSockets {
+            endpoints: child_endpoints,
+            disconnected: disconnected.clone(),
+        }));
+
+        let mut last = None;
+        for index in 0..50u32 {
+            last = runtime.note_read_open(
+                ProcessId(500),
+                &dir.join(format!("doc_{index}.txt")),
+                1_000 + u64::from(index),
+            );
+        }
+        let verdict = last.expect("gate 2 fires in the same call");
+        match verdict {
+            EventVerdict::Frozen(outcome) => {
+                assert_eq!(outcome.alert.score, 110, "45 + 65");
+                assert_eq!(outcome.alert.group_id, 500);
+                assert!(outcome.response.fully_frozen);
+            }
+            other => panic!("expected a critical exfil freeze, got {other:?}"),
+        }
+        assert_eq!(*disconnected.lock().expect("lock"), vec![501]);
+        let calls = log.calls();
+        assert!(
+            calls.contains(&blackwall_core::traits::PlatformCall::BlockRemote(
+                "203.0.113.9".parse().expect("ip")
+            )),
+            "the remote IP is blocked: {calls:?}"
+        );
+        assert!(
+            calls.contains(&blackwall_core::traits::PlatformCall::Suspend(ProcessId(
+                500
+            ))),
+            "the whole tree is suspended: {calls:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn loopback_is_not_external_unless_the_ci_port_matches() {
+        let dir = quarantine_root("exfil_loopback");
+        let control = MockProcessControl::with_log(CallLog::new());
+        let image = dir.join("stealer.exe");
+        std::fs::write(&image, b"MZ-stealer").expect("image");
+        control.set_tree(vec![ProcessInfo::root(700, image, 1)]);
+        let mut runtime = Runtime::new(
+            RuntimeConfig::new(dir.clone()),
+            control,
+            MockNetworkIsolator::default(),
+            Box::new(NoFastPathFilter),
+        );
+        runtime.set_protected_roots(vec![dir.clone()]);
+        let mut endpoints = HashMap::new();
+        endpoints.insert(700, vec![endpoint(700, "127.0.0.1", 9001)]);
+        runtime.set_socket_inspector(Box::new(FakeSockets {
+            endpoints,
+            disconnected: Arc::new(std::sync::Mutex::new(Vec::new())),
+        }));
+        for index in 0..50u32 {
+            runtime.note_read_open(
+                ProcessId(700),
+                &dir.join(format!("f_{index}.txt")),
+                1_000 + u64::from(index),
+            );
+        }
+        assert!(
+            runtime.check_exfil_suspects(2_000).is_empty(),
+            "production: 127.0.0.1 is never external"
+        );
+        assert_eq!(runtime.score(700, 2_000), 45, "only MassUniqueRead scored");
+        // The CI hook scores exactly that loopback port as external.
+        runtime.set_exfil_loopback_port(Some(9001));
+        let verdicts = runtime.check_exfil_suspects(2_100);
+        assert_eq!(verdicts.len(), 1, "{verdicts:?}");
+        assert!(matches!(verdicts[0], EventVerdict::Frozen(_)));
         std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -39,6 +39,7 @@ pub mod canary;
 pub mod crash;
 pub mod decoy;
 pub mod entropy;
+pub mod exfil;
 pub mod high_entropy;
 pub mod ipc;
 pub mod key_scanner;
@@ -58,6 +59,10 @@ pub mod upgrade;
 pub use canary::{CanaryKind, CanaryPosition, CanarySpec};
 pub use decoy::{DecoyRecord, KillAttemptReport, RegistryFile};
 pub use entropy::{EntropySample, SampleSpan};
+pub use exfil::{
+    is_external_endpoint, ExfilReadTracker, ReadVerdict, SocketEndpoint, SocketInspector,
+    MASS_UNIQUE_READ_THRESHOLD, MAX_EXFIL_SLOTS,
+};
 pub use high_entropy::{
     is_benign_container, EntropyVerdict, RenameVerdict, WeakSignalFacts, WeakSignalGuard,
 };

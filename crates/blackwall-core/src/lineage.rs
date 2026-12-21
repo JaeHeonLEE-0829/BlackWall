@@ -541,6 +541,27 @@ impl LineageTable {
         self.resolve_attack_root(key).group(key)
     }
 
+    /// PID + creation time of that key (for callers that only hold a PID from a scorer).
+    pub fn key_of_pid(&self, pid: u32) -> Option<ProcessKey> {
+        self.latest_key_for_pid(pid, u64::MAX)
+    }
+
+    /// Distinct PIDs currently tracked under `group` (the Attack Root's pid).
+    ///
+    /// Used by the exfiltration gate: every member of the suspect tree is asked for its
+    /// active sockets, not only the process that did the reading.
+    pub fn pids_in_group(&self, group: u64) -> Vec<u32> {
+        let mut pids: Vec<u32> = self
+            .entries
+            .keys()
+            .filter(|key| self.group_of(**key).0 == group)
+            .map(|key| key.pid)
+            .collect();
+        pids.sort_unstable();
+        pids.dedup();
+        pids
+    }
+
     /// Every tracked descendant of `root` (excluding `root`), following valid parent links.
     pub fn descendants(&self, root: ProcessKey) -> Vec<ProcessKey> {
         let mut result = Vec::new();

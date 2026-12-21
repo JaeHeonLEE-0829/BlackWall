@@ -9,6 +9,7 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fmt;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -185,6 +186,18 @@ pub trait ProcessControl {
 pub trait NetworkIsolator {
     /// Blocks outbound connections for a process image.
     fn block_process(&self, pid: ProcessId, image_path: &Path) -> Result<(), OsError>;
+    /// Phase 4 (Task 4-3): blocks outbound connections to one remote IP (all layers on that
+    /// family; an extra image-only block when the caller asks for it).
+    ///
+    /// Default: no-op, so existing isolators and mocks stay valid.
+    fn block_remote_endpoint(
+        &self,
+        _pid: ProcessId,
+        _remote: IpAddr,
+        _image_path: Option<&Path>,
+    ) -> Result<(), OsError> {
+        Ok(())
+    }
     /// Removes a per-process block.
     fn unblock_process(&self, pid: ProcessId) -> Result<(), OsError>;
     /// Blocks all traffic except loopback / DHCP / updates.
@@ -254,6 +267,8 @@ pub enum PlatformCall {
     Dump(ProcessId),
     /// `NetworkIsolator::block_process`
     BlockProcess(ProcessId),
+    /// `NetworkIsolator::block_remote_endpoint`
+    BlockRemote(IpAddr),
     /// `NetworkIsolator::unblock_process`
     UnblockProcess(ProcessId),
     /// `NetworkIsolator::isolate_host`
@@ -438,6 +453,16 @@ impl NetworkIsolator for MockNetworkIsolator {
         } else {
             *state = IsolationState::ProcessBlocked(vec![pid.0]);
         }
+        Ok(())
+    }
+
+    fn block_remote_endpoint(
+        &self,
+        _pid: ProcessId,
+        remote: IpAddr,
+        _image_path: Option<&Path>,
+    ) -> Result<(), OsError> {
+        self.log.record(PlatformCall::BlockRemote(remote));
         Ok(())
     }
 

@@ -115,6 +115,14 @@ pub const FILE_WRITE_DATA: u32 = 0x0000_0002;
 pub const FILE_APPEND_DATA: u32 = 0x0000_0004;
 /// Bits of `CreateOptions` that make a `Create` a *write* open rather than a read.
 pub const WRITE_ACCESS_MASK: u32 = GENERIC_WRITE | FILE_WRITE_DATA | FILE_APPEND_DATA;
+/// Access bits that mean a create asks for *data* (Phase 4 Gate 1: a data-read open).
+/// `FILE_READ_ATTRIBUTES`/`READ_CONTROL`/`SYNCHRONIZE` alone do not match.
+pub const FILE_READ_DATA: u32 = 0x0000_0001;
+pub const GENERIC_ALL: u32 = 0x1000_0000;
+/// `MAXIMUM_ALLOWED`.
+pub const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+/// `FILE_READ_DATA | GENERIC_READ | GENERIC_ALL | MAXIMUM_ALLOWED`.
+pub const READ_ACCESS_MASK: u32 = FILE_READ_DATA | 0x8000_0000 | GENERIC_ALL | MAXIMUM_ALLOWED;
 
 /// How long a kernel-provided PID stays usable for a directory notification (TDD: `< 50 ms`).
 pub const ATTRIBUTION_WINDOW_MS: u64 = 50;
@@ -899,6 +907,14 @@ pub enum EtwOutcome {
         /// Touched path.
         path: PathBuf,
     },
+    /// Phase 4 (Task 4-3): a data-read open (no write bits) of a file inside a protected folder
+    /// — the input of the distinct-read tracker. Never touches the write attribution cache.
+    FileRead {
+        /// Issuing process.
+        pid: u32,
+        /// Opened path.
+        path: PathBuf,
+    },
     /// Nothing to do, with a stable reason.
     Ignored(&'static str),
 }
@@ -984,6 +1000,18 @@ impl EtwProcessor {
                 let Some(resolved) = resolved else {
                     return EtwOutcome::Ignored("unnamed_file_event");
                 };
+                // Phase 4 Gate 1: a create with read intent and no write bit is a data read.
+                // The write-attribution cache is left untouched.
+                if *op == FileOp::Create
+                    && create_options.is_some_and(|options| {
+                        options & WRITE_ACCESS_MASK == 0 && options & READ_ACCESS_MASK != 0
+                    })
+                {
+                    return EtwOutcome::FileRead {
+                        pid: *pid,
+                        path: resolved,
+                    };
+                }
                 if !op.is_modification() {
                     return EtwOutcome::Ignored("file_open");
                 }
@@ -1712,11 +1740,32 @@ mod tests {
         );
         assert_eq!(
             processor.on_record(&open, 1_000),
-            EtwOutcome::Ignored("file_open")
+            EtwOutcome::FileRead {
+                pid: 77,
+                path: PathBuf::from(r"\Device\HarddiskVolume3\docs\report.docx"),
+            },
+            "Phase 4: a data-read open is reported to the exfil gate, never attributed as a write"
         );
         assert!(
             attributor.is_empty(),
             "an indexer reading a decoy must never be attributed"
+        );
+
+        // An attribute-only open (Explorer icon lookup) stays ignored.
+        let attributes_only = etw_record(
+            EtwProvider::KernelFile,
+            FILE_CREATE_ID,
+            78,
+            RawFields {
+                file_name: Some(r"\Device\HarddiskVolume3\docs\report.docx".to_string()),
+                file_object: Some(0x89),
+                create_options: Some(0x80), // FILE_READ_ATTRIBUTES only
+                ..RawFields::default()
+            },
+        );
+        assert_eq!(
+            processor.on_record(&attributes_only, 1_100),
+            EtwOutcome::Ignored("file_open")
         );
     }
 

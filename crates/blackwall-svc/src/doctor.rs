@@ -1014,7 +1014,7 @@ pub(crate) fn lane_verdict(
     }
 }
 
-/// 17. Phase 4: are the Read-Canary honey-tokens deployed and intact, and is the read
+/// Check 17 (Phase 4): are the Read-Canary honey-tokens deployed and intact, and is the read
 /// tripwire live? (Task 4-2.3 / 4-5.3)
 ///
 /// The honey-tokens (`*.bw_rcanary`) are deployed by the service on start. A tampered

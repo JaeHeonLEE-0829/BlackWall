@@ -23,6 +23,7 @@
 //! Every failure is returned as [`OsError`] instead of panicking: network isolation is
 //! best effort, and the responder records the error while still keeping the dump.
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
 use blackwall_core::traits::{IsolationState, NetworkIsolator, OsError, ProcessId};
@@ -97,6 +98,15 @@ pub enum Condition {
     RemotePort(u16),
     /// `FWPM_CONDITION_IP_LOCAL_PORT == port`.
     LocalPort(u16),
+    /// Phase 4: `FWPM_CONDITION_IP_REMOTE_ADDRESS` equals one IPv4 address.
+    ///
+    /// WFP takes an IPv4 remote address as `FWP_UINT32` in **host byte order** (the four
+    /// address bytes as they sit in `in_addr.S_addr`, i.e. `u32::from_ne_bytes(octets)`), not
+    /// as a big-endian number.
+    RemoteIpV4(Ipv4Addr),
+    /// Phase 4: `FWPM_CONDITION_IP_REMOTE_ADDRESS` equals one IPv6 address
+    /// (`FWP_BYTE_ARRAY16`, 16 bytes in network order).
+    RemoteIpV6(Ipv6Addr),
 }
 
 /// What a filter does when it matches.
@@ -136,6 +146,46 @@ pub fn process_block_specs(image: &Path) -> Vec<FilterSpec> {
             name: "BlackWall process outbound block",
         })
         .collect()
+}
+
+/// Phase 4 (Task 4-3): block one remote IP on its address family, plus the optional
+/// image-only block for a non-system binary.
+///
+/// System LOLBins (`%SystemRoot%\System32\powershell.exe`, `curl.exe`, …) must **not** get an
+/// `AppId` filter: that would cut the user's own PowerShell/curl off for good. Their remote IP
+/// is blocked and their threads are frozen instead. `app_id` is therefore only passed by the
+/// caller when the image is a non-system binary.
+pub fn exfil_block_specs(remote: IpAddr, app_id: Option<&Path>) -> Vec<FilterSpec> {
+    let mut specs = Vec::with_capacity(3);
+    match remote {
+        IpAddr::V4(v4) => specs.push(FilterSpec {
+            layer: FilterLayer::ConnectV4,
+            conditions: vec![Condition::RemoteIpV4(v4)],
+            action: FilterAction::Block,
+            weight: BLOCK_WEIGHT,
+            name: "BlackWall exfil remote ip v4 block",
+        }),
+        IpAddr::V6(v6) => specs.push(FilterSpec {
+            layer: FilterLayer::ConnectV6,
+            conditions: vec![Condition::RemoteIpV6(v6)],
+            action: FilterAction::Block,
+            weight: BLOCK_WEIGHT,
+            name: "BlackWall exfil remote ip v6 block",
+        }),
+    }
+    if let Some(image) = app_id {
+        let image = image.to_path_buf();
+        for layer in [FilterLayer::ConnectV4, FilterLayer::ConnectV6] {
+            specs.push(FilterSpec {
+                layer,
+                conditions: vec![Condition::AppId(image.clone())],
+                action: FilterAction::Block,
+                weight: BLOCK_WEIGHT,
+                name: "BlackWall exfil non-system app block",
+            });
+        }
+    }
+    specs
 }
 
 /// Filters that isolate the whole host while keeping loopback and DHCP alive.
@@ -232,6 +282,24 @@ impl NetworkIsolator for PlatformNetworkIsolator {
         #[cfg(not(windows))]
         {
             let _ = (pid, image_path);
+            Err(OsError::new("WFP", "network isolation requires Windows"))
+        }
+    }
+
+    fn block_remote_endpoint(
+        &self,
+        pid: ProcessId,
+        remote: IpAddr,
+        image_path: Option<&Path>,
+    ) -> Result<(), OsError> {
+        #[cfg(windows)]
+        {
+            self.with_state(|state| state.block_remote(pid.as_u32(), remote, image_path))
+        }
+
+        #[cfg(not(windows))]
+        {
+            let _ = (pid, remote, image_path);
             Err(OsError::new("WFP", "network isolation requires Windows"))
         }
     }
@@ -335,6 +403,7 @@ pub fn purge_blackwall_filters(dry_run: bool) -> Result<crate::isolation::PurgeO
 
 #[cfg(windows)]
 mod imp {
+    use std::net::{IpAddr, Ipv6Addr};
     use std::path::Path;
 
     use blackwall_core::traits::{IsolationState, OsError};
@@ -345,19 +414,21 @@ mod imp {
         FwpmFilterDeleteById0, FwpmFilterDestroyEnumHandle0, FwpmFilterEnum0, FwpmFreeMemory0,
         FwpmGetAppIdFromFileName0, FwpmSubLayerAdd0, FwpmSubLayerDeleteByKey0,
         FwpmSubLayerGetByKey0, FWPM_ACTION0, FWPM_CONDITION_ALE_APP_ID, FWPM_CONDITION_FLAGS,
-        FWPM_CONDITION_IP_LOCAL_PORT, FWPM_CONDITION_IP_PROTOCOL, FWPM_CONDITION_IP_REMOTE_PORT,
-        FWPM_DISPLAY_DATA0, FWPM_FILTER0, FWPM_FILTER_CONDITION0, FWPM_FILTER_ENUM_TEMPLATE0,
-        FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+        FWPM_CONDITION_IP_LOCAL_PORT, FWPM_CONDITION_IP_PROTOCOL,
+        FWPM_CONDITION_IP_REMOTE_ADDRESS_V4, FWPM_CONDITION_IP_REMOTE_ADDRESS_V6,
+        FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0, FWPM_FILTER0, FWPM_FILTER_CONDITION0,
+        FWPM_FILTER_ENUM_TEMPLATE0, FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6,
         FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, FWPM_SESSION0,
         FWPM_SESSION_FLAG_DYNAMIC, FWPM_SUBLAYER0, FWP_ACTION_BLOCK, FWP_ACTION_PERMIT,
-        FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE, FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0,
-        FWP_FILTER_ENUM_TYPE, FWP_MATCH_EQUAL, FWP_MATCH_FLAGS_ALL_SET, FWP_UINT16, FWP_UINT32,
-        FWP_UINT64, FWP_UINT8, FWP_VALUE0, FWP_VALUE0_0,
+        FWP_BYTE_ARRAY16, FWP_BYTE_ARRAY16_TYPE, FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE,
+        FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0, FWP_FILTER_ENUM_TYPE, FWP_MATCH_EQUAL,
+        FWP_MATCH_FLAGS_ALL_SET, FWP_UINT16, FWP_UINT32, FWP_UINT64, FWP_UINT8, FWP_VALUE0,
+        FWP_VALUE0_0,
     };
 
     use super::{
-        host_isolation_specs, process_block_specs, Condition, FilterAction, FilterLayer,
-        FilterSpec, FLAG_IS_LOOPBACK, IPPROTO_UDP,
+        exfil_block_specs, host_isolation_specs, process_block_specs, Condition, FilterAction,
+        FilterLayer, FilterSpec, FLAG_IS_LOOPBACK, IPPROTO_UDP,
     };
 
     /// Sub-layer that owns BlackWall's filters.
@@ -486,19 +557,58 @@ mod imp {
 
         /// Removes the block for one process.
         pub fn unblock_process(&mut self, pid: u32) -> Result<(), OsError> {
-            let Some(index) = self.processes.iter().position(|entry| entry.pid == pid) else {
-                return Ok(());
-            };
-            let entry = self.processes.remove(index);
             let Some(engine) = self.engine.as_ref() else {
+                self.processes.retain(|entry| entry.pid != pid);
                 return Ok(());
             };
-            for id in entry.filter_ids {
-                // SAFETY: id came from FwpmFilterAdd0 in this session.
-                unsafe {
-                    let _ = FwpmFilterDeleteById0(engine.handle, id);
+            let mut kept = Vec::with_capacity(self.processes.len());
+            for entry in self.processes.drain(..) {
+                if entry.pid == pid {
+                    for id in entry.filter_ids {
+                        // SAFETY: id came from FwpmFilterAdd0 in this session.
+                        unsafe {
+                            let _ = FwpmFilterDeleteById0(engine.handle, id);
+                        }
+                    }
+                } else {
+                    kept.push(entry);
                 }
             }
+            self.processes = kept;
+            Ok(())
+        }
+
+        /// Phase 4 (Task 4-3): blocks one remote IP (and the image, when given).
+        pub fn block_remote(
+            &mut self,
+            pid: u32,
+            remote: IpAddr,
+            app_id: Option<&Path>,
+        ) -> Result<(), OsError> {
+            let handle = self.ensure_engine()?;
+            add_sublayer(handle)?;
+            let specs = exfil_block_specs(remote, app_id);
+            let mut filter_ids = Vec::with_capacity(specs.len());
+            let mut failure = None;
+            for spec in &specs {
+                match add_spec(handle, spec) {
+                    Ok(id) => filter_ids.push(id),
+                    Err(err) => {
+                        failure = Some(err);
+                        break;
+                    }
+                }
+            }
+            if let Some(err) = failure {
+                for id in filter_ids {
+                    // SAFETY: ids were returned by FwpmFilterAdd0 in this session.
+                    unsafe {
+                        let _ = FwpmFilterDeleteById0(handle, id);
+                    }
+                }
+                return Err(err);
+            }
+            self.processes.push(ProcessFilters { pid, filter_ids });
             Ok(())
         }
 
@@ -871,6 +981,7 @@ mod imp {
     struct OwnedValues {
         weight: Option<Box<u64>>,
         app_id: Option<*mut FWP_BYTE_BLOB>,
+        address_v6: Option<Box<FWP_BYTE_ARRAY16>>,
     }
 
     impl OwnedValues {
@@ -878,7 +989,18 @@ mod imp {
             Self {
                 weight: None,
                 app_id: None,
+                address_v6: None,
             }
+        }
+
+        /// Boxes one IPv6 address for the lifetime of the add call.
+        fn address_v6(&mut self, address: Ipv6Addr) -> *mut FWP_BYTE_ARRAY16 {
+            let boxed = Box::new(FWP_BYTE_ARRAY16 {
+                byteArray16: address.octets(),
+            });
+            let pointer = boxed.as_ref() as *const FWP_BYTE_ARRAY16 as *mut FWP_BYTE_ARRAY16;
+            self.address_v6 = Some(boxed);
+            pointer
         }
 
         /// Boxes one weight so the pointer handed to WFP stays valid for the add call.
@@ -953,6 +1075,31 @@ mod imp {
                     Anonymous: FWP_CONDITION_VALUE0_0 { uint16: *port },
                 },
             ),
+            Condition::RemoteIpV4(address) => (
+                FWPM_CONDITION_IP_REMOTE_ADDRESS_V4,
+                FWP_MATCH_EQUAL,
+                FWP_CONDITION_VALUE0 {
+                    r#type: FWP_UINT32,
+                    // WFP expects the address in host byte order: the four octets as they
+                    // sit in in_addr.S_addr.
+                    Anonymous: FWP_CONDITION_VALUE0_0 {
+                        uint32: u32::from_ne_bytes(address.octets()),
+                    },
+                },
+            ),
+            Condition::RemoteIpV6(address) => {
+                let pointer = values.address_v6(*address);
+                (
+                    FWPM_CONDITION_IP_REMOTE_ADDRESS_V6,
+                    FWP_MATCH_EQUAL,
+                    FWP_CONDITION_VALUE0 {
+                        r#type: FWP_BYTE_ARRAY16_TYPE,
+                        Anonymous: FWP_CONDITION_VALUE0_0 {
+                            byteArray16: pointer,
+                        },
+                    },
+                )
+            }
         };
 
         Ok(FWPM_FILTER_CONDITION0 {
@@ -1150,5 +1297,59 @@ mod tests {
         assert_eq!(FilterLayer::RecvAcceptV6.name(), "recv_accept_v6");
         assert_eq!(IPPROTO_UDP, 17);
         assert_eq!(FLAG_IS_LOOPBACK, 0x1);
+    }
+
+    #[test]
+    fn exfil_blocks_target_the_remote_ip_and_only_non_system_images() {
+        let v4: IpAddr = "203.0.113.9".parse().expect("ip");
+        let specs = exfil_block_specs(v4, None);
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].layer, FilterLayer::ConnectV4);
+        assert_eq!(specs[0].action, FilterAction::Block);
+        assert_eq!(specs[0].weight, BLOCK_WEIGHT);
+        assert_eq!(
+            specs[0].conditions,
+            vec![Condition::RemoteIpV4("203.0.113.9".parse().expect("ip"))]
+        );
+
+        let v6: IpAddr = "2001:db8::1".parse().expect("ip");
+        let specs = exfil_block_specs(v6, Some(Path::new(r"C:\Temp\stealer.exe")));
+        assert_eq!(
+            specs.len(),
+            3,
+            "remote IPv6 block + image blocks on both families"
+        );
+        assert_eq!(specs[0].layer, FilterLayer::ConnectV6);
+        assert_eq!(
+            specs[0].conditions,
+            vec![Condition::RemoteIpV6("2001:db8::1".parse().expect("ip"))]
+        );
+        assert!(specs[1..]
+            .iter()
+            .all(|spec| spec.conditions
+                == vec![Condition::AppId(PathBuf::from(r"C:\Temp\stealer.exe"))]));
+    }
+
+    #[test]
+    fn every_exfil_filter_stays_inside_the_purged_sublayer_and_layers() {
+        // `--unisolate` enumerates FilterLayer::ALL inside SUBLAYER_KEY; a new filter layer or
+        // sub-layer would leave a filter behind and make the sub-layer delete fail with
+        // FWP_E_IN_USE.
+        let specs = exfil_block_specs(
+            "198.51.100.7".parse().expect("ip"),
+            Some(Path::new("x.exe")),
+        );
+        for spec in specs {
+            assert!(FilterLayer::ALL.contains(&spec.layer));
+        }
+        assert_eq!(
+            FilterLayer::ALL,
+            [
+                FilterLayer::ConnectV4,
+                FilterLayer::ConnectV6,
+                FilterLayer::RecvAcceptV4,
+                FilterLayer::RecvAcceptV6
+            ]
+        );
     }
 }
