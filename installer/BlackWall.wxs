@@ -215,6 +215,9 @@
                            TerminateProcess="1"
                            Timeout="10" />
 
+    <Icon Id="BlackWallIcon"
+          SourceFile="$(sys.SOURCEFILEDIR)..\crates\blackwall-tray\assets\blackwall.ico" />
+    <Property Id="ARPPRODUCTICON" Value="BlackWallIcon" />
     <Property Id="ARPNOMODIFY" Value="1" />
     <Property Id="ARPHELPLINK" Value="https://github.com/JaeHeonLEE-0829/BlackWall" />
 
@@ -426,7 +429,8 @@
                   Name="BlackWall"
                   Description="BlackWall tray: protection status, false-positive resume and process terminate"
                   Target="[INSTALLFOLDER]blackwall-tray.exe"
-                  WorkingDirectory="INSTALLFOLDER" />
+                  WorkingDirectory="INSTALLFOLDER"
+                  Icon="BlackWallIcon" />
         <RemoveFolder Id="RemoveProgramMenuBlackWall" Directory="ProgramMenuBlackWall" On="uninstall" />
         <RegistryValue Id="StartMenuShortcutMarker"
                        Root="HKCU"

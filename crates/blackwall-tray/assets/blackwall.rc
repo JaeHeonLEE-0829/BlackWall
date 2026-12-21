@@ -1,0 +1,3 @@
+// Win32 icon resource for blackwall-tray.exe (ID 1 = default application icon).
+// Explorer, the taskbar, Alt+Tab, Start Menu and Windows Search read this directly.
+1 ICON "blackwall.ico"

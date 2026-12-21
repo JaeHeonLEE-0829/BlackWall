@@ -518,11 +518,22 @@ pub fn spawn_child(tab: Tab) -> Result<std::process::Child, String> {
 /// and those buttons are on the overview tab, so a click that opened the window on the tab the
 /// user was last looking at would hide the answer to their question.
 #[cfg(windows)]
+fn window_icon() -> eframe::egui::IconData {
+    const ICON_BYTES: &[u8] = include_bytes!("../assets/blackwall-64.rgba");
+    eframe::egui::IconData {
+        rgba: ICON_BYTES.to_vec(),
+        width: 64,
+        height: 64,
+    }
+}
+
+#[cfg(windows)]
 pub fn open_on(initial: TrayState, tab: Tab) -> Result<(), String> {
     let app = DashboardApp::new_on(initial, tab);
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title(TITLE)
+            .with_icon(window_icon())
             .with_inner_size(DEFAULT_SIZE)
             .with_min_inner_size([680.0, 480.0]),
         ..Default::default()

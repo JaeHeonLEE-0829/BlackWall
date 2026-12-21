@@ -215,9 +215,14 @@ $cscArgs = @(
     "/optimize+",
     "/warn:4",
     ("/out:" + $OutputPath),
-    ("/resource:" + $msiFull + ",BlackWall.msi"),
-    $launcherPath
+    ("/resource:" + $msiFull + ",BlackWall.msi")
 )
+$iconPath = Join-Path $repoRoot "crates\blackwall-tray\assets\blackwall.ico"
+if (Test-Path -LiteralPath $iconPath) {
+    $cscArgs += ("/win32icon:" + $iconPath)
+    Write-Step ("icon        : " + $iconPath)
+}
+$cscArgs += $launcherPath
 Write-Step ("csc " + ($cscArgs -join " "))
 $cscRun = Invoke-ProcessCaptured -FilePath $CscExe -Arguments $cscArgs -TimeoutMs 120000
 if (-not [string]::IsNullOrWhiteSpace($cscRun.Output)) {

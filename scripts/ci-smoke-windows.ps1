@@ -842,7 +842,10 @@ function Invoke-StaticChecks {
             Assert-True -Condition ($shortcutTag -match 'Target="\[INSTALLFOLDER\]blackwall-tray\.exe"') -Message "the Start-menu entry launches blackwall-tray.exe" | Out-Null
             Assert-True -Condition (-not ($shortcutTag -match 'blackwall-svc')) -Message "the Start-menu entry never launches the service binary" | Out-Null
             Assert-True -Condition (-not ($shortcutTag -match 'Advertise="yes"')) -Message "the Start-menu entry is not an advertised shortcut (it must not run the MSI's repair)" | Out-Null
+            Assert-True -Condition ($shortcutTag -match 'Icon="BlackWallIcon"') -Message "the Start-menu entry uses the embedded BlackWall icon" | Out-Null
         }
+        Assert-True -Condition ($wxsCode -match '<Icon Id="BlackWallIcon"') -Message "the package embeds BlackWallIcon into the MSI Icon table" | Out-Null
+        Assert-True -Condition ($wxsCode -match '<Property Id="ARPPRODUCTICON" Value="BlackWallIcon" />') -Message "Apps & Features displays the embedded BlackWall icon" | Out-Null
         Assert-True -Condition ($wxsCode -match 'RemoveFolder[^>]*Directory="ProgramMenuBlackWall"[^>]*On="uninstall"') -Message "uninstall removes the Start-menu folder" | Out-Null
         Assert-True -Condition ($wxsCode -match '<ComponentGroupRef Id="StartMenuComponents" />') -Message "a feature installs the Start-menu component group" | Out-Null
     }
