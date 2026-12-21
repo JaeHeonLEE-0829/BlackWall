@@ -32,7 +32,10 @@ use blackwall_core::canary;
 use blackwall_core::exfil::{
     is_external_endpoint, ExfilReadTracker, NoSockets, ReadVerdict, SocketInspector,
 };
-use blackwall_core::high_entropy::{RenameVerdict, WeakSignalGuard};
+use blackwall_core::high_entropy::{
+    HeaderDestructionGuard, RenameVerdict, WeakSignalGuard, HEADER_MIN_FILE_BYTES,
+    HEADER_WINDOW_BYTES,
+};
 use blackwall_core::ipc::{AlertEvent, FrozenProcess, SignalHit, StatusSnapshot, UserAction};
 use blackwall_core::lineage::{is_system_binary, AttackRoot, LineageTable, ProcessKey};
 use blackwall_core::pipeline::{DefenderPipeline, ResponseOutcome, FAST_DUMP_FILE};
@@ -419,6 +422,8 @@ pub struct Runtime<C: ProcessControl, N: NetworkIsolator> {
     loopback_test_port: Option<u16>,
     /// Phase 4: folders whose files count for the distinct-read tracker.
     protected_roots: Vec<PathBuf>,
+    /// Phase 4 (Task 4-4): Before/After magic-header guard (512-slot LRU).
+    header_guard: HeaderDestructionGuard,
 }
 
 impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
@@ -468,6 +473,7 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
             sockets: Box::new(NoSockets),
             loopback_test_port: None,
             protected_roots: Vec::new(),
+            header_guard: HeaderDestructionGuard::new(),
         }
     }
 
@@ -602,6 +608,55 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
                 ));
             }
         }
+        None
+    }
+
+    /// Phase 4 (Task 4-4): one ETW write-attributed event on `path`.
+    ///
+    /// First sight of a file in the magic cache (the write-open event): when the file is
+    /// `>= 4 KiB` and its first bytes carry a known magic (`GGUF`, `Safetensors`, `SQLite`, `ZIP`,
+    /// ...) its `KnownMagicKind` is remembered in the fixed 512-slot LRU. On a later event for
+    /// the same path the first 4 KiB are re-read: magic gone **and** entropy `>= 7.2` scores
+    /// `HeaderDestruction` (+45 per file → three files = 135 critical) and the tree is frozen by
+    /// the normal critical response. SQLite transactions keep their magic (0), atomic-save
+    /// renames produce a new valid file (0).
+    pub fn note_file_write_event(
+        &mut self,
+        pid: ProcessId,
+        path: &Path,
+        now_ms: u64,
+    ) -> Option<EventVerdict> {
+        if self.protected.contains(&pid.as_u32()) || !self.is_protected_path(path) {
+            return None;
+        }
+        if self.header_guard.cache().peek(path).is_some() {
+            let header = match read_header(path, HEADER_WINDOW_BYTES) {
+                Some(bytes) => bytes,
+                None => {
+                    // Deleted or unreadable: nothing left to destroy.
+                    self.header_guard.forget(path);
+                    return None;
+                }
+            };
+            let original = self.header_guard.check_header(path, &header)?;
+            let _ = original;
+            return Some(self.score_and_respond(
+                pid,
+                path,
+                Signal::HeaderDestruction,
+                &Trigger::Signal(Signal::HeaderDestruction),
+                now_ms,
+            ));
+        }
+        // Not tracked yet: a write-open on an existing file — capture its magic now.
+        let Ok(meta) = std::fs::metadata(path) else {
+            return None;
+        };
+        if !meta.is_file() || meta.len() < HEADER_MIN_FILE_BYTES {
+            return None;
+        }
+        let first = read_header(path, 16)?;
+        let _ = self.header_guard.note_write_open(path, meta.len(), &first);
         None
     }
 
@@ -1891,6 +1946,23 @@ pub fn sha256_file(path: &Path) -> Option<String> {
 
 /// Name of the fast dump file the responder writes (re-exported for tooling).
 pub const FAST_DUMP_NAME: &str = FAST_DUMP_FILE;
+
+/// Reads up to `len` bytes from the start of `path` (best effort; `None` when unreadable).
+fn read_header(path: &Path, len: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buffer = vec![0u8; len];
+    let mut filled = 0usize;
+    while filled < len {
+        match file.read(&mut buffer[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(_) => return None,
+        }
+    }
+    buffer.truncate(filled);
+    Some(buffer)
+}
 
 #[cfg(test)]
 mod tests {
@@ -3890,6 +3962,115 @@ mod tests {
         let verdicts = runtime.check_exfil_suspects(2_100);
         assert_eq!(verdicts.len(), 1, "{verdicts:?}");
         assert!(matches!(verdicts[0], EventVerdict::Frozen(_)));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn pseudo_random(seed: u64, len: usize) -> Vec<u8> {
+        let mut state = seed | 1;
+        (0..len)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (state >> 33) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn three_header_destructions_freeze_the_writer_while_sqlite_transactions_do_not() {
+        let dir = quarantine_root("header_destruction");
+        let control = MockProcessControl::with_log(CallLog::new());
+        let image = dir.join("enc.exe");
+        std::fs::write(&image, b"MZ-intermittent-encryptor").expect("image");
+        control.set_tree(vec![ProcessInfo::root(600, image, 1)]);
+        let mut runtime = Runtime::new(
+            RuntimeConfig::new(dir.clone()),
+            control,
+            MockNetworkIsolator::default(),
+            Box::new(NoFastPathFilter),
+        );
+        runtime.set_protected_roots(vec![dir.clone()]);
+
+        let mut magics: Vec<(&str, Vec<u8>)> = Vec::new();
+        let mut gguf = vec![0u8; 8_192];
+        gguf[0..4].copy_from_slice(b"GGUF");
+        magics.push(("model.gguf", gguf));
+        let mut safe = vec![0u8; 8_192];
+        safe[0..8].copy_from_slice(&17u64.to_le_bytes());
+        safe[8] = b'{';
+        safe[9] = b' ';
+        magics.push(("weights.safetensors", safe));
+        let mut sqlite = vec![0u8; 8_192];
+        sqlite[0..16].copy_from_slice(b"SQLite format 3\0");
+        magics.push(("app.sqlite", sqlite));
+        let mut zip = vec![0u8; 8_192];
+        zip[0..4].copy_from_slice(b"PK\x03\x04");
+        magics.push(("archive.zip", zip));
+
+        for (name, bytes) in &magics {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).expect("seed");
+        }
+
+        // SQLite transaction: magic intact → 0 points even with random-like bytes after it.
+        let db = dir.join("app.sqlite");
+        assert!(runtime
+            .note_file_write_event(ProcessId(600), &db, 1_000)
+            .is_none());
+        let mut after_tx = vec![0u8; 8_192];
+        after_tx[0..16].copy_from_slice(b"SQLite format 3\0");
+        after_tx[16..].copy_from_slice(&pseudo_random(5, 8_176));
+        after_tx[24] = 0x42; // File Change Counter
+        std::fs::write(&db, &after_tx).expect("tx");
+        assert!(runtime
+            .note_file_write_event(ProcessId(600), &db, 1_100)
+            .is_none());
+        assert_eq!(runtime.score(600, 1_100), 0);
+
+        // Three other files: first event captures the magic, then the first 4 KiB become
+        // random (intermittent encryption) → +45 each, frozen at 135 on the third.
+        let mut last = None;
+        for (index, name) in ["model.gguf", "weights.safetensors", "archive.zip"]
+            .iter()
+            .enumerate()
+        {
+            let path = dir.join(name);
+            let now = 2_000 + index as u64 * 100;
+            assert!(
+                runtime
+                    .note_file_write_event(ProcessId(600), &path, now)
+                    .is_none(),
+                "open records the magic"
+            );
+            let mut corrupted = std::fs::read(&path).expect("read");
+            corrupted[..4_096].copy_from_slice(&pseudo_random(11 + index as u64, 4_096));
+            std::fs::write(&path, &corrupted).expect("corrupt");
+            last = runtime.note_file_write_event(ProcessId(600), &path, now + 50);
+            if index < 2 {
+                let score = match last {
+                    Some(EventVerdict::Watched { score, .. })
+                    | Some(EventVerdict::Suspicious { score, .. }) => score,
+                    other => panic!("expected a scored event, got {other:?}"),
+                };
+                assert_eq!(score, 45 * (index as u32 + 1));
+            }
+        }
+        match last {
+            Some(EventVerdict::Frozen(outcome)) => {
+                assert_eq!(outcome.alert.score, 135, "3 × 45");
+                assert!(
+                    outcome
+                        .alert
+                        .signals
+                        .iter()
+                        .any(|hit| hit.code == "header_destruction"),
+                    "{:?}",
+                    outcome.alert.signals
+                );
+            }
+            other => panic!("expected a critical HeaderDestruction freeze, got {other:?}"),
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 }

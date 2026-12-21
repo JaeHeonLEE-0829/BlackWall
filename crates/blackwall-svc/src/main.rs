@@ -3037,7 +3037,14 @@ fn handle_etw_outcome(
         // `Attributed` and `Ignored` are the hot path: a kernel trace delivers thousands of
         // records per second, so they are counted (see the shutdown counters) and never
         // logged per event. Logging them once flooded a 30 s smoke run with 24k lines.
-        EtwOutcome::Attributed { .. } | EtwOutcome::Ignored(_) => {}
+        EtwOutcome::Attributed { pid, path } => {
+            // Phase 4 (Task 4-4): write-open records the original magic; a later write that
+            // left a random header scores HeaderDestruction.
+            if let Some(verdict) = state.on_write_event(ProcessId(pid), &path, now) {
+                log_verdict(logger, &verdict);
+            }
+        }
+        EtwOutcome::Ignored(_) => {}
     }
 }
 

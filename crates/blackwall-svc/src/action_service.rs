@@ -210,6 +210,19 @@ impl<C: ProcessControl + Send, N: NetworkIsolator + Send> ServiceState<C, N> {
         }
     }
 
+    /// Phase 4 (Task 4-4): ETW write-attributed event for the magic-header guard.
+    pub fn on_write_event(
+        &self,
+        pid: blackwall_core::traits::ProcessId,
+        path: &std::path::Path,
+        now_ms: u64,
+    ) -> Option<EventVerdict> {
+        match self.runtime.lock() {
+            Ok(mut runtime) => runtime.note_file_write_event(pid, path, now_ms),
+            Err(_) => None,
+        }
+    }
+
     /// Phase 4 (Task 4-3): periodic Gate 2 sweep over `ExfilSuspect` trees.
     pub fn check_exfil_suspects(&self, now_ms: u64) -> Vec<EventVerdict> {
         match self.runtime.lock() {

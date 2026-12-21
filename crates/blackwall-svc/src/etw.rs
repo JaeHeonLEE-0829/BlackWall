@@ -736,6 +736,13 @@ pub enum RecoveryDisable {
     WbadminDeleteCatalog,
     /// `bcdedit /set {default} recoveryenabled No` — disables recovery mode.
     BcdeditRecoveryDisabled,
+    /// `bcdedit /set {default} bootstatuspolicy ignoreallfailures` (Phase 4, Task 4-4).
+    BcdeditBootStatusPolicy,
+    /// `wbadmin delete systemstatebackup` / `wbadmin delete backup` (Phase 4, Task 4-4).
+    WbadminDeleteBackup,
+    /// PowerShell WMI/CIM shadow copy delete:
+    /// `Get-CimInstance Win32_ShadowCopy | Remove-CimInstance` and the `gwmi`/`gcim` forms.
+    CimShadowCopyDelete,
 }
 
 impl RecoveryDisable {
@@ -746,6 +753,9 @@ impl RecoveryDisable {
             Self::WmicShadowCopyDelete => "wmic_shadowcopy_delete",
             Self::WbadminDeleteCatalog => "wbadmin_delete_catalog",
             Self::BcdeditRecoveryDisabled => "bcdedit_recovery_disabled",
+            Self::BcdeditBootStatusPolicy => "bcdedit_bootstatuspolicy_ignoreallfailures",
+            Self::WbadminDeleteBackup => "wbadmin_delete_backup",
+            Self::CimShadowCopyDelete => "cim_shadowcopy_delete",
         }
     }
 }
@@ -789,26 +799,49 @@ pub fn detect_recovery_disable(command_line: &str) -> Option<RecoveryDisable> {
                     return Some(RecoveryDisable::WmicShadowCopyDelete);
                 }
             }
-            Some("wbadmin") | Some("wbadmin.exe")
-                if follows(&tokens, index, &["delete", "catalog"]) =>
-            {
-                return Some(RecoveryDisable::WbadminDeleteCatalog);
+            Some("wbadmin") | Some("wbadmin.exe") => {
+                if follows(&tokens, index, &["delete", "catalog"]) {
+                    return Some(RecoveryDisable::WbadminDeleteCatalog);
+                }
+                if follows(&tokens, index, &["delete", "systemstatebackup"])
+                    || follows(&tokens, index, &["delete", "backup"])
+                {
+                    return Some(RecoveryDisable::WbadminDeleteBackup);
+                }
             }
-            Some("bcdedit") | Some("bcdedit.exe") if bcdedit_disables_recovery(&tokens, index) => {
-                return Some(RecoveryDisable::BcdeditRecoveryDisabled);
+            Some("bcdedit") | Some("bcdedit.exe") => {
+                if bcdedit_bootstatuspolicy_ignores_failures(&tokens, index) {
+                    return Some(RecoveryDisable::BcdeditBootStatusPolicy);
+                }
+                if bcdedit_disables_recovery(&tokens, index) {
+                    return Some(RecoveryDisable::BcdeditRecoveryDisabled);
+                }
             }
             _ => {}
+        }
+    }
+
+    // PowerShell WMI/CIM shadow copy deletion (Phase 4): the getter and the remover can be
+    // either side of `Win32_ShadowCopy`.
+    for (index, token) in tokens.iter().enumerate() {
+        if (token == "win32_shadowcopy" || token == "win32_shadowcopy.device")
+            && cim_shadow_copy_delete(&tokens, index)
+        {
+            return Some(RecoveryDisable::CimShadowCopyDelete);
         }
     }
 
     None
 }
 
-/// Lower-cases, strips quotes and shell punctuation, collapses whitespace.
+/// Lower-cases, strips quotes and shell punctuation, drops cmd/PowerShell caret escapes and
+/// collapses whitespace.
 fn tokenize(command_line: &str) -> Vec<String> {
     let mut normalised = String::with_capacity(command_line.len());
     for ch in command_line.chars() {
         match ch {
+            // `^` is both the cmd.exe escape (`vs^sadmin`) and PowerShell's line continuation.
+            '^' => {}
             '"' | '\'' | '`' | ',' | ';' | '&' | '|' | '(' | ')' | '\r' | '\n' | '\t' => {
                 normalised.push(' ');
             }
@@ -817,7 +850,7 @@ fn tokenize(command_line: &str) -> Vec<String> {
     }
     normalised
         .split_whitespace()
-        .map(|token| token.trim_matches(|c| c == '^').to_string())
+        .map(|token| token.to_string())
         .filter(|token| !token.is_empty())
         .collect()
 }
@@ -869,6 +902,50 @@ fn bcdedit_disables_recovery(tokens: &[String], index: usize) -> bool {
         tokens.get(cursor + 1).map(String::as_str),
         Some("no") | Some("off")
     )
+}
+
+/// `bcdedit [/set|-set] {default|current} bootstatuspolicy ignoreallfailures` (Phase 4).
+fn bcdedit_bootstatuspolicy_ignores_failures(tokens: &[String], index: usize) -> bool {
+    let mut cursor = index + 1;
+    if let Some(next) = tokens.get(cursor) {
+        if next == "/set" || next == "-set" {
+            cursor += 1;
+        }
+    }
+    if let Some(next) = tokens.get(cursor) {
+        if next.starts_with('{') && next.ends_with('}') {
+            cursor += 1;
+        }
+    }
+    let Some(setting) = tokens.get(cursor) else {
+        return false;
+    };
+    setting == "bootstatuspolicy"
+        && tokens.get(cursor + 1).map(String::as_str) == Some("ignoreallfailures")
+}
+
+/// PowerShell WMI/CIM shadow copy deletion around `win32_shadowcopy` at `class_index` (Phase 4).
+///
+/// `Get-CimInstance Win32_ShadowCopy | Remove-CimInstance`, `gcim Win32_ShadowCopy | rcim`,
+/// `Get-WmiObject Win32_ShadowCopy | % { $_.Delete() }`, `gwmi ... | rwmi` and the
+/// `(Get-WmiObject -Class Win32_ShadowCopy).Delete()` form all tokenise to a getter before the
+/// class and a delete verb after it.
+fn cim_shadow_copy_delete(tokens: &[String], class_index: usize) -> bool {
+    const GETTERS: [&str; 4] = ["get-ciminstance", "gcim", "get-wmiobject", "gwmi"];
+    const REMOVERS: [&str; 5] = [
+        "remove-ciminstance",
+        "rcim",
+        "remove-wmiobject",
+        "rwmi",
+        "delete",
+    ];
+    let has_getter = tokens[..class_index]
+        .iter()
+        .any(|token| GETTERS.contains(&token.as_str()));
+    let has_remover = tokens[class_index + 1..]
+        .iter()
+        .any(|token| REMOVERS.contains(&token.as_str()) || token.ends_with(".delete"));
+    has_getter && has_remover
 }
 
 /// What one kernel event means for the detection runtime.
@@ -1435,10 +1512,11 @@ mod tests {
             "wmic process list brief",
             "wmic shadowcopy list",
             "wbadmin start backup -backupTarget:E:",
-            "wbadmin delete systemstatebackup",
             "bcdedit /enum",
             "bcdedit /set {default} recoveryenabled Yes",
             "bcdedit /set {default} bootmenupolicy legacy",
+            "get-ciminstance win32_shadowcopy",
+            "gcim win32_operatingsystem",
             "notepad.exe vssadmin.txt",
             // The binary name must be the first token of a command, not an argument path.
             "explorer.exe C:\\tools\\vssadmin_delete_shadows.txt",
@@ -1456,6 +1534,70 @@ mod tests {
         assert_eq!(
             detect_recovery_disable("/usr/bin/vssadmin delete shadows"),
             Some(RecoveryDisable::VssadminDeleteShadows)
+        );
+    }
+
+    #[test]
+    fn phase4_wiper_variants_are_detected_through_quotes_spaces_and_carets() {
+        let cases = [
+            (
+                "bcdedit /set {default} bootstatuspolicy ignoreallfailures",
+                RecoveryDisable::BcdeditBootStatusPolicy,
+            ),
+            (
+                "BCDEDIT.EXE -set {current} BootStatusPolicy IgnoreAllFailures",
+                RecoveryDisable::BcdeditBootStatusPolicy,
+            ),
+            (
+                "wbadmin delete systemstatebackup -quiet",
+                RecoveryDisable::WbadminDeleteBackup,
+            ),
+            ("wbadmin   delete   backup", RecoveryDisable::WbadminDeleteBackup),
+            (
+                "powershell -NoProfile -Command \"Get-CimInstance -ClassName Win32_ShadowCopy | Remove-CimInstance\"",
+                RecoveryDisable::CimShadowCopyDelete,
+            ),
+            (
+                "powershell -c \"gcim Win32_ShadowCopy | rcim\"",
+                RecoveryDisable::CimShadowCopyDelete,
+            ),
+            (
+                "powershell -c \"Get-WmiObject Win32_ShadowCopy | ForEach-Object { $_.Delete() }\"",
+                RecoveryDisable::CimShadowCopyDelete,
+            ),
+            (
+                "powershell -c \"gwmi Win32_ShadowCopy | rwmi\"",
+                RecoveryDisable::CimShadowCopyDelete,
+            ),
+            (
+                "powershell -c \"(Get-WmiObject -Class Win32_ShadowCopy).Delete()\"",
+                RecoveryDisable::CimShadowCopyDelete,
+            ),
+            // cmd.exe caret escapes inside the binary name and arguments.
+            (
+                "vs^sadmin de^lete sha^dows /all /quiet",
+                RecoveryDisable::VssadminDeleteShadows,
+            ),
+            (
+                "bcd^edit /set {default} boot^statuspolicy ignore^allfailures",
+                RecoveryDisable::BcdeditBootStatusPolicy,
+            ),
+        ];
+        for (command, expected) in cases {
+            assert_eq!(
+                detect_recovery_disable(command),
+                Some(expected),
+                "command: {command}"
+            );
+        }
+        // A shadow copy *query* is not a delete.
+        assert_eq!(
+            detect_recovery_disable("gwmi Win32_ShadowCopy | Select-Object DeviceObject"),
+            None
+        );
+        assert_eq!(
+            detect_recovery_disable("bcdedit /enum bootstatuspolicy"),
+            None
         );
     }
 

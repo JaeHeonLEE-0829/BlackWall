@@ -370,6 +370,301 @@ impl WeakSignalGuard {
     }
 }
 
+// ---------------------------------------------------------------------------------------
+// Phase 4 (Task 4-4): magic-header destruction (intermittent / ENCFORGE-style encryption)
+// ---------------------------------------------------------------------------------------
+
+/// Size of the header window verified after a write (first 4 KiB).
+pub const HEADER_WINDOW_BYTES: usize = 4_096;
+/// Files smaller than this are not tracked (nothing meaningful to keep a header in).
+pub const HEADER_MIN_FILE_BYTES: u64 = 4_096;
+/// Shannon entropy of the first 4 KiB that counts as "encrypted/random" (bits per byte).
+pub const HEADER_DESTRUCTION_ENTROPY: f64 = 7.2;
+/// Fixed LRU capacity of [`OpenMagicCache`] (brief §1 Task 4-4.3).
+pub const OPEN_MAGIC_CACHE_SLOTS: usize = 512;
+/// Safetensors header-length ceiling (`0 < N <= 100 MB`).
+const SAFETENSORS_HEADER_MAX: u64 = 100_000_000;
+
+/// Binary formats whose magic sits in the first bytes and never changes under normal writes.
+///
+/// `SQLite` keeps its 16-byte magic across transactions (only the File Change Counter at
+/// offset 24 changes); `.lance` is deliberately absent because its `LANC` marker lives in the
+/// 40-byte footer, not the header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KnownMagicKind {
+    /// `GGUF` (local LLM weights).
+    Gguf,
+    /// `Safetensors`: u64 LE header length `0 < N <= 100 MB` followed by `{` at offset 8.
+    Safetensors,
+    /// `SQLite format 3\0` at offset 0.
+    Sqlite,
+    /// `PK\x03\x04` — ZIP, DOCX/XLSX/PPTX, JAR.
+    Zip,
+    /// `7z\xBC\xAF\x27\x1C`.
+    SevenZip,
+    /// `\x89PNG\r\n\x1A\n`.
+    Png,
+    /// `\xFF\xD8\xFF`.
+    Jpeg,
+    /// `%PDF-`.
+    Pdf,
+    /// `PAR1` (Parquet).
+    Parquet,
+}
+
+impl KnownMagicKind {
+    /// Classifies the first bytes of a file; `None` when no known magic is intact.
+    ///
+    /// `header` only needs the first 16 bytes (`Safetensors` needs 9).
+    pub fn from_header(header: &[u8]) -> Option<Self> {
+        if header.len() >= 4 {
+            if &header[0..4] == b"GGUF" {
+                return Some(Self::Gguf);
+            }
+            if &header[0..4] == b"PK\x03\x04" {
+                return Some(Self::Zip);
+            }
+            if header[0..4] == [0x37, 0x7A, 0xBC, 0xAF]
+                && header.len() >= 6
+                && header[4] == 0x27
+                && header[5] == 0x1C
+            {
+                return Some(Self::SevenZip);
+            }
+            if &header[0..4] == b"PAR1" {
+                return Some(Self::Parquet);
+            }
+        }
+        if header.len() >= 8 && header[0..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
+            return Some(Self::Png);
+        }
+        if header.len() >= 3 && header[0..3] == [0xFF, 0xD8, 0xFF] {
+            return Some(Self::Jpeg);
+        }
+        if header.len() >= 5 && &header[0..5] == b"%PDF-" {
+            return Some(Self::Pdf);
+        }
+        if header.len() >= 16 && &header[0..16] == b"SQLite format 3\0" {
+            return Some(Self::Sqlite);
+        }
+        if header.len() >= 9 {
+            let length = u64::from_le_bytes(header[0..8].try_into().expect("8 bytes"));
+            // The official Safetensors spec allows whitespace inside the JSON header (even
+            // `{ }`), so only `{` at offset 8 is required - never the two bytes `{"`.
+            if length > 0 && length <= SAFETENSORS_HEADER_MAX && header[8] == b'{' {
+                return Some(Self::Safetensors);
+            }
+        }
+        None
+    }
+
+    /// Stable short name for logs and incident files.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Gguf => "gguf",
+            Self::Safetensors => "safetensors",
+            Self::Sqlite => "sqlite",
+            Self::Zip => "zip",
+            Self::SevenZip => "7z",
+            Self::Png => "png",
+            Self::Jpeg => "jpeg",
+            Self::Pdf => "pdf",
+            Self::Parquet => "parquet",
+        }
+    }
+}
+
+fn magic_cache_key(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase()
+}
+
+#[derive(Debug, Clone)]
+struct MagicEntry {
+    path: String,
+    kind: KnownMagicKind,
+    tick: u64,
+}
+
+/// Fixed 512-slot LRU of `(path -> KnownMagicKind)` recorded at write-open time.
+///
+/// Bounded by construction: expired/evicted entries leave, and when the table is full the
+/// least recently touched entry is replaced (no unbounded path map, `KH-084`).
+#[derive(Debug, Clone)]
+pub struct OpenMagicCache {
+    slots: Vec<MagicEntry>,
+    capacity: usize,
+    tick: u64,
+}
+
+impl Default for OpenMagicCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OpenMagicCache {
+    /// Cache with the documented 512 slots.
+    pub fn new() -> Self {
+        Self::with_capacity(OPEN_MAGIC_CACHE_SLOTS)
+    }
+
+    /// Cache with an explicit capacity (tests).
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            slots: Vec::new(),
+            capacity: capacity.max(1),
+            tick: 0,
+        }
+    }
+
+    /// Entries currently tracked.
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// `true` when empty.
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    /// Capacity (512 in production).
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    /// Records (or refreshes) the original magic of `path`.
+    pub fn remember(&mut self, path: &Path, kind: KnownMagicKind) {
+        let key = magic_cache_key(path);
+        let tick = self.next_tick();
+        if let Some(entry) = self.slots.iter_mut().find(|entry| entry.path == key) {
+            entry.kind = kind;
+            entry.tick = tick;
+            return;
+        }
+        if self.slots.len() >= self.capacity {
+            if let Some(oldest) = self
+                .slots
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, entry)| entry.tick)
+                .map(|(index, _)| index)
+            {
+                self.slots.swap_remove(oldest);
+            }
+        }
+        self.slots.push(MagicEntry {
+            path: key,
+            kind,
+            tick,
+        });
+    }
+
+    /// Looks up `path` and marks it as most recently used.
+    pub fn get(&mut self, path: &Path) -> Option<KnownMagicKind> {
+        let key = magic_cache_key(path);
+        let tick = self.next_tick();
+        let entry = self.slots.iter_mut().find(|entry| entry.path == key)?;
+        entry.tick = tick;
+        Some(entry.kind)
+    }
+
+    /// Looks up `path` without touching the LRU order.
+    pub fn peek(&self, path: &Path) -> Option<KnownMagicKind> {
+        let key = magic_cache_key(path);
+        self.slots
+            .iter()
+            .find(|entry| entry.path == key)
+            .map(|entry| entry.kind)
+    }
+
+    /// Forgets `path`.
+    pub fn remove(&mut self, path: &Path) -> Option<KnownMagicKind> {
+        let key = magic_cache_key(path);
+        let index = self.slots.iter().position(|entry| entry.path == key)?;
+        Some(self.slots.swap_remove(index).kind)
+    }
+}
+
+/// Before/After magic guard: records a known header at write-open, then flags a write that
+/// destroyed it and left the first 4 KiB at high entropy.
+#[derive(Debug, Clone, Default)]
+pub struct HeaderDestructionGuard {
+    cache: OpenMagicCache,
+}
+
+impl HeaderDestructionGuard {
+    /// Empty guard with the 512-slot cache.
+    pub fn new() -> Self {
+        Self {
+            cache: OpenMagicCache::new(),
+        }
+    }
+
+    /// The underlying cache (diagnostics/tests).
+    pub fn cache(&self) -> &OpenMagicCache {
+        &self.cache
+    }
+
+    /// Files currently watched between open and write/close.
+    pub fn tracked(&self) -> usize {
+        self.cache.len()
+    }
+
+    /// A file was opened for write: remember its magic when it is large enough and valid.
+    ///
+    /// Returns the kind that is now watched, or `None` when the file is not tracked (new
+    /// file, small file, or no known magic).
+    pub fn note_write_open(
+        &mut self,
+        path: &Path,
+        file_size: u64,
+        first_bytes: &[u8],
+    ) -> Option<KnownMagicKind> {
+        if file_size < HEADER_MIN_FILE_BYTES {
+            return None;
+        }
+        let kind = KnownMagicKind::from_header(first_bytes)?;
+        self.cache.remember(path, kind);
+        Some(kind)
+    }
+
+    /// Re-checks a watched file's first 4 KiB after a write or at handle close.
+    ///
+    /// Returns `Some(original_kind)` exactly once per file when the magic is gone **and** the
+    /// header entropy is `>= 7.2` bits/byte (HeaderDestruction). A normal SQLite transaction
+    /// keeps the magic (no verdict); an atomic-save rename creates a *new* file with a valid
+    /// magic that is tracked on its own open (no verdict). When the magic is gone but the
+    /// content is not high-entropy (a legitimate format change), the entry is dropped without
+    /// a verdict so a later write cannot resurrect it.
+    pub fn check_header(&mut self, path: &Path, header_4k: &[u8]) -> Option<KnownMagicKind> {
+        let original = self.cache.peek(path)?;
+        if KnownMagicKind::from_header(header_4k) == Some(original) {
+            return None;
+        }
+        self.cache.remove(path);
+        if header_4k.len() < 64 {
+            return None;
+        }
+        if crate::entropy::shannon_entropy(header_4k) >= HEADER_DESTRUCTION_ENTROPY {
+            Some(original)
+        } else {
+            None
+        }
+    }
+
+    /// Stops watching `path` (handle closed, file deleted/renamed away).
+    pub fn forget(&mut self, path: &Path) {
+        self.cache.remove(path);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -560,5 +855,175 @@ mod tests {
         guard.prune(30_500);
         assert_eq!(guard.tracked_pids(), 1);
         assert!(guard.facts(2, 30_500).canary_touched);
+    }
+
+    // ------------------------------------------------ Phase 4: magic headers
+
+    fn header(kind: KnownMagicKind) -> Vec<u8> {
+        let mut bytes = vec![0u8; 64];
+        match kind {
+            KnownMagicKind::Gguf => bytes[0..4].copy_from_slice(b"GGUF"),
+            KnownMagicKind::Safetensors => {
+                bytes[0..8].copy_from_slice(&17u64.to_le_bytes());
+                bytes[8] = b'{';
+                bytes[9] = b' '; // spec: whitespace after `{` is allowed
+            }
+            KnownMagicKind::Sqlite => bytes[0..16].copy_from_slice(b"SQLite format 3\0"),
+            KnownMagicKind::Zip => bytes[0..4].copy_from_slice(b"PK\x03\x04"),
+            KnownMagicKind::SevenZip => {
+                bytes[0..6].copy_from_slice(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C])
+            }
+            KnownMagicKind::Png => {
+                bytes[0..8].copy_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
+            }
+            KnownMagicKind::Jpeg => bytes[0..3].copy_from_slice(&[0xFF, 0xD8, 0xFF]),
+            KnownMagicKind::Pdf => bytes[0..5].copy_from_slice(b"%PDF-"),
+            KnownMagicKind::Parquet => bytes[0..4].copy_from_slice(b"PAR1"),
+        }
+        bytes
+    }
+
+    fn random_bytes(seed: u64, len: usize) -> Vec<u8> {
+        let mut state = seed | 1;
+        (0..len)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (state >> 33) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_magic_table_matches_the_exact_binary_specs() {
+        for kind in [
+            KnownMagicKind::Gguf,
+            KnownMagicKind::Safetensors,
+            KnownMagicKind::Sqlite,
+            KnownMagicKind::Zip,
+            KnownMagicKind::SevenZip,
+            KnownMagicKind::Png,
+            KnownMagicKind::Jpeg,
+            KnownMagicKind::Pdf,
+            KnownMagicKind::Parquet,
+        ] {
+            assert_eq!(KnownMagicKind::from_header(&header(kind)), Some(kind));
+        }
+        // Safetensors: `{` then a space or an empty `{}` header is still valid...
+        let mut empty = vec![0u8; 16];
+        empty[0..8].copy_from_slice(&2u64.to_le_bytes());
+        empty[8] = b'{';
+        empty[9] = b'}';
+        assert_eq!(
+            KnownMagicKind::from_header(&empty),
+            Some(KnownMagicKind::Safetensors)
+        );
+        // ...but a header length of 0 or over 100 MB is not.
+        let mut zero = vec![0u8; 16];
+        zero[8] = b'{';
+        assert_eq!(KnownMagicKind::from_header(&zero), None);
+        let mut huge = vec![0u8; 16];
+        huge[0..8].copy_from_slice(&100_000_001u64.to_le_bytes());
+        huge[8] = b'{';
+        assert_eq!(KnownMagicKind::from_header(&huge), None);
+        // `.lance` reads LANC at the footer, so a `LANC` prefix is NOT a header magic.
+        assert_eq!(KnownMagicKind::from_header(b"LANC\0\0\0\0\0\0\0\0"), None);
+        assert_eq!(KnownMagicKind::from_header(b"not a known file"), None);
+    }
+
+    #[test]
+    fn header_destruction_needs_magic_loss_and_high_entropy_and_fires_once_per_file() {
+        let path = Path::new(r"C:\Users\me\Documents\model.gguf");
+        let mut guard = HeaderDestructionGuard::new();
+        assert!(guard
+            .note_write_open(path, 1024, &header(KnownMagicKind::Gguf))
+            .is_none());
+        assert_eq!(guard.tracked(), 0, "small files are not tracked");
+        assert_eq!(
+            guard.note_write_open(path, 1_048_576, &header(KnownMagicKind::Gguf)),
+            Some(KnownMagicKind::Gguf)
+        );
+        assert_eq!(guard.tracked(), 1);
+
+        // Partial write that left the first bytes intact: nothing.
+        assert!(guard
+            .check_header(path, &header(KnownMagicKind::Gguf))
+            .is_none());
+        // First 4 KiB overwritten with random bytes: destroyed.
+        let destroyed = random_bytes(7, HEADER_WINDOW_BYTES);
+        assert_eq!(
+            guard.check_header(path, &destroyed),
+            Some(KnownMagicKind::Gguf)
+        );
+        assert_eq!(guard.tracked(), 0, "flagged once, then forgotten");
+        assert!(guard.check_header(path, &destroyed).is_none());
+    }
+
+    #[test]
+    fn sqlite_transactions_atomic_renames_and_format_changes_are_not_header_destruction() {
+        let db = Path::new(r"C:\Users\me\Documents\app.sqlite");
+        let mut guard = HeaderDestructionGuard::new();
+        assert_eq!(
+            guard.note_write_open(db, 65_536, &header(KnownMagicKind::Sqlite)),
+            Some(KnownMagicKind::Sqlite)
+        );
+        // Normal transaction: magic intact, only the change counter at offset 24 differs.
+        let mut after_tx = header(KnownMagicKind::Sqlite);
+        after_tx[24] = 0x42;
+        assert!(guard.check_header(db, &after_tx).is_none());
+        assert_eq!(guard.tracked(), 1, "still watched");
+
+        // Atomic save: the temp file is a *new* file with a valid magic - tracked as itself,
+        // and the old path's entry is replaced, never flagged.
+        let new_file = Path::new(r"C:\Users\me\Documents\report.tmp");
+        assert_eq!(
+            guard.note_write_open(new_file, 65_536, &header(KnownMagicKind::Zip)),
+            Some(KnownMagicKind::Zip)
+        );
+        assert!(guard
+            .check_header(new_file, &header(KnownMagicKind::Zip))
+            .is_none());
+        assert!(guard.check_header(db, &after_tx).is_none());
+
+        // Magic gone but the content is plain text (legit format change): no verdict, and the
+        // entry is dropped so a later random write cannot revive it.
+        let plain = vec![b'a'; HEADER_WINDOW_BYTES];
+        assert!(guard.check_header(db, &plain).is_none());
+        assert_eq!(guard.tracked(), 1, "only the .tmp file remains");
+        let random = random_bytes(99, HEADER_WINDOW_BYTES);
+        assert!(guard.check_header(db, &random).is_none());
+    }
+
+    #[test]
+    fn the_open_magic_cache_is_a_bounded_lru_of_512_slots() {
+        let mut cache = OpenMagicCache::new();
+        assert_eq!(cache.capacity(), 512);
+        for index in 0..600u32 {
+            cache.remember(
+                Path::new(&format!(r"C:\docs\f{index}.zip")),
+                KnownMagicKind::Zip,
+            );
+        }
+        assert_eq!(cache.len(), OPEN_MAGIC_CACHE_SLOTS);
+        assert!(
+            cache.peek(Path::new(r"C:\docs\f0.zip")).is_none(),
+            "oldest evicted"
+        );
+        assert_eq!(
+            cache.get(Path::new(r"C:\docs\f599.zip")),
+            Some(KnownMagicKind::Zip)
+        );
+        // The path key is case- and separator-normalised.
+        assert_eq!(
+            cache.peek(Path::new("c:/DOCS/F599.ZIP")),
+            Some(KnownMagicKind::Zip)
+        );
+        assert_eq!(
+            cache.remove(Path::new(r"C:\docs\f599.zip")),
+            Some(KnownMagicKind::Zip)
+        );
+        let small = OpenMagicCache::with_capacity(2);
+        assert_eq!(small.len(), 0);
     }
 }
