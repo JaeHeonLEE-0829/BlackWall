@@ -6077,7 +6077,7 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
         # The main scenario's false-positive resume puts blackwall-sim.exe on the allowlist
         # (by path). These scenarios must still look malicious, so they run from a copy with
         # a different path inside the sandbox.
-        $phase4SimExe = Join-Path $SandboxDir "bw-phase4-sim.exe"
+        $phase4SimExe = Join-Path $SandboxDir "bw-p4-ms-sim.exe"
         Copy-Item -Path $simExe -Destination $phase4SimExe -Force
         $phase4Text = ""
         if (Test-Path $svcLog) { $phase4Text = Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue }
@@ -6140,6 +6140,8 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
         # (2) read-canary: with the driver loaded a data read of a honey-token freezes at once;
         #     on a runner without the driver the passive fallback holds (no false freeze) and
         #     the honey-tokens are intact.
+        $phase4SimExe = Join-Path $SandboxDir "bw-p4-rc-sim.exe"
+        Copy-Item -Path $simExe -Destination $phase4SimExe -Force
         $rcOut = Join-Path $artifactsDir ("readcanary-stdout-" + $stamp + ".log")
         $rcErr = Join-Path $artifactsDir ("readcanary-stderr-" + $stamp + ".log")
         $rcArgs = @("--target-dir", $SandboxDir, "--scenario", "read-canary", "--run-seconds", "8")
@@ -6215,6 +6217,8 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
             Write-Output ("sink bytes=" + $total)
         } -ArgumentList $exfilTestPort
         Start-Sleep -Milliseconds 900
+        $phase4SimExe = Join-Path $SandboxDir "bw-p4-exfil-sim.exe"
+        Copy-Item -Path $simExe -Destination $phase4SimExe -Force
         $exfilOut = Join-Path $artifactsDir ("agentexfil-stdout-" + $stamp + ".log")
         $exfilErr = Join-Path $artifactsDir ("agentexfil-stderr-" + $stamp + ".log")
         $exfilArgs = @("--target-dir", $SandboxDir, "--scenario", "agent-exfil", "--exfil-port", ([string]$exfilTestPort), "--run-seconds", "20")
@@ -6249,6 +6253,8 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
         if ($null -ne $sinkOut) { Write-Summary ("[smoke] phase4 agent-exfil sink: " + (($sinkOut | Out-String).Trim())) }
 
         # (4) header-corrupt: only the first 4 KiB of four valid-magic files become random.
+        $phase4SimExe = Join-Path $SandboxDir "bw-p4-hc-sim.exe"
+        Copy-Item -Path $simExe -Destination $phase4SimExe -Force
         $hcOut = Join-Path $artifactsDir ("headercorrupt-stdout-" + $stamp + ".log")
         $hcErr = Join-Path $artifactsDir ("headercorrupt-stderr-" + $stamp + ".log")
         $hcArgs = @("--target-dir", $SandboxDir, "--scenario", "header-corrupt", "--run-seconds", "20")
