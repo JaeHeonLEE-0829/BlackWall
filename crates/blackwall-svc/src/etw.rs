@@ -96,16 +96,30 @@ pub const FILE_DELETE_PATH_ID: u16 = 26;
 /// `RenamePath`.
 pub const FILE_RENAME_PATH_ID: u16 = 27;
 
-/// `KERNEL_FILE_KEYWORD_CREATE`.
-pub const KEYWORD_CREATE: u64 = 0x2;
-/// `KERNEL_FILE_KEYWORD_FILENAME`.
-pub const KEYWORD_FILENAME: u64 = 0x4;
-/// `KERNEL_FILE_KEYWORD_WRITE`.
-pub const KEYWORD_WRITE: u64 = 0x10;
+/// Real `Microsoft-Windows-Kernel-File` keyword masks (from the provider manifest; the
+/// earlier 0x2/0x4/0x10 guesses in this file matched nothing except FILENAME, so `Create`
+/// and `Write` records were never delivered — only `NameCreate`/`NameDelete` were).
+pub const KEYWORD_FILENAME: u64 = 0x10;
+/// `KERNEL_FILE_KEYWORD_FILEIO` (Close/Cleanup/SetInformation/…).
+pub const KEYWORD_FILEIO: u64 = 0x20;
+/// `KERNEL_FILE_KEYWORD_CREATE` (event 12: carries FileObject + FileName + CreateOptions).
+pub const KEYWORD_CREATE: u64 = 0x80;
+/// `KERNEL_FILE_KEYWORD_WRITE` (event 16; note READ is 0x100).
+pub const KEYWORD_WRITE: u64 = 0x200;
+/// `KERNEL_FILE_KEYWORD_DELETE_PATH` (event 26).
+pub const KEYWORD_DELETE_PATH: u64 = 0x400;
+/// `KERNEL_FILE_KEYWORD_RENAME_SETLINK_PATH` (event 27).
+pub const KEYWORD_RENAME_SETLINK_PATH: u64 = 0x800;
 
-/// Keywords requested from `Microsoft-Windows-Kernel-File`: names, creates and writes.
-/// Reads are deliberately excluded — an indexer opening a decoy must not look like an attack.
-pub const KERNEL_FILE_KEYWORDS: u64 = KEYWORD_CREATE | KEYWORD_FILENAME | KEYWORD_WRITE;
+/// Keywords requested from `Microsoft-Windows-Kernel-File`: names, creates, writes and path
+/// teardown. Data-read records (READ 0x100, close/cleanup) stay excluded — the open itself is
+/// already a `Create` (0x80) and a read-only indexer is filtered by the exclusion table.
+pub const KERNEL_FILE_KEYWORDS: u64 = KEYWORD_FILENAME
+    | KEYWORD_FILEIO
+    | KEYWORD_CREATE
+    | KEYWORD_WRITE
+    | KEYWORD_DELETE_PATH
+    | KEYWORD_RENAME_SETLINK_PATH;
 
 /// `GENERIC_WRITE`: in a mock/legacy `CreateOptions` field this marks a write open. A real
 /// Kernel-File `Create` record never carries it: its `CreateOptions` is the ZwCreateFile
