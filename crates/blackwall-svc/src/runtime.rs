@@ -109,6 +109,63 @@ pub const MAX_ACTION_HISTORY: usize = 256;
 /// Upper bound on process entries the scorer tracks at once.
 pub const MAX_SCORER_PROCESSES: usize = 4_096;
 
+/// Translates an NT device path (`\Device\HarddiskVolume3\...`, as ETW reports it) into a
+/// DOS drive path (`C:\...`). Other paths pass through unchanged; off Windows it is the
+/// identity.
+pub fn dos_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        let stripped = text.strip_prefix(r"\??\").unwrap_or(&text);
+        if stripped.to_ascii_lowercase().starts_with(r"\device\") {
+            if let Some(converted) = device_to_drive(stripped) {
+                return PathBuf::from(converted);
+            }
+        }
+        return PathBuf::from(stripped);
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
+}
+
+/// Maps a `\Device\HarddiskVolumeN...` path to its drive letter using `QueryDosDeviceW`
+/// (cached once per process).
+#[cfg(windows)]
+fn device_to_drive(path: &str) -> Option<String> {
+    use std::sync::OnceLock;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::QueryDosDeviceW;
+
+    static MAP: OnceLock<Vec<(String, String)>> = OnceLock::new();
+    let map = MAP.get_or_init(|| {
+        let mut out = Vec::new();
+        for letter in b'A'..=b'Z' {
+            let drive = format!("{}:", letter as char);
+            let wide: Vec<u16> = drive.encode_utf16().chain(std::iter::once(0u16)).collect();
+            let mut buffer = [0u16; 1024];
+            // SAFETY: `wide` is NUL-terminated and `buffer` outlives the call.
+            let len = unsafe { QueryDosDeviceW(PCWSTR(wide.as_ptr()), Some(&mut buffer)) };
+            if len > 0 {
+                let device = String::from_utf16_lossy(&buffer[..len as usize]);
+                let device = device.trim_end_matches('\0').to_string();
+                if !device.is_empty() {
+                    out.push((device, drive));
+                }
+            }
+        }
+        out
+    });
+    let lowered = path.to_ascii_lowercase();
+    for (device, drive) in map {
+        if lowered.starts_with(&device.to_ascii_lowercase()) {
+            return Some(format!("{}{}", drive, &path[device.len()..]));
+        }
+    }
+    None
+}
+
 /// A filter that can veto a process before the scorer runs (whitelist, signatures, ...).
 pub trait FastPathFilter: Send + Sync {
     /// Returns a short reason when `pid`/`image` should be ignored.
@@ -501,7 +558,8 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
     }
 
     fn is_protected_path(&self, path: &Path) -> bool {
-        let text = path
+        let translated = dos_path(path);
+        let text = translated
             .to_string_lossy()
             .replace('/', "\\")
             .to_ascii_lowercase();
@@ -526,6 +584,8 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
         path: &Path,
         now_ms: u64,
     ) -> Option<EventVerdict> {
+        let translated = dos_path(path);
+        let path = translated.as_path();
         if self.protected.contains(&pid.as_u32()) || !self.is_protected_path(path) {
             return None;
         }
@@ -634,6 +694,8 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
         path: &Path,
         now_ms: u64,
     ) -> Option<EventVerdict> {
+        let translated = dos_path(path);
+        let path = translated.as_path();
         if self.protected.contains(&pid.as_u32()) || !self.is_protected_path(path) {
             return None;
         }
@@ -648,9 +710,10 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
             };
             let original = self.header_guard.check_header(path, &header)?;
             let _ = original;
+            let image = self.describe_process(pid, now_ms).image_path;
             return Some(self.score_and_respond(
                 pid,
-                path,
+                &image,
                 Signal::HeaderDestruction,
                 &Trigger::Signal(Signal::HeaderDestruction),
                 now_ms,

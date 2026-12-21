@@ -157,21 +157,25 @@ pub fn process_block_specs(image: &Path) -> Vec<FilterSpec> {
 /// caller when the image is a non-system binary.
 pub fn exfil_block_specs(remote: IpAddr, app_id: Option<&Path>) -> Vec<FilterSpec> {
     let mut specs = Vec::with_capacity(3);
-    match remote {
-        IpAddr::V4(v4) => specs.push(FilterSpec {
-            layer: FilterLayer::ConnectV4,
-            conditions: vec![Condition::RemoteIpV4(v4)],
-            action: FilterAction::Block,
-            weight: BLOCK_WEIGHT,
-            name: "BlackWall exfil remote ip v4 block",
-        }),
-        IpAddr::V6(v6) => specs.push(FilterSpec {
-            layer: FilterLayer::ConnectV6,
-            conditions: vec![Condition::RemoteIpV6(v6)],
-            action: FilterAction::Block,
-            weight: BLOCK_WEIGHT,
-            name: "BlackWall exfil remote ip v6 block",
-        }),
+    // A loopback remote is only ever reported through the CI hook port; a host-wide block of
+    // 127.0.0.1 would break every local TCP service, so only the image block is installed.
+    if !remote.is_loopback() {
+        match remote {
+            IpAddr::V4(v4) => specs.push(FilterSpec {
+                layer: FilterLayer::ConnectV4,
+                conditions: vec![Condition::RemoteIpV4(v4)],
+                action: FilterAction::Block,
+                weight: BLOCK_WEIGHT,
+                name: "BlackWall exfil remote ip v4 block",
+            }),
+            IpAddr::V6(v6) => specs.push(FilterSpec {
+                layer: FilterLayer::ConnectV6,
+                conditions: vec![Condition::RemoteIpV6(v6)],
+                action: FilterAction::Block,
+                weight: BLOCK_WEIGHT,
+                name: "BlackWall exfil remote ip v6 block",
+            }),
+        }
     }
     if let Some(image) = app_id {
         let image = image.to_path_buf();
@@ -1328,6 +1332,17 @@ mod tests {
             .iter()
             .all(|spec| spec.conditions
                 == vec![Condition::AppId(PathBuf::from(r"C:\Temp\stealer.exe"))]));
+
+        // The CI loopback hook never installs a host-wide 127.0.0.1 block: only the image
+        // filter for the non-system process, so other local TCP services keep working.
+        let loopback: IpAddr = "127.0.0.1".parse().expect("ip");
+        let specs = exfil_block_specs(loopback, Some(Path::new(r"C:\Temp\stealer.exe")));
+        assert_eq!(specs.len(), 2);
+        assert!(specs
+            .iter()
+            .all(|spec| spec.conditions
+                == vec![Condition::AppId(PathBuf::from(r"C:\Temp\stealer.exe"))]));
+        assert!(exfil_block_specs(loopback, None).is_empty());
     }
 
     #[test]

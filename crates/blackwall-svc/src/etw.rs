@@ -107,22 +107,17 @@ pub const KEYWORD_WRITE: u64 = 0x10;
 /// Reads are deliberately excluded — an indexer opening a decoy must not look like an attack.
 pub const KERNEL_FILE_KEYWORDS: u64 = KEYWORD_CREATE | KEYWORD_FILENAME | KEYWORD_WRITE;
 
-/// `GENERIC_WRITE`: the handle was opened with write access.
+/// `GENERIC_WRITE`: in a mock/legacy `CreateOptions` field this marks a write open. A real
+/// Kernel-File `Create` record never carries it: its `CreateOptions` is the ZwCreateFile
+/// options word (low 24 bits: options, high 8 bits: disposition), with **no** `DesiredAccess`
+/// at all (e.g. `0x01000060` = FILE_OPEN | SYNCHRONOUS_IO_NONALERT | NON_DIRECTORY_FILE).
 pub const GENERIC_WRITE: u32 = 0x4000_0000;
-/// `FILE_WRITE_DATA`: data may be written at an offset.
-pub const FILE_WRITE_DATA: u32 = 0x0000_0002;
-/// `FILE_APPEND_DATA`: data may be appended.
-pub const FILE_APPEND_DATA: u32 = 0x0000_0004;
-/// Bits of `CreateOptions` that make a `Create` a *write* open rather than a read.
-pub const WRITE_ACCESS_MASK: u32 = GENERIC_WRITE | FILE_WRITE_DATA | FILE_APPEND_DATA;
-/// Access bits that mean a create asks for *data* (Phase 4 Gate 1: a data-read open).
-/// `FILE_READ_ATTRIBUTES`/`READ_CONTROL`/`SYNCHRONIZE` alone do not match.
-pub const FILE_READ_DATA: u32 = 0x0000_0001;
-pub const GENERIC_ALL: u32 = 0x1000_0000;
-/// `MAXIMUM_ALLOWED`.
-pub const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
-/// `FILE_READ_DATA | GENERIC_READ | GENERIC_ALL | MAXIMUM_ALLOWED`.
-pub const READ_ACCESS_MASK: u32 = FILE_READ_DATA | 0x8000_0000 | GENERIC_ALL | MAXIMUM_ALLOWED;
+/// `FILE_DIRECTORY_FILE` in the ZwCreateFile options (low 24 bits).
+pub const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
+/// Bits that mark a *write* open in a mock/legacy `CreateOptions` field. Only `GENERIC_WRITE`
+/// is used: the low access bits collide with real create options (`FILE_WRITE_DATA` 0x2 is
+/// FILE_WRITE_THROUGH, `FILE_APPEND_DATA` 0x4 is FILE_SEQUENTIAL_ONLY).
+pub const WRITE_ACCESS_MASK: u32 = GENERIC_WRITE;
 
 /// How long a kernel-provided PID stays usable for a directory notification (TDD: `< 50 ms`).
 pub const ATTRIBUTION_WINDOW_MS: u64 = 50;
@@ -1058,10 +1053,10 @@ impl EtwProcessor {
                 if *op == FileOp::Create {
                     if let (Some(object), Some(path)) = (file_object, path) {
                         self.tracker.insert(*object, path.clone(), now_ms);
-                        // A `Create` alone is an open, not a modification — but an open that
-                        // asked for write access is the moment a writer announces itself.
-                        // Recording it here attributes the very next notification even when
-                        // the provider never delivers a separate `Write` record.
+                        // A mock/legacy field that asks for write access is the moment a
+                        // writer announces itself (KH-197: a real Create's `CreateOptions`
+                        // has no DesiredAccess bits, so on Windows this comes from `Write`
+                        // modification records instead).
                         if create_options.is_some_and(|options| options & WRITE_ACCESS_MASK != 0) {
                             self.attributor.record(path, *pid, now_ms);
                             return EtwOutcome::Attributed {
@@ -1077,17 +1072,20 @@ impl EtwProcessor {
                 let Some(resolved) = resolved else {
                     return EtwOutcome::Ignored("unnamed_file_event");
                 };
-                // Phase 4 Gate 1: a create with read intent and no write bit is a data read.
-                // The write-attribution cache is left untouched.
-                if *op == FileOp::Create
-                    && create_options.is_some_and(|options| {
-                        options & WRITE_ACCESS_MASK == 0 && options & READ_ACCESS_MASK != 0
-                    })
-                {
-                    return EtwOutcome::FileRead {
-                        pid: *pid,
-                        path: resolved,
-                    };
+                // Phase 4 Gate 1: a real `Create` carries no DesiredAccess, so a data read
+                // cannot be told from an attribute-only open here. Any non-directory create
+                // that is not marked as a write is a read candidate; the runtime checks the
+                // protected roots and the exclusion table (explorer, indexers, AV, ...)
+                // before counting it. The write-attribution cache is left untouched.
+                if *op == FileOp::Create {
+                    if let Some(options) = create_options {
+                        if options & FILE_DIRECTORY_FILE == 0 {
+                            return EtwOutcome::FileRead {
+                                pid: *pid,
+                                path: resolved,
+                            };
+                        }
+                    }
                 }
                 if !op.is_modification() {
                     return EtwOutcome::Ignored("file_open");
@@ -1869,6 +1867,9 @@ mod tests {
         let recent = Arc::new(RecentProcessTable::new());
         let mut processor = EtwProcessor::new(attributor.clone(), recent);
 
+        // A real Kernel-File Create: CreateOptions is the ZwCreateFile options word
+        // (FILE_OPEN << 24 | SYNCHRONOUS_IO_NONALERT | NON_DIRECTORY_FILE) and carries no
+        // DesiredAccess, so every non-directory create is a read candidate for Gate 1.
         let open = etw_record(
             EtwProvider::KernelFile,
             FILE_CREATE_ID,
@@ -1876,7 +1877,7 @@ mod tests {
             RawFields {
                 file_name: Some(r"\Device\HarddiskVolume3\docs\report.docx".to_string()),
                 file_object: Some(0x88),
-                create_options: Some(0x1), // FILE_READ_DATA only
+                create_options: Some(0x0100_0060),
                 ..RawFields::default()
             },
         );
@@ -1893,20 +1894,20 @@ mod tests {
             "an indexer reading a decoy must never be attributed"
         );
 
-        // An attribute-only open (Explorer icon lookup) stays ignored.
-        let attributes_only = etw_record(
+        // A directory open (FILE_DIRECTORY_FILE in the low 24 bits) is not a file read.
+        let directory = etw_record(
             EtwProvider::KernelFile,
             FILE_CREATE_ID,
             78,
             RawFields {
-                file_name: Some(r"\Device\HarddiskVolume3\docs\report.docx".to_string()),
+                file_name: Some(r"\Device\HarddiskVolume3\docs".to_string()),
                 file_object: Some(0x89),
-                create_options: Some(0x80), // FILE_READ_ATTRIBUTES only
+                create_options: Some(0x0100_0001),
                 ..RawFields::default()
             },
         );
         assert_eq!(
-            processor.on_record(&attributes_only, 1_100),
+            processor.on_record(&directory, 1_100),
             EtwOutcome::Ignored("file_open")
         );
     }

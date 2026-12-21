@@ -1144,9 +1144,12 @@ function Invoke-ExeBuild {
         Assert-True -Condition ($exeLen -gt $msiLen -and $msiLen -gt 0) -Message "the one-click EXE embeds the MSI (EXE is larger than the MSI)" | Out-Null
         $exeBytes = [System.IO.File]::ReadAllBytes($exeOutput)
         $exeLatin = [System.Text.Encoding]::GetEncoding(28591).GetString($exeBytes)
-        $exeUnicode = [System.Text.Encoding]::Unicode.GetString($exeBytes)
-        Assert-True -Condition ($exeLatin.Contains("BlackWall.msi") -or $exeUnicode.Contains("BlackWall.msi")) -Message "the one-click EXE names its embedded resource BlackWall.msi" | Out-Null
-        Assert-True -Condition ($exeUnicode.Contains("REBOOT=ReallySuppress")) -Message "the one-click EXE passes REBOOT=ReallySuppress to msiexec" | Out-Null
+        # User-string literals are UTF-16LE and can start at an odd byte offset, so decode
+        # both alignments before looking for them.
+        $exeUnicodeEven = [System.Text.Encoding]::Unicode.GetString($exeBytes)
+        $exeUnicodeOdd = [System.Text.Encoding]::Unicode.GetString($exeBytes, 1, $exeBytes.Length - 1)
+        Assert-True -Condition ($exeLatin.Contains("BlackWall.msi") -or $exeUnicodeEven.Contains("BlackWall.msi") -or $exeUnicodeOdd.Contains("BlackWall.msi")) -Message "the one-click EXE names its embedded resource BlackWall.msi" | Out-Null
+        Assert-True -Condition ($exeUnicodeEven.Contains("REBOOT=ReallySuppress") -or $exeUnicodeOdd.Contains("REBOOT=ReallySuppress")) -Message "the one-click EXE passes REBOOT=ReallySuppress to msiexec" | Out-Null
     }
     if ($exeCaptured.ExitCode -ne 0 -and (Test-Path -LiteralPath $exeOutput)) {
         Remove-Item -LiteralPath $exeOutput -Force -ErrorAction SilentlyContinue
