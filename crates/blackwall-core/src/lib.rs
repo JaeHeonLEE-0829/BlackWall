@@ -45,6 +45,7 @@ pub mod key_scanner;
 pub mod lineage;
 pub mod links;
 pub mod pipeline;
+pub mod read_canary;
 pub mod recover;
 pub mod retention;
 pub mod robust;
@@ -67,6 +68,10 @@ pub use lineage::{
 };
 pub use links::{is_link, link_at, link_kind_of, LinkKind};
 pub use pipeline::{DefenderPipeline, ResponseOutcome, ResponseStep};
+pub use read_canary::{
+    content_for, content_sha256, is_read_canary_path, ReadCanaryId, ReadCanarySpec,
+    ReadCanaryTable, MAX_READ_CANARIES, READ_CANARY_MARKER, READ_CANARY_TOKEN,
+};
 pub use recover::{AesMode, KeyCandidate, RecoveryScan, RecoveryStatus};
 pub use retention::{
     dump_allowance, rotate_log, ApplyReport, DumpAllowance, Entry, PruneItem, PrunePlan,

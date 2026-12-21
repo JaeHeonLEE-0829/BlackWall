@@ -163,13 +163,14 @@ NTSTATUS BwMessageNotify(
     if (InputBuffer == NULL || InputBufferLength < BW_POLICY_HEADER_BYTES) {
         return STATUS_INVALID_PARAMETER;
     }
-    if (InputBufferLength > sizeof(BW_POLICY)) {
+    if (InputBufferLength > BW_POLICY_BYTES) {
         return STATUS_INVALID_BUFFER_SIZE;
     }
 
     /* ExAllocatePool2 zeroes the block unless POOL_FLAG_UNINITIALIZED is passed, so a
-       short request leaves zeroed (ignored) trailing slots instead of garbage. */
-    request = (PBW_POLICY)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(BW_POLICY), BW_POOL_TAG);
+       short request (the legacy 344-byte BW_POLICY) leaves zeroed (ignored) trailing slots
+       - including the Phase 4 CanaryCount - instead of garbage. */
+    request = (PBW_POLICY)ExAllocatePool2(POOL_FLAG_NON_PAGED, BW_POLICY_BYTES, BW_POOL_TAG);
     if (request == NULL) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }

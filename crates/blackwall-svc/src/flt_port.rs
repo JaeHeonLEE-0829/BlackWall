@@ -37,6 +37,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use blackwall_core::canary;
+use blackwall_core::read_canary::{ReadCanaryId, READ_CANARY_TOKEN};
 use blackwall_core::traits::FileAction;
 
 /// Name of the minifilter communication port created by `blackwall_flt.sys`.
@@ -59,9 +60,19 @@ pub const EVENT_HEADER_BYTES: usize = 40;
 pub const EVENT_BYTES: usize = EVENT_HEADER_BYTES + MAX_PATH_CHARS * 2;
 /// Size of a `BW_VERDICT` message, in bytes.
 pub const VERDICT_BYTES: usize = 16;
-/// Size of the `BW_POLICY` request, in bytes (`24 + 4*32*2 + 16*4`).
-pub const POLICY_BYTES: usize =
+/// Size of the pre-Phase-4 `BW_POLICY` request, in bytes (`24 + 4*32*2 + 16*4`).
+///
+/// Still accepted by the driver so an older service keeps working; the new request appends a
+/// Read-Canary identity table after these 344 bytes.
+pub const POLICY_LEGACY_BYTES: usize =
     POLICY_HEADER_BYTES + MAX_PATTERNS * MAX_PATTERN_CHARS * 2 + MAX_PROTECTED_PIDS * 4;
+/// Read-Canary identities the driver can hold (Phase 4, Task 4-2).
+pub const MAX_READ_CANARIES: usize = 64;
+/// Size of one Read-Canary identity entry on the wire (`volume u32 + file_id 16 + flags u32`).
+pub const READ_CANARY_ENTRY_BYTES: usize = 24;
+/// Size of the `BW_POLICY` request, in bytes: legacy 344 + `CanaryCount` u32 + 64 × 24.
+pub const POLICY_BYTES: usize =
+    POLICY_LEGACY_BYTES + 4 + MAX_READ_CANARIES * READ_CANARY_ENTRY_BYTES;
 /// Size of the `BW_POLICY` fixed fields, in bytes.
 pub const POLICY_HEADER_BYTES: usize = 24;
 /// Size of the `BW_POLICY_ACK` reply, in bytes.
@@ -106,6 +117,12 @@ pub enum FileOperation {
     Rename,
     /// `IRP_MJ_SET_INFORMATION` with a delete/disposition change.
     Delete,
+    /// `IRP_MJ_CREATE` with read access to a Read-Canary (Pre-Create name gate or file id).
+    ReadCanary,
+    /// A hardlink creation on a registered Read-Canary was denied (Phase 4).
+    HardlinkDeny,
+    /// A volume lock/dismount/direct write was denied (Phase 4, Task 4-4).
+    VolumeTamper,
 }
 
 impl FileOperation {
@@ -116,6 +133,9 @@ impl FileOperation {
             Self::Write => 1,
             Self::Rename => 2,
             Self::Delete => 3,
+            Self::ReadCanary => 4,
+            Self::HardlinkDeny => 5,
+            Self::VolumeTamper => 6,
         }
     }
 
@@ -126,6 +146,9 @@ impl FileOperation {
             Self::Write => "write",
             Self::Rename => "rename",
             Self::Delete => "delete",
+            Self::ReadCanary => "read_canary",
+            Self::HardlinkDeny => "hardlink_deny",
+            Self::VolumeTamper => "volume_tamper",
         }
     }
 
@@ -136,6 +159,9 @@ impl FileOperation {
             1 => Some(Self::Write),
             2 => Some(Self::Rename),
             3 => Some(Self::Delete),
+            4 => Some(Self::ReadCanary),
+            5 => Some(Self::HardlinkDeny),
+            6 => Some(Self::VolumeTamper),
             _ => None,
         }
     }
@@ -143,9 +169,11 @@ impl FileOperation {
     /// The [`FileAction`] the runtime scores for this operation.
     pub const fn file_action(self) -> FileAction {
         match self {
-            Self::CreateWrite | Self::Write => FileAction::Modified,
+            Self::CreateWrite | Self::Write | Self::ReadCanary | Self::HardlinkDeny => {
+                FileAction::Modified
+            }
             Self::Rename => FileAction::Renamed,
-            Self::Delete => FileAction::Deleted,
+            Self::Delete | Self::VolumeTamper => FileAction::Deleted,
         }
     }
 
@@ -159,6 +187,15 @@ impl FileOperation {
         matches!(
             self,
             Self::CreateWrite | Self::Write | Self::Rename | Self::Delete
+        )
+    }
+
+    /// `true` for the Phase 4 denied-or-tripped operations (`read_canary`, `hardlink_deny`,
+    /// `volume_tamper`) that the service always scores as a critical, unpreventable signal.
+    pub const fn is_phase4_trip(self) -> bool {
+        matches!(
+            self,
+            Self::ReadCanary | Self::HardlinkDeny | Self::VolumeTamper
         )
     }
 }
@@ -215,6 +252,8 @@ pub enum PolicyError {
     PatternNotAscii,
     /// More PIDs than the driver can hold.
     TooManyPids(usize),
+    /// More Read-Canary identities than the driver can hold.
+    TooManyCanaries(usize),
 }
 
 /// Configuration request sent to the driver.
@@ -228,18 +267,27 @@ pub struct PolicyRequest {
     pub patterns: Vec<String>,
     /// PIDs the kernel never polices (the service, and its decoys if ever added).
     pub protected_pids: Vec<u32>,
+    /// Read-Canary `(volume serial, file id)` identities for the Post-Create check (max 64).
+    pub read_canaries: Vec<ReadCanaryId>,
 }
 
 impl PolicyRequest {
-    /// The policy the service actually sends: the canary marker, itself, no enforcement
-    /// until the connection is acknowledged.
+    /// The policy the service actually sends: the canary marker and the Read-Canary token,
+    /// itself, no enforcement until the connection is acknowledged.
     pub fn for_service(service_pid: u32, verdict_timeout_ms: u32) -> Self {
         Self {
             enforce: true,
             verdict_timeout_ms,
-            patterns: vec![canary::MARKER.to_string()],
+            patterns: vec![canary::MARKER.to_string(), READ_CANARY_TOKEN.to_string()],
             protected_pids: vec![service_pid],
+            read_canaries: Vec::new(),
         }
+    }
+
+    /// Adds the Read-Canary identity table (truncated only by `encode` refusing > 64).
+    pub fn with_read_canaries(mut self, ids: impl IntoIterator<Item = ReadCanaryId>) -> Self {
+        self.read_canaries = ids.into_iter().collect();
+        self
     }
 
     /// Serializes the request into the exact `BW_POLICY` layout.
@@ -249,6 +297,9 @@ impl PolicyRequest {
         }
         if self.protected_pids.len() > MAX_PROTECTED_PIDS {
             return Err(PolicyError::TooManyPids(self.protected_pids.len()));
+        }
+        if self.read_canaries.len() > MAX_READ_CANARIES {
+            return Err(PolicyError::TooManyCanaries(self.read_canaries.len()));
         }
 
         let mut buffer = [0u8; POLICY_BYTES];
@@ -275,6 +326,18 @@ impl PolicyRequest {
         let pid_base = POLICY_HEADER_BYTES + MAX_PATTERNS * MAX_PATTERN_CHARS * 2;
         for (index, pid) in self.protected_pids.iter().enumerate() {
             put_u32(&mut buffer, pid_base + index * 4, *pid);
+        }
+
+        put_u32(
+            &mut buffer,
+            POLICY_LEGACY_BYTES,
+            self.read_canaries.len() as u32,
+        );
+        let canary_base = POLICY_LEGACY_BYTES + 4;
+        for (index, id) in self.read_canaries.iter().enumerate() {
+            let entry = id.encode();
+            let start = canary_base + index * READ_CANARY_ENTRY_BYTES;
+            buffer[start..start + READ_CANARY_ENTRY_BYTES].copy_from_slice(&entry);
         }
         Ok(buffer)
     }
@@ -1221,7 +1284,11 @@ mod tests {
         assert_eq!(EVENT_BYTES, 560);
         assert_eq!(VERDICT_BYTES, 16);
         assert_eq!(POLICY_HEADER_BYTES, 24);
-        assert_eq!(POLICY_BYTES, 24 + 4 * 32 * 2 + 16 * 4);
+        assert_eq!(POLICY_LEGACY_BYTES, 24 + 4 * 32 * 2 + 16 * 4);
+        assert_eq!(MAX_READ_CANARIES, 64);
+        assert_eq!(READ_CANARY_ENTRY_BYTES, 24);
+        assert_eq!(POLICY_BYTES, POLICY_LEGACY_BYTES + 4 + 64 * 24);
+        assert_eq!(POLICY_BYTES, 1_884);
         assert_eq!(POLICY_ACK_BYTES, 28);
         assert_eq!(POLICY_ACK_LEGACY_BYTES, 24);
         assert_eq!(FLT_HEADER_BYTES, 16);
@@ -1381,10 +1448,64 @@ mod tests {
     #[test]
     fn the_service_policy_is_the_canary_marker_and_its_own_pid() {
         let request = PolicyRequest::for_service(1_234, 500);
-        assert_eq!(request.patterns, vec![canary::MARKER.to_string()]);
+        assert_eq!(
+            request.patterns,
+            vec![
+                canary::MARKER.to_string(),
+                blackwall_core::read_canary::READ_CANARY_TOKEN.to_string()
+            ]
+        );
         assert_eq!(request.protected_pids, vec![1_234]);
         assert!(request.enforce);
+        assert!(request.read_canaries.is_empty());
         assert_eq!(request.encode().expect("encode").len(), POLICY_BYTES);
+        assert_eq!(POLICY_LEGACY_BYTES, 344);
+        assert_eq!(POLICY_BYTES, 1_884);
+    }
+
+    #[test]
+    fn the_read_canary_table_is_appended_after_the_legacy_policy() {
+        let request = PolicyRequest::for_service(1, 500).with_read_canaries([
+            ReadCanaryId::from_index(0x1122_3344, 0x0102_0304_0506_0708),
+            ReadCanaryId::from_index(9, 10),
+        ]);
+        let bytes = request.encode().expect("encode");
+        let count = u32::from_le_bytes(
+            bytes[POLICY_LEGACY_BYTES..POLICY_LEGACY_BYTES + 4]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(count, 2);
+        let entry = &bytes[POLICY_LEGACY_BYTES + 4..POLICY_LEGACY_BYTES + 4 + 24];
+        assert_eq!(
+            ReadCanaryId::decode(entry),
+            request.read_canaries.first().copied()
+        );
+        let second_base = POLICY_LEGACY_BYTES + 4 + 24;
+        assert_eq!(
+            ReadCanaryId::decode(&bytes[second_base..second_base + 24]),
+            Some(ReadCanaryId::from_index(9, 10))
+        );
+        let too_many = PolicyRequest::for_service(1, 500)
+            .with_read_canaries((0..65u64).map(|index| ReadCanaryId::from_index(1, index)));
+        assert_eq!(too_many.encode(), Err(PolicyError::TooManyCanaries(65)));
+    }
+
+    #[test]
+    fn phase4_operation_codes_round_trip_and_are_trips() {
+        for op in [
+            FileOperation::ReadCanary,
+            FileOperation::HardlinkDeny,
+            FileOperation::VolumeTamper,
+        ] {
+            assert_eq!(FileOperation::from_code(op.code()), Some(op));
+            assert!(op.is_phase4_trip());
+            assert!(!op.is_canary_modification());
+        }
+        assert_eq!(FileOperation::ReadCanary.code(), 4);
+        assert_eq!(FileOperation::HardlinkDeny.code(), 5);
+        assert_eq!(FileOperation::VolumeTamper.code(), 6);
+        assert!(!FileOperation::Write.is_phase4_trip());
     }
 
     #[test]
@@ -1394,6 +1515,7 @@ mod tests {
             verdict_timeout_ms: 500,
             patterns: vec!["bw_canary_".to_string(), "OTHER".to_string()],
             protected_pids: vec![42, 99],
+            read_canaries: Vec::new(),
         };
         let bytes = request.encode().expect("encode");
         let size = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
@@ -1433,6 +1555,7 @@ mod tests {
             verdict_timeout_ms: 500,
             patterns: vec!["a".to_string(); MAX_PATTERNS + 1],
             protected_pids: Vec::new(),
+            read_canaries: Vec::new(),
         };
         assert_eq!(
             too_many.encode(),
@@ -1444,6 +1567,7 @@ mod tests {
             verdict_timeout_ms: 500,
             patterns: vec!["x".repeat(MAX_PATTERN_CHARS)],
             protected_pids: Vec::new(),
+            read_canaries: Vec::new(),
         };
         assert_eq!(
             long.encode(),
@@ -1455,6 +1579,7 @@ mod tests {
             verdict_timeout_ms: 500,
             patterns: vec!["카나리".to_string()],
             protected_pids: Vec::new(),
+            read_canaries: Vec::new(),
         };
         assert_eq!(non_ascii.encode(), Err(PolicyError::PatternNotAscii));
 
@@ -1463,6 +1588,7 @@ mod tests {
             verdict_timeout_ms: 500,
             patterns: Vec::new(),
             protected_pids: vec![1; MAX_PROTECTED_PIDS + 1],
+            read_canaries: Vec::new(),
         };
         assert_eq!(
             many_pids.encode(),

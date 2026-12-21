@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 
 use blackwall_core::canary::{default_set, generate_content};
 use blackwall_core::links;
+use blackwall_core::read_canary::{self, ReadCanaryId};
 
 /// Outcome of one deployment pass.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -112,6 +113,127 @@ pub fn deploy_canaries_into(directories: &[PathBuf]) -> Vec<DeployReport> {
         .iter()
         .map(|directory| deploy_canaries(directory))
         .collect()
+}
+
+/// Paths of the three Read-Canary honey-tokens inside `directory` (Phase 4, Task 4-2).
+pub fn read_canary_paths(directory: &Path) -> Vec<PathBuf> {
+    read_canary::default_set()
+        .into_iter()
+        .map(|spec| directory.join(spec.name))
+        .collect()
+}
+
+/// Deploys the Read-Canary honey-tokens into `directory`, skipping existing files.
+///
+/// The same rules as [`deploy_canaries`]: `create_new` is the check and the write in one
+/// step, a symlink/junction at a honey-token path is refused and reported (never followed),
+/// and the user's real `.env`/`.ssh`/`.aws` files are never named or touched.
+pub fn deploy_read_canaries(directory: &Path) -> DeployReport {
+    let mut report = DeployReport {
+        directory: directory.to_path_buf(),
+        ..DeployReport::default()
+    };
+
+    for spec in read_canary::default_set() {
+        let path = directory.join(spec.name);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if let Some(kind) = links::link_kind_of(&meta) {
+                    report
+                        .errors
+                        .push(links::write_blocked_warning(&path, kind));
+                    continue;
+                }
+                report.existing.push(path);
+                continue;
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                report.errors.push(format!("{}: {err}", path.display()));
+                continue;
+            }
+        }
+        match write_new(&path, &read_canary::content_for(&spec)) {
+            Ok(()) => report.created.push(path),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => report.existing.push(path),
+            Err(err) => report.errors.push(format!("{}: {err}", path.display())),
+        }
+    }
+
+    report
+}
+
+/// Deploys the Read-Canary honey-tokens into every directory.
+pub fn deploy_read_canaries_into(directories: &[PathBuf]) -> Vec<DeployReport> {
+    directories
+        .iter()
+        .map(|directory| deploy_read_canaries(directory))
+        .collect()
+}
+
+/// Collects `(volume serial, file id)` of the honey-tokens that really exist on disk.
+///
+/// Feeds the minifilter policy table (max 64; duplicates and links are skipped). Off Windows,
+/// or when a file cannot be opened, nothing is collected for it — the file-name gate still
+/// works and the doctor reports the passive (no-driver) state.
+pub fn read_canary_identities(directories: &[PathBuf]) -> Vec<ReadCanaryId> {
+    let mut ids = Vec::new();
+    for directory in directories {
+        for path in read_canary_paths(directory) {
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) if links::link_kind_of(&meta).is_none() && meta.is_file() => {}
+                _ => continue,
+            }
+            if let Some(id) = file_identity(&path) {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+                if ids.len() >= read_canary::MAX_READ_CANARIES {
+                    return ids;
+                }
+            }
+        }
+    }
+    ids
+}
+
+/// `(volume serial, file id)` of one open file.
+fn file_identity(path: &Path) -> Option<ReadCanaryId> {
+    #[cfg(windows)]
+    {
+        imp::file_identity(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+#[cfg(windows)]
+mod imp {
+    use std::os::windows::io::AsRawHandle;
+
+    use blackwall_core::read_canary::ReadCanaryId;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+
+    use std::path::Path;
+
+    pub fn file_identity(path: &Path) -> Option<ReadCanaryId> {
+        let file = std::fs::File::open(path).ok()?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: `file` owns a live handle for the duration of the call.
+        let ok =
+            unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.is_ok();
+        if !ok {
+            return None;
+        }
+        let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        Some(ReadCanaryId::from_index(info.dwVolumeSerialNumber, index))
+    }
 }
 
 /// Creates the directory (and parents) if needed; helper for start-up paths.
@@ -223,6 +345,41 @@ mod tests {
         ensure_directory(&nested).expect("create");
         assert!(nested.is_dir());
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn read_canaries_are_deployed_idempotently_and_hold_no_real_secret() {
+        let dir = temp_dir("read-canary");
+        let first = deploy_read_canaries(&dir);
+        assert!(first.errors.is_empty(), "{:?}", first.errors);
+        assert_eq!(first.created.len(), 3);
+        for path in read_canary_paths(&dir) {
+            assert!(path.is_file(), "{}", path.display());
+            assert!(blackwall_core::is_read_canary_path(&path));
+            let text = std::fs::read_to_string(&path).expect("utf8");
+            assert!(text.starts_with(blackwall_core::READ_CANARY_MARKER));
+        }
+        let second = deploy_read_canaries(&dir);
+        assert!(second.created.is_empty());
+        assert_eq!(second.existing.len(), 3);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_canary_path_that_is_a_link_is_refused_not_written_through() {
+        let dir = temp_dir("read-canary-link");
+        let outside = temp_dir("read-canary-link-outside");
+        let target = outside.join("real.env");
+        let link = dir.join(".env.bw_rcanary");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+
+        let report = deploy_read_canaries(&dir);
+        assert_eq!(report.created.len(), 2);
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert!(!target.exists(), "nothing was written through the link");
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&outside).ok();
     }
 
     // -----------------------------------------------------------------------------------

@@ -49,6 +49,9 @@ BwPreWrite(_Inout_ PFLT_CALLBACK_DATA Data, _In_ PCFLT_RELATED_OBJECTS FltObject
 static FLT_PREOP_CALLBACK_STATUS
 BwPreSetInformation(_Inout_ PFLT_CALLBACK_DATA Data, _In_ PCFLT_RELATED_OBJECTS FltObjects, _Out_ PVOID *CompletionContext);
 
+static FLT_PREOP_CALLBACK_STATUS
+BwPreFileSystemControl(_Inout_ PFLT_CALLBACK_DATA Data, _In_ PCFLT_RELATED_OBJECTS FltObjects, _Out_ PVOID *CompletionContext);
+
 static FLT_POSTOP_CALLBACK_STATUS
 BwPostOperation(_Inout_ PFLT_CALLBACK_DATA Data, _In_ PCFLT_RELATED_OBJECTS FltObjects,
                 _In_opt_ PVOID CompletionContext, _In_ FLT_POST_OPERATION_FLAGS Flags);
@@ -60,6 +63,9 @@ BW_GLOBALS g_Bw;
 #define BW_COMPLETION_CREATE ((PVOID)(ULONG_PTR)1)
 #define BW_COMPLETION_WRITE  ((PVOID)(ULONG_PTR)2)
 #define BW_COMPLETION_SETINFO ((PVOID)(ULONG_PTR)3)
+/* Phase 4 (Task 4-2): the create passed the data-read pre-gate; Post-Create confirms the
+   file id against the registered Read-Canary table. */
+#define BW_COMPLETION_READ_CANARY ((PVOID)(ULONG_PTR)4)
 
 static const FLT_OPERATION_REGISTRATION BwCallbacks[] = {
     { IRP_MJ_CREATE, 0, BwPreCreate, BwPostOperation },
@@ -67,6 +73,8 @@ static const FLT_OPERATION_REGISTRATION BwCallbacks[] = {
        the handle; policing it would only add latency to the whole system. */
     { IRP_MJ_WRITE, FLTFL_OPERATION_REGISTRATION_SKIP_PAGING_IO, BwPreWrite, BwPostOperation },
     { IRP_MJ_SET_INFORMATION, 0, BwPreSetInformation, BwPostOperation },
+    /* Phase 4 (Task 4-4): FSCTL_LOCK_VOLUME / FSCTL_DISMOUNT_VOLUME by an untrusted process. */
+    { IRP_MJ_FILE_SYSTEM_CONTROL, 0, BwPreFileSystemControl, NULL },
     { IRP_MJ_OPERATION_END }
 };
 
@@ -94,6 +102,125 @@ static PFILE_OBJECT BwTargetFileObject(_In_ PFLT_CALLBACK_DATA Data, _In_ PCFLT_
         return FltObjects->FileObject;
     }
     return Data->Iopb->TargetFileObject;
+}
+
+/* Phase 4 helpers: ASCII-only folding, a prefix test over a UNICODE_STRING, and the
+   volume-device-name test that recognises a direct volume open (\Device\HarddiskVolumeN). */
+static WCHAR BwFoldChar(_In_ WCHAR Value)
+{
+    if (Value >= L'a' && Value <= L'z') {
+        return (WCHAR)(Value - (L'a' - L'A'));
+    }
+    return Value;
+}
+
+static BOOLEAN BwNameStartsWith(_In_ PCUNICODE_STRING Name, _In_ PCWSTR Prefix, _In_ ULONG PrefixChars)
+{
+    ULONG index;
+
+    if (Name->Buffer == NULL || Name->Length < PrefixChars * sizeof(WCHAR)) {
+        return FALSE;
+    }
+    for (index = 0; index < PrefixChars; index++) {
+        if (BwFoldChar(Name->Buffer[index]) != BwFoldChar(Prefix[index])) {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+static BOOLEAN BwIsVolumeDeviceOpen(_In_ PFLT_CALLBACK_DATA Data, _In_ PCFLT_RELATED_OBJECTS FltObjects)
+{
+    PFILE_OBJECT fileObject = BwTargetFileObject(Data, FltObjects);
+    PCUNICODE_STRING name;
+    ULONG prefixChars;
+    ULONG length;
+    ULONG index;
+
+    if (fileObject == NULL) {
+        return FALSE;
+    }
+    name = &fileObject->FileName;
+    if (name->Buffer == NULL || name->Length < sizeof(WCHAR)) {
+        return FALSE;
+    }
+    if (BwNameStartsWith(name, L"\\device\\harddiskvolume", 22)) {
+        prefixChars = 22;
+    } else if (BwNameStartsWith(name, L"\\device\\harddisk", 15)) {
+        prefixChars = 15;
+    } else if (BwNameStartsWith(name, L"\\device\\cdrom", 12)) {
+        prefixChars = 12;
+    } else if (BwNameStartsWith(name, L"\\device\\volume{", 14)) {
+        prefixChars = 14;
+    } else {
+        return FALSE;
+    }
+    length = (ULONG)(name->Length / sizeof(WCHAR));
+    /* Any character after the device name other than a trailing backslash or a GUID
+       suffix (for \Device\Volume{...}) means a file path inside the volume, not the
+       volume device itself. */
+    if (prefixChars == 14) {
+        return TRUE;
+    }
+    for (index = prefixChars; index < length; index++) {
+        if (name->Buffer[index] == L'\\' || name->Buffer[index] == L'/') {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+/* Phase 4 (Task 4-2): reads (volume serial, file id) of the opened handle. */
+BOOLEAN BwFileIdentity(
+    _In_ PFLT_CALLBACK_DATA Data,
+    _In_ PCFLT_RELATED_OBJECTS FltObjects,
+    _Out_writes_(16) UCHAR *FileId,
+    _Out_ PULONG VolumeSerial)
+{
+    PFILE_OBJECT fileObject;
+    FILE_INTERNAL_INFORMATION internalInfo;
+    FILE_FS_VOLUME_INFORMATION volumeInfo;
+    IO_STATUS_BLOCK iosb;
+    NTSTATUS status;
+    ULONG returned = 0;
+
+    if (FileId == NULL || VolumeSerial == NULL) {
+        return FALSE;
+    }
+    RtlZeroMemory(FileId, 16);
+    *VolumeSerial = 0;
+    if (Data == NULL || FltObjects == NULL || FltObjects->Instance == NULL) {
+        return FALSE;
+    }
+    /* Both queries may page and are documented at PASSIVE_LEVEL. The create post-operation
+       runs at PASSIVE_LEVEL; a higher IRQL is skipped and counted rather than risking a bug
+       check. */
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        InterlockedIncrement(&g_Bw.IrqlSkips);
+        return FALSE;
+    }
+    fileObject = BwTargetFileObject(Data, FltObjects);
+    if (fileObject == NULL) {
+        return FALSE;
+    }
+
+    RtlZeroMemory(&internalInfo, sizeof(internalInfo));
+    status = FltQueryInformationFile(FltObjects->Instance, fileObject, &internalInfo,
+                                     sizeof(internalInfo), FileInternalInformation, &returned);
+    if (!NT_SUCCESS(status)) {
+        InterlockedIncrement(&g_Bw.NameLookupFailures);
+        return FALSE;
+    }
+    RtlCopyMemory(FileId, &internalInfo.IndexNumber, sizeof(LONGLONG));
+
+    RtlZeroMemory(&volumeInfo, sizeof(volumeInfo));
+    status = FltQueryVolumeInformation(FltObjects->Instance, &iosb, &volumeInfo,
+                                       sizeof(volumeInfo), FileFsVolumeInformation);
+    if (!NT_SUCCESS(status)) {
+        return FALSE;
+    }
+    *VolumeSerial = volumeInfo.VolumeSerialNumber;
+    return TRUE;
 }
 
 BOOLEAN BwClassifyTarget(
@@ -197,6 +324,7 @@ static FLT_PREOP_CALLBACK_STATUS
 BwPreCreate(_Inout_ PFLT_CALLBACK_DATA Data, _In_ PCFLT_RELATED_OBJECTS FltObjects, _Out_ PVOID *CompletionContext)
 {
     ACCESS_MASK desired;
+    ULONG options;
     ULONG pid;
     PUNICODE_STRING path = NULL;
     PFLT_FILE_NAME_INFORMATION nameInfo = NULL;
@@ -208,9 +336,7 @@ BwPreCreate(_Inout_ PFLT_CALLBACK_DATA Data, _In_ PCFLT_RELATED_OBJECTS FltObjec
     }
 
     desired = Data->Iopb->Parameters.Create.SecurityContext->DesiredAccess;
-    if ((desired & BW_WRITE_ACCESS_MASK) == 0) {
-        return FLT_PREOP_SUCCESS_NO_CALLBACK;
-    }
+    options = Data->Iopb->Parameters.Create.Options;
 
     pid = (ULONG)FltGetRequestorProcessId(Data);
     if (pid == 0) {
@@ -221,12 +347,41 @@ BwPreCreate(_Inout_ PFLT_CALLBACK_DATA Data, _In_ PCFLT_RELATED_OBJECTS FltObjec
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
 
-    if (!BwClassifyTarget(Data, FltObjects, TRUE, &path, &nameInfo)) {
+    /* Phase 4 (Task 4-4): a direct write open of the volume device (\Device\HarddiskVolumeN)
+       is a wiper clearing sectors. Deny it and report BW_OP_VOLUME_TAMPER. */
+    if ((desired & BW_VOLUME_WRITE_MASK) != 0 && BwIsVolumeDeviceOpen(Data, FltObjects)) {
+        InterlockedIncrement(&g_Bw.VolumeTamperTrips);
+        return BwVerdict(Data, BW_OP_VOLUME_TAMPER, pid, NULL, NULL, NULL, NULL,
+                         &g_Bw.VolumeTamperDenied, NULL);
+    }
+
+    if ((desired & BW_WRITE_ACCESS_MASK) != 0) {
+        if (!BwClassifyTarget(Data, FltObjects, TRUE, &path, &nameInfo)) {
+            return FLT_PREOP_SUCCESS_NO_CALLBACK;
+        }
+        return BwVerdict(Data, BW_OP_CREATE_WRITE, pid, path, nameInfo, CompletionContext,
+                         BW_COMPLETION_CREATE, &g_Bw.CreateDenied, NULL);
+    }
+
+    /* Phase 4 (Task 4-2), Pre-Create gate: only a data-read intent enters. Attribute-only
+       opens (FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE: Explorer listing, icon
+       lookup) never match BW_READ_DATA_MASK, so they pay nothing. Data reads proceed only
+       when the name carries a honey-token pattern or the open is by file id; every other
+       open exits here without a Post-Create callback (zero extra IRPs). */
+    if ((desired & BW_READ_DATA_MASK) != 0 && (options & FILE_DIRECTORY_FILE) == 0) {
+        if ((options & FILE_OPEN_BY_FILE_ID) != 0) {
+            *CompletionContext = BW_COMPLETION_READ_CANARY;
+            return FLT_PREOP_SUCCESS_WITH_CALLBACK;
+        }
+        if (BwClassifyTarget(Data, FltObjects, TRUE, &path, &nameInfo)) {
+            FltReleaseFileNameInformation(nameInfo);
+            *CompletionContext = BW_COMPLETION_READ_CANARY;
+            return FLT_PREOP_SUCCESS_WITH_CALLBACK;
+        }
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
 
-    return BwVerdict(Data, BW_OP_CREATE_WRITE, pid, path, nameInfo, CompletionContext,
-                     BW_COMPLETION_CREATE, &g_Bw.CreateDenied, NULL);
+    return FLT_PREOP_SUCCESS_NO_CALLBACK;
 }
 
 static FLT_PREOP_CALLBACK_STATUS
@@ -282,6 +437,10 @@ BwPreSetInformation(_Inout_ PFLT_CALLBACK_DATA Data, _In_ PCFLT_RELATED_OBJECTS 
     case FileDispositionInformationEx:
         operation = BW_OP_SETINFO_DELETE;
         break;
+    case FileLinkInformation:
+    case FileLinkInformationEx:
+        operation = BW_OP_HARDLINK_DENY;
+        break;
     default:
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
@@ -289,6 +448,34 @@ BwPreSetInformation(_Inout_ PFLT_CALLBACK_DATA Data, _In_ PCFLT_RELATED_OBJECTS 
     pid = (ULONG)FltGetRequestorProcessId(Data);
     if (pid == 0 || BwPolicyIsProtectedPid(pid)) {
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    /* Phase 4 (Task 4-2): a hardlink on a Read-Canary would give it a second name and
+       defeat the Pre-Create name gate, so it is denied outright and reported. The target is
+       recognised by the honey-token name or (for a by-id open) by its file id. */
+    if (operation == BW_OP_HARDLINK_DENY) {
+        BOOLEAN targeted;
+        BOOLEAN ignoredBlock = TRUE;
+
+        targeted = BwClassifyTarget(Data, FltObjects, TRUE, &path, &nameInfo);
+        if (!targeted) {
+            UCHAR fileId[16];
+            ULONG serial = 0;
+            targeted = BwFileIdentity(Data, FltObjects, fileId, &serial) &&
+                       BwPolicyIsReadCanary(serial, fileId);
+        }
+        if (!targeted) {
+            return FLT_PREOP_SUCCESS_NO_CALLBACK;
+        }
+        Data->IoStatus.Status = STATUS_ACCESS_DENIED;
+        Data->IoStatus.Information = 0;
+        InterlockedIncrement(&g_Bw.HardlinkDenied);
+        (void)BwCommAskVerdict(BW_OP_HARDLINK_DENY, pid, path, &ignoredBlock);
+        if (nameInfo != NULL) {
+            FltReleaseFileNameInformation(nameInfo);
+        }
+        BW_TRACE(DPFLTR_INFO_LEVEL, "hardlink on read-canary denied pid=%lu", pid);
+        return FLT_PREOP_COMPLETE;
     }
 
     if (!BwClassifyTarget(Data, FltObjects, FALSE, &path, &nameInfo)) {
@@ -299,12 +486,78 @@ BwPreSetInformation(_Inout_ PFLT_CALLBACK_DATA Data, _In_ PCFLT_RELATED_OBJECTS 
                      BW_COMPLETION_SETINFO, &g_Bw.SetInfoDenied, NULL);
 }
 
+/* Phase 4 (Task 4-4): deny FSCTL_LOCK_VOLUME / FSCTL_DISMOUNT_VOLUME from an untrusted
+   process and report BW_OP_VOLUME_TAMPER. FltMgr minifilters only see mounted volumes
+   (not raw \\PhysicalDriveN sector I/O from a storage driver), which is the layer this
+   callback can speak for (docs/TDD.md §7.4). */
+static FLT_PREOP_CALLBACK_STATUS
+BwPreFileSystemControl(_Inout_ PFLT_CALLBACK_DATA Data, _In_ PCFLT_RELATED_OBJECTS FltObjects, _Out_ PVOID *CompletionContext)
+{
+    ULONG fsctl;
+    ULONG pid;
+    NTSTATUS status;
+    BOOLEAN block = TRUE;
+
+    UNREFERENCED_PARAMETER(FltObjects);
+    *CompletionContext = NULL;
+
+    if (!BwPolicyEnforced()) {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    fsctl = Data->Iopb->Parameters.FileSystemControl.Common.FsControlCode;
+    if (fsctl != FSCTL_LOCK_VOLUME && fsctl != FSCTL_DISMOUNT_VOLUME) {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    pid = (ULONG)FltGetRequestorProcessId(Data);
+    if (pid == 0 || BwPolicyIsProtectedPid(pid)) {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    InterlockedIncrement(&g_Bw.VolumeTamperTrips);
+    status = BwCommAskVerdict(BW_OP_VOLUME_TAMPER, pid, NULL, &block);
+    if (NT_SUCCESS(status) && block) {
+        Data->IoStatus.Status = STATUS_ACCESS_DENIED;
+        Data->IoStatus.Information = 0;
+        InterlockedIncrement(&g_Bw.VolumeTamperDenied);
+        BW_TRACE(DPFLTR_INFO_LEVEL, "blocked volume fsctl=0x%08lX pid=%lu", fsctl, pid);
+        return FLT_PREOP_COMPLETE;
+    }
+    return FLT_PREOP_SUCCESS_NO_CALLBACK;
+}
+
 static FLT_POSTOP_CALLBACK_STATUS
 BwPostOperation(_Inout_ PFLT_CALLBACK_DATA Data, _In_ PCFLT_RELATED_OBJECTS FltObjects,
                 _In_opt_ PVOID CompletionContext, _In_ FLT_POST_OPERATION_FLAGS Flags)
 {
-    UNREFERENCED_PARAMETER(FltObjects);
     UNREFERENCED_PARAMETER(Flags);
+
+    /* Phase 4 (Task 4-2), Post-Create: the open succeeded and its name passed the pre-gate
+       (or it was opened by file id). Compare the file id with the registered Read-Canary
+       table; a match is the read tripwire — report it and deny the handle. */
+    if (CompletionContext == BW_COMPLETION_READ_CANARY) {
+        if (NT_SUCCESS(Data->IoStatus.Status) && FltObjects != NULL) {
+            UCHAR fileId[16];
+            ULONG serial = 0;
+            if (BwFileIdentity(Data, FltObjects, fileId, &serial) &&
+                BwPolicyIsReadCanary(serial, fileId)) {
+                ULONG pid = (ULONG)FltGetRequestorProcessId(Data);
+                if (pid != 0 && !BwPolicyIsProtectedPid(pid)) {
+                    BOOLEAN block = TRUE;
+                    NTSTATUS status = BwCommAskVerdict(BW_OP_READ_CANARY, pid, NULL, &block);
+                    InterlockedIncrement(&g_Bw.ReadCanaryTrips);
+                    if (NT_SUCCESS(status) && block) {
+                        Data->IoStatus.Status = STATUS_ACCESS_DENIED;
+                        Data->IoStatus.Information = 0;
+                        InterlockedIncrement(&g_Bw.ReadCanaryDenied);
+                        BW_TRACE(DPFLTR_INFO_LEVEL, "read-canary denied pid=%lu", pid);
+                    }
+                }
+            }
+        }
+        return FLT_POSTOP_FINISHED_PROCESSING;
+    }
 
     /* Runs only for operations that received a verdict (the pre-operation callback
        returns FLT_PREOP_SUCCESS_WITH_CALLBACK just for those), and therefore at

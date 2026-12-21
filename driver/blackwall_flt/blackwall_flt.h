@@ -54,6 +54,16 @@
 /* Size of the canary pattern buffer, in WCHARs, including the terminator. */
 #define BW_PATTERN_WCHARS BW_MAX_PATTERN_CHARS
 
+/* Phase 4 (Task 4-2): data-read intent on a create. Attribute-only opens (Explorer folder
+   listing, icon lookup: FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE) do not match,
+   so the read gate is never entered for them. */
+#define BW_READ_DATA_MASK \
+    (FILE_READ_DATA | GENERIC_READ | GENERIC_ALL | MAXIMUM_ALLOWED)
+
+/* Phase 4 (Task 4-4): access rights that make a volume-device open a direct write. */
+#define BW_VOLUME_WRITE_MASK \
+    (FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_WRITE | GENERIC_ALL | MAXIMUM_ALLOWED)
+
 /* Driver-wide state. One instance, zero-initialised by the loader. */
 typedef struct _BW_GLOBALS {
     PFLT_FILTER Filter;
@@ -74,6 +84,10 @@ typedef struct _BW_GLOBALS {
     ULONG       PatternLengths[BW_MAX_PATTERNS];   /* WCHARs, terminator excluded */
     ULONG       ProtectedPidCount;
     ULONG       ProtectedPids[BW_MAX_PROTECTED_PIDS];
+
+    /* Phase 4 Read-Canary identity table (Task 4-2), written only under PolicyLock. */
+    ULONG       ReadCanaryCount;
+    BW_READ_CANARY_ENTRY ReadCanaries[BW_MAX_READ_CANARIES];
 
     /* Self-protection (ObRegisterCallbacks): one registration covers process and
        thread handles, so `ThreadProtected` only repeats the success of that call for
@@ -105,6 +119,11 @@ typedef struct _BW_GLOBALS {
     volatile LONG SetInfoDenied;
     volatile LONG WriteDenied;
     volatile LONG NextDecisionId;
+    volatile LONG ReadCanaryTrips;
+    volatile LONG ReadCanaryDenied;
+    volatile LONG HardlinkDenied;
+    volatile LONG VolumeTamperTrips;
+    volatile LONG VolumeTamperDenied;
 } BW_GLOBALS;
 
 extern BW_GLOBALS g_Bw;
@@ -125,6 +144,12 @@ ULONG BwPolicyTimeoutMs(VOID);
 
 /* TRUE when this PID must never be policed (the service). */
 BOOLEAN BwPolicyIsProtectedPid(_In_ ULONG ProcessId);
+
+/* Phase 4: TRUE when the policy carries at least one Read-Canary identity. */
+BOOLEAN BwPolicyHasReadCanaries(VOID);
+
+/* Phase 4: TRUE when (VolumeSerial, FileId[16]) is a registered Read-Canary. */
+BOOLEAN BwPolicyIsReadCanary(_In_ ULONG VolumeSerial, _In_reads_(16) const UCHAR *FileId);
 
 /* Cheap, IRQL-safe name test: could `Name` be a canary?
    `Name` is either FileObject->FileName (fast, no allocation) or a normalized
@@ -165,5 +190,14 @@ BOOLEAN BwClassifyTarget(
     _In_ BOOLEAN AllowSlowPath,
     _Out_ PUNICODE_STRING *Path,
     _Out_ PFLT_FILE_NAME_INFORMATION *NameInfo);
+
+/* Phase 4 (Task 4-2): reads the opened file's (volume serial, file id) with
+   FltQueryInformationFile(FileInternalInformation). Returns FALSE above PASSIVE_LEVEL,
+   for a non-create, or when the query fails. Must be called at PASSIVE_LEVEL. */
+BOOLEAN BwFileIdentity(
+    _In_ PFLT_CALLBACK_DATA Data,
+    _In_ PCFLT_RELATED_OBJECTS FltObjects,
+    _Out_writes_(16) UCHAR *FileId,
+    _Out_ PULONG VolumeSerial);
 
 #endif /* BLACKWALL_FLT_H */

@@ -1599,6 +1599,7 @@ pub(crate) fn run_service_loop(
     }
 
     // 1. Decoys first, so the watcher never sees a folder without canaries.
+    let mut read_canary_ids: Vec<blackwall_core::read_canary::ReadCanaryId> = Vec::new();
     if config.deploy_canaries {
         for report in canary_deploy::deploy_canaries_into(&decoy_dirs) {
             logger.info(
@@ -1614,6 +1615,22 @@ pub(crate) fn run_service_loop(
                 logger.warn("canary_deploy_error", &[("detail", error.clone())]);
             }
         }
+        // Phase 4 (Task 4-2): credential honey-tokens (`*.bw_rcanary`) beside the decoys.
+        for report in canary_deploy::deploy_read_canaries_into(&decoy_dirs) {
+            logger.info(
+                "read_canaries_deployed",
+                &[
+                    ("directory", report.directory.display().to_string()),
+                    ("created", report.created.len().to_string()),
+                    ("existing", report.existing.len().to_string()),
+                    ("errors", report.errors.len().to_string()),
+                ],
+            );
+            for error in &report.errors {
+                logger.warn("read_canary_deploy_error", &[("detail", error.clone())]);
+            }
+        }
+        read_canary_ids = canary_deploy::read_canary_identities(&decoy_dirs);
     }
 
     // 2. Persistent allowlist ("false positive" decisions survive a restart).
@@ -1787,7 +1804,8 @@ pub(crate) fn run_service_loop(
         logger.info("flt_port_disabled", &[("reason", "--no-flt".to_string())]);
     } else {
         let request =
-            PolicyRequest::for_service(std::process::id(), flt_port::DEFAULT_VERDICT_TIMEOUT_MS);
+            PolicyRequest::for_service(std::process::id(), flt_port::DEFAULT_VERDICT_TIMEOUT_MS)
+                .with_read_canaries(read_canary_ids.clone());
         match flt_port::start(&request, flt_queue.clone(), flt_counters.clone()) {
             Ok(bridge) => {
                 // The ACK bits are the only proof that the kernel layer is active:
@@ -1808,6 +1826,7 @@ pub(crate) fn run_service_loop(
                         "timeout_ms",
                         flt_port::DEFAULT_VERDICT_TIMEOUT_MS.to_string(),
                     ),
+                    ("read_canaries", read_canary_ids.len().to_string()),
                     ("mode", "pre_write_block".to_string()),
                     ("self_protected", bridge.self_protected().to_string()),
                     ("thread_protected", bridge.thread_protected().to_string()),
@@ -2099,6 +2118,32 @@ pub(crate) fn run_service_loop(
                         ("truncated", kernel_event.path_truncated().to_string()),
                     ],
                 );
+                // Phase 4 (Tasks 4-2 / 4-4): the driver's phase-4 events carry their own
+                // signal. Read-Canary reads and hardlink attempts score ReadCanaryAccess
+                // (+100); volume lock/dismount/direct-write tamper scores VolumeTamper (+100).
+                match kernel_event.operation {
+                    flt_port::FileOperation::ReadCanary | flt_port::FileOperation::HardlinkDeny => {
+                        let verdict = state.on_signal(
+                            ProcessId(kernel_event.pid),
+                            &path,
+                            Signal::ReadCanaryAccess,
+                            now,
+                        );
+                        log_verdict(&logger, &verdict);
+                        return;
+                    }
+                    flt_port::FileOperation::VolumeTamper => {
+                        let verdict = state.on_signal(
+                            ProcessId(kernel_event.pid),
+                            &path,
+                            Signal::VolumeTamper,
+                            now,
+                        );
+                        log_verdict(&logger, &verdict);
+                        return;
+                    }
+                    _ => {}
+                }
                 let event = FileEvent {
                     path,
                     action: kernel_event.operation.file_action(),

@@ -44,6 +44,9 @@
 #define BW_OP_WRITE              1u          /* IRP_MJ_WRITE on an existing handle */
 #define BW_OP_SETINFO_RENAME     2u          /* IRP_MJ_SET_INFORMATION rename */
 #define BW_OP_SETINFO_DELETE     3u          /* IRP_MJ_SET_INFORMATION delete */
+#define BW_OP_READ_CANARY        4u          /* Phase 4: data read open of a Read-Canary */
+#define BW_OP_HARDLINK_DENY      5u          /* Phase 4: hardlink on a Read-Canary denied */
+#define BW_OP_VOLUME_TAMPER      6u          /* Phase 4: volume lock/dismount/direct write denied */
 
 /* Verdict actions sent in BW_VERDICT.Action. */
 #define BW_ACTION_ALLOW          0u
@@ -160,6 +163,39 @@ typedef struct _BW_POLICY {
 } BW_POLICY, *PBW_POLICY;
 
 /*--------------------------------------------------------------------------------
+  Phase 4 Read-Canary identity table, appended to BW_POLICY (Task 4-2).
+
+    offset  size  field
+    344     4     CanaryCount     0..BW_MAX_READ_CANARIES
+    348     24*N  ReadCanaries[]  VolumeSerial(4) + FileId[16] + Flags(4)
+  -- total 1884 bytes
+
+  Layout compatibility mirrors BW_POLICY_ACK (issue #10): the first 344 bytes are the
+  pre-Phase-4 request unchanged. A service that does not know this table sends Size=344,
+  which the driver still accepts and treats as "no Read-Canary identities".
+--------------------------------------------------------------------------------*/
+#define BW_MAX_READ_CANARIES          64
+#define BW_READ_CANARY_BYTES          24u
+#define BW_POLICY_LEGACY_BYTES        344u
+#define BW_POLICY_CANARY_COUNT_OFFSET BW_POLICY_LEGACY_BYTES
+#define BW_POLICY_BYTES               (BW_POLICY_LEGACY_BYTES + 4u + BW_MAX_READ_CANARIES * BW_READ_CANARY_BYTES)
+
+#define BW_STATUS_TOO_MANY_CANARIES   6u
+
+typedef struct _BW_READ_CANARY_ENTRY {
+    ULONG VolumeSerial;
+    UCHAR FileId[16];
+    ULONG Flags;
+} BW_READ_CANARY_ENTRY, *PBW_READ_CANARY_ENTRY;
+
+/* The Phase 4 request is the legacy struct followed by the canary table. */
+typedef struct _BW_POLICY_PHASE4 {
+    BW_POLICY Legacy;
+    ULONG CanaryCount;
+    BW_READ_CANARY_ENTRY ReadCanaries[BW_MAX_READ_CANARIES];
+} BW_POLICY_PHASE4, *PBW_POLICY_PHASE4;
+
+/*--------------------------------------------------------------------------------
   BW_POLICY_ACK - the driver's answer to BW_POLICY (FilterSendMessage output).
 
     offset  size  field
@@ -221,6 +257,11 @@ C_ASSERT(FIELD_OFFSET(BW_VERDICT, Action) == 12);
 C_ASSERT(sizeof(BW_POLICY) == BW_POLICY_BYTES);
 C_ASSERT(FIELD_OFFSET(BW_POLICY, Patterns) == BW_POLICY_HEADER_BYTES);
 C_ASSERT(FIELD_OFFSET(BW_POLICY, ProtectedPids) == (BW_POLICY_HEADER_BYTES + BW_POLICY_PATTERN_BYTES));
+C_ASSERT(sizeof(BW_POLICY) == BW_POLICY_LEGACY_BYTES);
+C_ASSERT(sizeof(BW_READ_CANARY_ENTRY) == BW_READ_CANARY_BYTES);
+C_ASSERT(sizeof(BW_POLICY_PHASE4) == BW_POLICY_BYTES);
+C_ASSERT(FIELD_OFFSET(BW_POLICY_PHASE4, CanaryCount) == BW_POLICY_CANARY_COUNT_OFFSET);
+C_ASSERT(FIELD_OFFSET(BW_POLICY_PHASE4, ReadCanaries) == (BW_POLICY_LEGACY_BYTES + 4u));
 
 C_ASSERT(sizeof(BW_POLICY_ACK) == 28);
 C_ASSERT(FIELD_OFFSET(BW_POLICY_ACK, Flags) == 20);

@@ -97,8 +97,10 @@ NTSTATUS BwPolicyInitialize(VOID)
     RtlZeroMemory(&g_Bw.Patterns, sizeof(g_Bw.Patterns));
     RtlZeroMemory(g_Bw.PatternLengths, sizeof(g_Bw.PatternLengths));
     RtlZeroMemory(g_Bw.ProtectedPids, sizeof(g_Bw.ProtectedPids));
+    RtlZeroMemory(g_Bw.ReadCanaries, sizeof(g_Bw.ReadCanaries));
     g_Bw.PatternCount = 0;
     g_Bw.ProtectedPidCount = 0;
+    g_Bw.ReadCanaryCount = 0;
     g_Bw.Enforce = 0;
     g_Bw.VerdictTimeoutMs = BW_DEFAULT_VERDICT_MS;
     KeInitializeSpinLock(&g_Bw.PolicyLock);
@@ -117,6 +119,7 @@ VOID BwPolicyTeardown(VOID)
     g_Bw.Enforce = 0;
     g_Bw.PatternCount = 0;
     g_Bw.ProtectedPidCount = 0;
+    g_Bw.ReadCanaryCount = 0;
     KeReleaseSpinLock(&g_Bw.PolicyLock, oldIrql);
     g_Bw.PolicyInitialized = FALSE;
 }
@@ -146,11 +149,14 @@ NTSTATUS BwPolicyApply(_In_ const BW_POLICY *Request, _Out_ BW_POLICY_ACK *Ack)
     WCHAR patterns[BW_MAX_PATTERNS][BW_MAX_PATTERN_CHARS];
     ULONG lengths[BW_MAX_PATTERNS];
     ULONG pids[BW_MAX_PROTECTED_PIDS];
+    BW_READ_CANARY_ENTRY canaries[BW_MAX_READ_CANARIES];
     ULONG patternCount;
     ULONG pidCount;
+    ULONG canaryCount = 0;
     ULONG index;
     LONG timeout;
     KIRQL oldIrql;
+    BOOLEAN legacySize;
 
     RtlZeroMemory(Ack, sizeof(*Ack));
     Ack->Size = sizeof(*Ack);
@@ -162,8 +168,10 @@ NTSTATUS BwPolicyApply(_In_ const BW_POLICY *Request, _Out_ BW_POLICY_ACK *Ack)
        validation below, because a rejected policy still has to describe this layer. */
     Ack->SelfProtectStatus = (ULONG)g_Bw.SelfProtectStatus;
 
-    if (Request->Size != sizeof(BW_POLICY) || Request->ProtectedPidCount > BW_MAX_PROTECTED_PIDS) {
-        Ack->Status = (Request->Size != sizeof(BW_POLICY)) ? BW_STATUS_BAD_LAYOUT : BW_STATUS_TOO_MANY_PIDS;
+    legacySize = (Request->Size == BW_POLICY_LEGACY_BYTES) ? TRUE : FALSE;
+    if ((Request->Size != sizeof(BW_POLICY) && !legacySize) ||
+        Request->ProtectedPidCount > BW_MAX_PROTECTED_PIDS) {
+        Ack->Status = (Request->Size != sizeof(BW_POLICY) && !legacySize) ? BW_STATUS_BAD_LAYOUT : BW_STATUS_TOO_MANY_PIDS;
         InterlockedIncrement(&g_Bw.PolicyRejected);
         return STATUS_INVALID_PARAMETER;
     }
@@ -181,6 +189,22 @@ NTSTATUS BwPolicyApply(_In_ const BW_POLICY *Request, _Out_ BW_POLICY_ACK *Ack)
     RtlZeroMemory(patterns, sizeof(patterns));
     RtlZeroMemory(lengths, sizeof(lengths));
     RtlZeroMemory(pids, sizeof(pids));
+    RtlZeroMemory(canaries, sizeof(canaries));
+
+    /* Phase 4 Read-Canary identity table, present only in a sizeof(BW_POLICY) request. */
+    if (!legacySize && Request->Size == sizeof(BW_POLICY)) {
+        const BW_POLICY_PHASE4 *phase4 = (const BW_POLICY_PHASE4 *)Request;
+        if (phase4->CanaryCount > BW_MAX_READ_CANARIES) {
+            Ack->Status = BW_STATUS_TOO_MANY_CANARIES;
+            InterlockedIncrement(&g_Bw.PolicyRejected);
+            return STATUS_INVALID_PARAMETER;
+        }
+        canaryCount = phase4->CanaryCount;
+        if (canaryCount > 0) {
+            RtlCopyMemory(canaries, phase4->ReadCanaries,
+                          (SIZE_T)canaryCount * sizeof(BW_READ_CANARY_ENTRY));
+        }
+    }
 
     patternCount = 0;
     for (index = 0; index < Request->PatternCount; index++) {
@@ -222,8 +246,10 @@ NTSTATUS BwPolicyApply(_In_ const BW_POLICY *Request, _Out_ BW_POLICY_ACK *Ack)
     RtlCopyMemory(g_Bw.Patterns, patterns, sizeof(patterns));
     RtlCopyMemory(g_Bw.PatternLengths, lengths, sizeof(lengths));
     RtlCopyMemory(g_Bw.ProtectedPids, pids, sizeof(pids));
+    RtlCopyMemory(g_Bw.ReadCanaries, canaries, sizeof(canaries));
     g_Bw.PatternCount = patternCount;
     g_Bw.ProtectedPidCount = pidCount;
+    g_Bw.ReadCanaryCount = canaryCount;
     g_Bw.VerdictTimeoutMs = timeout;
     /* Enforcement without a pattern would police nothing; treat it as off. */
     g_Bw.Enforce = ((Request->Flags & BW_POLICY_FLAG_ENFORCE) != 0 && patternCount > 0) ? 1 : 0;
@@ -242,9 +268,44 @@ NTSTATUS BwPolicyApply(_In_ const BW_POLICY *Request, _Out_ BW_POLICY_ACK *Ack)
     }
 
     InterlockedIncrement(&g_Bw.PolicyApplied);
-    BW_TRACE(DPFLTR_INFO_LEVEL, "policy applied patterns=%lu pids=%lu timeout_ms=%ld enforce=%ld",
-             patternCount, pidCount, timeout, g_Bw.Enforce);
+    BW_TRACE(DPFLTR_INFO_LEVEL, "policy applied patterns=%lu pids=%lu canaries=%lu timeout_ms=%ld enforce=%ld",
+             patternCount, pidCount, canaryCount, timeout, g_Bw.Enforce);
     return STATUS_SUCCESS;
+}
+
+BOOLEAN BwPolicyHasReadCanaries(VOID)
+{
+    if (!g_Bw.PolicyInitialized || g_Bw.Enforce == 0) {
+        return FALSE;
+    }
+    return (g_Bw.ReadCanaryCount != 0);
+}
+
+BOOLEAN BwPolicyIsReadCanary(_In_ ULONG VolumeSerial, _In_reads_(16) const UCHAR *FileId)
+{
+    BOOLEAN found = FALSE;
+    KIRQL oldIrql;
+    ULONG index;
+    ULONG count;
+
+    if (!g_Bw.PolicyInitialized || FileId == NULL || g_Bw.Enforce == 0) {
+        return FALSE;
+    }
+
+    KeAcquireSpinLock(&g_Bw.PolicyLock, &oldIrql);
+    count = g_Bw.ReadCanaryCount;
+    if (count > BW_MAX_READ_CANARIES) {
+        count = BW_MAX_READ_CANARIES;
+    }
+    for (index = 0; index < count; index++) {
+        if (g_Bw.ReadCanaries[index].VolumeSerial == VolumeSerial &&
+            RtlCompareMemory(g_Bw.ReadCanaries[index].FileId, FileId, 16) == 16) {
+            found = TRUE;
+            break;
+        }
+    }
+    KeReleaseSpinLock(&g_Bw.PolicyLock, oldIrql);
+    return found;
 }
 
 BOOLEAN BwPolicyEnforced(VOID)

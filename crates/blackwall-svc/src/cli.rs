@@ -51,6 +51,9 @@ pub struct CliOptions {
     pub scan_process_starts: bool,
     /// Deploy the four canonical decoys into every watch directory at start-up.
     pub deploy_canaries: bool,
+    /// Phase 4 test hook: treat `127.0.0.1:<PORT>` as an external outbound destination for
+    /// the exfiltration gate (CI has no internet). Off by default; `--doctor` warns when on.
+    pub test_exfil_loopback_port: Option<u16>,
     /// Stop after this many seconds (CI/E2E convenience).
     pub max_seconds: Option<u64>,
     /// Event poll interval.
@@ -289,6 +292,7 @@ impl Default for CliOptions {
             flt: true,
             scan_process_starts: false,
             deploy_canaries: true,
+            test_exfil_loopback_port: None,
             max_seconds: None,
             tick_ms: 50,
             log_file: None,
@@ -779,6 +783,15 @@ where
             }
             "--max-dump-mb" => {
                 options.max_dump_mb = parse_number(&flag, inline, &mut iter)?.max(1);
+            }
+            "--test-exfil-loopback-port" => {
+                let port = parse_number(&flag, inline, &mut iter)?;
+                if port == 0 || port > u64::from(u16::MAX) {
+                    return Err(
+                        "--test-exfil-loopback-port expects a port between 1 and 65535".to_string(),
+                    );
+                }
+                options.test_exfil_loopback_port = Some(port as u16);
             }
             other => return Err(format!("unknown argument '{other}'")),
         }

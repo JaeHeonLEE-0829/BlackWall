@@ -779,6 +779,37 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
         }
     }
 
+    /// Phase 4 (Task 4-2): a Read-Canary honey-token was opened for data (or a hardlink was
+    /// attempted on it). Scores `ReadCanaryAccess` (+100, immediate freeze).
+    pub fn on_read_canary(
+        &mut self,
+        pid: ProcessId,
+        image: &Path,
+        path: &Path,
+        now_ms: u64,
+    ) -> EventVerdict {
+        let _ = path;
+        self.score_and_respond(
+            pid,
+            image,
+            Signal::ReadCanaryAccess,
+            &Trigger::Signal(Signal::ReadCanaryAccess),
+            now_ms,
+        )
+    }
+
+    /// Phase 4 (Task 4-4): the minifilter denied a volume lock/dismount/direct write.
+    /// Scores `VolumeTamper` (+100, immediate freeze).
+    pub fn on_volume_tamper(&mut self, pid: ProcessId, image: &Path, now_ms: u64) -> EventVerdict {
+        self.score_and_respond(
+            pid,
+            image,
+            Signal::VolumeTamper,
+            &Trigger::Signal(Signal::VolumeTamper),
+            now_ms,
+        )
+    }
+
     /// Handles a `KilledProcessCanary` watchdog kill attempt (TDD 3.1, `+90`).
     ///
     /// A decoy only ever dies when something attacked it, so this signal is escalated to a

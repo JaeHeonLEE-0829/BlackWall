@@ -202,6 +202,8 @@ pub struct DoctorEnv {
     pub log_file: Option<PathBuf>,
     /// Repair corrupt files (rename them aside and re-initialise).
     pub repair: bool,
+    /// Phase 4 test hook port (`--test-exfil-loopback-port`); `Some` is reported as WARN.
+    pub test_exfil_loopback_port: Option<u16>,
 }
 
 impl DoctorEnv {
@@ -245,6 +247,7 @@ impl DoctorEnv {
             crash_state: blackwall_core::crash::path_in(&data_dir),
             log_file: crate::config::effective_log_file(options),
             repair: !options.no_repair,
+            test_exfil_loopback_port: options.test_exfil_loopback_port,
         }
     }
 
@@ -462,7 +465,7 @@ fn stamp() -> String {
     format!("{}", now_ms())
 }
 
-/// Runs all sixteen checks.
+/// Runs all seventeen checks.
 pub fn check_all(env: &DoctorEnv) -> DoctorReport {
     check_all_with(env, &PlatformRecovery)
 }
@@ -490,6 +493,7 @@ pub fn check_all_with(env: &DoctorEnv, recovery: &dyn RecoveryBackend) -> Doctor
         check_crash_loop(env),
         check_ipc_pipe(env),
         check_allowlist_integrity(env),
+        check_read_canary(env),
     ];
     let passed = checks
         .iter()
@@ -1008,6 +1012,101 @@ pub(crate) fn lane_verdict(
             Some(SQUAT_HINT),
         ),
     }
+}
+
+/// 17. Phase 4: are the Read-Canary honey-tokens deployed and intact, and is the read
+/// tripwire live? (Task 4-2.3 / 4-5.3)
+///
+/// The honey-tokens (`*.bw_rcanary`) are deployed by the service on start. A tampered
+/// honey-token (a link in its place, or a marker that is gone) is a `FAIL` — the tripwire
+/// would not fire. A missing honey-token is a `WARN`; a host whose minifilter is not loaded
+/// is a `WARN` too (`read-canary: driver not loaded, read tripwire passive`), because the
+/// user-mode decoy watcher still protects the files. `--test-exfil-loopback-port` is a CI
+/// hook that must be visible: it turns the result into a `WARN` naming the port.
+fn check_read_canary(env: &DoctorEnv) -> CheckResult {
+    const ID: &str = "read-canary";
+    const TITLE: &str = "read canary";
+
+    if !env.is_windows() {
+        return CheckResult::warn(
+            ID,
+            TITLE,
+            "not evaluated: Read-Canary tripwire is Windows-only",
+        );
+    }
+
+    let mut present = 0usize;
+    let mut missing = 0usize;
+    let mut tampered: Vec<String> = Vec::new();
+    for dir in &env.watch_dirs {
+        for path in crate::canary_deploy::read_canary_paths(dir) {
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) if blackwall_core::links::link_kind_of(&meta).is_some() => {
+                    tampered.push(format!("{}: link", path.display()));
+                }
+                Ok(meta) if meta.is_file() => {
+                    present += 1;
+                    let marked = std::fs::read(&path)
+                        .map(|bytes| {
+                            bytes.starts_with(blackwall_core::READ_CANARY_MARKER.as_bytes())
+                        })
+                        .unwrap_or(false);
+                    if !marked {
+                        tampered.push(format!("{}: marker missing", path.display()));
+                    }
+                }
+                _ => missing += 1,
+            }
+        }
+    }
+
+    if !tampered.is_empty() {
+        return CheckResult::fail(
+            ID,
+            TITLE,
+            format!(
+                "honey-token integrity: {} ({present} intact)",
+                tampered.join("; ")
+            ),
+        )
+        .with_remediation(
+            "remove the link/tampered file and restart blackwall-svc so the honey-tokens are redeployed",
+        );
+    }
+
+    let driver_loaded = matches!(probe_kernel_port(), PortProbe::Connected);
+    let loopback = env.test_exfil_loopback_port;
+    if present == 0 {
+        let detail = format!(
+            "no Read-Canary honey-token is deployed in the protected folders (missing={missing}); read tripwire passive"
+        );
+        return CheckResult::warn(ID, TITLE, detail).with_remediation(
+            "restart the BlackWall service: it deploys the honey-tokens on start",
+        );
+    }
+    if !driver_loaded {
+        let mut detail = "read-canary: driver not loaded, read tripwire passive".to_string();
+        detail.push_str(&format!(
+            "; {present} honey-token(s) deployed; {missing} missing",
+        ));
+        if let Some(port) = loopback {
+            detail.push_str(&format!("; test exfil loopback port {port} active"));
+        }
+        return CheckResult::warn(ID, TITLE, detail);
+    }
+    let mut detail =
+        format!("{present} honey-token(s) deployed, driver loaded, read tripwire live");
+    if missing > 0 {
+        detail.push_str(&format!("; {missing} missing"));
+    }
+    if let Some(port) = loopback {
+        detail.push_str(&format!(
+            "; test exfil loopback port {port} active (CI test hook)"
+        ));
+        return CheckResult::warn(ID, TITLE, detail)
+            .with_remediation("unset --test-exfil-loopback-port for real service operation");
+    }
+    CheckResult::pass(ID, TITLE, detail)
 }
 
 /// 16. Did something other than this service edit `allowlist.json`? (hardening wave 19)
@@ -3351,6 +3450,7 @@ mod tests {
             crash_state: blackwall_core::crash::path_in(&data),
             log_file: None,
             repair: true,
+            test_exfil_loopback_port: None,
         }
     }
 
@@ -3456,7 +3556,7 @@ mod tests {
         let report = check_all(&env);
 
         assert_eq!(report.schema_version, DOCTOR_SCHEMA_VERSION);
-        assert_eq!(report.checks.len(), 16);
+        assert_eq!(report.checks.len(), 17);
         assert!(!report.has_failures(), "{:?}", report.checks);
         assert_eq!(find(&report, "font").status, CheckStatus::Pass);
         assert_eq!(find(&report, "data-dir").status, CheckStatus::Pass);
@@ -3482,6 +3582,9 @@ mod tests {
         // synthetic environment has no SCM on one platform and no BlackWall service on the
         // other (KH-050's lesson, caught by the Windows runner).
         assert_eq!(find(&report, "service-recovery").status, CheckStatus::Warn);
+        // Phase 4: the seventeenth check (Read-Canary). Off Windows it is a warning, never a
+        // failure, and the test-loopback hook is reported when set.
+        assert_eq!(find(&report, "read-canary").status, CheckStatus::Warn);
         let recovery_detail = &find(&report, "service-recovery").detail;
         assert!(
             recovery_detail.contains("windows_only") || recovery_detail.contains("not_installed"),
@@ -3984,6 +4087,7 @@ mod tests {
             crash_state: blackwall_core::crash::path_in(&blocker),
             log_file: None,
             repair: true,
+            test_exfil_loopback_port: None,
         };
         let report = check_all(&env);
         assert_eq!(find(&report, "data-dir").status, CheckStatus::Fail);
@@ -4420,7 +4524,7 @@ mod tests {
         let json = serde_json::to_value(&report).expect("json");
         assert_eq!(json["schema_version"], DOCTOR_SCHEMA_VERSION);
         assert_eq!(json["overall"], "WARN");
-        assert_eq!(json["checks"].as_array().map(Vec::len), Some(16));
+        assert_eq!(json["checks"].as_array().map(Vec::len), Some(17));
         let ids: Vec<&str> = json["checks"]
             .as_array()
             .expect("array")
@@ -4445,7 +4549,8 @@ mod tests {
                 "firewall-engine",
                 "crash-loop",
                 "ipc-pipe",
-                "allowlist-integrity"
+                "allowlist-integrity",
+                "read-canary"
             ]
         );
         assert_eq!(json["checks"][0]["status"], "WARN");
@@ -5407,7 +5512,7 @@ mod tests {
 
         let report = check_all_with(&env, &backend);
 
-        assert_eq!(report.checks.len(), 16);
+        assert_eq!(report.checks.len(), 17);
         let check = find(&report, "service-recovery");
         assert!(check.fixed);
         assert_eq!(report.fixed, 1, "only the recovery check repaired anything");
