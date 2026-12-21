@@ -122,7 +122,7 @@ pub fn dos_path(path: &Path) -> PathBuf {
                 return PathBuf::from(converted);
             }
         }
-        return PathBuf::from(stripped);
+        PathBuf::from(stripped)
     }
     #[cfg(not(windows))]
     {
