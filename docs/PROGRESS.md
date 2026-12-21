@@ -251,6 +251,14 @@ Tier 1(Linux) · Tier 2(`windows-latest`)는 컴파일·단위 테스트·스모
 
 ## 3. 누적 커밋 및 UI·실검증 보고 아카이브
 
+### [2026-12-21 23:15 KST] `de0a3fd` — 이슈 #35 후속: Windows CI 스모크의 `Receive-Job -Wait` 78초 정지 수정 (PS 5.1 `-Timeout` 무시)
+
+- **상황**: `a5c0062`·`73b1817` 푸시의 CI run [50813668403](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/50813668403) — Linux 잡 PASS, Windows 빌드·clippy·테스트·릴리즈 빌드·MSI PASS, 스모크는 4개 단언 FAIL(`phase4 header-corrupt` 동결 미발생 2 + `allowlist_reloaded`·"holds no decision" 2).
+- **원인**: 코드 결함이 아니라 스모크 스크립트의 잠복 레이스. `agent-exfil`의 TCP sink `Start-Job`은 자체 `deadline = now + 80s`까지 도는데, 스크립트의 `Receive-Job -Job $sinkJob -Wait -Timeout 10`이 Windows PowerShell 5.1에서 `-Wait`로 `-Timeout`을 무시해 잡이 끝날 때까지 기다렸다. 로그의 `agent-exfil resume`(13:54:10) → `header-corrupt`(13:55:28) 78초 빈 틈이 그 정지이고, 그 사이 메인 서비스(`--max-seconds 150`)가 수명을 다해 pipe 가 `file not found`가 되자 뒤 두 블록이 무서비스 상태로 돌았다(이전 그린 런 50759626580은 sink 잡이 먼저 에러로 끝나 틈이 없었다). 스모크의 서비스 흐름 자체는 그린 런과 동일한 타이밍(service 시작→multi-spawn resume 91s)이었다.
+- **수정 `scripts/ci-smoke-windows.ps1`**: `Stop-Job` → `Receive-Job`(대기 없음) → `Remove-Job -Force` 순서로 변경(CRLF·BOM 유지). sink 출력은 요약용 정보일 뿐이라 단언·대기 조건·상한은 무변경.
+- **노하우**: `KH-204`.
+- **다음**: 이 커밋 푸시 후 CI 재확인 → PASS 시 1.3.1 범프·태그·릴리즈·이슈 #35 댓글/클로즈.
+
 ### [2026-12-21 22:41 KST] `a5c0062` — **이슈 #35**: FileObject 재사용 카나리 오탐(DwarfAxe.exe) · 동결 실패 + WFP 단독 차단의 해제 경로
 
 - **요약**: 사용자가 실기 1.3.0에서 올린 이슈 [#35](https://github.com/JaeHeonLEE-0829/BlackWall/issues/35)(`fix(etw,pipeline): FileObject 재사용 오탐으로 DwarfAxe.exe(메이플스토리 경매장) WFP 차단 + 해제 UI 누락`)를 세 갈래로 고쳤다 — ① 원인 1(ETW 추적기), ② 이중 가드(실제 파일 변경 교차 검증), ③ 원인 2(동결 실패 + WFP 차단 단독의 기록·해제).
