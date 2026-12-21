@@ -6074,6 +6074,11 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
     #        header-corrupt. Each starts its own simulator in the sandbox, waits for the
     #        service's `detection` line with that pid, resumes and terminates it afterwards.
     if (-not $script:svcProcess.HasExited) {
+        # The main scenario's false-positive resume puts blackwall-sim.exe on the allowlist
+        # (by path). These scenarios must still look malicious, so they run from a copy with
+        # a different path inside the sandbox.
+        $phase4SimExe = Join-Path $SandboxDir "bw-phase4-sim.exe"
+        Copy-Item -Path $simExe -Destination $phase4SimExe -Force
         $phase4Text = ""
         if (Test-Path $svcLog) { $phase4Text = Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue }
         if ($null -eq $phase4Text) { $phase4Text = "" }
@@ -6084,8 +6089,8 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
         $msOut = Join-Path $artifactsDir ("multispawn-stdout-" + $stamp + ".log")
         $msErr = Join-Path $artifactsDir ("multispawn-stderr-" + $stamp + ".log")
         $msArgs = @("--target-dir", $SandboxDir, "--scenario", "multi-spawn", "--run-seconds", "20")
-        Write-Summary ("[smoke] phase4 multi-spawn: " + $simExe + " " + ($msArgs -join " "))
-        $script:simProcess = Start-Process -FilePath $simExe -ArgumentList (ConvertTo-ArgumentLine $msArgs) -PassThru -NoNewWindow -RedirectStandardOutput $msOut -RedirectStandardError $msErr
+        Write-Summary ("[smoke] phase4 multi-spawn: " + $phase4SimExe + " " + ($msArgs -join " "))
+        $script:simProcess = Start-Process -FilePath $phase4SimExe -ArgumentList (ConvertTo-ArgumentLine $msArgs) -PassThru -NoNewWindow -RedirectStandardOutput $msOut -RedirectStandardError $msErr
         if ($null -eq $script:simProcess) { throw "failed to start blackwall-sim (multi-spawn)" }
         $msPid = $script:simProcess.Id
         $msBefore = ""
@@ -6138,8 +6143,8 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
         $rcOut = Join-Path $artifactsDir ("readcanary-stdout-" + $stamp + ".log")
         $rcErr = Join-Path $artifactsDir ("readcanary-stderr-" + $stamp + ".log")
         $rcArgs = @("--target-dir", $SandboxDir, "--scenario", "read-canary", "--run-seconds", "8")
-        Write-Summary ("[smoke] phase4 read-canary: " + $simExe + " " + ($rcArgs -join " "))
-        $script:simProcess = Start-Process -FilePath $simExe -ArgumentList (ConvertTo-ArgumentLine $rcArgs) -PassThru -NoNewWindow -RedirectStandardOutput $rcOut -RedirectStandardError $rcErr
+        Write-Summary ("[smoke] phase4 read-canary: " + $phase4SimExe + " " + ($rcArgs -join " "))
+        $script:simProcess = Start-Process -FilePath $phase4SimExe -ArgumentList (ConvertTo-ArgumentLine $rcArgs) -PassThru -NoNewWindow -RedirectStandardOutput $rcOut -RedirectStandardError $rcErr
         if ($null -eq $script:simProcess) { throw "failed to start blackwall-sim (read-canary)" }
         $rcPid = $script:simProcess.Id
         if ($fltConnected) {
@@ -6213,8 +6218,8 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
         $exfilOut = Join-Path $artifactsDir ("agentexfil-stdout-" + $stamp + ".log")
         $exfilErr = Join-Path $artifactsDir ("agentexfil-stderr-" + $stamp + ".log")
         $exfilArgs = @("--target-dir", $SandboxDir, "--scenario", "agent-exfil", "--exfil-port", ([string]$exfilTestPort), "--run-seconds", "20")
-        Write-Summary ("[smoke] phase4 agent-exfil: " + $simExe + " " + ($exfilArgs -join " "))
-        $script:simProcess = Start-Process -FilePath $simExe -ArgumentList (ConvertTo-ArgumentLine $exfilArgs) -PassThru -NoNewWindow -RedirectStandardOutput $exfilOut -RedirectStandardError $exfilErr
+        Write-Summary ("[smoke] phase4 agent-exfil: " + $phase4SimExe + " " + ($exfilArgs -join " "))
+        $script:simProcess = Start-Process -FilePath $phase4SimExe -ArgumentList (ConvertTo-ArgumentLine $exfilArgs) -PassThru -NoNewWindow -RedirectStandardOutput $exfilOut -RedirectStandardError $exfilErr
         if ($null -eq $script:simProcess) { throw "failed to start blackwall-sim (agent-exfil)" }
         $exfilPid = $script:simProcess.Id
         $exfilFrozen = $false
@@ -6247,8 +6252,8 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
         $hcOut = Join-Path $artifactsDir ("headercorrupt-stdout-" + $stamp + ".log")
         $hcErr = Join-Path $artifactsDir ("headercorrupt-stderr-" + $stamp + ".log")
         $hcArgs = @("--target-dir", $SandboxDir, "--scenario", "header-corrupt", "--run-seconds", "20")
-        Write-Summary ("[smoke] phase4 header-corrupt: " + $simExe + " " + ($hcArgs -join " "))
-        $script:simProcess = Start-Process -FilePath $simExe -ArgumentList (ConvertTo-ArgumentLine $hcArgs) -PassThru -NoNewWindow -RedirectStandardOutput $hcOut -RedirectStandardError $hcErr
+        Write-Summary ("[smoke] phase4 header-corrupt: " + $phase4SimExe + " " + ($hcArgs -join " "))
+        $script:simProcess = Start-Process -FilePath $phase4SimExe -ArgumentList (ConvertTo-ArgumentLine $hcArgs) -PassThru -NoNewWindow -RedirectStandardOutput $hcOut -RedirectStandardError $hcErr
         if ($null -eq $script:simProcess) { throw "failed to start blackwall-sim (header-corrupt)" }
         $hcPid = $script:simProcess.Id
         $hcFrozen = $false

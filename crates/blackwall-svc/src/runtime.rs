@@ -589,11 +589,14 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
         if self.protected.contains(&pid.as_u32()) || !self.is_protected_path(path) {
             return None;
         }
-        let root = self.describe_process(pid, now_ms);
-        if self.filter.skip_reason(pid, &root.image_path).is_some() {
+        // Cheap image lookup first: every file create on the machine reaches here with a
+        // protected path only rarely, and a Toolhelp snapshot per create would be far too
+        // expensive when an attacker does 64 reads in a row.
+        let root_image = self.image_for(pid, now_ms);
+        if self.filter.skip_reason(pid, &root_image).is_some() {
             return None;
         }
-        if self.exclusion_for(&root.image_path, now_ms).is_some() {
+        if self.exclusion_for(&root_image, now_ms).is_some() {
             return None;
         }
         let group = self.group_for(pid.as_u32());
@@ -1906,6 +1909,18 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
     /// Takes the last backwards clock step the scorer absorbed, so it is logged once.
     pub fn take_clock_rewind(&mut self) -> Option<blackwall_core::scorer::ClockRewind> {
         self.scorer.take_clock_rewind()
+    }
+
+    /// Image path of `pid` from the ETW-fed lineage when known, else a Toolhelp snapshot.
+    fn image_for(&self, pid: ProcessId, now_ms: u64) -> PathBuf {
+        if let Some(key) = self.lineage.key_of_pid(pid.as_u32()) {
+            if let Some(image) = self.lineage.image_of(key) {
+                if !image.as_os_str().is_empty() {
+                    return image.to_path_buf();
+                }
+            }
+        }
+        self.describe_process(pid, now_ms).image_path
     }
 
     fn describe_process(&self, pid: ProcessId, _now_ms: u64) -> ProcessInfo {
