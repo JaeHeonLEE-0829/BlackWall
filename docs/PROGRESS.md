@@ -251,6 +251,19 @@ Tier 1(Linux) · Tier 2(`windows-latest`)는 컴파일·단위 테스트·스모
 
 ## 3. 누적 커밋 및 UI·실검증 보고 아카이브
 
+### [2026-12-22 02:58 KST] — **1.3.2 준비 (Wave B)**: 실기 1.3.1 텔레메트리 감사 · 인텔 YARA 스트레스 · 허용목록 엣지 · 확장 실기 CI 스모크 (`driver/` 미변경)
+
+- **라이브 `BlackWall 1.3.1` 텔레메트리 감사 (`02:55 KST`, `C:\ProgramData\BlackWall\logs\blackwall-svc.log`)**:
+  - **핵심 실증**: `claude.exe`(`C:\Users\pllop\.local\bin\claude.exe`, Authenticode 유효 `CN="Anthropic, PBC"`)가 `pid=15436`(`t=3087.731s`) 및 `pid=19192`(`t=1311.521s`, 현재 `frozen=1`)에서 두 차례 `signals=exfil_outbound_confirmed,mass_unique_read score=110`으로 동결됨(`WindowsTerminal.exe`가 공격 루트). Wave A(`d89bb5b`, `KH-214`/`KH-215`)가 정확히 이 경로를 다중 계층으로 제거함.
+  - **ETW (`t=5510.814s`)**: `pushed=9,746,911`, `dropped=1,696,251` (**17.4%**), `attributed=713,621`, `canary_writes=0`, `tracked_objects=799`.
+  - **메모리 (`t=5402.103s`)**: `ws_mb=26.90`(`< 32 MB`), `ws_private_mb=9.44`, `private_mb=14.50`(`t=4502s` 이후 평탄 — 지속 누수는 아니나 `AGENTS.md` Private 10 MB 상한 초과, `v1.3.2` 실기 재측정 대상).
+- **Wave B 주요 변경점**:
+  - `crates/blackwall-intel/tests/intel_fp_stress.rs`: 내장 YARA 정상 코퍼스 0오탐(ASCII+UTF-16LE), 탐지 불변식, 50,000건 `ScanDepth::Fast` 조회(빈 스토어 `db_lookups==0 && yara_scans==0`), 잘못된 룰 dry-run 거부, 1 MiB 스캔 지연 상한(`< 2s`).
+  - `crates/blackwall-svc/src/allowlist.rs` · `runtime.rs`: 경로 정규화(`\\?\`/슬래시/대소문자)·바이너리 교체 `HashMismatch`·외부 리로드 `added`/`removed` 보고·서명된 `claude.exe` + `WindowsTerminal.exe` 재현 회귀 테스트(`scenario_signed_agent_under_windows_terminal_exfil_reads_never_freezes`).
+  - `crates/blackwall-sim/src/{main.rs,phase4_scenarios.rs}` · `scripts/ci-smoke-windows.ps1`: `--scenario benign-cli-quoting`(실제 `findstr.exe`), `--scenario benign-loopback`(비훅 포트 `45124`), `--scenario burst-then-attack`(1,500 `.pyc`/2,500 FS ops 후 카나리 공격, `freeze_latency_ms < 500ms`) 추가(`TimeoutSec=230`, Phase 4 허용목록 정리 포함).
+- **신규 노하우**: `KH-216`
+- **Tier 2 Windows CI**: 푸시 후 갱신 예정. (`driver_changed=false`, `v1.3.2` 태그는 아직 생성하지 않음 — 소유자 승인 대기)
+
 ### [2026-12-22 01:33 KST] — **1.3.2 준비 (Wave A)**: 카탈로그 서명·개발/캐시/런처 경계·오탐 매트릭스·정상 워크로드 CI 스모크 (`driver/` 미변경)
 
 - **선행 CI Run `50833818239` (`d89bb5b`) 분석**:

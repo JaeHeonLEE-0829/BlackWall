@@ -3195,4 +3195,19 @@
   - `runtime.rs::note_read_open`: `high_entropy::is_temp_extension(path)` 조기 제외 추가.
   - `ci-smoke-windows.ps1` Step 16b: `$reloadsBefore` 스냅샷을 `--allowlist-remove` 호출 **직전**으로 이동.
 - **재발 방지 주의사항**: Windows ETW `FILE_CREATE`에서 `File::open`과 `MoveFileExW`/`DeleteFileW`를 구분하려면 `CreateDisposition`뿐 아니라 `FILE_NON_DIRECTORY_FILE`/`FILE_OPEN_REPARSE_POINT`/`FILE_DELETE_ON_CLOSE` 비트를 함께 검사하라. CI 스모크의 로그 카운트 기준선은 항상 외부 변경 명령 실행 전에 캡처한다.
+
+### [KH-216] 실기 1.3.1 텔레메트리 감사 — `claude.exe`(`pid=19192`) 동결 실증과 Wave B 확장 스모크
+
+- **작성일**: 2026-12-22
+- **관련 크레이트/파일**: `crates/blackwall-intel/tests/intel_fp_stress.rs`, `crates/blackwall-svc/src/{allowlist.rs,runtime.rs}`, `crates/blackwall-sim/src/{main.rs,phase4_scenarios.rs}`, `scripts/ci-smoke-windows.ps1`
+- **태그**: `#telemetry` `#false-positive` `#yara` `#ci`
+- **상황 / 증상**: `2026-12-22 02:55 KST` 실기 `BlackWall 1.3.1` 로그(`C:\ProgramData\BlackWall\logs\blackwall-svc.log`) 감사 결과:
+  - `claude.exe`(`C:\Users\pllop\.local\bin\claude.exe`, Authenticode 유효 `CN="Anthropic, PBC"`)가 `pid=15436`(`t=3087.731s`) 및 `pid=19192`(`t=1311.521s`, 현재까지 `frozen=1`)에서 두 차례 `signals=exfil_outbound_confirmed,mass_unique_read score=110`으로 동결됐으며, `WindowsTerminal.exe`(`WindowsApps`)까지 공격 루트로 묶였다. `1.3.1`에는 `evaluate_exfil_group` Fast-Path 제외·`WindowsApps` 신뢰 경계·`KH-214`/`KH-215` ETW `FileRead` 필터가 없었기 때문이다.
+  - `t=5510.814s` ETW 누적: `pushed=9,746,911`, `dropped=1,696,251`(17.4%), `attributed=713,621`, `canary_writes=0`, `tracked_objects=799`.
+  - `t=5402.103s` 유휴 메모리: `ws_mb=26.90`(`< 32 MB`), `ws_private_mb=9.44`, `private_mb=14.50`(`t=4502s` 이후 평탄 — 지속 누수 아님, 다만 128 MiB 덤프 등 이력 뒤 `AGENTS.md` Private 10 MB 상한 초과로 기록).
+- **검증된 해결책 (Wave B)**:
+  - `crates/blackwall-intel/tests/intel_fp_stress.rs`: 내장 YARA 정상 코퍼스(PE/PowerShell/한글·영문 문서/JSON/Rust/ZIP/PDF/SQLite/ELF) 오탐 0건, ASCII+UTF-16LE 탐지 불변식, 50,000건 Fast 조회(빈 스토어 `db_lookups=0 && yara_scans=0`, 100 IOC 스토어 `db_lookups <= 500`), 잘못된 룰 dry-run 거부 및 1 MiB 스캔 `< 2s`.
+  - `allowlist.rs`/`runtime.rs`: 경로 정규화(`\\?\`/슬래시/대소문자)·바이너리 교체 `HashMismatch`·외부 리로드 `added`/`removed` 보고·서명된 `claude.exe` + `WindowsTerminal.exe` 재현 회귀 테스트.
+  - `blackwall-sim` + `ci-smoke-windows.ps1`: `benign-cli-quoting`(실제 `findstr.exe`), `benign-loopback`(비훅 포트 `45124`), `burst-then-attack`(1,500 `.pyc`/2,500 FS ops 후 카나리 공격 → 동결 `< 500ms`) 실기 스모크 추가(`TimeoutSec=230`).
+- **재발 방지 주의사항**: 라이브 호스트에서 발견된 동결 PID(`claude.exe` `pid=19192`)는 승격·사용자 세션 소유이므로 자동 종료/재개하지 않고 소유자에게 보고한다.
 - **재발 방지 주의사항**: 보안 에이전트가 상주하는 개발 PC에서 자기 제품의 단위 테스트를 돌릴 때는 테스트가 디코이 파일명을 디스크에 생성하는지 먼저 확인하라. 헬퍼 바이너리(`language_server.exe`) 신뢰 경계는 반드시 제품 전용 하위 경로까지 좁혀 스푸핑을 막는다.

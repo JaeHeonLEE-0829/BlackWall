@@ -5094,4 +5094,76 @@ mod tests {
             assert_eq!(attributor.lookup(Path::new(&path), 2_025 + i), Some(5000));
         }
     }
+
+    #[test]
+    fn scenario_signed_agent_under_windows_terminal_exfil_reads_never_freezes() {
+        struct SignedClaudeFilter;
+        impl FastPathFilter for SignedClaudeFilter {
+            fn skip_reason(&self, _pid: ProcessId, image: &Path) -> Option<&'static str> {
+                if image
+                    .file_name()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("claude.exe"))
+                {
+                    Some("signed_binary")
+                } else {
+                    None
+                }
+            }
+        }
+
+        let dir = quarantine_root("sc_signed_claude_wt");
+        let log = CallLog::new();
+        let control = MockProcessControl::with_log(log.clone());
+        let wt_image = PathBuf::from(
+            r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_1.25.3521.0_x64__8wekyb3d8bbwe\WindowsTerminal.exe",
+        );
+        let ps_image = PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+        let claude_image = PathBuf::from(r"C:\Users\pllop\.local\bin\claude.exe");
+        let mut ps_info = ProcessInfo::root(5108, ps_image.clone(), 20);
+        ps_info.parent = Some(ProcessId(19368));
+        ps_info.group = ProcessGroupId::for_pid(19368);
+        let mut claude_info = ProcessInfo::root(19192, claude_image.clone(), 30);
+        claude_info.parent = Some(ProcessId(5108));
+        claude_info.group = ProcessGroupId::for_pid(19368);
+        control.set_tree(vec![
+            ProcessInfo::root(19368, wt_image.clone(), 10),
+            ps_info,
+            claude_info,
+        ]);
+
+        let mut runtime = Runtime::new(
+            RuntimeConfig::new(dir.clone()),
+            control,
+            MockNetworkIsolator::with_log(log.clone()),
+            Box::new(SignedClaudeFilter),
+        );
+        runtime.set_protected_roots(vec![dir.clone()]);
+        runtime.note_process(19368, 19236, 10, Some(&wt_image), 10);
+        runtime.note_process(5108, 19368, 20, Some(&ps_image), 20);
+        runtime.note_process(19192, 5108, 30, Some(&claude_image), 30);
+
+        let mut endpoints = HashMap::new();
+        endpoints.insert(19192, vec![endpoint(19192, "160.79.104.10", 443)]);
+        let disconnected = Arc::new(std::sync::Mutex::new(Vec::new()));
+        runtime.set_socket_inspector(Box::new(FakeSockets {
+            endpoints,
+            disconnected: disconnected.clone(),
+        }));
+
+        for index in 0..64u32 {
+            assert!(runtime
+                .note_read_open(
+                    ProcessId(19192),
+                    &dir.join(format!("workspace_doc_{index}.md")),
+                    1_000 + u64::from(index),
+                )
+                .is_none());
+        }
+        assert!(runtime.check_exfil_suspects(2_000).is_empty());
+        assert!(runtime.frozen_records().is_empty());
+        assert!(runtime.alerts().is_empty());
+        assert!(disconnected.lock().expect("lock").is_empty());
+        assert!(log.calls().is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

@@ -107,7 +107,7 @@ param(
     [ValidateSet("debug", "release")]
     [string]$Configuration = "release",
 
-    [int]$TimeoutSec = 190,
+    [int]$TimeoutSec = 230,
     [int]$StartupTimeoutSec = 30,
     [int]$FreezeTimeoutSec = 35,
 
@@ -6160,6 +6160,106 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
         if ($null -ne $benignSinkOut) { Write-Summary ("[smoke] phase4 benign-workloads sink: " + (($benignSinkOut | Out-String).Trim())) }
         Start-Sleep -Milliseconds 300
 
+        # (0b) benign-cli-quoting: real findstr.exe children quoting recovery-disable text as inert args.
+        $cliSimExe = Join-Path $SandboxDir "bw-p4-cli-sim.exe"
+        Copy-Item -Path $simExe -Destination $cliSimExe -Force
+        $cliOut = Join-Path $artifactsDir ("benigncli-stdout-" + $stamp + ".log")
+        $cliErr = Join-Path $artifactsDir ("benigncli-stderr-" + $stamp + ".log")
+        $cliArgs = @("--target-dir", $SandboxDir, "--scenario", "benign-cli-quoting")
+        $cliBefore = ""
+        if (Test-Path $svcLog) { $cliBefore = [string](Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue) }
+        if ($null -eq $cliBefore) { $cliBefore = "" }
+        Write-Summary ("[smoke] phase4 benign-cli-quoting: " + $cliSimExe + " " + ($cliArgs -join " "))
+        $script:simProcess = Start-Process -FilePath $cliSimExe -ArgumentList (ConvertTo-ArgumentLine $cliArgs) -PassThru -NoNewWindow -RedirectStandardOutput $cliOut -RedirectStandardError $cliErr
+        if ($null -eq $script:simProcess) { throw "failed to start blackwall-sim (benign-cli-quoting)" }
+        $cliPid = $script:simProcess.Id
+        $null = $script:simProcess.Handle
+        $cliExited = $script:simProcess.WaitForExit(20000)
+        $cliExit = -1
+        if ($cliExited) { $script:simProcess.Refresh(); $cliExit = $script:simProcess.ExitCode }
+        if (Test-Path $cliOut) { Show-LogTail -Path $cliOut }
+        $cliDelta = ""
+        if (Test-Path $svcLog) {
+            $cliText = [string](Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue)
+            if ($null -ne $cliText -and $cliText.Length -gt $cliBefore.Length) {
+                $cliDelta = $cliText.Substring($cliBefore.Length)
+            }
+        }
+        Assert-True -Condition ($cliExited -and $cliExit -eq 0) -Message ("phase4 benign-cli-quoting: exited cleanly without freeze (exit=" + $cliExit + ", pid=" + $cliPid + ")") | Out-Null
+        Assert-True -Condition (-not $cliDelta.Contains('msg="detection" pid=' + $cliPid)) -Message ("phase4 benign-cli-quoting: zero detection lines for pid " + $cliPid) | Out-Null
+        Assert-True -Condition (-not $cliDelta.Contains("recovery_disable")) -Message "phase4 benign-cli-quoting: zero recovery_disable signals logged" | Out-Null
+        if (-not $cliExited) { Stop-Process -Id $cliPid -Force -ErrorAction SilentlyContinue }
+        $script:simProcess = $null
+        Start-Sleep -Milliseconds 300
+
+        # (0c) benign-loopback: 60 reads + TCP stream to a NON-hook loopback port ($exfilTestPort + 1).
+        $nonHookLoopPort = $exfilTestPort + 1
+        $loopSinkJob = Start-Job -ScriptBlock {
+            param([int]$port)
+            $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, $port)
+            $total = 0
+            try {
+                $listener.Start()
+                $deadline = (Get-Date).AddSeconds(30)
+                while ((Get-Date) -lt $deadline) {
+                    if ($listener.Pending()) {
+                        $client = $listener.AcceptTcpClient()
+                        try {
+                            $stream = $client.GetStream()
+                            $stream.ReadTimeout = 500
+                            $buffer = New-Object byte[] 8192
+                            while ($client.Connected) {
+                                try {
+                                    $n = $stream.Read($buffer, 0, $buffer.Length)
+                                    if ($n -le 0) { break }
+                                    $total += $n
+                                } catch { break }
+                            }
+                        } catch { } finally { $client.Close() }
+                    } else {
+                        Start-Sleep -Milliseconds 50
+                    }
+                }
+            } finally {
+                try { $listener.Stop() } catch { }
+            }
+            Write-Output ("loopback sink bytes=" + $total)
+        } -ArgumentList $nonHookLoopPort
+        Start-Sleep -Milliseconds 500
+        $loopSimExe = Join-Path $SandboxDir "bw-p4-loop-sim.exe"
+        Copy-Item -Path $simExe -Destination $loopSimExe -Force
+        $loopOut = Join-Path $artifactsDir ("benignloop-stdout-" + $stamp + ".log")
+        $loopErr = Join-Path $artifactsDir ("benignloop-stderr-" + $stamp + ".log")
+        $loopArgs = @("--target-dir", $SandboxDir, "--scenario", "benign-loopback", "--exfil-port", ([string]$nonHookLoopPort))
+        $loopBefore = ""
+        if (Test-Path $svcLog) { $loopBefore = [string](Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue) }
+        if ($null -eq $loopBefore) { $loopBefore = "" }
+        Write-Summary ("[smoke] phase4 benign-loopback: " + $loopSimExe + " " + ($loopArgs -join " "))
+        $script:simProcess = Start-Process -FilePath $loopSimExe -ArgumentList (ConvertTo-ArgumentLine $loopArgs) -PassThru -NoNewWindow -RedirectStandardOutput $loopOut -RedirectStandardError $loopErr
+        if ($null -eq $script:simProcess) { throw "failed to start blackwall-sim (benign-loopback)" }
+        $loopPid = $script:simProcess.Id
+        $null = $script:simProcess.Handle
+        $loopExited = $script:simProcess.WaitForExit(25000)
+        $loopExit = -1
+        if ($loopExited) { $script:simProcess.Refresh(); $loopExit = $script:simProcess.ExitCode }
+        if (Test-Path $loopOut) { Show-LogTail -Path $loopOut }
+        $loopDelta = ""
+        if (Test-Path $svcLog) {
+            $loopText = [string](Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue)
+            if ($null -ne $loopText -and $loopText.Length -gt $loopBefore.Length) {
+                $loopDelta = $loopText.Substring($loopBefore.Length)
+            }
+        }
+        Assert-True -Condition ($loopExited -and $loopExit -eq 0) -Message ("phase4 benign-loopback: exited cleanly without freeze (exit=" + $loopExit + ", pid=" + $loopPid + ")") | Out-Null
+        Assert-True -Condition (-not $loopDelta.Contains('msg="detection" pid=' + $loopPid)) -Message ("phase4 benign-loopback: zero detection lines for pid " + $loopPid) | Out-Null
+        if (-not $loopExited) { Stop-Process -Id $loopPid -Force -ErrorAction SilentlyContinue }
+        $script:simProcess = $null
+        Stop-Job -Job $loopSinkJob -ErrorAction SilentlyContinue
+        try { $loopSinkOut = Receive-Job -Job $loopSinkJob -ErrorAction SilentlyContinue } catch { $loopSinkOut = $null }
+        Remove-Job -Job $loopSinkJob -Force -ErrorAction SilentlyContinue
+        if ($null -ne $loopSinkOut) { Write-Summary ("[smoke] phase4 benign-loopback sink: " + (($loopSinkOut | Out-String).Trim())) }
+        Start-Sleep -Milliseconds 300
+
         # (1) multi-spawn: the parent spawns 3 workers; the whole tree is frozen together.
         $msOut = Join-Path $artifactsDir ("multispawn-stdout-" + $stamp + ".log")
         $msErr = Join-Path $artifactsDir ("multispawn-stderr-" + $stamp + ".log")
@@ -6363,10 +6463,55 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
         if (-not $script:simProcess.HasExited) { Stop-Process -Id $hcPid -Force -ErrorAction SilentlyContinue }
         $script:simProcess = $null
 
+        # (5) burst-then-attack: 1,500-file .venv churn (2,500+ FS ops) followed by a decoy attack.
+        $burstSimExe = Join-Path $SandboxDir "bw-p4-burst-sim.exe"
+        Copy-Item -Path $simExe -Destination $burstSimExe -Force
+        $burstOut = Join-Path $artifactsDir ("burstattack-stdout-" + $stamp + ".log")
+        $burstErr = Join-Path $artifactsDir ("burstattack-stderr-" + $stamp + ".log")
+        $burstArgs = @("--target-dir", $SandboxDir, "--scenario", "burst-then-attack", "--run-seconds", "15")
+        $burstBefore = ""
+        if (Test-Path $svcLog) { $burstBefore = [string](Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue) }
+        if ($null -eq $burstBefore) { $burstBefore = "" }
+        Write-Summary ("[smoke] phase4 burst-then-attack: " + $burstSimExe + " " + ($burstArgs -join " "))
+        $script:simProcess = Start-Process -FilePath $burstSimExe -ArgumentList (ConvertTo-ArgumentLine $burstArgs) -PassThru -NoNewWindow -RedirectStandardOutput $burstOut -RedirectStandardError $burstErr
+        if ($null -eq $script:simProcess) { throw "failed to start blackwall-sim (burst-then-attack)" }
+        $burstPid = $script:simProcess.Id
+        $burstFrozen = $false
+        $burstDeadline = (Get-Date).AddSeconds(20)
+        while ((Get-Date) -lt $burstDeadline) {
+            if ($script:simProcess.HasExited) { break }
+            if (Test-Path $svcLog) {
+                $burstText = Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue
+                if ($null -ne $burstText -and $burstText.Contains('msg="detection" pid=' + $burstPid)) { $burstFrozen = $true; break }
+            }
+            Start-Sleep -Milliseconds 200
+        }
+        if (Test-Path $burstOut) { Show-LogTail -Path $burstOut }
+        $burstDelta = ""
+        if (Test-Path $svcLog) {
+            $burstFull = [string](Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue)
+            if ($null -ne $burstFull -and $burstFull.Length -gt $burstBefore.Length) {
+                $burstDelta = $burstFull.Substring($burstBefore.Length)
+            }
+        }
+        Assert-True -Condition $burstFrozen -Message ("phase4 burst-then-attack: the service froze the attacker after benign burst (pid " + $burstPid + ")") | Out-Null
+        Assert-True -Condition ($burstDelta.Contains("canary_modify")) -Message "phase4 burst-then-attack: the freeze names the canary_modify signal" | Out-Null
+        $burstLatencyMatch = [regex]::Match($burstDelta, 'msg="detection" pid=' + $burstPid + '[^\r\n]*freeze_latency_ms=(\d+)')
+        if ($burstLatencyMatch.Success) {
+            $burstFreezeMs = [int]$burstLatencyMatch.Groups[1].Value
+            Write-Summary ("[smoke] phase4 burst-then-attack freeze_latency_ms=" + $burstFreezeMs)
+            Assert-True -Condition ($burstFreezeMs -lt 500) -Message ("phase4 burst-then-attack: freeze_latency_ms=" + $burstFreezeMs + " (< 500ms)") | Out-Null
+        }
+        $burstResume = Invoke-Tray -TrayArgs @("--action", "false-positive-resume", "--pid", [string]$burstPid, "--note", "ci_smoke_phase4_burst")
+        Write-Summary ("[smoke] phase4 burst-then-attack resume: exit=" + $burstResume.ExitCode)
+        $null = Invoke-Tray -TrayArgs @("--action", "terminate", "--pid", [string]$burstPid)
+        if (-not $script:simProcess.HasExited) { Stop-Process -Id $burstPid -Force -ErrorAction SilentlyContinue }
+        $script:simProcess = $null
+
         # The false-positive resumes above wrote the Phase 4 simulator copies into
         # allowlist.json. Remove those entries again so the later live-removal check (16b)
         # starts from the same single-entry allowlist it had before Phase 4.
-        foreach ($p4Name in @("bw-wd-sim.exe", "bw-p4-ms-sim.exe", "bw-p4-rc-sim.exe", "bw-p4-exfil-sim.exe", "bw-p4-hc-sim.exe")) {
+        foreach ($p4Name in @("bw-wd-sim.exe", "bw-p4-ms-sim.exe", "bw-p4-rc-sim.exe", "bw-p4-exfil-sim.exe", "bw-p4-hc-sim.exe", "bw-p4-burst-sim.exe")) {
             $p4Image = Join-Path $SandboxDir $p4Name
             $p4Clean = Invoke-Svc -SvcArgs @("--allowlist-remove", $p4Image, "--allowlist-file", $allowlistPath, "--json") -Label ("phase4-allowlist-cleanup-" + $p4Name) -TimeoutMs 15000
             Write-Summary ("[smoke] phase4 allowlist cleanup " + $p4Name + ": exit=" + $p4Clean.ExitCode)

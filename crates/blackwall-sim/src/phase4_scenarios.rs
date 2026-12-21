@@ -451,6 +451,131 @@ pub fn run_benign_workloads(target: &Path, exfil_port: Option<u16>) -> Result<()
     Ok(())
 }
 
+/// `benign-cli-quoting`: spawns real `findstr.exe` children that pass recovery-disable strings
+/// purely as inert literal search arguments against a sandbox probe file (never executing them).
+pub fn run_benign_cli_quoting(target: &Path) -> Result<(), String> {
+    let base = target.join("benign_cli");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).map_err(|err| format!("mkdir benign_cli: {err}"))?;
+    let probe = base.join("cli_quote_probe.txt");
+    std::fs::write(&probe, "BlackWall benign CLI quoting probe file.\n")
+        .map_err(|err| format!("write probe: {err}"))?;
+
+    let quoted_patterns = [
+        "/C:vssadmin delete shadows /all",
+        "/C:wmic shadowcopy delete",
+        "/C:wbadmin delete catalog",
+        "/C:bcdedit /set {default} recoveryenabled no",
+    ];
+    #[cfg(windows)]
+    {
+        for pattern in quoted_patterns {
+            let status = Command::new("findstr.exe")
+                .arg("/I")
+                .arg(pattern)
+                .arg(&probe)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map_err(|err| format!("spawn findstr failed: {err}"))?;
+            // Exit code 1 means "no match found", which is expected for the inert probe file.
+            if !matches!(status.code(), Some(0 | 1)) {
+                return Err(format!("unexpected findstr exit status: {status}"));
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = quoted_patterns;
+    }
+    let _ = std::fs::remove_dir_all(&base);
+    println!("[sim] benign_cli_quoting completed ok");
+    Ok(())
+}
+
+/// `benign-loopback`: reads 60 distinct sandbox files and streams 32 KiB to a **non-hook**
+/// loopback TCP listener (`127.0.0.1:<port>`), holding it open briefly for Gate 2 socket checks.
+pub fn run_benign_loopback(target: &Path, port: u16) -> Result<(), String> {
+    let base = target.join("benign_loopback");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).map_err(|err| format!("mkdir benign_loopback: {err}"))?;
+    let mut files = Vec::with_capacity(60);
+    for idx in 0..60u32 {
+        let path = base.join(format!("loop_doc_{idx:02}.txt"));
+        std::fs::write(&path, format!("benign loopback payload {idx}\n"))
+            .map_err(|err| format!("write loop_doc: {err}"))?;
+        files.push(path);
+    }
+    std::thread::sleep(Duration::from_millis(400));
+    for path in &files {
+        if let Ok(mut file) = File::open(path) {
+            let mut buf = [0u8; 64];
+            let _ = file.read(&mut buf);
+        }
+    }
+    let sink = format!("127.0.0.1:{port}");
+    let mut stream = TcpStream::connect_timeout(
+        &sink.parse().expect("loopback literal"),
+        Duration::from_millis(1_500),
+    )
+    .map_err(|err| format!("connect loopback {sink}: {err}"))?;
+    let payload = pseudo_random(4242, 4_096);
+    for _ in 0..8 {
+        stream
+            .write_all(&payload)
+            .map_err(|err| format!("write loopback: {err}"))?;
+    }
+    let _ = stream.flush();
+    std::thread::sleep(Duration::from_millis(900));
+    drop(stream);
+    let _ = std::fs::remove_dir_all(&base);
+    println!("[sim] benign_loopback completed ok");
+    Ok(())
+}
+
+/// `burst-then-attack`: produces a rapid 1,500-file benign churn burst inside `.venv\` (2,500+
+/// FS operations) and then overwrites the sandbox canary decoys until suspended by the service.
+pub fn run_burst_then_attack(target: &Path, run_seconds: u64) -> Result<(), String> {
+    let base = target.join("burst_churn").join(".venv");
+    let _ = std::fs::remove_dir_all(target.join("burst_churn"));
+    std::fs::create_dir_all(&base).map_err(|err| format!("mkdir burst .venv: {err}"))?;
+    for idx in 0..1_500u32 {
+        let p = base.join(format!("mod_{idx:04}.pyc"));
+        std::fs::write(&p, format!("pyc {idx}\n"))
+            .map_err(|err| format!("write burst pyc {idx}: {err}"))?;
+    }
+    for idx in 0..500u32 {
+        let p = base.join(format!("mod_{idx:04}.pyc"));
+        if let Ok(mut f) = File::open(&p) {
+            let mut buf = [0u8; 32];
+            let _ = f.read(&mut buf);
+        }
+    }
+    for idx in 0..500u32 {
+        let src = base.join(format!("mod_{idx:04}.pyc"));
+        let dst = base.join(format!("mod_{idx:04}.staged"));
+        let _ = std::fs::rename(&src, &dst);
+    }
+    println!("[sim] burst_then_attack phase=benign_done ops=2500");
+    let _ = std::fs::remove_dir_all(target.join("burst_churn"));
+    std::thread::sleep(Duration::from_millis(250));
+
+    let specs = crate::scenario::canary_targets(target);
+    let deadline = Instant::now() + Duration::from_secs(run_seconds.max(1));
+    let mut round = 0u64;
+    while Instant::now() < deadline {
+        for spec in &specs {
+            let path = target.join(spec.file_name());
+            let bytes = pseudo_random(8_000 + round, 4_096);
+            let _ = std::fs::write(&path, &bytes);
+        }
+        round += 1;
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    println!("[sim] burst_then_attack finished rounds={round} without being suspended");
+    Ok(())
+}
+
 /// The four dummy header magics (for tests and CI log greps).
 pub const HEADER_CORRUPT_MAGICS: [&str; 4] = ["gguf", "safetensors", "sqlite", "zip"];
 

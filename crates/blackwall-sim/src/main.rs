@@ -57,6 +57,12 @@ pub enum Scenario {
     HeaderCorrupt,
     /// Benign everyday workloads (must complete with exit 0 and zero detections).
     BenignWorkloads,
+    /// Benign CLI quoting (`findstr.exe` searching inert recovery-disable text).
+    BenignCliQuoting,
+    /// Benign reads + non-hook loopback TCP stream (must never trigger exfil Gate 2).
+    BenignLoopback,
+    /// Rapid 1,500-file `.venv` churn burst followed by a real decoy modification attack.
+    BurstThenAttack,
 }
 
 impl Scenario {
@@ -70,6 +76,9 @@ impl Scenario {
             Self::AgentExfil => "agent-exfil",
             Self::HeaderCorrupt => "header-corrupt",
             Self::BenignWorkloads => "benign-workloads",
+            Self::BenignCliQuoting => "benign-cli-quoting",
+            Self::BenignLoopback => "benign-loopback",
+            Self::BurstThenAttack => "burst-then-attack",
         }
     }
 }
@@ -233,6 +242,23 @@ fn run() -> Result<ExitCode, String> {
             phase4_scenarios::run_benign_workloads(&target, options.exfil_port)?;
             return Ok(ExitCode::SUCCESS);
         }
+        Scenario::BenignCliQuoting => {
+            phase4_scenarios::run_benign_cli_quoting(&target)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        Scenario::BenignLoopback => {
+            let Some(port) = options.exfil_port else {
+                eprintln!("[sim] --exfil-port is required for --scenario benign-loopback");
+                return Ok(ExitCode::from(EXIT_USAGE));
+            };
+            phase4_scenarios::run_benign_loopback(&target, port)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        Scenario::BurstThenAttack => {
+            phase4_scenarios::run_burst_then_attack(&target, options.run_seconds)?;
+            println!("[sim] NOT_FROZEN: burst-then-attack finished without being suspended");
+            return Ok(ExitCode::from(EXIT_NOT_FROZEN));
+        }
         Scenario::Encrypt | Scenario::Watchdog => {}
     }
 
@@ -389,9 +415,18 @@ where
                     "benign-workloads" | "benign_workloads" | "benignworkloads" => {
                         Scenario::BenignWorkloads
                     }
+                    "benign-cli-quoting" | "benign_cli_quoting" | "benigncliquoting" => {
+                        Scenario::BenignCliQuoting
+                    }
+                    "benign-loopback" | "benign_loopback" | "benignloopback" => {
+                        Scenario::BenignLoopback
+                    }
+                    "burst-then-attack" | "burst_then_attack" | "burstthenattack" => {
+                        Scenario::BurstThenAttack
+                    }
                     other => {
                         return Err(format!(
-                            "unknown scenario '{other}' (encrypt, watchdog, multi-spawn, read-canary, agent-exfil, header-corrupt, benign-workloads)"
+                            "unknown scenario '{other}' (encrypt, watchdog, multi-spawn, read-canary, agent-exfil, header-corrupt, benign-workloads, benign-cli-quoting, benign-loopback, burst-then-attack)"
                         ))
                     }
                 };
@@ -532,6 +567,9 @@ mod tests {
             ("agent-exfil", Scenario::AgentExfil),
             ("header-corrupt", Scenario::HeaderCorrupt),
             ("benign-workloads", Scenario::BenignWorkloads),
+            ("benign-cli-quoting", Scenario::BenignCliQuoting),
+            ("benign-loopback", Scenario::BenignLoopback),
+            ("burst-then-attack", Scenario::BurstThenAttack),
         ] {
             let options = parse_args(&["--mode", name]).expect("parse");
             assert_eq!(options.scenario, expected);

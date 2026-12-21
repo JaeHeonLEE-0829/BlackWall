@@ -3564,4 +3564,107 @@ mod tests {
         assert_eq!(reloaded.load_error(), None);
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    #[test]
+    fn allowlist_normalizes_verbatim_mixed_case_and_forward_slashes() {
+        let dir = temp_dir("allowlist-norm-edge");
+        let path = dir.join("allowlist.json");
+        let store = AllowlistStore::load(Some(path));
+        store
+            .add(AllowlistEntry::new(
+                r"C:\Tools\MyApp.exe",
+                None,
+                Some("norm edge test".to_string()),
+                100,
+            ))
+            .expect("add");
+
+        assert!(store.contains(Path::new(r"\\?\c:/tools/myapp.exe")));
+        assert!(store.contains(Path::new(r"C:\TOOLS\MYAPP.EXE")));
+        assert!(store
+            .check_at(Path::new(r"\\?\c:/tools/myapp.exe"), 200)
+            .bypasses());
+        assert!(store
+            .check_at(Path::new(r"C:\TOOLS\MYAPP.EXE"), 201)
+            .bypasses());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn allowlist_binary_swap_invalidates_bypass_and_counts_mismatch() {
+        let dir = temp_dir("allowlist-swap-edge");
+        let list_path = dir.join("allowlist.json");
+        let exe_path = dir.join("bw_allow_edge_tool.exe");
+        std::fs::write(&exe_path, b"original trusted binary bytes v1").expect("write v1");
+        let original_sha = crate::runtime::sha256_file(&exe_path).expect("sha v1");
+
+        let store = AllowlistStore::load(Some(list_path));
+        store
+            .add(AllowlistEntry::new(
+                exe_path.display().to_string(),
+                Some(original_sha.clone()),
+                None,
+                1_000,
+            ))
+            .expect("add");
+
+        let ok_verdict = store.check_at(&exe_path, 1_100);
+        assert!(matches!(ok_verdict, AllowlistMatch::Verified { .. }));
+        assert!(ok_verdict.bypasses());
+        assert_eq!(store.mismatch_count(), 0);
+
+        std::fs::write(&exe_path, b"replaced different binary bytes v2").expect("write v2");
+        let swapped_verdict = store.check_at(&exe_path, 1_100 + HASH_CACHE_TTL_MS + 10);
+        match swapped_verdict {
+            AllowlistMatch::HashMismatch { expected, actual } => {
+                assert_eq!(expected, original_sha);
+                assert_ne!(expected, actual);
+            }
+            other => panic!("expected HashMismatch after binary swap, got {other:?}"),
+        }
+        assert!(store.mismatch_count() >= 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn allowlist_external_reload_reports_added_and_removed_counts() {
+        let dir = temp_dir("allowlist-reload-edge");
+        let path = dir.join("allowlist.json");
+        let store = AllowlistStore::load(Some(path.clone()));
+        store
+            .add(AllowlistEntry::new(r"C:\Apps\keep.exe", None, None, 10))
+            .expect("add keep");
+
+        // External addition of one entry.
+        let added_doc = serde_json::json!({
+            "schema_version": 1,
+            "entries": [
+                { "image_path": r"C:\Apps\keep.exe", "added_at_ms": 10 },
+                { "image_path": r"C:\Apps\ext_added.exe", "added_at_ms": 20 }
+            ]
+        });
+        std::fs::write(&path, serde_json::to_vec(&added_doc).expect("json")).expect("write added");
+        let _ = store.check_at(Path::new(r"C:\Apps\other.exe"), 2_000);
+        let reloads_after_add = store.take_reload_notices();
+        assert!(
+            reloads_after_add
+                .iter()
+                .any(|r| r.added >= 1 && r.entries == 2),
+            "expected reload notice with added>=1, got {reloads_after_add:?}"
+        );
+
+        // External removal via remove_from_file.
+        assert!(remove_from_file(&path, Path::new(r"C:\Apps\ext_added.exe"))
+            .expect("remove")
+            .removed_something());
+        let _ = store.check_at(Path::new(r"C:\Apps\other.exe"), 4_000);
+        let reloads_after_remove = store.take_reload_notices();
+        assert!(
+            reloads_after_remove
+                .iter()
+                .any(|r| r.removed >= 1 && r.entries == 1),
+            "expected reload notice with removed>=1, got {reloads_after_remove:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
