@@ -6088,7 +6088,7 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
         # (1) multi-spawn: the parent spawns 3 workers; the whole tree is frozen together.
         $msOut = Join-Path $artifactsDir ("multispawn-stdout-" + $stamp + ".log")
         $msErr = Join-Path $artifactsDir ("multispawn-stderr-" + $stamp + ".log")
-        $msArgs = @("--target-dir", $SandboxDir, "--scenario", "multi-spawn", "--run-seconds", "20")
+        $msArgs = @("--target-dir", $SandboxDir, "--scenario", "multi-spawn", "--run-seconds", "12")
         Write-Summary ("[smoke] phase4 multi-spawn: " + $phase4SimExe + " " + ($msArgs -join " "))
         $script:simProcess = Start-Process -FilePath $phase4SimExe -ArgumentList (ConvertTo-ArgumentLine $msArgs) -PassThru -NoNewWindow -RedirectStandardOutput $msOut -RedirectStandardError $msErr
         if ($null -eq $script:simProcess) { throw "failed to start blackwall-sim (multi-spawn)" }
@@ -6097,7 +6097,7 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
         if (Test-Path $svcLog) { $msBefore = [string](Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue) }
         if ($null -eq $msBefore) { $msBefore = "" }
         $msFrozen = $false
-        $msDeadline = (Get-Date).AddSeconds(25)
+        $msDeadline = (Get-Date).AddSeconds(12)
         while ((Get-Date) -lt $msDeadline) {
             if ($script:simProcess.HasExited) { break }
             if (Test-Path $svcLog) {
@@ -6144,14 +6144,14 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
         Copy-Item -Path $simExe -Destination $phase4SimExe -Force
         $rcOut = Join-Path $artifactsDir ("readcanary-stdout-" + $stamp + ".log")
         $rcErr = Join-Path $artifactsDir ("readcanary-stderr-" + $stamp + ".log")
-        $rcArgs = @("--target-dir", $SandboxDir, "--scenario", "read-canary", "--run-seconds", "8")
+        $rcArgs = @("--target-dir", $SandboxDir, "--scenario", "read-canary", "--run-seconds", "4")
         Write-Summary ("[smoke] phase4 read-canary: " + $phase4SimExe + " " + ($rcArgs -join " "))
         $script:simProcess = Start-Process -FilePath $phase4SimExe -ArgumentList (ConvertTo-ArgumentLine $rcArgs) -PassThru -NoNewWindow -RedirectStandardOutput $rcOut -RedirectStandardError $rcErr
         if ($null -eq $script:simProcess) { throw "failed to start blackwall-sim (read-canary)" }
         $rcPid = $script:simProcess.Id
         if ($fltConnected) {
             $rcFrozen = $false
-            $rcDeadline = (Get-Date).AddSeconds(20)
+            $rcDeadline = (Get-Date).AddSeconds(10)
             while ((Get-Date) -lt $rcDeadline) {
                 if ($script:simProcess.HasExited) { break }
                 if (Test-Path $svcLog) {
@@ -6168,7 +6168,7 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
             $null = Invoke-Tray -TrayArgs @("--action", "terminate", "--pid", [string]$rcPid)
             if (-not $script:simProcess.HasExited) { Stop-Process -Id $rcPid -Force -ErrorAction SilentlyContinue }
         } else {
-            $rcExited = $script:simProcess.WaitForExit(30000)
+            $rcExited = $script:simProcess.WaitForExit(15000)
             $rcExit = -1
             if ($rcExited) { $script:simProcess.Refresh(); $rcExit = $script:simProcess.ExitCode }
             if (Test-Path $rcOut) { Show-LogTail -Path $rcOut }
@@ -6221,13 +6221,13 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
         Copy-Item -Path $simExe -Destination $phase4SimExe -Force
         $exfilOut = Join-Path $artifactsDir ("agentexfil-stdout-" + $stamp + ".log")
         $exfilErr = Join-Path $artifactsDir ("agentexfil-stderr-" + $stamp + ".log")
-        $exfilArgs = @("--target-dir", $SandboxDir, "--scenario", "agent-exfil", "--exfil-port", ([string]$exfilTestPort), "--run-seconds", "20")
+        $exfilArgs = @("--target-dir", $SandboxDir, "--scenario", "agent-exfil", "--exfil-port", ([string]$exfilTestPort), "--run-seconds", "12")
         Write-Summary ("[smoke] phase4 agent-exfil: " + $phase4SimExe + " " + ($exfilArgs -join " "))
         $script:simProcess = Start-Process -FilePath $phase4SimExe -ArgumentList (ConvertTo-ArgumentLine $exfilArgs) -PassThru -NoNewWindow -RedirectStandardOutput $exfilOut -RedirectStandardError $exfilErr
         if ($null -eq $script:simProcess) { throw "failed to start blackwall-sim (agent-exfil)" }
         $exfilPid = $script:simProcess.Id
         $exfilFrozen = $false
-        $exfilDeadline = (Get-Date).AddSeconds(30)
+        $exfilDeadline = (Get-Date).AddSeconds(14)
         while ((Get-Date) -lt $exfilDeadline) {
             if ($script:simProcess.HasExited) { break }
             if (Test-Path $svcLog) {
@@ -6257,13 +6257,13 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
         Copy-Item -Path $simExe -Destination $phase4SimExe -Force
         $hcOut = Join-Path $artifactsDir ("headercorrupt-stdout-" + $stamp + ".log")
         $hcErr = Join-Path $artifactsDir ("headercorrupt-stderr-" + $stamp + ".log")
-        $hcArgs = @("--target-dir", $SandboxDir, "--scenario", "header-corrupt", "--run-seconds", "20")
+        $hcArgs = @("--target-dir", $SandboxDir, "--scenario", "header-corrupt", "--run-seconds", "12")
         Write-Summary ("[smoke] phase4 header-corrupt: " + $phase4SimExe + " " + ($hcArgs -join " "))
         $script:simProcess = Start-Process -FilePath $phase4SimExe -ArgumentList (ConvertTo-ArgumentLine $hcArgs) -PassThru -NoNewWindow -RedirectStandardOutput $hcOut -RedirectStandardError $hcErr
         if ($null -eq $script:simProcess) { throw "failed to start blackwall-sim (header-corrupt)" }
         $hcPid = $script:simProcess.Id
         $hcFrozen = $false
-        $hcDeadline = (Get-Date).AddSeconds(30)
+        $hcDeadline = (Get-Date).AddSeconds(14)
         while ((Get-Date) -lt $hcDeadline) {
             if ($script:simProcess.HasExited) { break }
             if (Test-Path $svcLog) {

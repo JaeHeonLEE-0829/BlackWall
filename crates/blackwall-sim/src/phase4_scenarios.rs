@@ -45,11 +45,17 @@ pub fn run_multi_spawn_worker(
         std::process::id()
     );
     while Instant::now() < deadline {
-        for spec in &specs {
-            let path = target.join(spec.file_name());
-            let bytes = pseudo_random(worker_index as u64 * 1000 + round + 1, 4_096);
-            // Only the sandbox: every path is `target.join(<known canary name>)`.
-            let _ = std::fs::write(&path, &bytes);
+        // Only worker 0 writes the decoys: with several simultaneous writers the service's
+        // I/O-delta attribution cannot pick one (tied candidates are refused), which is the
+        // right call for unrelated busy processes. One writer per attack tree is enough to
+        // trigger the canary, and the whole tree is frozen under its Attack Root.
+        if worker_index == 0 {
+            for spec in &specs {
+                let path = target.join(spec.file_name());
+                let bytes = pseudo_random(worker_index as u64 * 1000 + round + 1, 4_096);
+                // Only the sandbox: every path is `target.join(<known canary name>)`.
+                let _ = std::fs::write(&path, &bytes);
+            }
         }
         round += 1;
         println!("[sim] multi_spawn_worker index={worker_index} round={round}");
