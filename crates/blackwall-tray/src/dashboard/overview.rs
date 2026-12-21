@@ -235,6 +235,17 @@ pub fn build_view_with(state: &TrayState, inputs: &DashboardInputs<'_>) -> Dashb
     let frozen = status
         .map(|snapshot| snapshot.frozen_processes.len())
         .unwrap_or(0);
+    // Issue #35: a record whose suspend failed and whose WFP block is the only containment.
+    let network_only = status
+        .map(|snapshot| {
+            snapshot
+                .frozen_processes
+                .iter()
+                .filter(|process| !process.suspended)
+                .count()
+        })
+        .unwrap_or(0);
+    let suspended = frozen.saturating_sub(network_only);
     // Hardening wave 18: a reply that left records out says so (`frozen_truncated`), so the
     // card must not present the shorter list as the whole incident.
     let truncated = status
@@ -247,10 +258,22 @@ pub fn build_view_with(state: &TrayState, inputs: &DashboardInputs<'_>) -> Dashb
             value: "서비스 연결 안 됨".to_string(),
             tone: Tone::Warn,
         }
-    } else if frozen > 0 {
+    } else if frozen > 0 && network_only == 0 {
         StatusRow {
             label: "보호 상태".to_string(),
             value: format!("보호 중 — 위협 {frozen}건 동결"),
+            tone: Tone::Bad,
+        }
+    } else if frozen > 0 && suspended == 0 {
+        StatusRow {
+            label: "보호 상태".to_string(),
+            value: format!("보호 중 — 위협 {network_only}건 네트워크 차단(동결 실패)"),
+            tone: Tone::Bad,
+        }
+    } else if frozen > 0 {
+        StatusRow {
+            label: "보호 상태".to_string(),
+            value: format!("보호 중 — 위협 {suspended}건 동결 · {network_only}건 네트워크 차단"),
             tone: Tone::Bad,
         }
     } else {
@@ -261,15 +284,22 @@ pub fn build_view_with(state: &TrayState, inputs: &DashboardInputs<'_>) -> Dashb
         }
     };
 
+    let frozen_value = if network_only == 0 {
+        if truncated > 0 {
+            format!("{frozen}건 (일부 생략 {truncated}건)")
+        } else {
+            format!("{frozen}건")
+        }
+    } else if suspended == 0 {
+        format!("{network_only}건 네트워크 차단(동결 실패)")
+    } else {
+        format!("{suspended}건 동결 · {network_only}건 네트워크 차단")
+    };
     let mut status_rows = vec![
         protection,
         StatusRow {
             label: "동결된 프로세스".to_string(),
-            value: if truncated > 0 {
-                format!("{frozen}건 (일부 생략 {truncated}건)")
-            } else {
-                format!("{frozen}건")
-            },
+            value: frozen_value,
             tone: if frozen > 0 { Tone::Bad } else { Tone::Good },
         },
         StatusRow {
@@ -335,7 +365,13 @@ pub fn build_view_with(state: &TrayState, inputs: &DashboardInputs<'_>) -> Dashb
             format!("dashboard:resume:{}", target_pid.unwrap_or(0)),
             // The banner names the process, so the action bar keeps the short label the
             // approved mockup shows; five buttons and a long image name do not fit in 880px.
-            "오탐: 재개".to_string(),
+            // An isolate-only record (issue #35) says what the same action does to it: lift
+            // the WFP block (there is nothing suspended to resume).
+            if target.is_some_and(|row| !row.suspended) {
+                "격리 해제".to_string()
+            } else {
+                "오탐: 재개".to_string()
+            },
             target.is_some() && state.connected,
             DashboardAction::Resume {
                 pid: target_pid.unwrap_or(0),
@@ -442,10 +478,15 @@ fn incidents_of(status: Option<&StatusSnapshot>) -> Vec<IncidentRow> {
                     pid: process.pid,
                     image: image_name(&process.image_path),
                     score: process.score,
-                    quarantine: incident::quarantine_dir_of(process.dump_path.as_deref())
-                        .map(|path| path.display().to_string()),
+                    // The service names the folder when it wrote an incident; older snapshots
+                    // only carry the dump path, whose parent is the folder (issue #35).
+                    quarantine: process.quarantine_dir.clone().or_else(|| {
+                        incident::quarantine_dir_of(process.dump_path.as_deref())
+                            .map(|path| path.display().to_string())
+                    }),
                     dump_path: process.dump_path.clone(),
                     frozen_at_ms: process.frozen_at_ms,
+                    suspended: process.suspended,
                 })
                 .collect()
         })
@@ -465,20 +506,33 @@ fn banner_for(row: &IncidentRow, incident: Option<&IncidentSummary>) -> ThreatBa
                 "{} — {} (PID {})",
                 if incident.frozen {
                     "위협 탐지 및 즉시 동결 완료"
+                } else if incident.network_isolated {
+                    "위협 탐지 — 동결 실패, 네트워크 차단"
                 } else {
                     "위협 탐지 — 동결 불완전"
                 },
                 row.image,
                 row.pid
             ),
-            detail: format!(
-                "점수 {} / {} · {} · {} · {}",
-                incident.score,
-                incident.severity_label(),
-                incident.signal_summary(),
-                incident.dump_label(),
-                incident.key_label()
-            ),
+            detail: if !incident.frozen && incident.network_isolated {
+                // Nothing was frozen, so there is no dump or key scan to report: say what
+                // actually contained the process (issue #35).
+                format!(
+                    "점수 {} / {} · {} · 아웃바운드 차단됨(동결 실패) · [격리 해제]로 차단을 풀 수 있습니다",
+                    incident.score,
+                    incident.severity_label(),
+                    incident.signal_summary()
+                )
+            } else {
+                format!(
+                    "점수 {} / {} · {} · {} · {}",
+                    incident.score,
+                    incident.severity_label(),
+                    incident.signal_summary(),
+                    incident.dump_label(),
+                    incident.key_label()
+                )
+            },
             badge: Badge::new(
                 incident.freeze_label(),
                 if incident.frozen {
@@ -499,7 +553,14 @@ fn banner_for(row: &IncidentRow, incident: Option<&IncidentSummary>) -> ThreatBa
             pid: row.pid,
             image: row.image.clone(),
             score: row.score,
-            headline: format!("위협 탐지 및 즉시 동결 — {} (PID {})", row.image, row.pid),
+            headline: if row.suspended {
+                format!("위협 탐지 및 즉시 동결 — {} (PID {})", row.image, row.pid)
+            } else {
+                format!(
+                    "위협 탐지 — 동결 실패, 네트워크 차단 — {} (PID {})",
+                    row.image, row.pid
+                )
+            },
             detail: format!(
                 "점수 {}{} · 상세 사건 기록(incident.json)을 읽지 못했습니다",
                 row.score,
@@ -508,7 +569,11 @@ fn banner_for(row: &IncidentRow, incident: Option<&IncidentSummary>) -> ThreatBa
                     .map(|_| " · 메모리 덤프 저장됨")
                     .unwrap_or("")
             ),
-            badge: Badge::new("동결됨", Tone::Bad),
+            badge: if row.suspended {
+                Badge::new("동결됨", Tone::Bad)
+            } else {
+                Badge::new("네트워크 차단", Tone::Warn)
+            },
             note: None,
         },
     }
@@ -918,6 +983,8 @@ mod tests {
             dump_path: Some(format!(
                 r"C:\ProgramData\BlackWall\Quarantine\inc_{frozen_at_ms}_{pid}\fast_rw_dump.bin"
             )),
+            quarantine_dir: None,
+            suspended: true,
         }
     }
 
@@ -1637,5 +1704,54 @@ mod tests {
             "the first tab shows what the wizard found: {}",
             button.label
         );
+    }
+
+    #[test]
+    fn an_isolate_only_response_enables_the_resume_button_and_says_it_was_not_frozen() {
+        // Issue #35: `NtSuspendProcess` failed on the attack root while the WFP block landed on
+        // the detected process. The old snapshot had `active_alerts: 1`, no records, and a
+        // disabled `[오탐: 재개]` — the block could only be lifted by restarting the service.
+        let mut isolated = frozen(22412, 100, 1_500);
+        isolated.image_path = r"D:\Maple\NxOverlay\DwarfAxe.exe".to_string();
+        isolated.dump_path = None;
+        isolated.quarantine_dir =
+            Some(r"C:\ProgramData\BlackWall\Quarantine\inc_1500_22412".to_string());
+        isolated.suspended = false;
+
+        let view = build_view(&connected(status(vec![isolated], false)));
+        assert_eq!(view.incidents.len(), 1);
+        assert_eq!(view.incidents[0].image, "DwarfAxe.exe");
+        assert_eq!(
+            view.incidents[0].quarantine_dir().as_deref(),
+            Some(r"C:\ProgramData\BlackWall\Quarantine\inc_1500_22412")
+        );
+        assert!(view.status_rows[0].value.contains("동결 실패"));
+        assert!(view.status_rows[1].value.contains("네트워크 차단"));
+
+        let banner = view.banner.as_ref().expect("banner");
+        assert_eq!(banner.badge.text, "네트워크 차단");
+        assert!(
+            banner.headline.contains("동결 실패, 네트워크 차단"),
+            "{}",
+            banner.headline
+        );
+
+        let text = view.render_text();
+        assert!(
+            text.contains("button id=dashboard:resume:22412 enabled=true label=격리 해제"),
+            "{text}"
+        );
+        assert!(
+            text.contains("button id=dashboard:terminate:22412 enabled=true"),
+            "{text}"
+        );
+        let action = action_for("dashboard:resume:22412", &view.buttons).expect("resume");
+        assert_eq!(action, DashboardAction::Resume { pid: 22412 });
+        match action.to_user_action() {
+            Some(blackwall_core::ipc::UserAction::FalsePositiveResume { pid, .. }) => {
+                assert_eq!(pid, 22412, "the same action lifts the WFP block");
+            }
+            other => panic!("expected FalsePositiveResume, got {other:?}"),
+        }
     }
 }

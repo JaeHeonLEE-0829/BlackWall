@@ -220,6 +220,9 @@
 | [KH-198](#safetensors-헤더는-byte8이-여는-중괄호인지만-본다-공백-허용--헤더-파괴는-매직-소실과-첫-4k-엔트로피-72-동시-충족일-때만-1회-기록) | Safetensors 헤더는 byte[8]이 여는 중괄호인지만 본다(공백 허용) — HeaderDestruction은 매직 소실과 첫 4 KiB 엔트로피 ≥ 7.2 동시 충족일 때만 1회 기록 | `crates/blackwall-core/src/high_entropy.rs`, `crates/blackwall-svc/src/{runtime.rs,etw.rs}` | `#security` `#rust` `#etw` | 2026-12-21 |
 | [KH-199](#무재부팅-원클릭-exe는-cscexe로-만든-c-5-런처가-내장-msi를-풀어-트레이minifilter서비스-순으로-내리고-rebootreallysuppress로-msiexec한-뒤-explorerexe로-트레이를-되살린다) | 무재부팅 원클릭 `.exe`는 `csc.exe`로 만든 C# 5 런처가 내장 MSI를 풀어 트레이→minifilter→서비스 순으로 내리고 `REBOOT=ReallySuppress`로 msiexec한 뒤 `explorer.exe`로 트레이를 되살린다 | `installer/{inplace-launcher.cs,build-exe.ps1,BlackWall.wxs}`, `docs/release-workflow-template.yml` | `#tooling` `#windows-api` `#updater` | 2026-12-21 |
 | [KH-200](#phase-4-시뮬레이터-스모크는-드라이버-유무로-read-canary를-분기하고-etw-드레인-틱보다-긴-대기를-둬야-헤더-캡처가-이긴다) | Phase 4 시뮬레이터 스모크는 드라이버 유무로 read-canary를 분기하고, ETW 드레인 틱보다 긴 대기를 둬야 헤더 캡처가 이긴다 | `crates/blackwall-sim/src/{main.rs,phase4_scenarios.rs}`, `scripts/ci-smoke-windows.ps1` | `#tooling` `#vm-test` `#etw` | 2026-12-21 |
+| [KH-201](#kh-201-kernel-file-cleanupclose로-fileobjecttracker-엔트리를-evict하고-namecreate의-filekey를-fileobject로-쓰지-마라--dwarfaxe-오탐) | `Kernel-File` `Cleanup`/`Close`로 `FileObjectTracker` 엔트리를 evict하고 `NameCreate`의 `FileKey`를 `FileObject`로 쓰지 마라 — DwarfAxe 오탐 | `crates/blackwall-svc/src/etw.rs` | `#etw` `#windows-api` `#security` | 2026-12-21 |
+| [KH-202](#kh-202-etw-카나리-터치의-이중-가드--배포된-카나리의-결정적-바이트와-비교해-변하지-않았음을-증명할-때만-무시하라) | ETW 카나리 터치의 이중 가드 — 배포된 카나리의 결정적 바이트와 비교해 "변하지 않음"을 증명할 때만 무시하라 | `crates/blackwall-svc/src/canary_guard.rs`, `main.rs` | `#etw` `#security` | 2026-12-21 |
+| [KH-203](#kh-203-동결-실패--wfp-차단-단독도-격리-상태로-기록하고-해제-버튼을-열어라--fully_frozen만으로-산출물을-가르지-마라) | 동결 실패 + WFP 차단 단독도 격리 상태로 기록하고 해제 버튼을 열어라 — `fully_frozen`만으로 산출물을 가르지 마라 | `crates/blackwall-core/src/pipeline.rs`, `crates/blackwall-svc/src/runtime.rs`, `crates/blackwall-core/src/ipc.rs`, `crates/blackwall-tray/src/{model.rs,dashboard/overview.rs}` | `#windows-api` `#wfp` `#ui` | 2026-12-21 |
 
 ---
 
@@ -3005,3 +3008,44 @@
   - **UTF-16 검사 정렬**: 컴파일된 .NET exe의 사용자 문자열 힙은 홀수 오프셋에서 시작할 수 있어 `Encoding.Unicode.GetString(bytes)` 한 번으로는 못 찾는다. 오프셋 0과 1 두 정렬로 디코드해 찾는다. `csc.exe`(Framework 4.x)는 C# 5만 받는다.
   - **드라이버 `BW_POLICY_BYTES` 재정의 금지**: 헤더에 기존 레거시 매크로가 있으므로 Phase 4 크기는 `BW_POLICY_PHASE4_BYTES`(1884)로 새 이름을 쓴다. 재정의하면 `C_ASSERT(sizeof(BW_POLICY)==BW_POLICY_BYTES)`가 음수 첨자로 깨진다. `blackwall_comm.c`의 풀 할당·`InputBufferLength` 상한은 `BW_POLICY_PHASE4_BYTES`를 쓴다.
 - **재발 방지 주의사항**: 새 doctor 검사를 추가하면 `doctor.rs`·`support_bundle.rs` 테스트뿐 아니라 `ci-smoke-windows.ps1`의 고정 개수(`checks=16`)·필수 id 목록도 함께 고쳐야 한다. 시뮬레이터-서비스 이벤트 경합은 이벤트가 드레인될 시간(350 ms)을 두거나 서비스 쪽에서 인정하는 순서를 고정해야 한다. `windows-latest`에서 드라이버가 필요한 검증은 반드시 드라이버 없음 분기를 정상 경로로 가져야 한다.
+
+### [KH-201] `Kernel-File` `Cleanup`/`Close`로 `FileObjectTracker` 엔트리를 evict하고 `NameCreate`의 `FileKey`를 `FileObject`로 쓰지 마라 — DwarfAxe 오탐
+
+- **작성일**: 2026-12-21
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/etw.rs` (`FileObjectTracker`, `CanaryFileObjects`, `admit_to_queue`, `windows_impl::decode`)
+- **태그**: `#etw` `#windows-api` `#security`
+- **상황 / 증상**: 이슈 #35 — 실기 1.3.0에서 정식 서명된 `DwarfAxe.exe`(메이플스토리 오버레이)의 일반 파일 쓰기가 카나리 `zzz_bw_canary_03.pdf` 수정(`etw_canary_write pid=22412 path=\Device\HarddiskVolume2\ProgramData\BlackWall\Protected\zzz_bw_canary_03.pdf operation=write`)으로 오탐되어 점수 100·WFP 차단됐다. 같은 로그에서 System(pid 4) 1,792건·brave.exe 113건도 같은 카나리에 오귀속됐고, 카나리의 `LastWriteTime`은 이틀 전 그대로였다.
+- **원인**: ① `is_consumed_event`가 `Close`(14)를 드롭해 `FileObjectTracker` 엔트리가 5분 TTL까지 남았다. Windows는 `FILE_OBJECT` 메모리를 풀에 반납하고 다음 open에 같은 주소를 재할당하므로, 재할당된 주소를 쓰는 다른 프로세스의 `Write`(16)가 옛 경로(카나리)로 resolve됐다. ② `NameCreate`(10)/`NameDelete`(11) 페이로드는 `FileKey`(파일 **이름**의 핸들, PerfView 주석: "a handle that represents a file NAME (not an open file)")만 싣는데, 디코더가 `FileObject`가 없으면 `FileKey`를 `file_object`로 대체해 `op=Create`와 함께 tracker에 넣었다 — `Write`의 `FILE_OBJECT`와 다른 값 스페이스가 같은 표에 섞였다. ③ `FILE_OBJECT` 주소를 다시 쓸 때 `order`에 옛 슬롯이 남아 살아 있는 엔트리를 먼저 축출하는 중복 슬롯 문제(다른 구현의 리뷰에서 지적된 함정)도 `remove`가 `order`를 정리하도록 막았다.
+- **검증된 해결책**:
+  - `FILE_CLEANUP_ID = 13`·`FILE_CLOSE_ID = 14`를 `is_consumed_event`에 포함. `decode_record`는 둘 다 `KernelEvent::FileObjectReleased { file_object }`로 디코드하고 `EtwProcessor::on_event`가 `tracker.remove(object)` 후 `EtwOutcome::Ignored("file_object_released")`. `Cleanup`(마지막 핸들 닫힘)이 보통 먼저 오고 `Close`(마지막 참조 해제, IRP_MJ_CLOSE)가 뒤따른다 — 둘 중 먼저 오는 것이 지우고 다른 하나는 no-op(PerfView 실시간 세션도 `FileIOCleanup`에서 `Remove(data.FileObject)`를 한다). `Kernel-File`의 `Write`는 발행 스레드가 `NtWriteFile`에서 이벤트를 남기고 핸들이 열려 있는 동안이므로, 핸들이 닫힌 뒤의 캐시 매니저 페이징 쓰기(pid 4)는 작성자가 아니다 — 그게 오히려 소음이었다.
+  - **큐 예산**: `Close`/`Cleanup`은 기계 전체에서 초당 수천 건이다. 전부 큐(8,192)에 넣으면 `Create`/`Write` 레코드를 밀어낸다. `CanaryFileObjects`(상한 1,024, FIFO)를 콜백과 프로세서가 공유해, 콜백이 `Create`(12)의 `FileName`이 `canary::is_canary_path`일 때만 그 `FileObject`를 기억하고 `Cleanup`/`Close`는 `claim(object)`가 참일 때(그 객체의 첫 해제)만 큐로 보낸다(`admit_to_queue`). `Cleanup`/`Close`의 스키마 조회는 `FileObject` 한 필드만 파싱하고, 일반 파일의 close는 큐 슬롯을 쓰지 않는다.
+  - `NameCreate`/`NameDelete` 디코드 결과는 `file_object: None`(FileKey를 FileObject 자리에 넣지 않는다). `FileObjectTracker::remove`는 `order.retain`으로 같은 키의 옛 슬롯을 지워 재사용 주소가 다시 insert돼도 라이브 엔트리가 먼저 축출되지 않게 하고, 단위 테스트 `an_evicted_file_object_can_be_tracked_again_without_duplicating_its_order_slot`로 고정.
+- **재발 방지 주의사항**: 포인터/핸들 주소로 커널 객체를 추적하는 표는 반드시 **해제 이벤트에서 evict**해야 한다. TTL은 해제를 대신하지 못한다. 서로 다른 식별자(`FileObject` vs `FileKey`)를 같은 키 공간에 넣지 마라. 고빈도 해제 이벤트를 소비할 때는 관심 객체만 통과시키는 필터를 큐 앞에 둬야 다른 탐지 레코드가 굶지 않는다. 같은 함정을 피하려면 이벤트 13/14를 켜는 키워드(`FILEIO 0x20`)가 이미 세션에 포함돼 있어야 한다.
+
+### [KH-202] ETW 카나리 터치의 이중 가드 — 배포된 카나리의 결정적 바이트와 비교해 "변하지 않음"을 증명할 때만 무시하라
+
+- **작성일**: 2026-12-21
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/canary_guard.rs` (신규), `crates/blackwall-svc/src/main.rs`(ETW 드레인 루프)
+- **태그**: `#etw` `#security`
+- **상황 / 증상**: 이슈 #35의 핵심 증거 — ETW가 `etw_canary_write`를 찍었는데 카나리 파일은 전혀 바뀌지 않았다. tracker 수정만으로는 그 순간의 실제 파일 상태와 교차 검증하지 않으므로, 다른 경로(큐 드롭으로 Close 레코드 소실, 5분 TTL 사이의 오래된 엔트리 등)로 같은 오탐이 남을 수 있다.
+- **원인 / 전제**: 카나리 4종은 `canary::generate_content(spec)`이 이름(`CanarySpec`)만으로 **결정적**으로 만드는 8 KiB 문서다. 그래서 "변했는가"는 기준 스냅샷 없이 파일 바이트를 다시 계산해 비교하는 것만으로 증명된다.
+- **검증된 해결책**: `canary_guard::verify_canary_change(path) -> CanaryState::{Changed(reason), Pristine, Unverifiable(reason)}`.
+  - 경로는 `runtime::dos_path`로 NT 장치 경로를 드라이브 경로로 바꿔 읽고, 파일 이름이 정규 카나리(`CanarySpec::parse`)일 때만 기대 바이트를 만든다.
+  - `symlink_metadata` → 링크(`replaced_by_link`)·없음(`missing` = 삭제/이름 변경)·길이 다름(`size_changed` = 시뮬레이터의 truncate 후 12 KiB 쓰기) → `Changed`. 길이가 같을 때만 `take(expected.len()+1)`로 상한을 두고 읽어 바이트 비교 → 다르면 `content_changed`, 같으면 `Pristine`.
+  - `Unverifiable`(정규 이름이 아닌 `.locked` 쌍둥이, 열기/읽기 실패)는 **탐지를 유지**한다. "변하지 않음을 증명한 경우에만 무시"다 — 놓친 공격이 여분의 경고보다 비싸다.
+  - `main.rs`의 ETW 드레인에서 `EtwOutcome::CanaryTouched`가 나오면 `canary_guard::is_pristine_decoy(&path)`일 때만 `etw_canary_write_unconfirmed`(reason=decoy_pristine)를 남기고 `continue` — `etw_canary_writes` 카운터·스코어러·대응은 건드리지 않는다. 실제 수정(시뮬레이터·실제 랜섬웨어)은 바이트가 다르므로 기존처럼 `etw_canary_write`와 동결로 이어진다. minifilter(`flt_canary_blocked`)는 쓰기가 디스크에 닿기 전에 차단될 수 있어 이 가드를 적용하지 않는다(별도 경로).
+  - 단위 테스트: 손대지 않은 카나리 Pristine, truncate/성장 `size_changed`, 같은 크기 1바이트 변경 `content_changed`, 삭제 `missing`, `.locked` 쌍둥이 Unverifiable, 심볼릭 링크 `replaced_by_link`.
+- **재발 방지 주의사항**: 카나리 내용/크기를 바꾸는 배포·자가치유가 생기면 이 기대치도 함께 바뀐다. `generate_content`의 결정성(같은 `CanarySpec`이면 같은 바이트)을 깨지 마라. 진단 로그의 `etw_canary_write_unconfirmed`가 늘면 tracker evict 경로(큐 드롭 등)를 먼저 의심하라.
+
+### [KH-203] 동결 실패 + WFP 차단 단독도 격리 상태로 기록하고 해제 버튼을 열어라 — `fully_frozen`만으로 산출물을 가르지 마라
+
+- **작성일**: 2026-12-21
+- **관련 크레이트/파일**: `crates/blackwall-core/src/pipeline.rs` (`ResponseOutcome::network_isolated`·`isolated_without_freeze`), `crates/blackwall-svc/src/runtime.rs` (`FrozenRecord::suspended`, `isolated`), `crates/blackwall-core/src/ipc.rs` (`FrozenProcess::{quarantine_dir, suspended}`), `crates/blackwall-tray/src/{model.rs,notify.rs,dashboard/overview.rs,dashboard/incident.rs}`
+- **태그**: `#windows-api` `#wfp` `#ui`
+- **상황 / 증상**: 이슈 #35의 두 번째 결함 — `attack_root`(MapleStory.exe, 18196)의 `NtSuspendProcess`가 `0xc0000022`(보호 프로세스)로 실패하고 감지 대상(DwarfAxe.exe, 22412)의 WFP 아웃바운드 차단(`isolate=27ms`)은 성공했다. 그런데 `pipeline.respond`는 `quarantine_dir`을 `if root_suspended` 아래에서만 만들었고 `runtime.respond_critical`은 `response.fully_frozen`일 때만 `FrozenRecord`를 남겨, 상태가 `active_alerts: 1 · frozen_processes: [] · incident none`이 됐다. 대시보드 `[오탐: 재개]`는 `frozen_processes`의 최신 항목이 있어야 활성화되므로 눌리지 않았고, **서비스 재시작(`Restart-Service BlackWall`) 외에 WFP 차단을 풀 방법이 없었다**. 게임은 인게임 경매장 접속 불가 상태로 남았다.
+- **원인**: "대응이 일어났다"를 하드코딩된 `root_suspended` 하나로 판정한 것. `IsolateNetwork { ok: true }`도 실제 격리이고, 드로잉·격리 폴더·사용자 해제 경로가 모두 동결 플래그에 묶여 있었다.
+- **검증된 해결책**:
+  - `pipeline.rs`: `IsolateNetwork { ok: true }`(pid == alert.pid)면 `root_suspended || isolated`에서 격리 폴더를 만들고 `incident.json`을 쓰게 했다(덤프는 여전히 `root_suspended`일 때만, 아니면 `DumpSkipped`; 둘 다 실패하면 폴더 없음). `ResponseOutcome::network_isolated()`·`isolated_without_freeze()` 추가. `incident.json`은 `frozen:false`·`suspended_pids:[]`·`response_steps`에 `suspend:18196:fail`·`isolate:22412:ok`·`dump_skipped:…`로 정직하게 남는다.
+  - `runtime.rs`: `FrozenRecord.suspended: bool`과 `Runtime.isolated: HashSet<u32>`를 추가. 동결이면 `frozen`에, 격리 단독이면 `isolated`에 넣고 둘 다 레코드를 push한다. `prune_stale`은 `frozen || isolated` 레코드를 유지한다(예전 `retain`은 격리 단독 레코드를 곧바로 지웠다). `status_snapshot`은 `FrozenProcess { dump_path, quarantine_dir, suspended }`를 싣는다. SQLite `action_taken`은 `ISOLATED_ONLY`. `false_positive_resume`은 레코드가 `suspended:false`면 `resume`을 부르지 않고(`resume:<pid>:skipped(not_suspended)`) `unblock_process(pid)`로 WFP 필터를 지우며 `isolated`에서도 뺀다. `shutdown`도 `isolated`의 `unblock_process`를 불러 종료 시 차단이 남지 않는다.
+  - IPC/트레이: `FrozenProcess`에 `serde(default)` 필드 `quarantine_dir`·`suspended`(`default_true`, 정상 동결은 JSON에 `suspended`를 쓰지 않아 이전 서비스와 호환). 트레이는 `suspended:false` 항목을 "동결"이 아니라 "네트워크 차단(동결 실패)"로 말하고(메뉴 `[오탐: 격리 해제]`, 상태줄·배너·배지·풍선), 대시보드 버튼은 같은 `dashboard:resume:<pid>` ID로 라벨만 `격리 해제`로 바꿔 활성화한다(같은 `FalsePositiveResume` IPC — 격리 해제가 곧 같은 액션). `incident.rs`는 `response_steps`의 `isolate:<pid>:ok`로 `network_isolated`를 계산해 `freeze_label` "네트워크 차단", 배너 "위협 탐지 — 동결 실패, 네트워크 차단"으로 표시하고, `dump_path` 없이도 `quarantine_dir`로 `incident.json`을 읽는다.
+- **재발 방지 주의사항**: 대응 단계의 결과(동결·격리·덤프)는 각각 따로 기록하고 사용자에게 노출하라. 기존 테스트 `a_failed_suspend_is_attempted_only_once_per_process`는 "기록 0건"을 기대했는데, 이제 격리가 성공했으면 1건(`suspended:false`)이 맞다. `fit_status_frame`의 경로 축약에 `quarantine_dir`도 포함시켰다.

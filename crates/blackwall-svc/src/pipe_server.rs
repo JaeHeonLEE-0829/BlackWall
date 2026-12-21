@@ -1650,6 +1650,8 @@ mod tests {
                     score: 100,
                     frozen_at_ms: 1,
                     dump_path: None,
+                    quarantine_dir: None,
+                    suspended: true,
                 }],
                 active_alerts: 1,
                 watched_directories: vec![r"C:\BlackWallSandbox".to_string()],
@@ -1728,6 +1730,8 @@ mod tests {
                         score: 100,
                         frozen_at_ms: 1,
                         dump_path: None,
+                        quarantine_dir: None,
+                        suspended: true,
                     })
                     .collect(),
                 active_alerts: self.records as u32,

@@ -204,6 +204,12 @@ pub struct IncidentSummary {
     pub latency_ms: u64,
     /// Whether the process tree was fully suspended.
     pub frozen: bool,
+    /// `true` when the response's `isolate:{pid}:ok` step blocked outbound traffic (WFP).
+    ///
+    /// Issue #35: a protected process cannot be suspended but its network block can land.
+    /// The incident then reads `frozen: false` while the block is real and the user can lift
+    /// it — the banner must say that, not "부분 동결".
+    pub network_isolated: bool,
     /// How many processes were suspended.
     pub suspended: usize,
     /// Signals that scored the process.
@@ -246,6 +252,9 @@ impl IncidentSummary {
     pub fn freeze_label(&self) -> &'static str {
         if self.frozen {
             "동결됨"
+        } else if self.network_isolated {
+            // The suspend failed but the WFP block is in place (issue #35).
+            "네트워크 차단"
         } else {
             "부분 동결"
         }
@@ -301,8 +310,14 @@ impl IncidentSummary {
         if self.signals.is_empty() {
             return None;
         }
+        let label = if self.frozen || !self.network_isolated {
+            "동결 근거"
+        } else {
+            // Nothing was frozen; the score justified a network block instead (issue #35).
+            "차단 근거"
+        };
         Some(format!(
-            "동결 근거: {} (점수 {})",
+            "{label}: {} (점수 {})",
             self.signal_summary(),
             self.score
         ))
@@ -377,7 +392,14 @@ pub fn parent_dir(path: &str) -> Option<PathBuf> {
 /// Reads the incident of the newest freeze in `state`.
 pub fn for_state(state: &TrayState) -> Option<IncidentSummary> {
     let process = state.recent_freeze()?;
-    let dir = quarantine_dir_of(process.dump_path.as_deref())?;
+    // The snapshot names the incident folder directly when the service wrote one (issue #35: an
+    // isolate-only response has no dump path to derive it from); older snapshots only carry
+    // the dump path, so its parent is still the fallback.
+    let dir = process
+        .quarantine_dir
+        .as_deref()
+        .map(PathBuf::from)
+        .or_else(|| quarantine_dir_of(process.dump_path.as_deref()))?;
     read(&dir).ok()
 }
 
@@ -410,6 +432,10 @@ pub fn parse(text: &str) -> Result<IncidentSummary, String> {
         frozen_at_ms: document.generated_at_ms,
         latency_ms: document.latency_ms,
         frozen: document.frozen,
+        network_isolated: document
+            .response_steps
+            .iter()
+            .any(|step| step.starts_with("isolate:") && step.ends_with(":ok")),
         suspended: document.suspended_pids.len(),
         signals: document
             .signals
@@ -952,6 +978,8 @@ mod tests {
                 frozen_at_ms: 1,
                 // A path that no incident file sits next to: the reader must say so.
                 dump_path: Some("C:\\definitely\\not\\here\\fast_rw_dump.bin".to_string()),
+                quarantine_dir: None,
+                suspended: true,
             }],
             active_alerts: 1,
             watched_directories: Vec::new(),
@@ -1035,5 +1063,58 @@ mod tests {
         let row = incident.allowlist.as_ref().expect("allowlist row");
         assert!(!row.is_hash_mismatch());
         assert_eq!(row.headline(), "서비스가 쓴 설명");
+    }
+
+    #[test]
+    fn an_isolate_only_incident_is_not_called_partly_frozen() {
+        // Issue #35: the incident of a suspend that failed on a protected attack root while
+        // the WFP block landed on the detected process.
+        let document = r#"{
+            "schema_version": 1,
+            "event_id": "1766330977416-22412",
+            "pid": 22412,
+            "group_id": 18196,
+            "image_path": "D:\\Maple\\NxOverlay\\DwarfAxe.exe",
+            "score": 100,
+            "severity": "critical",
+            "signals": [{"code": "canary_modify", "weight": 100, "occurrences": 1, "first_seen_ms": 1}],
+            "detected_at_ms": 1766330977416,
+            "generated_at_ms": 1766330977531,
+            "frozen": false,
+            "suspended_pids": [],
+            "terminated": false,
+            "latency_ms": 115,
+            "quarantine_dir": "C:\\ProgramData\\BlackWall\\Quarantine\\1766330977416_22412",
+            "response_steps": [
+                "tree:[18196, 22412]",
+                "suspend:18196:fail",
+                "isolate:22412:ok",
+                "dump_skipped:22412:process still running; §Suspend failed, not dumping live RAM"
+            ],
+            "errors": ["NtSuspendProcess failed: pid:18196: NTSTATUS 0xc0000022"]
+        }"#;
+        let incident = parse(document).expect("parse");
+        assert!(!incident.frozen);
+        assert!(incident.network_isolated);
+        assert_eq!(incident.freeze_label(), "네트워크 차단");
+        let why = incident.why_line().expect("a reason");
+        assert!(why.starts_with("차단 근거"), "{why}");
+        assert!(
+            incident
+                .steps
+                .iter()
+                .any(|step| step.raw == "isolate:22412:ok" && step.ok),
+            "the block is a successful step"
+        );
+        assert!(
+            incident
+                .steps
+                .iter()
+                .any(|step| step.raw.starts_with("suspend:18196:fail") && !step.ok),
+            "the failed suspend stays visible"
+        );
+        // An old incident without an isolate step keeps the old wording.
+        let old = parse(&SAMPLE.replace("isolate:14820:ok", "isolate:14820:fail")).expect("parse");
+        assert!(!old.network_isolated);
     }
 }

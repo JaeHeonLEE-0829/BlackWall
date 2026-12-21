@@ -145,6 +145,23 @@ impl ResponseOutcome {
             })
             .collect()
     }
+
+    /// `true` when the process image's outbound traffic was really blocked (WFP).
+    ///
+    /// Issue #35: the suspend of a protected process (`NtSuspendProcess` → `0xc0000022`)
+    /// can fail while the network block still succeeds. That isolation is a containment the
+    /// user has to be able to see and lift, so it is reported on its own rather than being
+    /// hidden behind `fully_frozen`.
+    pub fn network_isolated(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|step| matches!(step, ResponseStep::IsolateNetwork { ok: true, .. }))
+    }
+
+    /// `true` when nothing was suspended **and** the network block is the only containment.
+    pub fn isolated_without_freeze(&self) -> bool {
+        !self.fully_frozen && self.network_isolated()
+    }
 }
 
 /// Runs the Phase 1 responder against any [`ProcessControl`] / [`NetworkIsolator`].
@@ -341,12 +358,24 @@ impl<C: ProcessControl, N: NetworkIsolator> DefenderPipeline<C, N> {
             }
         }
         let isolate_ms = isolate_started.elapsed().as_millis() as u64;
+        // Issue #35: a suspend that failed (`0xc0000022` on a protected game process) left
+        // the WFP block as the only containment, and the quarantine folder used to exist only
+        // `if root_suspended` — so no `incident.json`, nothing the tray could list and no
+        // `[오탐: 재개]` to lift the block without a service restart. The record of the response
+        // follows the containment: a network block that really landed gets its own incident
+        // folder (with no dump — the process is still running).
+        let isolated = steps.iter().any(|step| {
+            matches!(
+                step,
+                ResponseStep::IsolateNetwork { pid, ok: true } if *pid == alert.pid
+            )
+        });
 
         let mut dump = None;
         let mut quarantine_dir = None;
         let mut quarantine_ms = 0u64;
         let mut dump_ms = 0u64;
-        if root_suspended {
+        if root_suspended || isolated {
             let dir = self
                 .quarantine_root
                 .join(format!("{}_{}", alert.detected_at_ms, alert.pid));
@@ -368,62 +397,72 @@ impl<C: ProcessControl, N: NetworkIsolator> DefenderPipeline<C, N> {
                 }
             }
             quarantine_ms = quarantine_started.elapsed().as_millis() as u64;
-            let dump_started = Instant::now();
-            let dumped = self.control.dump_private_readwrite(root, &dir);
-            dump_ms = dump_started.elapsed().as_millis() as u64;
-            match dumped {
-                Ok(report) => {
-                    steps.push(ResponseStep::Dump {
-                        pid: alert.pid,
-                        path: report.path.clone(),
-                        bytes: report.bytes_written,
-                    });
-                    quarantine_dir = Some(dir.clone());
-                    dump = Some(report);
-                }
-                Err(err) => {
-                    steps.push(ResponseStep::Failed {
-                        stage: "dump",
-                        detail: err.to_string(),
-                    });
-                    errors.push(err.to_string());
-                }
-            }
-            // Second (and last) dump: the Attack Root, when it is a different process from
-            // the primary offender. Capped at two dumps per incident so disk and latency stay
-            // bounded (Task 4-1.3); written into its own sub-directory so the primary
-            // `fast_rw_dump.bin` (which the key scan and the recovery wizard read) is intact.
-            if attack_root != root && root_suspended && suspended.contains(&attack_root.as_u32()) {
-                let attack_dir = dir.join(format!("attack_root_{}", attack_root.as_u32()));
-                let attack_started = Instant::now();
-                if let Err(err) = std::fs::create_dir_all(&attack_dir) {
-                    steps.push(ResponseStep::Failed {
-                        stage: "dump_attack_root",
-                        detail: err.to_string(),
-                    });
-                    errors.push(err.to_string());
-                }
-                match self
-                    .control
-                    .dump_private_readwrite(attack_root, &attack_dir)
-                {
+            if root_suspended {
+                let dump_started = Instant::now();
+                let dumped = self.control.dump_private_readwrite(root, &dir);
+                dump_ms = dump_started.elapsed().as_millis() as u64;
+                match dumped {
                     Ok(report) => {
-                        dump_ms += attack_started.elapsed().as_millis() as u64;
                         steps.push(ResponseStep::Dump {
-                            pid: attack_root.as_u32(),
+                            pid: alert.pid,
                             path: report.path.clone(),
                             bytes: report.bytes_written,
                         });
+                        quarantine_dir = Some(dir.clone());
+                        dump = Some(report);
                     }
                     Err(err) => {
-                        dump_ms += attack_started.elapsed().as_millis() as u64;
+                        steps.push(ResponseStep::Failed {
+                            stage: "dump",
+                            detail: err.to_string(),
+                        });
+                        errors.push(err.to_string());
+                    }
+                }
+                // Second (and last) dump: the Attack Root, when it is a different process from
+                // the primary offender. Capped at two dumps per incident so disk and latency stay
+                // bounded (Task 4-1.3); written into its own sub-directory so the primary
+                // `fast_rw_dump.bin` (which the key scan and the recovery wizard read) is intact.
+                if attack_root != root
+                    && root_suspended
+                    && suspended.contains(&attack_root.as_u32())
+                {
+                    let attack_dir = dir.join(format!("attack_root_{}", attack_root.as_u32()));
+                    let attack_started = Instant::now();
+                    if let Err(err) = std::fs::create_dir_all(&attack_dir) {
                         steps.push(ResponseStep::Failed {
                             stage: "dump_attack_root",
                             detail: err.to_string(),
                         });
                         errors.push(err.to_string());
                     }
+                    match self
+                        .control
+                        .dump_private_readwrite(attack_root, &attack_dir)
+                    {
+                        Ok(report) => {
+                            dump_ms += attack_started.elapsed().as_millis() as u64;
+                            steps.push(ResponseStep::Dump {
+                                pid: attack_root.as_u32(),
+                                path: report.path.clone(),
+                                bytes: report.bytes_written,
+                            });
+                        }
+                        Err(err) => {
+                            dump_ms += attack_started.elapsed().as_millis() as u64;
+                            steps.push(ResponseStep::Failed {
+                                stage: "dump_attack_root",
+                                detail: err.to_string(),
+                            });
+                            errors.push(err.to_string());
+                        }
+                    }
                 }
+            } else {
+                steps.push(ResponseStep::DumpSkipped {
+                    pid: alert.pid,
+                    reason: "process still running; §Suspend failed, not dumping live RAM",
+                });
             }
         } else {
             steps.push(ResponseStep::DumpSkipped {
@@ -926,5 +965,108 @@ mod tests {
         assert_eq!(suspends, vec![10, 11, 12], "pass 2 closes the spawn race");
         assert!(outcome.frozen_lineage.iter().any(|member| member.pid == 12));
         std::fs::remove_dir_all(&root_dir).ok();
+    }
+
+    #[test]
+    fn a_failed_suspend_with_a_successful_network_block_still_keeps_an_incident_folder() {
+        // Issue #35: `attack_root` (MapleStory.exe) refused `NtSuspendProcess` with
+        // 0xc0000022 while `block_process` blocked DwarfAxe.exe. The response used to skip the
+        // quarantine folder (and with it `incident.json`) because only `root_suspended` opened
+        // it, so the user could neither see nor lift the WFP block without a restart.
+        let log = CallLog::new();
+        let control = MockProcessControl::with_log(log.clone());
+        let mut child = ProcessInfo::root(22412, r"D:\Maple\NxOverlay\DwarfAxe.exe", 2);
+        child.parent = Some(ProcessId(18196));
+        child.group = crate::traits::ProcessGroupId::for_pid(18196);
+        let mut root = ProcessInfo::root(18196, r"D:\Maple\MapleStory.exe", 1);
+        root.parent = Some(ProcessId(400));
+        control.set_tree(vec![root, child]);
+        control.fail_suspend_for(18196);
+        let isolator = MockNetworkIsolator::with_log(log.clone());
+        let root_dir = std::env::temp_dir().join(format!(
+            "bw_pipeline_isolate_only_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let pipeline = DefenderPipeline::new(control, isolator, root_dir.clone());
+
+        // The detected process (22412) is blocked; its Attack Root (18196) could not be frozen.
+        let outcome = pipeline.respond(&alert(22412));
+
+        assert!(!outcome.fully_frozen);
+        assert!(outcome.network_isolated(), "isolate=ok is in the steps");
+        assert!(outcome.isolated_without_freeze());
+        assert!(
+            outcome.dump.is_none(),
+            "nothing is dumped from a live process"
+        );
+        let directory = outcome
+            .quarantine_dir
+            .clone()
+            .expect("an isolated process gets an incident folder too");
+        assert!(directory.is_dir(), "{}", directory.display());
+        assert!(!directory.join(FAST_DUMP_FILE).exists());
+        assert!(outcome.steps.iter().any(|step| matches!(
+            step,
+            ResponseStep::IsolateNetwork {
+                pid: 22412,
+                ok: true
+            }
+        )));
+        assert!(outcome
+            .steps
+            .iter()
+            .any(|step| matches!(step, ResponseStep::DumpSkipped { pid: 22412, .. })));
+        assert_eq!(outcome.errors.len(), 1, "only the suspend failed");
+        assert_eq!(
+            log.calls(),
+            vec![
+                PlatformCall::Suspend(ProcessId(18196)),
+                PlatformCall::BlockProcess(ProcessId(22412)),
+            ]
+        );
+        std::fs::remove_dir_all(&root_dir).ok();
+    }
+
+    #[test]
+    fn a_failed_suspend_and_a_failed_block_leaves_no_incident_folder() {
+        // Nothing contained the process: a folder would claim a response that did not happen.
+        let control = MockProcessControl::default();
+        control.fail_suspend_for(4242);
+        struct FailingIsolator;
+        impl NetworkIsolator for FailingIsolator {
+            fn block_process(&self, _pid: ProcessId, _image: &Path) -> Result<(), OsError> {
+                Err(OsError::new("WFP", "block failed"))
+            }
+            fn unblock_process(&self, _pid: ProcessId) -> Result<(), OsError> {
+                Ok(())
+            }
+            fn isolate_host(&self) -> Result<(), OsError> {
+                Ok(())
+            }
+            fn unisolate_host(&self) -> Result<(), OsError> {
+                Ok(())
+            }
+            fn isolation_state(&self) -> IsolationState {
+                IsolationState::Normal
+            }
+        }
+        let root_dir = std::env::temp_dir().join(format!(
+            "bw_pipeline_no_containment_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let pipeline = DefenderPipeline::new(control, FailingIsolator, root_dir.clone());
+        let outcome = pipeline.respond(&alert(4242));
+        assert!(!outcome.fully_frozen);
+        assert!(!outcome.network_isolated());
+        assert!(outcome.quarantine_dir.is_none());
+        assert!(!root_dir.exists(), "nothing was written");
     }
 }

@@ -339,6 +339,25 @@ pub struct FrozenProcess {
     /// Dump file, when written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dump_path: Option<String>,
+    /// Quarantine folder holding this incident's `incident.json`, when one was written.
+    ///
+    /// Issue #35: when the suspend failed and only the WFP block landed there is no dump
+    /// path to derive the folder from, and the dashboard still needs the incident.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quarantine_dir: Option<String>,
+    /// `false` when the process could **not** be suspended (`NtSuspendProcess` failed) and the
+    /// WFP network block is the only containment (issue #35). Defaults to `true` so a snapshot
+    /// written before this field existed keeps meaning "frozen".
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub suspended: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 /// Reply to a status request.
@@ -414,6 +433,9 @@ pub fn fit_status_frame(snapshot: &StatusSnapshot) -> Result<(Vec<u8>, u32), Ipc
         process.image_path = truncate_chars(&process.image_path, STATUS_PATH_CHARS);
         if let Some(dump) = &process.dump_path {
             process.dump_path = Some(truncate_chars(dump, STATUS_PATH_CHARS));
+        }
+        if let Some(dir) = &process.quarantine_dir {
+            process.quarantine_dir = Some(truncate_chars(dir, STATUS_PATH_CHARS));
         }
     }
     if let Ok(frame) = IpcMessage::Status(trimmed.clone()).to_frame() {
@@ -596,6 +618,8 @@ mod tests {
                 score: 145,
                 frozen_at_ms: 1_700_000_000_900,
                 dump_path: Some(r"C:\ProgramData\BlackWall\Quarantine\run\fast_rw_dump.bin".into()),
+                quarantine_dir: Some(r"C:\ProgramData\BlackWall\Quarantine\run".into()),
+                suspended: true,
             }],
             active_alerts: 1,
             watched_directories: vec![r"C:\Users\test\Documents".to_string()],
@@ -634,6 +658,8 @@ mod tests {
             score: 100,
             frozen_at_ms: 1,
             dump_path: None,
+            quarantine_dir: None,
+            suspended: true,
         }
     }
 

@@ -464,12 +464,25 @@ impl NotificationCenter {
                 continue;
             }
             self.mark(&key, now);
+            // Issue #35: a process whose suspend failed but whose WFP block landed is not
+            // frozen — the balloon says what was done and which action lifts it.
+            let (title, hint) = if process.suspended {
+                (
+                    "위협 감지 — 프로세스 동결",
+                    "[오탐: 재개] 또는 [프로세스 종료]를 골라 주십시오",
+                )
+            } else {
+                (
+                    "위협 감지 — 네트워크 차단(동결 실패)",
+                    "[오탐: 격리 해제] 또는 [프로세스 종료]를 골라 주십시오",
+                )
+            };
             due.push(Notification::new(
                 NotificationKind::ThreatFrozen,
                 Level::Error,
-                "위협 감지 — 프로세스 동결",
+                title,
                 format!(
-                    "{} (PID {}) 점수 {} · [오탐: 재개] 또는 [프로세스 종료]를 골라 주십시오",
+                    "{} (PID {}) 점수 {} · {hint}",
                     image_name(&process.image_path),
                     process.pid,
                     process.score
@@ -1030,6 +1043,8 @@ pub fn selftest_lines() -> Vec<String> {
             score: 125,
             frozen_at_ms: at,
             dump_path: None,
+            quarantine_dir: None,
+            suspended: true,
         }
     }
 
@@ -1163,6 +1178,8 @@ mod tests {
             score: 125,
             frozen_at_ms: at,
             dump_path: None,
+            quarantine_dir: None,
+            suspended: true,
         }
     }
 
@@ -1623,5 +1640,31 @@ mod tests {
             "the balloon on screen is the one the user clicked"
         );
         clear_balloon_state();
+    }
+
+    #[test]
+    fn a_network_only_response_is_announced_as_a_block_not_a_freeze() {
+        // Issue #35: the suspend failed and the WFP block landed; the balloon says so and
+        // names the action that lifts the block.
+        let mut blocked = frozen(22412, 10);
+        blocked.suspended = false;
+        let mut center = NotificationCenter::default();
+        let due = center.observe(
+            &connected(status(vec![blocked], false, true)),
+            Instant::now(),
+        );
+        let threat = due
+            .iter()
+            .find(|note| note.kind == NotificationKind::ThreatFrozen)
+            .expect("a threat balloon");
+        assert_eq!(threat.title, "위협 감지 — 네트워크 차단(동결 실패)");
+        assert!(
+            threat
+                .body
+                .contains("[오탐: 격리 해제] 또는 [프로세스 종료]"),
+            "{}",
+            threat.body
+        );
+        assert!(threat.body.contains("sim_22412.exe"), "{}", threat.body);
     }
 }

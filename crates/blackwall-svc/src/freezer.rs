@@ -201,6 +201,23 @@ pub fn process_identity(pid: u32) -> Option<(u32, u64)> {
     }
 }
 
+/// Image path of one live process (`QueryFullProcessImageNameW`).
+///
+/// `None` off Windows or when the process cannot be opened. The ETW canary-write log lines use
+/// it so a diagnostic entry (above all `etw_canary_write_unconfirmed`) names the program and not
+/// only a PID (issue #35).
+pub fn process_image(pid: u32) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        imp::process_image(pid)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 #[cfg(windows)]
 mod imp {
     use std::mem::size_of;
@@ -475,6 +492,11 @@ mod imp {
             .next()?;
         let created = query_process(pid)?.2;
         Some((parent, created))
+    }
+
+    /// Image path of one live process (for diagnostic log lines).
+    pub fn process_image(pid: u32) -> Option<PathBuf> {
+        query_process(pid).map(|(path, _, _)| path)
     }
 
     pub fn suspend(protected: &[u32], system_root: &Path, pid: ProcessId) -> Result<(), OsError> {

@@ -227,12 +227,32 @@ impl TrayState {
         ShieldColor::Green
     }
 
-    /// Number of frozen processes the user still has to decide about.
+    /// Number of entries the user still has to decide about (frozen or network-blocked).
     pub fn frozen_count(&self) -> usize {
         self.status
             .as_ref()
             .map(|status| status.frozen_processes.len())
             .unwrap_or(0)
+    }
+
+    /// Entries whose process is really suspended.
+    pub fn suspended_count(&self) -> usize {
+        self.status
+            .as_ref()
+            .map(|status| {
+                status
+                    .frozen_processes
+                    .iter()
+                    .filter(|process| process.suspended)
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    /// Entries whose suspend failed and whose WFP network block is the only containment
+    /// (issue #35).
+    pub fn network_blocked_count(&self) -> usize {
+        self.frozen_count().saturating_sub(self.suspended_count())
     }
 
     /// Most recent freeze (the service lists them oldest first).
@@ -258,11 +278,18 @@ impl TrayState {
                 self.last_error.as_deref().unwrap_or("알 수 없음")
             );
         }
-        let frozen = self.frozen_count();
-        let mut line = if frozen == 0 {
+        let total = self.frozen_count();
+        let suspended = self.suspended_count();
+        let blocked = self.network_blocked_count();
+        let mut line = if total == 0 {
             "보호 중 · 동결 0건".to_string()
+        } else if blocked == 0 {
+            format!("위협 감지 — {suspended}건 동결")
+        } else if suspended == 0 {
+            // Issue #35: the process was not frozen; its outbound traffic is blocked instead.
+            format!("위협 감지 — {blocked}건 네트워크 차단(동결 실패)")
         } else {
-            format!("위협 감지 — {frozen}건 동결")
+            format!("위협 감지 — {suspended}건 동결 · {blocked}건 네트워크 차단")
         };
         if self.host_isolated() {
             line.push_str(" · 호스트 격리 중");
@@ -382,8 +409,14 @@ pub fn build_menu(state: &TrayState) -> MenuModel {
     });
 
     let recent = match state.recent_freeze() {
-        Some(process) => format!(
+        Some(process) if process.suspended => format!(
             "최근 동결: {} (PID {}, 점수 {})",
+            image_name(&process.image_path),
+            process.pid,
+            process.score
+        ),
+        Some(process) => format!(
+            "최근 차단(동결 실패): {} (PID {}, 점수 {})",
             image_name(&process.image_path),
             process.pid,
             process.score
@@ -408,10 +441,17 @@ pub fn build_menu(state: &TrayState) -> MenuModel {
 
     match state.recent_freeze() {
         Some(process) => {
+            // A process that was not suspended (issue #35) is released from its WFP block by
+            // the same action; the label says what pressing it does to it.
+            let resume_label = if process.suspended {
+                "오탐: 재개"
+            } else {
+                "오탐: 격리 해제"
+            };
             items.push(MenuItemModel {
                 id: format!("{ID_RESUME_PREFIX}{}", process.pid),
                 label: format!(
-                    "[오탐: 재개] {} (PID {})",
+                    "[{resume_label}] {} (PID {})",
                     image_name(&process.image_path),
                     process.pid
                 ),
@@ -667,6 +707,8 @@ mod tests {
             score,
             frozen_at_ms: 1,
             dump_path: None,
+            quarantine_dir: None,
+            suspended: true,
         }
     }
 
@@ -945,5 +987,47 @@ mod tests {
         assert_ne!(&green[centre..centre + 3], &red[centre..centre + 3]);
         assert_ne!(&green[centre..centre + 3], &amber[centre..centre + 3]);
         assert_ne!(&red[centre..centre + 3], &amber[centre..centre + 3]);
+    }
+
+    #[test]
+    fn a_process_that_was_not_frozen_is_offered_as_an_isolation_to_lift() {
+        // Issue #35: the suspend failed but the WFP block landed. The same `resume:<pid>` row
+        // clears it; the words say what it is (not "동결") and what the click does.
+        let mut blocked = frozen(22412, 100);
+        blocked.image_path = r"D:\Maple\NxOverlay\DwarfAxe.exe".to_string();
+        blocked.suspended = false;
+        let mut state = TrayState::default();
+        state.apply_status(status(vec![blocked], false));
+
+        assert_eq!(state.suspended_count(), 0);
+        assert_eq!(state.network_blocked_count(), 1);
+        assert_eq!(
+            state.status_line(),
+            "위협 감지 — 1건 네트워크 차단(동결 실패)"
+        );
+        let menu = build_menu(&state);
+        let recent = &menu.item(ID_RECENT_ALERT).expect("recent").label;
+        assert!(
+            recent.starts_with("최근 차단(동결 실패): DwarfAxe.exe"),
+            "{recent}"
+        );
+        let resume = menu.item("resume:22412").expect("resume");
+        assert!(resume.enabled);
+        assert_eq!(resume.label, "[오탐: 격리 해제] DwarfAxe.exe (PID 22412)");
+        assert_eq!(
+            command_for("resume:22412", &state),
+            Command::Resume { pid: 22412 }
+        );
+
+        // A mix of frozen and network-only records says both counts.
+        let mut mixed = state.clone();
+        let mut snap = mixed.status.clone().expect("snapshot");
+        snap.frozen_processes.push(frozen(111, 100));
+        mixed.apply_status(snap);
+        assert_eq!(mixed.suspended_count(), 1);
+        assert_eq!(
+            mixed.status_line(),
+            "위협 감지 — 1건 동결 · 1건 네트워크 차단"
+        );
     }
 }

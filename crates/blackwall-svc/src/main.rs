@@ -31,6 +31,7 @@ mod app_update;
 mod artifacts;
 mod authz;
 mod canary_deploy;
+mod canary_guard;
 mod cli;
 mod config;
 mod decoy_guard;
@@ -733,6 +734,8 @@ fn load_snapshot(records: usize, path_chars: usize) -> blackwall_core::ipc::Stat
                 score: 100,
                 frozen_at_ms: 1_000 + index as u64,
                 dump_path: Some(format!(r"C:\{filler}\dumps\sim-{index}.bin")),
+                quarantine_dir: None,
+                suspended: true,
             })
             .collect(),
         active_alerts: 0,
@@ -1756,11 +1759,19 @@ pub(crate) fn run_service_loop(
     let etw_attributor = Arc::new(etw::FileAttributor::new());
     let recent_processes = Arc::new(etw::RecentProcessTable::new());
     let etw_queue = Arc::new(etw::EtwQueue::default());
+    // File objects opened on a canary: the callback uses this small set to let only their
+    // `Cleanup`/`Close` records through to the queue (issue #35). Windows only: the Linux build
+    // has no ETW session.
+    #[cfg(windows)]
+    let canary_file_objects = Arc::new(etw::CanaryFileObjects::new());
     let mut etw_processor = EtwProcessor::new(etw_attributor.clone(), recent_processes.clone());
 
     #[cfg(windows)]
     let mut etw_session = if config.etw {
-        match etw::windows_impl::KernelEtwSession::start(etw_queue.clone()) {
+        match etw::windows_impl::KernelEtwSession::start(
+            etw_queue.clone(),
+            canary_file_objects.clone(),
+        ) {
             Ok(session) => {
                 let mut fields = vec![
                     ("session", etw::windows_impl::TRACE_NAME.to_string()),
@@ -2000,6 +2011,9 @@ pub(crate) fn run_service_loop(
     let mut last_lane_audit = Instant::now();
     let mut decoy_heals = 0u64;
     let mut etw_canary_writes = 0u64;
+    // ETW canary touches whose file was still byte-for-byte the deployed decoy: a recycled
+    // FILE_OBJECT address, not a modification (issue #35). Counted, logged, never scored.
+    let mut etw_canary_unconfirmed = 0u64;
     let mut etw_attributed = 0u64;
     // A service that runs for weeks must show a flat memory line, and a swapped binary at an
     // allowlisted path must reach the log rather than only the counter (hardening wave 6).
@@ -2172,6 +2186,33 @@ pub(crate) fn run_service_loop(
         for record in etw_records.drain(..) {
             let now = etw::now_ms();
             let outcome = etw_processor.on_record(&record, now);
+            // Issue #35 double guard: an ETW `CanaryTouched` is only trusted when the decoy
+            // on disk really differs from the file BlackWall deployed. A decoy that is still
+            // pristine means the address resolved through a stale `FileObject` entry.
+            let outcome = match outcome {
+                EtwOutcome::CanaryTouched { pid, path, op }
+                    if canary_guard::is_pristine_decoy(&path) =>
+                {
+                    etw_canary_unconfirmed += 1;
+                    logger.info(
+                        "etw_canary_write_unconfirmed",
+                        &[
+                            ("pid", pid.to_string()),
+                            (
+                                "image_path",
+                                freezer::process_image(pid)
+                                    .map(|image| image.display().to_string())
+                                    .unwrap_or_default(),
+                            ),
+                            ("path", path.display().to_string()),
+                            ("operation", op.name().to_string()),
+                            ("reason", "decoy_pristine".to_string()),
+                        ],
+                    );
+                    continue;
+                }
+                other => other,
+            };
             match &outcome {
                 EtwOutcome::ProcessStarted {
                     recovery: Some(_), ..
@@ -2205,6 +2246,7 @@ pub(crate) fn run_service_loop(
                     ("dropped", etw_queue.dropped().to_string()),
                     ("attributed", etw_attributed.to_string()),
                     ("canary_writes", etw_canary_writes.to_string()),
+                    ("canary_unconfirmed", etw_canary_unconfirmed.to_string()),
                     (
                         "tracked_objects",
                         etw_processor.tracked_objects().to_string(),
@@ -2215,7 +2257,10 @@ pub(crate) fn run_service_loop(
             if config.etw && etw_stall.tick(etw_queue.pushed(), etw_session.is_some()) {
                 // Stop ours first: the name has to be free for the new session.
                 etw_session = None;
-                match etw::windows_impl::KernelEtwSession::start(etw_queue.clone()) {
+                match etw::windows_impl::KernelEtwSession::start(
+                    etw_queue.clone(),
+                    canary_file_objects.clone(),
+                ) {
                     Ok(session) => {
                         logger.warn(
                             "etw_restarted",
@@ -2568,6 +2613,7 @@ pub(crate) fn run_service_loop(
             ("etw_pushed", etw_queue.pushed().to_string()),
             ("etw_dropped", etw_queue.dropped().to_string()),
             ("etw_canary_writes", etw_canary_writes.to_string()),
+            ("etw_canary_unconfirmed", etw_canary_unconfirmed.to_string()),
             ("recovery_disable_commands", recovery_commands.to_string()),
             ("watchdog_kills", watchdog_kills.to_string()),
             ("decoy_ends", decoy_ends.to_string()),
@@ -3014,6 +3060,14 @@ fn handle_etw_outcome(
                     ("pid", pid.to_string()),
                     ("path", path.display().to_string()),
                     ("operation", op.name().to_string()),
+                    // Issue #35: name the program, not only the PID. Kept after
+                    // `operation=` so the CI smoke regex `pid=… path=… operation=…` still reads.
+                    (
+                        "image_path",
+                        freezer::process_image(pid)
+                            .map(|image| image.display().to_string())
+                            .unwrap_or_default(),
+                    ),
                 ],
             );
             let action = match op {

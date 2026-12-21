@@ -251,6 +251,8 @@ pub struct IncidentRow {
     pub dump_path: Option<String>,
     /// Freeze time in Unix epoch milliseconds.
     pub frozen_at_ms: u64,
+    /// `false` when the suspend failed and the WFP block is the only containment (issue #35).
+    pub suspended: bool,
 }
 
 impl IncidentRow {
@@ -2086,6 +2088,10 @@ mod tests {
                     r"C:\ProgramData\BlackWall\Quarantine\inc_1765500000000_14820\fast_rw_dump.bin"
                         .to_string(),
                 ),
+                quarantine_dir: Some(
+                    r"C:\ProgramData\BlackWall\Quarantine\inc_1765500000000_14820".to_string(),
+                ),
+                suspended: true,
             }],
             active_alerts: 1,
             watched_directories: vec![r"C:\BlackWallSandbox".to_string()],

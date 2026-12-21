@@ -89,7 +89,24 @@ pub const FILE_CREATE_ID: u16 = 12;
 pub const FILE_WRITE_ID: u16 = 16;
 /// `SetInformation` — rename/delete metadata; `InfoClass` says which.
 pub const FILE_SET_INFORMATION_ID: u16 = 17;
-/// `Close` — carries `FileObject`; used only to keep the object table warm.
+/// `Cleanup` — the last handle of a file object was closed; carries `FileObject`.
+///
+/// Consumed so the `FileObjectTracker` entry can be evicted: Windows recycles a freed
+/// `FILE_OBJECT` address for the next open, and a stale entry would resolve another
+/// process's `Write` to the old name (issue #35). The event itself produces no outcome.
+/// `Kernel-File` logs a `Write` when the thread issues it (`NtWriteFile`), while handles are
+/// still open, so a write that really happened has already been seen by the time its handle
+/// is cleaned up; the cache-manager paging writes that follow a close (pid 4) are not the
+/// writer and were only noise. The `FILE_OBJECT` address itself is not reusable until the
+/// last reference drops and `Close` (14) runs, which is consumed too — whichever of the two
+/// arrives first evicts the entry and the other is a no-op (PerfView does the same on its
+/// real-time session).
+pub const FILE_CLEANUP_ID: u16 = 13;
+/// `Close` — the last reference to a file object is gone; carries `FileObject`.
+///
+/// Second eviction point for the `FileObjectTracker` (issue #35). `Cleanup` normally arrives
+/// first and does the eviction; `Close` still covers an object whose `Cleanup` record was lost
+/// (queue overflow, or a session that started while the handle was already open).
 pub const FILE_CLOSE_ID: u16 = 14;
 /// `DeletePath`.
 pub const FILE_DELETE_PATH_ID: u16 = 26;
@@ -260,6 +277,16 @@ pub enum KernelEvent {
         /// Exiting process.
         pid: u32,
     },
+    /// The last handle (`Cleanup`) or last reference (`Close`) of a file object is gone.
+    ///
+    /// Evicts the `FileObjectTracker` entry: Windows returns the `FILE_OBJECT` address to the
+    /// pool and hands it to a later open, and without eviction that later process's `Write`
+    /// resolves to the old path — which is how a canary got attributed to DwarfAxe.exe
+    /// (issue #35).
+    FileObjectReleased {
+        /// `FileObject` pointer the release carries.
+        file_object: Option<u64>,
+    },
     /// A file operation issued by `pid`.
     File {
         /// Issuing process — from the event header, not a heuristic.
@@ -292,6 +319,8 @@ pub fn is_consumed_event(provider: EtwProvider, event_id: u16) -> bool {
                 | FILE_NAME_DELETE_ID
                 | FILE_DELETE_PATH_ID
                 | FILE_RENAME_PATH_ID
+                | FILE_CLEANUP_ID
+                | FILE_CLOSE_ID
         ),
         EtwProvider::Other => false,
     }
@@ -342,6 +371,11 @@ pub fn decode_record(record: &EtwRecord) -> Option<KernelEvent> {
         // file stays (648 of 661 decoy "deletes" on the dev PC, 2026-12-20). A real delete by
         // anyone still arrives as `DeletePath`.
         (EtwProvider::KernelFile, FILE_NAME_DELETE_ID) if record.header_pid == 4 => None,
+        // `NameCreate`/`NameDelete` name a **file name**, not an open file: their payload
+        // carries only a `FileKey` (a handle for the name), which is a different value from
+        // the `FileObject` a `Create`/`Write` carries (issue #35). Passing it on as
+        // `file_object` would have put a FileKey into the FileObjectTracker, where a recycled
+        // `FILE_OBJECT` address could later collide with it and resolve to this name.
         (EtwProvider::KernelFile, FILE_NAME_CREATE_ID)
         | (EtwProvider::KernelFile, FILE_NAME_DELETE_ID) => Some(KernelEvent::File {
             pid: record.header_pid,
@@ -351,9 +385,16 @@ pub fn decode_record(record: &EtwRecord) -> Option<KernelEvent> {
                 FileOp::Create
             },
             path: record.fields.file_name.clone().map(PathBuf::from),
-            file_object: record.fields.file_object,
+            file_object: None,
             create_options: None,
         }),
+        // A file object's last handle/reference went away: the tracker entry is evicted so
+        // the address Windows hands to the next open cannot be read back as this name.
+        (EtwProvider::KernelFile, FILE_CLEANUP_ID) | (EtwProvider::KernelFile, FILE_CLOSE_ID) => {
+            Some(KernelEvent::FileObjectReleased {
+                file_object: record.fields.file_object,
+            })
+        }
         (EtwProvider::KernelFile, FILE_RENAME_PATH_ID) => Some(KernelEvent::File {
             pid: record.header_pid,
             op: FileOp::Rename,
@@ -421,6 +462,9 @@ impl FileObjectTracker {
     }
 
     /// Records the name a file object was opened with.
+    ///
+    /// A recycled address is a new entry; refreshing the timestamp of a live one keeps a
+    /// single order slot (see [`Self::remove`]).
     pub fn insert(&mut self, file_object: u64, path: PathBuf, at_ms: u64) {
         if self.entries.insert(file_object, (path, at_ms)).is_none() {
             self.order.push_back(file_object);
@@ -433,6 +477,19 @@ impl FileObjectTracker {
                 None => break,
             }
         }
+    }
+
+    /// Forgets the name of a file object whose handle/reference is gone.
+    ///
+    /// Also drops the key from the FIFO order: a recycled address is inserted again as a
+    /// *new* entry, and a leftover order slot would let a later eviction remove the live one
+    /// (the bug a borrowed bounded-index review found in another implementation).
+    pub fn remove(&mut self, file_object: u64) -> bool {
+        let removed = self.entries.remove(&file_object).is_some();
+        if removed {
+            self.order.retain(|key| *key != file_object);
+        }
+        removed
     }
 
     /// Path a file object was opened with, if it is still remembered and fresh.
@@ -451,6 +508,117 @@ impl FileObjectTracker {
         if self.entries.len() != before {
             self.order.retain(|key| self.entries.contains_key(key));
         }
+    }
+}
+
+/// Upper bound on `FileObject` addresses remembered as "a canary is open here".
+///
+/// Only canary opens are tracked (a handful at a time in normal life); the cap only bounds
+/// a machine where a program keeps canary handles open without ever closing them.
+pub const MAX_CANARY_OBJECTS: usize = 1024;
+
+/// `FILE_OBJECT` addresses whose `Create` named a canary path.
+///
+/// The ETW callback sees every `Cleanup`/`Close` on the machine — thousands per second — and
+/// the queue must stay reserved for records BlackWall uses. Only the release of a file object
+/// that was opened on a canary is worth a queue slot, so the callback remembers those
+/// addresses from the `Create` it already decodes and lets `Cleanup`/`Close` through only for
+/// them (issue #35). Bounded and FIFO like the tracker itself.
+#[derive(Debug, Default)]
+pub struct CanaryFileObjects {
+    inner: Mutex<CanaryObjectState>,
+}
+
+#[derive(Debug, Default)]
+struct CanaryObjectState {
+    entries: std::collections::HashSet<u64>,
+    order: VecDeque<u64>,
+}
+
+impl CanaryFileObjects {
+    /// Empty set.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Remembers a file object opened on a canary.
+    pub fn note(&self, file_object: u64) {
+        let mut state = match self.inner.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if state.entries.insert(file_object) {
+            state.order.push_back(file_object);
+        }
+        while state.entries.len() > MAX_CANARY_OBJECTS {
+            match state.order.pop_front() {
+                Some(oldest) => {
+                    state.entries.remove(&oldest);
+                }
+                None => break,
+            }
+        }
+    }
+
+    /// `true` when `file_object` was a tracked canary and this is its first release.
+    ///
+    /// The entry is removed either way: `Cleanup` and `Close` both arrive for one object and
+    /// only the first needs to reach the queue.
+    pub fn claim(&self, file_object: u64) -> bool {
+        let mut state = match self.inner.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let known = state.entries.remove(&file_object);
+        if known {
+            state.order.retain(|key| *key != file_object);
+        }
+        known
+    }
+
+    /// Number of remembered canary file objects (diagnostics).
+    pub fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .map(|state| state.entries.len())
+            .unwrap_or(0)
+    }
+
+    /// `true` when nothing is remembered.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// The callback-side queue filter for issue #35.
+///
+/// * A `Create` (12) that names a canary records its `FileObject` in `canaries` and passes.
+/// * `Cleanup` (13) / `Close` (14) pass **only** when they release an address in `canaries`
+///   (and only the first of the two), so the queue does not carry the machine's ordinary
+///   close traffic.
+/// * Everything else passes unchanged.
+///
+pub fn admit_to_queue(record: &EtwRecord, canaries: &CanaryFileObjects) -> bool {
+    if record.provider != EtwProvider::KernelFile {
+        return true;
+    }
+    match record.event_id {
+        FILE_CREATE_ID => {
+            if let (Some(object), Some(name)) = (
+                record.fields.file_object,
+                record.fields.file_name.as_deref(),
+            ) {
+                if canary::is_canary_path(Path::new(name)) {
+                    canaries.note(object);
+                }
+            }
+            true
+        }
+        FILE_CLEANUP_ID | FILE_CLOSE_ID => record
+            .fields
+            .file_object
+            .is_some_and(|object| canaries.claim(object)),
+        _ => true,
     }
 }
 
@@ -1056,6 +1224,15 @@ impl EtwProcessor {
                 self.recent.forget(*pid);
                 EtwOutcome::ProcessStopped { pid: *pid }
             }
+            KernelEvent::FileObjectReleased { file_object } => {
+                // The handle/reference is gone: forget the name so the address, once Windows
+                // recycles it for another open, cannot resolve a stranger's `Write` to it
+                // (issue #35). `Cleanup` and `Close` both arrive; the second is a no-op.
+                if let Some(object) = file_object {
+                    self.tracker.remove(*object);
+                }
+                EtwOutcome::Ignored("file_object_released")
+            }
             KernelEvent::File {
                 pid,
                 op,
@@ -1223,15 +1400,22 @@ pub mod windows_impl {
         /// A session with our name that outlived its consumer is stopped and the start is tried
         /// once more ([`start_recovering_stale`]); the event is reported through
         /// [`Self::took_over_stale`] so the log says the previous consumer died badly.
-        pub fn start(queue: Arc<EtwQueue>) -> Result<Self, String> {
+        pub fn start(
+            queue: Arc<EtwQueue>,
+            canaries: Arc<super::CanaryFileObjects>,
+        ) -> Result<Self, String> {
             let start = || -> Result<UserTrace, StartFailure> {
                 let process_queue = queue.clone();
+                let process_canaries = canaries.clone();
                 let process_provider = Provider::by_guid(KERNEL_PROCESS_PROVIDER)
                     .add_callback(move |record: &EventRecord, schema: &SchemaLocator| {
                         let _ = catch_unwind(AssertUnwindSafe(|| {
-                            if let Some(decoded) =
-                                decode(record, schema, EtwProvider::KernelProcess)
-                            {
+                            if let Some(decoded) = decode(
+                                record,
+                                schema,
+                                EtwProvider::KernelProcess,
+                                &process_canaries,
+                            ) {
                                 process_queue.push(decoded);
                             }
                         }));
@@ -1239,11 +1423,14 @@ pub mod windows_impl {
                     .build();
 
                 let file_queue = queue.clone();
+                let file_canaries = canaries.clone();
                 let file_provider = Provider::by_guid(KERNEL_FILE_PROVIDER)
                     .any(KERNEL_FILE_KEYWORDS)
                     .add_callback(move |record: &EventRecord, schema: &SchemaLocator| {
                         let _ = catch_unwind(AssertUnwindSafe(|| {
-                            if let Some(decoded) = decode(record, schema, EtwProvider::KernelFile) {
+                            if let Some(decoded) =
+                                decode(record, schema, EtwProvider::KernelFile, &file_canaries)
+                            {
                                 file_queue.push(decoded);
                             }
                         }));
@@ -1334,6 +1521,7 @@ pub mod windows_impl {
         record: &EventRecord,
         schema_locator: &SchemaLocator,
         expected: EtwProvider,
+        canaries: &super::CanaryFileObjects,
     ) -> Option<EtwRecord> {
         // The callback is registered per provider, but the GUID is checked anyway so a
         // mis-wired session cannot feed Kernel-File records into the process decoder.
@@ -1341,8 +1529,11 @@ pub mod windows_impl {
         if provider != expected {
             return None;
         }
-        // Drop the thousands of Close/Read/SetInformation records *before* paying for a
-        // schema lookup and a queue slot (KH-027).
+        // Drop the thousands of Read/SetInformation records *before* paying for a schema
+        // lookup and a queue slot (KH-027). `Cleanup`/`Close` (13/14) are consumed for the
+        // `FileObjectTracker` eviction of issue #35; their schema is parsed for the
+        // `FileObject` alone and, except for a file object that was opened on a canary, dropped
+        // before a queue slot is spent on them (`admit_to_queue`).
         if !super::is_consumed_event(provider, record.event_id()) {
             return None;
         }
@@ -1360,6 +1551,17 @@ pub mod windows_impl {
                 image_name: parser.try_parse::<String>("ImageName").ok(),
                 ..RawFields::default()
             },
+            EtwProvider::KernelFile
+                if matches!(
+                    record.event_id(),
+                    super::FILE_CLEANUP_ID | super::FILE_CLOSE_ID
+                ) =>
+            {
+                RawFields {
+                    file_object: parser.try_parse::<u64>("FileObject").ok(),
+                    ..RawFields::default()
+                }
+            }
             EtwProvider::KernelFile => RawFields {
                 create_options: parser.try_parse::<u32>("CreateOptions").ok(),
                 file_name: parser.try_parse::<String>("FileName").ok(),
@@ -1376,13 +1578,17 @@ pub mod windows_impl {
             EtwProvider::Other => return None,
         };
 
-        Some(EtwRecord {
+        let record = EtwRecord {
             provider,
             event_id: record.event_id(),
             header_pid: record.process_id(),
             at_ms: super::now_ms(),
             fields,
-        })
+        };
+        if !super::admit_to_queue(&record, canaries) {
+            return None;
+        }
+        Some(record)
     }
 }
 
@@ -1728,12 +1934,229 @@ mod tests {
 
     #[test]
     fn unused_records_are_ignored() {
-        for event_id in [14u16, 15, 17, 18, 25, 30] {
+        for event_id in [15u16, 17, 18, 25, 30] {
             let record = etw_record(EtwProvider::KernelFile, event_id, 1, RawFields::default());
             assert_eq!(decode_record(&record), None, "event id {event_id}");
         }
         let other = etw_record(EtwProvider::Other, 1, 1, RawFields::default());
         assert_eq!(decode_record(&other), None);
+    }
+
+    #[test]
+    fn cleanup_and_close_decode_to_a_file_object_release() {
+        // Issue #35: both carry the FileObject and evict the tracker entry. Before the fix
+        // they were dropped at the event-id gate and a recycled address kept resolving to the
+        // old name for up to five minutes.
+        for event_id in [FILE_CLEANUP_ID, FILE_CLOSE_ID] {
+            let record = etw_record(
+                EtwProvider::KernelFile,
+                event_id,
+                4242,
+                RawFields {
+                    file_object: Some(0xFEED),
+                    ..RawFields::default()
+                },
+            );
+            assert_eq!(
+                decode_record(&record),
+                Some(KernelEvent::FileObjectReleased {
+                    file_object: Some(0xFEED)
+                }),
+                "event id {event_id}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_recycled_file_object_does_not_resolve_to_a_canary_after_close() {
+        // The incident: a canary was opened and closed; Windows handed the same FILE_OBJECT
+        // address to another process's write, which was scored as a canary modification
+        // (DwarfAxe.exe, issue #35). After Close/Cleanup the address must resolve to nothing.
+        for release_id in [FILE_CLOSE_ID, FILE_CLEANUP_ID] {
+            let attributor = Arc::new(FileAttributor::new());
+            let recent = Arc::new(RecentProcessTable::new());
+            let mut processor = EtwProcessor::new(attributor.clone(), recent);
+
+            let create = etw_record(
+                EtwProvider::KernelFile,
+                FILE_CREATE_ID,
+                100,
+                RawFields {
+                    file_name: Some(
+                        r"\Device\HarddiskVolume3\ProgramData\BlackWall\Protected\zzz_bw_canary_03.pdf"
+                            .to_string(),
+                    ),
+                    file_object: Some(0x9000),
+                    ..RawFields::default()
+                },
+            );
+            assert_eq!(
+                processor.on_record(&create, 1_000),
+                EtwOutcome::Ignored("file_open")
+            );
+            assert_eq!(processor.tracked_objects(), 1);
+
+            // While the handle is open the address resolves (the real detection path).
+            let first_write = etw_record(
+                EtwProvider::KernelFile,
+                FILE_WRITE_ID,
+                100,
+                RawFields {
+                    file_object: Some(0x9000),
+                    ..RawFields::default()
+                },
+            );
+            assert!(
+                matches!(
+                    processor.on_record(&first_write, 1_010),
+                    EtwOutcome::CanaryTouched { .. }
+                ),
+                "a write by the opener while the handle is open is the canary touch"
+            );
+
+            let release = etw_record(
+                EtwProvider::KernelFile,
+                release_id,
+                100,
+                RawFields {
+                    file_object: Some(0x9000),
+                    ..RawFields::default()
+                },
+            );
+            assert_eq!(
+                processor.on_record(&release, 1_020),
+                EtwOutcome::Ignored("file_object_released")
+            );
+            assert_eq!(
+                processor.tracked_objects(),
+                0,
+                "event {release_id} evicted the entry"
+            );
+
+            // The address is recycled for an unrelated process's write.
+            let reused_write = etw_record(
+                EtwProvider::KernelFile,
+                FILE_WRITE_ID,
+                200,
+                RawFields {
+                    file_object: Some(0x9000),
+                    ..RawFields::default()
+                },
+            );
+            let outcome = processor.on_record(&reused_write, 1_030);
+            assert_eq!(
+                outcome,
+                EtwOutcome::Ignored("unnamed_file_event"),
+                "event {release_id}: a recycled address must not resolve to the canary"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_close_of_a_canary_file_object_reaches_the_queue() {
+        // Cleanup/Close arrive thousands of times a second for the whole machine. The callback
+        // lets one through only when it releases a file object whose Create named a canary,
+        // and only once (Cleanup then Close would otherwise queue two records for one open).
+        let canaries = CanaryFileObjects::new();
+
+        let create_canary = etw_record(
+            EtwProvider::KernelFile,
+            FILE_CREATE_ID,
+            100,
+            RawFields {
+                file_name: Some(
+                    r"\Device\HarddiskVolume3\Protected\!00_bw_canary_01.docx".to_string(),
+                ),
+                file_object: Some(0x10),
+                ..RawFields::default()
+            },
+        );
+        assert!(admit_to_queue(&create_canary, &canaries));
+        assert!(!canaries.is_empty());
+
+        // An ordinary file's Create passes but is not remembered: its Close is dropped.
+        let create_other = etw_record(
+            EtwProvider::KernelFile,
+            FILE_CREATE_ID,
+            100,
+            RawFields {
+                file_name: Some(r"C:\Windows\notepad.exe".to_string()),
+                file_object: Some(0x20),
+                ..RawFields::default()
+            },
+        );
+        assert!(admit_to_queue(&create_other, &canaries));
+        let close_other = etw_record(
+            EtwProvider::KernelFile,
+            FILE_CLOSE_ID,
+            100,
+            RawFields {
+                file_object: Some(0x20),
+                ..RawFields::default()
+            },
+        );
+        assert!(!admit_to_queue(&close_other, &canaries));
+
+        // The canary object's release gets through once, on whichever event comes first.
+        let cleanup = etw_record(
+            EtwProvider::KernelFile,
+            FILE_CLEANUP_ID,
+            100,
+            RawFields {
+                file_object: Some(0x10),
+                ..RawFields::default()
+            },
+        );
+        let close = etw_record(
+            EtwProvider::KernelFile,
+            FILE_CLOSE_ID,
+            100,
+            RawFields {
+                file_object: Some(0x10),
+                ..RawFields::default()
+            },
+        );
+        assert!(admit_to_queue(&cleanup, &canaries));
+        assert!(
+            !admit_to_queue(&close, &canaries),
+            "the second release of the same object is a duplicate"
+        );
+        // Other events are untouched.
+        let write = etw_record(
+            EtwProvider::KernelFile,
+            FILE_WRITE_ID,
+            100,
+            RawFields {
+                file_object: Some(0x10),
+                ..RawFields::default()
+            },
+        );
+        assert!(admit_to_queue(&write, &canaries));
+    }
+
+    #[test]
+    fn an_evicted_file_object_can_be_tracked_again_without_duplicating_its_order_slot() {
+        let mut tracker = FileObjectTracker::with_capacity(2);
+        tracker.insert(1, PathBuf::from(r"C:\a\one.txt"), 0);
+        tracker.insert(2, PathBuf::from(r"C:\a\two.txt"), 0);
+        assert!(tracker.remove(1));
+        assert!(!tracker.remove(1), "removing twice is a no-op");
+        // The recycled address is a fresh entry and must keep its place in the FIFO order.
+        tracker.insert(1, PathBuf::from(r"C:\a\other.txt"), 10);
+        tracker.insert(3, PathBuf::from(r"C:\a\three.txt"), 20);
+        assert_eq!(tracker.len(), 2);
+        assert!(
+            tracker.resolve(1, 30).is_some(),
+            "the live recycled entry must not be evicted by its own old order slot"
+        );
+        assert!(
+            tracker.resolve(2, 30).is_none(),
+            "the oldest live entry is the one evicted"
+        );
+        assert_eq!(
+            tracker.resolve(1, 30).map(PathBuf::as_path),
+            Some(Path::new(r"C:\a\other.txt"))
+        );
     }
 
     // ---------------------------------------------------------------- tracker
@@ -1927,6 +2350,45 @@ mod tests {
     }
 
     #[test]
+    fn a_name_create_carries_no_file_object() {
+        // Issue #35: NameCreate/NameDelete carry a FileKey (a handle for the *name*, not an
+        // open file). Passing it on as `file_object` put a FileKey into the FileObjectTracker.
+        let record = etw_record(
+            EtwProvider::KernelFile,
+            FILE_NAME_CREATE_ID,
+            77,
+            RawFields {
+                file_name: Some(
+                    r"\Device\HarddiskVolume3\Protected\zzz_bw_canary_03.pdf".to_string(),
+                ),
+                file_object: Some(0xABC_DEF),
+                ..RawFields::default()
+            },
+        );
+        let Some(KernelEvent::File {
+            op, file_object, ..
+        }) = decode_record(&record)
+        else {
+            panic!("expected a file event");
+        };
+        assert_eq!(op, FileOp::Create);
+        assert_eq!(file_object, None, "a FileKey is not a FILE_OBJECT");
+
+        let attributor = Arc::new(FileAttributor::new());
+        let recent = Arc::new(RecentProcessTable::new());
+        let mut processor = EtwProcessor::new(attributor, recent);
+        assert_eq!(
+            processor.on_record(&record, 1_000),
+            EtwOutcome::Ignored("file_open")
+        );
+        assert_eq!(
+            processor.tracked_objects(),
+            0,
+            "NameCreate must not create a tracker entry"
+        );
+    }
+
+    #[test]
     fn a_name_teardown_by_system_is_not_a_delete() {
         let fields = || RawFields {
             file_name: Some(r"C:\Users\u\Documents\zzz_bw_canary_04.txt".to_string()),
@@ -1963,10 +2425,12 @@ mod tests {
             FILE_NAME_DELETE_ID,
             FILE_DELETE_PATH_ID,
             FILE_RENAME_PATH_ID,
+            FILE_CLEANUP_ID,
+            FILE_CLOSE_ID,
         ] {
             assert!(is_consumed_event(EtwProvider::KernelFile, id), "id {id}");
         }
-        for id in [FILE_CLOSE_ID, 15u16, 17, 18, 25, 30] {
+        for id in [15u16, 17, 18, 25, 30] {
             assert!(!is_consumed_event(EtwProvider::KernelFile, id), "id {id}");
         }
         assert!(!is_consumed_event(EtwProvider::Other, 1));

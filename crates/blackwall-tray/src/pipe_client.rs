@@ -1080,6 +1080,8 @@ mod tests {
                 score: 100,
                 frozen_at_ms: 2,
                 dump_path: None,
+                quarantine_dir: None,
+                suspended: true,
             }],
             active_alerts: 1,
             watched_directories: vec![r"C:\BlackWallSandbox".to_string()],

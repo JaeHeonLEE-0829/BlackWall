@@ -307,7 +307,7 @@ impl DetectionOutcome {
     }
 }
 
-/// One process frozen by this session.
+/// One process frozen or network-isolated by this session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrozenRecord {
     /// PID.
@@ -324,6 +324,12 @@ pub struct FrozenRecord {
     pub dump_path: Option<PathBuf>,
     /// Quarantine directory, when written.
     pub quarantine_dir: Option<PathBuf>,
+    /// `true` when the process is really suspended (`NtSuspendProcess` succeeded).
+    ///
+    /// `false` means the suspend failed and the WFP network block is the only containment
+    /// (issue #35). The record is kept either way so the user sees what was done and can
+    /// lift the block with the same `[오탐: 재개]` / `[격리 해제]` action.
+    pub suspended: bool,
 }
 
 /// What this session already decided about one process.
@@ -430,6 +436,10 @@ pub struct Runtime<C: ProcessControl, N: NetworkIsolator> {
     filter: Box<dyn FastPathFilter>,
     protected: HashSet<u32>,
     frozen: HashSet<u32>,
+    /// PIDs whose suspend failed but whose WFP network block is active (issue #35). They are
+    /// listed for the tray exactly like frozen ones and cleared by the same action, but they
+    /// are not in `frozen` (nothing to resume).
+    isolated: HashSet<u32>,
     /// Frozen root → the descendants suspended with it. Whatever ends the root's freeze
     /// (resume, terminate, shutdown) has to end theirs, or they stay suspended until reboot.
     frozen_children: HashMap<u32, Vec<u32>>,
@@ -504,6 +514,7 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
             filter,
             protected,
             frozen: HashSet::new(),
+            isolated: HashSet::new(),
             frozen_children: HashMap::new(),
             handled: HashMap::new(),
             records: Vec::new(),
@@ -1345,6 +1356,7 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
 
         if response.fully_frozen {
             self.frozen.insert(pid.as_u32());
+            self.isolated.remove(&pid.as_u32());
             let children: Vec<u32> = response
                 .suspended_pids()
                 .into_iter()
@@ -1363,6 +1375,23 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
                 frozen_at_ms: now_ms,
                 dump_path: response.dump.as_ref().map(|dump| dump.path.clone()),
                 quarantine_dir: response.quarantine_dir.clone(),
+                suspended: true,
+            });
+        } else if response.isolated_without_freeze() {
+            // Issue #35: `NtSuspendProcess` failed on a protected process but the WFP block
+            // landed. The block is a real containment: keep the PID and image on record (with
+            // its incident folder) so the tray lists it and `[오탐: 재개]` lifts the block
+            // without a service restart.
+            self.isolated.insert(pid.as_u32());
+            self.push_record(FrozenRecord {
+                pid: pid.as_u32(),
+                group_id: alert.group_id,
+                image_path: alert.image_path.clone(),
+                score: alert.score,
+                frozen_at_ms: now_ms,
+                dump_path: None,
+                quarantine_dir: response.quarantine_dir.clone(),
+                suspended: false,
             });
         }
         self.handled.insert(
@@ -1379,6 +1408,8 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
         if let (Some(intel), Some(dir)) = (self.intel.as_ref(), response.quarantine_dir.as_ref()) {
             let action = if response.fully_frozen {
                 "FROZEN_DUMPED_ISOLATED"
+            } else if response.isolated_without_freeze() {
+                "ISOLATED_ONLY"
             } else {
                 "RESPONSE_INCOMPLETE"
             };
@@ -1535,6 +1566,11 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
                         .dump_path
                         .as_ref()
                         .map(|path| path.display().to_string()),
+                    quarantine_dir: record
+                        .quarantine_dir
+                        .as_ref()
+                        .map(|path| path.display().to_string()),
+                    suspended: record.suspended,
                 })
                 .collect(),
             active_alerts: self.pending_alerts,
@@ -1567,6 +1603,10 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
             let _ = self.pipeline.isolator().unblock_process(process);
         }
         self.frozen.clear();
+        // Network-only blocks (issue #35): nothing to resume, but lift the block explicitly.
+        for pid in self.isolated.drain() {
+            let _ = self.pipeline.isolator().unblock_process(ProcessId(pid));
+        }
         resumed
     }
 
@@ -1604,23 +1644,32 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
     ) -> ActionOutcome {
         let process = ProcessId(pid);
         let record = self.record_for(pid).cloned();
+        // A record written for an isolate-only response says nothing was suspended: calling
+        // `NtResumeProcess` on it would only add a failure to a decision that has nothing to
+        // resume (issue #35). The WFP block is the containment being lifted.
+        let was_suspended = record.as_ref().is_none_or(|record| record.suspended);
         let mut details = Vec::new();
         let mut ok = true;
 
-        match self.pipeline.control().resume(process) {
-            Ok(()) => details.push(format!("resume:{pid}:ok")),
-            Err(err) => {
-                ok = false;
-                details.push(format!("resume:{pid}:fail({err})"));
+        if was_suspended {
+            match self.pipeline.control().resume(process) {
+                Ok(()) => details.push(format!("resume:{pid}:ok")),
+                Err(err) => {
+                    ok = false;
+                    details.push(format!("resume:{pid}:fail({err})"));
+                }
             }
-        }
-        // A child may have been killed while it sat suspended, so its failure is reported
-        // but does not fail the decision.
-        for child in self.frozen_children.remove(&pid).unwrap_or_default() {
-            match self.pipeline.control().resume(ProcessId(child)) {
-                Ok(()) => details.push(format!("resume:{child}:ok")),
-                Err(err) => details.push(format!("resume:{child}:fail({err})")),
+            // A child may have been killed while it sat suspended, so its failure is reported
+            // but does not fail the decision.
+            for child in self.frozen_children.remove(&pid).unwrap_or_default() {
+                match self.pipeline.control().resume(ProcessId(child)) {
+                    Ok(()) => details.push(format!("resume:{child}:ok")),
+                    Err(err) => details.push(format!("resume:{child}:fail({err})")),
+                }
             }
+        } else {
+            self.frozen_children.remove(&pid);
+            details.push(format!("resume:{pid}:skipped(not_suspended)"));
         }
 
         match self.pipeline.isolator().unblock_process(process) {
@@ -1657,6 +1706,7 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
         // block a later freeze of a restarted process. The `handled` entry is dropped too,
         // so the same process is frozen again if it tampers with a decoy once more.
         self.frozen.remove(&pid);
+        self.isolated.remove(&pid);
         self.handled.remove(&pid);
         self.forget_record(pid);
         self.pending_alerts = self.pending_alerts.saturating_sub(1);
@@ -1732,6 +1782,7 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
             .map(|record| record.image_path.clone())
             .unwrap_or_default();
         self.frozen.remove(&pid);
+        self.isolated.remove(&pid);
         self.forget_record(pid);
         self.handled.insert(
             pid,
@@ -1872,7 +1923,14 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
     pub fn prune_stale(&mut self, now_ms: u64) -> StateStats {
         self.prune_handled(now_ms);
         let frozen = self.frozen.clone();
-        self.records.retain(|record| frozen.contains(&record.pid));
+        let isolated = self.isolated.clone();
+        self.records
+            .retain(|record| frozen.contains(&record.pid) || isolated.contains(&record.pid));
+        // The isolated set follows the records the tray can still clear: a record evicted by
+        // the cap is no longer offered, so it must not keep a hidden block alive in the set.
+        let records = &self.records;
+        self.isolated
+            .retain(|pid| records.iter().any(|record| record.pid == *pid));
         while self.records.len() > self.max_records {
             self.records.remove(0);
             self.evicted_records = self.evicted_records.saturating_add(1);
@@ -1924,7 +1982,11 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
     }
 
     fn describe_process(&self, pid: ProcessId, _now_ms: u64) -> ProcessInfo {
-        match self.pipeline.control().process_tree(pid, 0) {
+        // Issue #35: depth 0 returns only the Attack Root, so a detected descendant (DwarfAxe.exe
+        // under MapleStory.exe) was not in the list and fell back to an empty image path — the
+        // `detection` line logged `image_path=""` and the alert/tray row had no name. Ask for the
+        // full tree and pick this PID out of it.
+        match self.pipeline.control().process_tree(pid, MAX_TREE_DEPTH) {
             Ok(tree) => tree
                 .into_iter()
                 .find(|info| info.pid == pid)
@@ -2782,7 +2844,14 @@ mod tests {
             EventVerdict::Frozen(_)
         ));
         assert_eq!(runtime.alerts().len(), 1, "the detection is still reported");
-        assert_eq!(runtime.frozen_records().len(), 0, "nothing is frozen");
+        // Issue #35: the suspend failed but the WFP block landed, so the process is on record
+        // as network-blocked (not frozen) — the user can see it and lift the block.
+        assert_eq!(runtime.frozen_records().len(), 1, "the block is on record");
+        assert!(!runtime.frozen_records()[0].suspended);
+        assert!(
+            runtime.control().suspended_pids().is_empty(),
+            "nothing is frozen"
+        );
 
         let calls_after_first = log.calls().len();
         assert_eq!(
@@ -4163,5 +4232,233 @@ mod tests {
             other => panic!("expected a critical HeaderDestruction freeze, got {other:?}"),
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ---------------------------------------------------------------- issue #35
+
+    /// The issue's response shape: the suspend failed (a protected `attack_root`) while the
+    /// WFP network block landed. Returns the runtime and its verdict.
+    fn runtime_with_failed_suspend(
+        pid: u32,
+        name: &str,
+    ) -> (
+        Runtime<MockProcessControl, MockNetworkIsolator>,
+        EventVerdict,
+    ) {
+        let mut runtime = runtime_with_image(pid, name);
+        runtime.control().fail_suspend_for(pid);
+        let verdict = runtime.on_file_event(&canary_event(pid), 1_000);
+        (runtime, verdict)
+    }
+
+    #[test]
+    fn a_failed_suspend_with_a_network_block_stays_listed_and_can_be_lifted() {
+        let (mut runtime, verdict) = runtime_with_failed_suspend(22412, "isolate_only");
+        let EventVerdict::Frozen(outcome) = verdict else {
+            panic!("expected a critical response, got {verdict:?}");
+        };
+        assert!(!outcome.response.fully_frozen, "the suspend failed");
+        assert!(outcome.response.network_isolated(), "the WFP block landed");
+        assert!(outcome.response.isolated_without_freeze());
+        assert!(runtime.control().suspended_pids().is_empty());
+        assert!(matches!(
+            runtime.isolator().isolation_state(),
+            IsolationState::ProcessBlocked(pids) if pids == vec![22412]
+        ));
+
+        // incident.json exists and says what happened: not frozen, isolated, no dump.
+        let artifacts = outcome
+            .artifacts
+            .as_ref()
+            .expect("the isolate-only response writes an incident");
+        assert!(artifacts.incident_path.is_file());
+        let document: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&artifacts.incident_path).expect("read"))
+                .expect("json");
+        assert_eq!(document["frozen"], serde_json::json!(false));
+        assert_eq!(document["pid"], serde_json::json!(22412));
+        assert!(document["dump"].is_null());
+        let steps = document["response_steps"].as_array().expect("steps");
+        assert!(
+            steps
+                .iter()
+                .any(|step| step.as_str() == Some("isolate:22412:ok")),
+            "the block is in the steps: {steps:?}"
+        );
+        assert!(
+            steps.iter().any(|step| step
+                .as_str()
+                .unwrap_or("")
+                .starts_with("suspend:22412:fail")),
+            "the failed suspend is in the steps: {steps:?}"
+        );
+
+        // The status snapshot the tray reads: active alert + the isolated PID and image.
+        let status = runtime.status_snapshot("1.3.1", 5, &[], 1_100);
+        assert_eq!(status.active_alerts, 1);
+        assert_eq!(status.frozen_processes.len(), 1);
+        let row = &status.frozen_processes[0];
+        assert_eq!(row.pid, 22412);
+        assert!(
+            row.image_path.ends_with("sim_22412.exe"),
+            "{}",
+            row.image_path
+        );
+        assert!(!row.suspended, "the tray must know it was not frozen");
+        assert!(row.dump_path.is_none());
+        assert_eq!(
+            row.quarantine_dir.as_deref(),
+            Some(
+                outcome
+                    .response
+                    .quarantine_dir
+                    .as_ref()
+                    .expect("quarantine dir")
+                    .display()
+                    .to_string()
+                    .as_str()
+            )
+        );
+
+        // The housekeeping pass must keep it (it used to retain only `frozen` PIDs).
+        let stats = runtime.prune_stale(5_000);
+        assert_eq!(stats.frozen_records, 1);
+        assert_eq!(
+            runtime
+                .status_snapshot("1.3.1", 6, &[], 5_100)
+                .frozen_processes
+                .len(),
+            1
+        );
+
+        // The user presses `[오탐: 재개]` / `[격리 해제]`: the WFP block is lifted without a
+        // restart, nothing is resumed because nothing was suspended, and the row is cleared.
+        let action = UserAction::FalsePositiveResume {
+            pid: 22412,
+            add_to_whitelist: false,
+            note: Some("false positive".to_string()),
+        };
+        let result = runtime.dispatch(&action, 6_000);
+        assert!(result.accepted, "detail: {}", result.detail);
+        assert!(
+            result.detail.contains("unblock:22412:ok"),
+            "{}",
+            result.detail
+        );
+        assert!(
+            result
+                .detail
+                .contains("resume:22412:skipped(not_suspended)"),
+            "{}",
+            result.detail
+        );
+        assert_eq!(runtime.isolator().isolation_state(), IsolationState::Normal);
+        let after = runtime.status_snapshot("1.3.1", 7, &[], 6_100);
+        assert!(after.frozen_processes.is_empty());
+        assert_eq!(after.active_alerts, 0, "the alert was answered");
+    }
+
+    #[test]
+    fn shutdown_lifts_a_network_only_block() {
+        let (mut runtime, _) = runtime_with_failed_suspend(31337, "isolate_shutdown");
+        assert!(matches!(
+            runtime.isolator().isolation_state(),
+            IsolationState::ProcessBlocked(_)
+        ));
+        let resumed = runtime.shutdown();
+        assert!(resumed.is_empty(), "nothing was suspended");
+        assert_eq!(runtime.isolator().isolation_state(), IsolationState::Normal);
+    }
+
+    /// A controller that behaves like the real `freezer::imp::process_tree`: the walk starts at
+    /// the Attack Root, so depth 0 lists only that root and the detected child appears only when
+    /// the tree is walked (issue #35).
+    struct AttackRootChildControl {
+        tree: Vec<ProcessInfo>,
+    }
+
+    impl ProcessControl for AttackRootChildControl {
+        fn process_tree(
+            &self,
+            _root: ProcessId,
+            max_depth: u8,
+        ) -> Result<Vec<ProcessInfo>, OsError> {
+            if max_depth == 0 {
+                Ok(vec![self.tree[0].clone()])
+            } else {
+                Ok(self.tree.clone())
+            }
+        }
+
+        fn suspend(&self, pid: ProcessId) -> Result<(), OsError> {
+            Err(OsError::new(
+                "NtSuspendProcess",
+                format!("pid:{}: NTSTATUS 0xc0000022", pid.as_u32()),
+            ))
+        }
+
+        fn resume(&self, _pid: ProcessId) -> Result<(), OsError> {
+            Ok(())
+        }
+
+        fn terminate(&self, _pid: ProcessId) -> Result<(), OsError> {
+            Ok(())
+        }
+
+        fn dump_private_readwrite(
+            &self,
+            _pid: ProcessId,
+            _out_dir: &Path,
+        ) -> Result<blackwall_core::traits::DumpReport, OsError> {
+            Err(OsError::new("dump", "not dumped"))
+        }
+    }
+
+    #[test]
+    fn a_detected_child_of_a_protected_attack_root_keeps_its_image_path() {
+        // Issue #35: the `detection` line logged `image_path=""` because `describe_process`
+        // asked for depth 0, which only lists the Attack Root (MapleStory.exe). The detected
+        // child (DwarfAxe.exe) is found in the full tree now, so the alert and the tray row
+        // carry the real image.
+        let root = ProcessInfo::root(18196, r"D:\Maple\MapleStory.exe", 1);
+        let mut child = ProcessInfo::root(22412, r"D:\Maple\NxOverlay\DwarfAxe.exe", 2);
+        child.parent = Some(ProcessId(18196));
+        child.group = ProcessGroupId::for_pid(18196);
+        let control = AttackRootChildControl {
+            tree: vec![root, child],
+        };
+        let mut runtime = Runtime::new(
+            RuntimeConfig::new(quarantine_root("attack_root_child")),
+            control,
+            MockNetworkIsolator::default(),
+            Box::new(NoFastPathFilter),
+        );
+
+        let verdict = runtime.on_file_event(&canary_event(22412), 1_000);
+        let EventVerdict::Frozen(outcome) = verdict else {
+            panic!("expected a response, got {verdict:?}");
+        };
+        assert_eq!(outcome.alert.pid, 22412);
+        assert!(
+            outcome.alert.image_path.ends_with("DwarfAxe.exe"),
+            "the alert names the detected program: {:?}",
+            outcome.alert.image_path
+        );
+        assert!(
+            !outcome.response.fully_frozen,
+            "the protected root refused suspend"
+        );
+        assert!(outcome.response.isolated_without_freeze());
+
+        let status = runtime.status_snapshot("1.3.1", 1, &[], 1_100);
+        assert_eq!(status.frozen_processes.len(), 1);
+        assert!(
+            status.frozen_processes[0]
+                .image_path
+                .ends_with("DwarfAxe.exe"),
+            "{}",
+            status.frozen_processes[0].image_path
+        );
+        assert!(!status.frozen_processes[0].suspended);
     }
 }
