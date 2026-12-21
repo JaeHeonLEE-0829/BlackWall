@@ -214,6 +214,12 @@
 | [KH-192](#kh-192-알림-토스트와-로그-콘솔은-대시보드처럼-자식-프로세스로--알림-본문은-파일로-넘겨라) | 알림 토스트와 로그 콘솔은 대시보드처럼 자식 프로세스로 — 알림 본문은 파일로 넘겨라 | `crates/blackwall-tray/src/{toast,alert}.rs`, `dashboard/{console,logo}.rs` | `#ui` `#egui` `#rust` | 2026-12-20 |
 | [KH-193](#kh-193-원클릭-업데이트-버튼은-승격-자식의-표준출력-대신-app_updatejson과-종료-코드로-말하게-하라--사이버펑크-블랙월-테마와-데이터-프리미티브-로고) | 원클릭 업데이트 버튼은 승격 자식의 표준출력 대신 `app_update.json`과 종료 코드로 말하게 하라 — 사이버펑크 블랙월 테마와 데이터 프리미티브 로고 | `crates/blackwall-tray/src/dashboard/{update,logo}.rs`, `dashboard.rs`(테마·배경 스트림), `model.rs`(트레이 아이콘), `scripts/{preview-logo.py,ci-smoke-windows.ps1}` | `#ui` `#egui` `#updater` `#rust` | 2026-12-21 |
 | [KH-194](#kh-194-비승격-doctor의-etw데이터-폴더-fail은-진단-프로세스의-토큰을-보호-실패로-읽은-것이다--서비스-scm-상태와-자기-로그로-답하라) | 비승격 `--doctor`의 ETW·데이터 폴더 FAIL은 진단 프로세스의 토큰을 보호 실패로 읽은 것이다 — 서비스 SCM 상태와 자기 로그로 답하라 | `crates/blackwall-svc/src/doctor.rs`, `support_bundle.rs` | `#doctor` `#windows-api` `#security` `#rust` | 2026-12-21 |
+| [KH-195](#kh-195-pid-재사용은-pidcreate_time으로-가르고-systemroot-신뢰-경계와-동결-가능한-lolbins는-따로-둔다--2-pass-동결은-attack-root-먼저) | PID 재사용은 `(pid, create_time)`으로 가르고 `%SystemRoot%` 신뢰 경계와 동결 가능한 LOLBins는 따로 둔다 — 2-Pass 동결은 Attack Root 먼저 | `crates/blackwall-core/src/lineage.rs`, `crates/blackwall-svc/src/{freezer.rs,pipeline.rs,runtime.rs,artifacts.rs}` | `#security` `#windows-api` `#rust` | 2026-12-21 |
+| [KH-196](#read-canary는-pre-create-이름-토큰과-file_open_by_file_id만-통과시키고-post-create에서-fileid로-확인하라--bw_policy-344--1884-레거시-상호호환) | Read-Canary는 Pre-Create 이름 토큰과 `FILE_OPEN_BY_FILE_ID`만 통과시키고 Post-Create에서 FileId로 확인하라 — `BW_POLICY` 344 → 1884 레거시 상호호환 | `driver/blackwall_flt/{blackwall_protocol.h,blackwall_flt.c,blackwall_policy.c,blackwall_comm.c}`, `crates/blackwall-svc/src/{flt_port.rs,canary_deploy.rs}`, `crates/blackwall-core/src/read_canary.rs` | `#kernel` `#windows-api` `#security` `#rust` | 2026-12-21 |
+| [KH-197](#getextendedtcptable의-포트는-네트워크-바이트-오더이고-udp-owner-pid-테이블에는-원격-주소가-없다--wfp-remoteipv4는-호스트-바이트-오더-fwp_uint32) | `GetExtendedTcpTable`의 포트는 네트워크 바이트 오더이고 UDP owner-PID 테이블에는 원격 주소가 없다 — WFP `RemoteIpV4`는 호스트 바이트 오더 `FWP_UINT32` | `crates/blackwall-svc/src/{sockets.rs,wfp.rs}`, `crates/blackwall-core/src/exfil.rs` | `#windows-api` `#wfp` `#performance` `#rust` | 2026-12-21 |
+| [KH-198](#safetensors-헤더는-byte8이-여는-중괄호인지만-본다-공백-허용--헤더-파괴는-매직-소실과-첫-4k-엔트로피-72-동시-충족일-때만-1회-기록) | Safetensors 헤더는 byte[8]이 여는 중괄호인지만 본다(공백 허용) — HeaderDestruction은 매직 소실과 첫 4 KiB 엔트로피 ≥ 7.2 동시 충족일 때만 1회 기록 | `crates/blackwall-core/src/high_entropy.rs`, `crates/blackwall-svc/src/{runtime.rs,etw.rs}` | `#security` `#rust` `#etw` | 2026-12-21 |
+| [KH-199](#무재부팅-원클릭-exe는-cscexe로-만든-c-5-런처가-내장-msi를-풀어-트레이minifilter서비스-순으로-내리고-rebootreallysuppress로-msiexec한-뒤-explorerexe로-트레이를-되살린다) | 무재부팅 원클릭 `.exe`는 `csc.exe`로 만든 C# 5 런처가 내장 MSI를 풀어 트레이→minifilter→서비스 순으로 내리고 `REBOOT=ReallySuppress`로 msiexec한 뒤 `explorer.exe`로 트레이를 되살린다 | `installer/{inplace-launcher.cs,build-exe.ps1,BlackWall.wxs}`, `docs/release-workflow-template.yml` | `#tooling` `#windows-api` `#updater` | 2026-12-21 |
+| [KH-200](#phase-4-시뮬레이터-스모크는-드라이버-유무로-read-canary를-분기하고-etw-드레인-틱보다-긴-대기를-둬야-헤더-캡처가-이긴다) | Phase 4 시뮬레이터 스모크는 드라이버 유무로 read-canary를 분기하고, ETW 드레인 틱보다 긴 대기를 둬야 헤더 캡처가 이긴다 | `crates/blackwall-sim/src/{main.rs,phase4_scenarios.rs}`, `scripts/ci-smoke-windows.ps1` | `#tooling` `#vm-test` `#etw` | 2026-12-21 |
 
 ---
 
@@ -2897,3 +2903,93 @@
   - **`data-dir`**: 쓰기 프로브가 Windows + 비승격 + `PermissionDenied`일 때만 `SkippedNotElevated`, 그 외(승격인데 거부, Linux, 다른 오류)는 FAIL. 스킵 시에는 디코이 무결성·워치독 상태·`ServiceState`로 판정: Running + 이상 없음 → PASS(문구에 비승격이라 프로브를 건너뛴 사실과 서비스 가동을 명시), 중지/미설치/미확인 또는 디코이 변조·누락 → WARN, `create_dir_all` 실패나 승격 거부 → FAIL. 판정은 `check_data_dir_with(env, DataDirWrite)`로 분리해 ACL 없는 어느 플랫폼에서도 테스트한다.
   - **테스트 13건 추가**(총 1378): SCM 매핑, 비승격 PASS(unavailable/disabled/stopped/stale/missing/rotated/restart), 쓰기 거부 분류, 스킵 PASS/WARN, 디코이 변조·누락, 승격/기타 오류 FAIL.
 - **재발 방지 주의사항**: `--doctor`의 검사 대상은 "진단 프로세스가 할 수 있나"가 아니라 "지금 보호가 되고 있나"다(KH-090 연장). 서비스가 소유한 자원은 서비스의 SCM 상태와 서비스가 스스로 남긴 기록으로 판정하고, 진단 프로세스의 토큰은 "직접 확인을 건너뛰었다"는 설명으로만 쓴다. 로그의 `etw_stats`처럼 설정과 무관하게 찍히는 줄을 가동 증거로 쓰지 마라 — 상태를 바꾸는 줄(`etw_started`/`etw_unavailable`/`etw_disabled`/`shutdown`)의 최신 것만 믿어라. Windows 전용 SCM 호출은 `#[cfg(windows)] service_query`로 가두고 매핑은 순수 함수로 Linux에서도 테스트한다.
+
+### [KH-195] PID 재사용은 `(pid, create_time)`으로 가르고 `%SystemRoot%` 신뢰 경계와 동결 가능한 LOLBins는 따로 둔다 — 2-Pass 동결은 Attack Root 먼저
+
+- **작성일**: 2026-12-21
+- **관련 크레이트/파일**: `crates/blackwall-core/src/lineage.rs`, `crates/blackwall-svc/src/{freezer.rs,pipeline.rs,runtime.rs,artifacts.rs}`
+- **태그**: `#security` `#windows-api` `#rust`
+- **상황 / 증상**: Phase 4 Task 4-1: PID 하나만으로 부모를 찾던 기존 하향 BFS(`freezer.rs::process_tree`)는 PID 재사용과 부분 경로 위장(`C:\Windows\Temp\svchost.exe`, `C:\Windows2\System32\cmd.exe`)을 구분하지 못했고, 공격자가 `cmd.exe`·`curl.exe` 같은 자식 LOLBin에게 일을 나눠 주면 신호가 프로세스별로 쪼개져 합산 임계값(100)에 닿지 않았다.
+- **원인**: PID는 재사용되고, 경로 접두사만 맞춰 보면 신뢰 경계가 뚫리며, `%SystemRoot%\System32\cmd.exe`는 OS 핵심(절대 동결 금지)도 아니고 완전 비신뢰(즉시 동결)도 아닌 중간 등급이다.
+- **검증된 해결책**:
+- `ProcessKey { pid, create_time_100ns }`로 키를 잡는다. 자식의 부모가 존재하되 부모의 생성 시각이 자식보다 **역전**되면(재사용 PID) 부모 연결을 끊는다. `LineageTable`은 4,096개 상한, TTL 초과분은 먼저 정리하고 그다음 가장 오래된 것을 축출한다.
+  - `TrustClass`: `SelfProtected`(blackwall-svc/tray/wd-*), `TrustBoundary`(WinSxS, System32의 OS 바이너리, `Program Files/WindowsApps`의 `Code.exe`만), `SuspendableLolbin`(`%SystemRoot%` 아래라도 `cmd.exe`·`powershell.exe`·`curl.exe`·`wmic.exe` 등 — **동결 허용**), `Untrusted`.
+  - 정규화는 `/`→`\`, 소문자, `\\?\` 제거. `is_under_system_root`는 `SystemRoot`(GetSystemWindowsDirectoryW → 환경변수 → `C:\Windows`) 경계에서 `\` 단위로만 비교해 `C:\Windows2\...`를 안에 있는 것으로 보지 않는다.
+  - Attack Root = 계보를 위로(`MAX_UPWARD_DEPTH=16`) 올라가며 `TrustBoundary`/`SelfProtected`에 닿기 직전의 `Untrusted` 프로세스. 공격 트리의 모든 자손은 `ProcessGroupId = Attack Root pid` 하나를 공유해 `scorer`가 **트리 합산**한다.
+  - 2-Pass 동결: 1패스에서 Attack Root를 먼저 `NtSuspendProcess`한 뒤 자식만 동결(루트가 살아 있으면 계속 스폰하므로). 2패스에서 `process_tree`를 다시 불러(툴헬프 스냅숏) 새로 생긴 PID를 추가 동결하고, Attack Root 메모리를 한 번 더 덤프한다(`attack_root_<pid>/`). `fully_frozen`은 Attack Root 동결 성공 여부.
+  - ETW `ProcessStart`/`ProcessStop`으로 계보를 채우고(부모 pid와 생성 시각은 `process_identity` — Toolhelp + `GetProcessTimes`), 스냅숏 경로가 빠진 구간을 메운다.
+- **재발 방지 주의사항**: Job Object 자식 열거 API는 다른 프로세스의 job 핸들을 얻을 수 없어 넣지 않았다 — 2패스 Toolhelp 재스윕이 스폰 경쟁을 덮는다. 신뢰 판정은 반드시 전체 경로 정규화 후 `SystemRoot` 경계에서 `\` 단위로 비교하라. LOLBin을 `TrustBoundary`로 묶으면 공격자가 `cmd.exe /c vssadmin delete shadows`를 시키고도 동결되지 않는다.
+
+### [KH-196] Read-Canary는 Pre-Create 이름 토큰과 `FILE_OPEN_BY_FILE_ID`만 통과시키고 Post-Create에서 FileId로 확인하라 — `BW_POLICY` 344 → 1884 레거시 상호호환
+
+- **작성일**: 2026-12-21
+- **관련 크레이트/파일**: `driver/blackwall_flt/{blackwall_protocol.h,blackwall_flt.c,blackwall_policy.c,blackwall_comm.c}`, `crates/blackwall-svc/src/{flt_port.rs,canary_deploy.rs}`, `crates/blackwall-core/src/read_canary.rs`
+- **태그**: `#kernel` `#windows-api` `#security` `#rust`
+- **상황 / 증상**: Phase 4 Task 4-2: 크레덴셜 스틸러는 파일을 바꾸지 않고 읽기만 한다. 쓰기 Pre-Create 게이트만 있던 미니필터는 데이터 읽기 오픈을 볼 수 없었고, 이름만 검사하면 `FILE_OPEN_BY_FILE_ID`나 하드링크로 우회된다. 정책 요청(`BW_POLICY`)은 344바이트 고정이었다.
+- **원인**: 1) 모든 create에 Post-Create를 붙이면 오버헤드가 크다. 2) `FltQueryInformationFile(FileInternalInformation)`/`FltQueryVolumeInformation(FileFsVolumeInformation)`은 PASSIVE_LEVEL 전용이다. 3) Create의 `CreateOptions`(FILE_OPEN_BY_FILE_ID)와 DesiredAccess를 구분해야 한다. 4) 서비스와 드라이버를 다른 순서로 배포해도 깨지면 안 된다.
+- **검증된 해결책**:
+- **제로-IRP 게이트**: Pre-Create에서 `DesiredAccess & BW_READ_DATA_MASK`(FILE_READ_DATA|GENERIC_READ|GENERIC_ALL|MAXIMUM_ALLOWED)이고 디렉터리 오픈이 아니며, ① 이름이 패턴 `bw_rcanary`에 걸리거나 ② `Options & FILE_OPEN_BY_FILE_ID`일 때만 `FLT_PREOP_SUCCESS_WITH_CALLBACK`(Post-Create 호출). 속성 전용 오픈(`FILE_READ_ATTRIBUTES|READ_CONTROL|SYNCHRONIZE`)은 마스크에 없어 비용 0. 그 외 모든 create는 `FLT_PREOP_SUCCESS_NO_CALLBACK`.
+  - **Post-Create FileId 확인**: `BwFileIdentity`가 `FltQueryInformationFile(FileInternalInformation).IndexNumber`(8바이트, 128비트 중 하위)와 `FltQueryVolumeInformation(FileFsVolumeInformation).VolumeSerialNumber`를 읽어 정책 테이블(최대 64개, 각 24B: serial u32 + FileId[16] + flags u32)과 비교. `KeGetCurrentIrql()!=PASSIVE_LEVEL`이면 `IrqlSkips`만 올리고 건너뛴다(버그체크 방지). 일치하면 `BW_OP_READ_CANARY`를 보내고, 서비스가 block을 답하면 **Post-Create에서 `Data->IoStatus.Status = STATUS_ACCESS_DENIED`**로 핸들을 무효화한다.
+  - **하드링크 차단**: `IRP_MJ_SET_INFORMATION`의 `FileLinkInformation`/`FileLinkInformationEx`는 대상이 이름 패턴 또는 FileId로 허니토큰이면 `STATUS_ACCESS_DENIED`로 즉시 완료하고 `BW_OP_HARDLINK_DENY`를 통보한다(서비스는 `ReadCanaryAccess`로 채점).
+  - **정책 레이아웃 호환**: `BW_POLICY` 344바이트는 그대로, 뒤에 `CanaryCount u32` + `64×24B`를 붙여 `BW_POLICY_PHASE4`(1884B)로 확장. 드라이버는 `Size==344`(레거시, 허니토큰 없음)와 `Size==1884` 둘 다 받는다. `BwMessageNotify`의 풀 할당 크기도 `BW_POLICY_BYTES`로 늘리고 `InputBufferLength` 상한을 그 값으로 바꿔야 한다(안 그러면 1884B 요청이 먼저 거절된다). `ExAllocatePool2`가 0으로 채우므로 짧은 요청의 꼬리는 자연히 0.
+  - **허니토큰 배치**: `*.bw_rcanary`(예: `.env.bw_rcanary`, `id_ed25519_bw_rcanary.pem`, `wallet_seed_bw_rcanary.txt`) — 실제 `.env`/`.ssh`/`.aws` 파일은 건드리지 않고, 내용은 `BWLK-READ-CANARY` 헤더 + 더미. `create_new`로만 쓰고 심볼릭 링크 자리는 거부. 배치 후 `BY_HANDLE_FILE_INFORMATION`으로 `(dwVolumeSerialNumber, nFileIndexHigh/Low)`를 모아 `PolicyRequest::with_read_canaries`로 보낸다.
+  - 유저모드 WARN 폴백: 드라이버 미로드 시 `--doctor read-canary`가 `read-canary: driver not loaded, read tripwire passive` WARN(FAIL 아님).
+- **재발 방지 주의사항**: Post-Create에서 상태를 바꿔 op를 실패시키는 것은 Create에서만 안전하다. `FltQuery*`는 IRQL 가드 없이 부르면 PASSIVE 위반이다. 경로 해시·FileId 테이블은 고정 상한(64)을 지키고 정책 재적용 때 통째로 교체하라. `is_phase4_trip()` op는 서비스의 `run_reader`가 block으로 답해야 한다(안 그러면 읽기/볼륨 차단이 통과된다).
+
+### [KH-197] `GetExtendedTcpTable`의 포트는 네트워크 바이트 오더이고 UDP owner-PID 테이블에는 원격 주소가 없다 — WFP `RemoteIpV4`는 호스트 바이트 오더 `FWP_UINT32`
+
+- **작성일**: 2026-12-21
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/{sockets.rs,wfp.rs}`, `crates/blackwall-core/src/exfil.rs`
+- **태그**: `#windows-api` `#wfp` `#performance` `#rust`
+- **상황 / 증상**: Phase 4 Task 4-3: 무암호화 유출은 파일 수정이 전혀 없어 기존 신호가 0이다. 보호 폴더 파일 50개 이상을 10초 안에 읽고 소켓으로 내보내는 트리를 잡아야 하면서, `cargo`/`git`/`rg`가 수천 파일을 읽는 것과 구분해야 했다.
+- **원인**: ① WFP 유저모드 `ALE_AUTH_CONNECT`에는 PID 조건이 없고(AppId/원격 IP만) 이미 ESTABLISHED된 연결은 새 connect 필터로 끊기지 않는다. ② 시스템 LOLBin에 전역 `AppId` 차단을 걸면 사용자의 모든 PowerShell/curl이 먹통이 된다. ③ 256비트 블룸 필터는 50개 삽입이면 포화되어 고유 파일 집계가 무너진다. ④ IPHLPAPI 구조체는 바이트 오더가 섞여 있다.
+- **검증된 해결책**:
+- **Gate 1**: ETW `Kernel-File` create 중 쓰기 비트 없고 읽기 비트 있는 것을 `EtwOutcome::FileRead`로 경보(쓰기 귀속 캐시는 건드리지 않는다). `ExfilReadTracker`(1,024 슬롯 × ~160B, 슬롯당 1,024비트 인라인 블룸 4-프로브 + FNV-1a)가 보호 폴더 내부 경로만, Attack Root 그룹 단위로 고유 파일을 센다. 10초 윈도우에 50개 도달 시 `MassUniqueRead`(+45)를 **그룹당 윈도우당 1회만** 기록(45 < 60 → 단독 동결 불가). `git`/`rg`/`cargo` 보호의 핵심은 이 Cap.
+  - **Gate 2**: `ExfilSuspect` 승격 트리에만 `GetExtendedTcpTable(TCP_TABLE_OWNER_PID_ALL)`/`GetExtendedUdpTable(UDP_TABLE_OWNER_PID)`(IPv4+IPv6)으로 트리 소속 모든 PID의 소켓을 본다. `ESTABLISHED`(5)/`SYN_SENT`(3)만 outbound. 루프백·링크로컬·미지정·멀티캐스트 제외, CI 훅 `--test-exfil-loopback-port <PORT>`일 때만 `127.0.0.1:<PORT>`를 외부로 간주. 일치 시 `ExfilOutboundConfirmed`(+65 → 45+65=110 Critical).
+  - **0순위 격리**: ① `SetTcpEntry(MIB_TCPROW_LH{State=MIB_TCP_STATE_DELETE_TCB(12)})`로 그 PID의 활성 외부 IPv4 TCP 세션을 즉시 절단. ② WFP `exfil_block_specs(remote, app_id)`: 원격 IP 차단(`ConnectV4`는 `Condition::RemoteIpV4`, 값은 `FWP_UINT32` + **호스트 바이트 오더 `u32::from_ne_bytes(octets)`**; IPv6는 `FWP_BYTE_ARRAY16_TYPE` 포인터 — `OwnedValues::address_v6`가 add 호출 동안 박스를 붙잡는다). `AppId(image)`는 `is_system_binary`가 아닐 때만 추가. ③ 2-Pass 동결.
+  - **IPHLPAPI 함정**: `dwLocalPort`/`dwRemotePort`는 네트워크 바이트 오더의 하위 16비트(`u16::from_be((raw & 0xFFFF) as u16)`). `dwRemoteAddr`(v4)는 `to_ne_bytes()`가 옥텟 순서. 테이블 행 읽기는 오프셋 4부터 `ptr::read_unaligned`(헤더가 u32라 정렬이 4). UDP owner-PID 테이블에는 원격 주소가 없어, `0.0.0.0`/`::`도 루프백도 아닌 로컬 주소에 바인드된 UDP만 outbound로 보고 그 주소를 remote로 쓴다.
+  - 단위 테스트: `MassUniqueRead` 단독 45(동결 없음), 부모 읽기+자식 `curl` 소켓→110 동결·`BlockRemote`·자식 `Suspend`, 루프백은 훅 포트에서만 외부.
+- **재발 방지 주의사항**: 블룸 필터 비트 수를 줄이면 임계값(50) 자체가 거짓 중복으로 막힌다(256비트 3-프로브는 기대 거짓양성 ~2건/50). WFP 새 필터는 반드시 기존 `FilterLayer::ALL`과 같은 `SUBLAYER_KEY` 안에서 만들어야 `--unisolate`의 `FwpmSubLayerDeleteByKey0`가 `FWP_E_IN_USE`로 실패하지 않는다. `unblock_process`는 같은 pid의 multiple entry를 모두 지워야 한다(원격 IP 필터가 두 번째 entry). `Condition::RemoteIpV4` 값은 호스트 오더.
+
+### [KH-198] Safetensors 헤더는 byte[8]이 여는 중괄호인지만 본다(공백 허용) — HeaderDestruction은 매직 소실과 첫 4 KiB 엔트로피 ≥ 7.2 동시 충족일 때만 1회 기록
+
+- **작성일**: 2026-12-21
+- **관련 크레이트/파일**: `crates/blackwall-core/src/high_entropy.rs`, `crates/blackwall-svc/src/{runtime.rs,etw.rs}`
+- **태그**: `#security` `#rust` `#etw`
+- **상황 / 증상**: Phase 4 Task 4-4: 와이퍼 확장(`bcdedit bootstatuspolicy ignoreallfailures`, `wbadmin delete systemstatebackup|backup`, PowerShell `Get-CimInstance Win32_ShadowCopy | Remove-CimInstance` 등)과 간헐적 암호화(첫 4 KiB만 난수로 덮는 ENCFORGE형) 탐지. 기존 `BENIGN_CONTAINERS` 억제 때문에 `.zip/.gguf/.sqlite` 쓰기 고엔트로피는 점수가 0이었다.
+- **원인**: ① ETW `Create`(쓰기 비트)와 이후 `Write` op가 **둘 다** `EtwOutcome::Attributed`로 오므로 매직 캡처(오픈)와 파괴 검증(쓰기)이 같은 콜백에서 순서대로 처리돼야 한다. ② `$_.Delete()`는 토큰화하면 `$_.delete`가 되어 `delete`와 같지 않다. ③ `^` 캐럿 난독화는 토큰 양끝이 아니라 중간에도 온다(`vs^sadmin`). ④ Safetensors 헤더는 여는 중괄호 바로 뒤에 큰따옴표가 온다고 가정하면 공백(`{ `)·빈 헤더(`{}`)를 놓친다.
+- **검증된 해결책**:
+- `detect_recovery_disable` 확장(새 파서 없음): `tokenize`에서 `^`를 전부 제거, `bcdedit_bootstatuspolicy_ignores_failures`, `wbadmin delete (catalog|systemstatebackup|backup)`, `cim_shadow_copy_delete`(getter `get-ciminstance|gcim|get-wmiobject|gwmi`가 `win32_shadowcopy` 앞, remover `remove-ciminstance|rcim|remove-wmiobject|rwmi|delete|*.delete`가 뒤). 기존 정상 명령(`vssadmin list shadows`, `bcdedit /enum`, `recoveryenabled Yes`, `wbadmin start backup`, `gcim win32_shadowcopy`)은 그대로 None. `Signal::RecoveryDisableCmd` 가중치 80→100.
+  - `KnownMagicKind::from_header`: GGUF, ZIP `PK\x03\x04`, 7z `37 7A BC AF 27 1C`, PNG 8B, JPEG `FF D8 FF`, PDF `%PDF-`, Parquet `PAR1`, SQLite `SQLite format 3\0`(16B), Safetensors(`u64 LE N`, `0 < N <= 100_000_000`, `byte[8] == b'{'` — 공백/빈 헤더 허용). `.lance`의 `LANC`는 footer(마지막 40B)라 테이블에 넣지 않는다.
+  - `OpenMagicCache`(고정 512슬롯 LRU, 경로는 소문자·`\` 정규화): 쓰기 권한 오픈 시 파일 크기 ≥ 4,096B이면 첫 16B로 매직을 기록. 이후 같은 경로 이벤트에서 첫 4 KiB를 다시 읽어 `KnownMagicKind::from_header`가 **원래와 달라졌고** `shannon_entropy(4KiB) >= 7.2`이면 `HeaderDestruction`(+45, 파일당 1회 — `check_header`가 항목을 제거)을 반환. 매직이 사라졌지만 엔트로피가 낮으면(정상 형식 변경) 항목만 제거하고 0점. SQLite 트랜잭션(매직 유지)과 atomic save(새 임시 파일도 유효 매직)는 0점.
+  - 서비스 연결: `Attributed { pid, path }` → `Runtime::note_file_write_event` → 미추적이면 헤더 캡처, 추적 중이면 `check_header` → `score_and_respond(HeaderDestruction)`. 3파일 = 135 ≥ 100 Critical.
+  - 와이퍼 명령줄 검증은 절대 실제 `vssadmin`/`bcdedit`를 실행하지 않고 문자열 벡터 단위 테스트로만 한다. 볼륨 차단은 미니필터 계층(`IRP_MJ_FILE_SYSTEM_CONTROL`의 `FSCTL_LOCK_VOLUME`/`FSCTL_DISMOUNT_VOLUME`, `\Device\HarddiskVolumeN` 직접 쓰기 오픈)이며 raw `\\.\PhysicalDriveN`은 이 계층 범위 밖(TDD §7.4).
+- **재발 방지 주의사항**: 헤더 캡처는 ETW 쓰기-오픈 이벤트가 드레인된 시점에 디스크에서 읽는다 — 한 서비스 틱(50 ms) 안에 오픈과 파괴가 모두 끝나면 원래 매직을 볼 수 없다(커널 측 캡처가 다음 단계). 시뮬레이터와 CI는 오픈 후 ETW 드레인보다 긴 대기를 둔다(KH-200). `ReadCanary`/`VolumeTamper`/`HardlinkDeny` op는 서비스가 block으로 답한다.
+
+### [KH-199] 무재부팅 원클릭 `.exe`는 `csc.exe`로 만든 C# 5 런처가 내장 MSI를 풀어 트레이→minifilter→서비스 순으로 내리고 `REBOOT=ReallySuppress`로 msiexec한 뒤 `explorer.exe`로 트레이를 되살린다
+
+- **작성일**: 2026-12-21
+- **관련 크레이트/파일**: `installer/{inplace-launcher.cs,build-exe.ps1,BlackWall.wxs}`, `docs/release-workflow-template.yml`
+- **태그**: `#tooling` `#windows-api` `#updater`
+- **상황 / 증상**: 사용자가 PC를 재부팅하기 어려운 상태에서 CloudVault처럼 설치 `.exe` 하나만 눌러 새 버전으로 갈아끼워 달라고 했다. 기존 MSI는 트레이를 닫고 서비스를 재시작하지만, 드라이버/서비스/트레이가 파일을 잡고 있으면 Windows Installer가 재부팅(3010)을 요청할 수 있고, 업그레이드 뒤 트레이를 비승격으로 다시 띄우는 것도 필요했다.
+- **원인**: Windows Installer는 자체적으로 비승격 세션 1 프로세스를 띄울 수 없고, `msiexec`의 기본값은 Restart Manager를 켜 재시작을 예약할 수 있다. 업데이트용 Rust 코드(`app_update.rs`)는 서명된 MSI 자동 업데이트용으로 그대로 두고, 수동 설치 경로를 별도 래퍼로 만드는 것이 안전하다.
+- **검증된 해결책**:
+- `installer/inplace-launcher.cs`: C# WinExe(**C# 5 문법만** — .NET Framework 4.x의 내장 `csc.exe`가 컴파일). MSI를 `/resource:<msi>,BlackWall.msi`로 내장 → 비관리자면 `ShellExecuteW(..., "runas", ...)`로 자기 승격 → `%ProgramData%\BlackWall\Staging\inplace`에 MSI 추출 → **트레이 WM_CLOSE(5초 뒤 kill) → `fltmc unload BlackWallFlt` → `sc stop BlackWall`(STOPPED 30초 대기)** 순서 → `msiexec /i <msi> /qn /norestart /l*v <log> REBOOT=ReallySuppress REBOOTPROMPT=Suppress MSIRESTARTMANAGERCONTROL=Disable MSIDISABLERMRESTART=1 MSIRMREBOOT=1 REINSTALLMODE=vomus` → 종료 코드 0/3010/1641 모두 성공으로 간주(재부팅 안 함) → `sc start BlackWall`(RUNNING 20초 대기) → `explorer.exe "<install>\blackwall-tray.exe"`로 **비승격** 트레이 재기동 → 추출 MSI 삭제, 로그 보존, MessageBox(실패 경로는 이전 서비스 재기동).
+  - `installer/BlackWall.wxs`: 같은 속성(`REBOOT=ReallySuppress` 등)을 패키지 기본값으로 선언해 손으로 `msiexec /i` 해도 재부팅을 요구하지 않게 했고, major upgrade·`CloseApplication`·`ServiceControl Stop="both" Wait="yes"`는 그대로 유지.
+  - `installer/build-exe.ps1`: `build-msi.ps1`(기존 MSI가 있으면 `-MsiPath`로 재사용) → `%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe`(없으면 32비트 Framework) `/target:winexe /platform:anycpu /optimize+ /resource:<msi>,BlackWall.msi /out:<exe>` → EXE가 MSI보다 큰지 검증.
+  - 파이프라인: `docs/release-workflow-template.yml`에 `build-exe.ps1` 단계와 `BlackWall-Setup-x64.exe` 자산 업로드를 추가(개발 토큰에 `workflows` 권한이 없어 `.github/workflows/release.yml` 복사는 소유자/협업 에이전트 몫 — KH-021). 자동 업데이트 클라이언트와 매니페스트는 MSI 그대로다(서명 대상 불변).
+- **재발 방지 주의사항**: `csc.exe` v4.0.30319는 C# 5다 — 문자열 보간, `?.`, `nameof`, 식 본문 멤버를 쓰면 컴파일에 실패한다. PowerShell 5.1에서 자식 프로세스 출력 수집은 `& ... 2>&1`이 아니라 `Start-Process -RedirectStandardOutput/-RedirectStandardError`로 하라(stderr가 종료 오류가 된다, 이슈 #15). `explorer.exe <경로>`는 승격 프로세스에서 불러도 로그인 사용자 세션의 비승격 인스턴스에 위임되어 트레이가 비승격으로 뜬다. 서비스 종료는 반드시 정상 `sc stop`으로 — 강제 종료는 동결된 프로세스를 풀지 못한다.
+
+### [KH-200] Phase 4 시뮬레이터 스모크는 드라이버 유무로 read-canary를 분기하고, ETW 드레인 틱보다 긴 대기를 둬야 헤더 캡처가 이긴다
+
+- **작성일**: 2026-12-21
+- **관련 크레이트/파일**: `crates/blackwall-sim/src/{main.rs,phase4_scenarios.rs}`, `scripts/ci-smoke-windows.ps1`
+- **태그**: `#tooling` `#vm-test` `#etw`
+- **상황 / 증상**: Phase 4 Task 4-5: `blackwall-sim`에 4개 신규 시나리오(`multi-spawn`, `read-canary`, `agent-exfil --exfil-port`, `header-corrupt`)를 넣고 `scripts/ci-smoke-windows.ps1`에 붙였을 때, GitHub `windows-latest`는 minifilter가 로드되지 않는 환경이라 read-canary가 다른 결과를 낸다. 헤더 파괴 시나리오는 간헐적으로 헤더 캡처를 놓칠 수 있었다.
+- **원인**: ① `windows-latest`에는 `blackwall_flt.sys`가 없어 `flt_port_connected`가 없다 → 데이터 읽기로는 동결되지 않는 것이 정상(패시브 폴백). ② 서비스 ETW 드레인은 50 ms tick이므로 시뮬레이터가 열자마자 첫 4 KiB를 덮으면 쓰기-오픈 이벤트가 드레인될 때는 이미 매직이 사라져 있다. ③ 에이전트 유출은 실제 인터넷 없이 외부 소켓을 만들어야 한다.
+- **검증된 해결책**:
+- 시뮬레이터(`phase4_scenarios.rs`): `multi-spawn`은 자기 exe를 `--internal-worker <i>`로 3개 스폰(자식은 stdout을 버리고 샌드박스 데코이만 덮어씀), `read-canary`는 샌드박스에 `*.bw_rcanary`가 없으면 만들고 `File::open`(FILE_READ_DATA) 반복, `agent-exfil`은 더미 64개를 한 번 심고(쓰기) 400 ms 뒤부터는 읽기만 반복하며 `127.0.0.1:<port>`로 전송, `header-corrupt`는 유효 매직 4종 1 MiB 파일을 심고 파일마다 write 핸들 오픈 → **350 ms 대기(ETW 드레인)** → 첫 4 KiB만 난수로 덮기 → 350 ms 대기. `--mode`를 `--scenario` 별칭으로 허용.
+  - CI(`ci-smoke-windows.ps1`): 메인 서비스 인수에 `--test-exfil-loopback-port 45123`을 추가하고, Phase 4 블록(16-ter)에서 각 시나리오를 띄워 서비스 로그의 `msg="detection" pid=<pid>`를 기다린 뒤 트레이 `false-positive-resume`/`terminate`로 정리한다. `read-canary`는 로그에 `flt_port_connected`가 있으면 동결을, 없으면 종료 코드 3(패시브)과 허니토큰 무결성(`BWLK-READ-CANARY`)+`read_canaries_deployed` 로그를 확인한다. `agent-exfil`은 `Start-Job`으로 TCP 리스너를 띄우고 로그에 `exfil_outbound_confirmed`·`mass_unique_read`를 확인, `header-corrupt`는 `header_destruction`을 확인한다.
+  - 닥터: 17번째 `read-canary` 검사(허니토큰 무결성 FAIL, 없음 WARN, 드라이버 미로드 WARN, `--test-exfil-loopback-port` 활성 시 WARN + 포트 명시). 스모크의 `checks=16`→`checks=17` 단언과 필수 id 목록을 함께 갱신.
+  - EXE 빌드 스모크(`Invoke-ExeBuild`): `build-exe.ps1`을 `Invoke-NativeCaptured`(powershell.exe는 네이티브라 `-Arguments`)로 실행해 exit 0, EXE > MSI 크기, 컴파일된 UTF-16 문자열에 `BlackWall.msi`·`REBOOT=ReallySuppress`가 들어 있는지 확인.
+- **재발 방지 주의사항**: 새 doctor 검사를 추가하면 `doctor.rs`·`support_bundle.rs` 테스트뿐 아니라 `ci-smoke-windows.ps1`의 고정 개수(`checks=16`)·필수 id 목록도 함께 고쳐야 한다. 시뮬레이터-서비스 이벤트 경합은 이벤트가 드레인될 시간(350 ms)을 두거나 서비스 쪽에서 인정하는 순서를 고정해야 한다. `windows-latest`에서 드라이버가 필요한 검증은 반드시 드라이버 없음 분기를 정상 경로로 가져야 한다.

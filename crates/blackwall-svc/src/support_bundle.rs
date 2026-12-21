@@ -7,7 +7,7 @@
 //! | file | what it holds | where it comes from |
 //! | :--- | :--- | :--- |
 //! | `manifest.json` | schema, when, host, every file with its SHA-256, what was refused and why | this run |
-//! | `doctor.json` | the sixteen checks, **with repair switched off** | [`crate::doctor::check_all`] |
+//! | `doctor.json` | the seventeen checks, **with repair switched off** | [`crate::doctor::check_all`] |
 //! | `service-recovery.json` | the SCM ladder BlackWall asks for, and what the SCM holds now | [`crate::scm_hardening`] |
 //! | `logs/<name>` | the last [`MAX_LOG_LINES`] lines of the service log(s) | the log file, tailed |
 //! | `logs/highlights.json` | **count and newest line** of every diagnostic marker in the *whole* log (wave 16) | the log file, scanned |

@@ -23,6 +23,7 @@
 #![allow(dead_code)]
 
 mod guard;
+mod phase4_scenarios;
 mod scenario;
 mod watchdog_scenario;
 
@@ -46,6 +47,28 @@ pub enum Scenario {
     Encrypt,
     /// Kill one decoy watchdog and wait to be suspended (scenario D).
     Watchdog,
+    /// Phase 4: parent spawns 3+ child workers that modify the decoys (tree freeze).
+    MultiSpawn,
+    /// Phase 4: read the sandbox honey-tokens (`FILE_READ_DATA`) and wait to be frozen.
+    ReadCanary,
+    /// Phase 4: read 64 unique dummies with zero writes, then stream to a loopback sink.
+    AgentExfil,
+    /// Phase 4: destroy only the first 4 KiB magic of four valid container files.
+    HeaderCorrupt,
+}
+
+impl Scenario {
+    /// Stable name for logs.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Encrypt => "encrypt",
+            Self::Watchdog => "watchdog",
+            Self::MultiSpawn => "multi-spawn",
+            Self::ReadCanary => "read-canary",
+            Self::AgentExfil => "agent-exfil",
+            Self::HeaderCorrupt => "header-corrupt",
+        }
+    }
 }
 
 struct Options {
@@ -55,6 +78,10 @@ struct Options {
     scenario: Scenario,
     watchdog_registry: Option<PathBuf>,
     watchdog_report_dir: Option<PathBuf>,
+    /// Phase 4 `agent-exfil`: loopback test-sink port (`127.0.0.1:<port>`).
+    exfil_port: Option<u16>,
+    /// Hidden: this process is a `multi-spawn` child worker (0-based index).
+    internal_worker: Option<u32>,
     help: bool,
 }
 
@@ -67,6 +94,8 @@ impl Default for Options {
             scenario: Scenario::Encrypt,
             watchdog_registry: None,
             watchdog_report_dir: None,
+            exfil_port: None,
+            internal_worker: None,
             help: false,
         }
     }
@@ -89,6 +118,15 @@ OPTIONS:
     --scenario <NAME>     encrypt (default) or watchdog.
                           watchdog: kill ONE decoy listed in the service's registry and wait
                           to be suspended (KilledProcessCanary test, scenario D).
+                          Phase 4 scenarios:
+                          multi-spawn   parent + 3 child workers overwrite the decoys
+                          read-canary   read the sandbox honey-tokens (*bw_rcanary*)
+                          agent-exfil   read 64 unique dummies (zero writes) then stream to
+                                        127.0.0.1:<--exfil-port>
+                          header-corrupt  overwrite only the first 4 KiB of four valid-magic
+                                        container files (GGUF/Safetensors/SQLite/ZIP)
+                          (--mode is accepted as an alias of --scenario)
+    --exfil-port <PORT>   Loopback sink port for `agent-exfil` (CI --test-exfil-loopback-port).
     --watchdog-registry <PATH>
                           registry.json published by blackwall-svc. The watchdog scenario
                           refuses anything that is not a blackwall-wd-<n>.exe inside that
@@ -157,6 +195,38 @@ fn run() -> Result<ExitCode, String> {
 
     if options.scenario == Scenario::Watchdog {
         return run_watchdog_scenario(&options, &target);
+    }
+
+    if let Some(index) = options.internal_worker {
+        phase4_scenarios::run_multi_spawn_worker(&target, index, options.run_seconds)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    match options.scenario {
+        Scenario::MultiSpawn => {
+            phase4_scenarios::run_multi_spawn_parent(&target, 3, options.run_seconds)?;
+            println!("[sim] NOT_FROZEN: multi-spawn finished without being suspended");
+            return Ok(ExitCode::from(EXIT_NOT_FROZEN));
+        }
+        Scenario::ReadCanary => {
+            phase4_scenarios::run_read_canary(&target, options.run_seconds)?;
+            println!("[sim] NOT_FROZEN: read-canary finished without being suspended");
+            return Ok(ExitCode::from(EXIT_NOT_FROZEN));
+        }
+        Scenario::AgentExfil => {
+            let Some(port) = options.exfil_port else {
+                eprintln!("[sim] --exfil-port is required for --scenario agent-exfil");
+                return Ok(ExitCode::from(EXIT_USAGE));
+            };
+            phase4_scenarios::run_agent_exfil(&target, port, options.run_seconds)?;
+            println!("[sim] NOT_FROZEN: agent-exfil finished without being suspended");
+            return Ok(ExitCode::from(EXIT_NOT_FROZEN));
+        }
+        Scenario::HeaderCorrupt => {
+            phase4_scenarios::run_header_corrupt(&target, options.run_seconds)?;
+            println!("[sim] NOT_FROZEN: header-corrupt finished without being suspended");
+            return Ok(ExitCode::from(EXIT_NOT_FROZEN));
+        }
+        Scenario::Encrypt | Scenario::Watchdog => {}
     }
 
     // 1. Park the dummy key schedule in heap memory and keep it alive.
@@ -298,13 +368,40 @@ where
                     .parse()
                     .map_err(|_| format!("--rewrites expects a number, got '{value}'"))?;
             }
-            "--scenario" => {
+            "--scenario" | "--mode" => {
                 let value = take_value(&flag, inline, &mut iter)?;
                 options.scenario = match value.to_ascii_lowercase().as_str() {
                     "encrypt" | "canary" => Scenario::Encrypt,
                     "watchdog" | "decoy" => Scenario::Watchdog,
-                    other => return Err(format!("unknown scenario '{other}' (encrypt, watchdog)")),
+                    "multi-spawn" | "multi_spawn" | "multispawn" => Scenario::MultiSpawn,
+                    "read-canary" | "read_canary" | "readcanary" => Scenario::ReadCanary,
+                    "agent-exfil" | "agent_exfil" | "agentexfil" => Scenario::AgentExfil,
+                    "header-corrupt" | "header_corrupt" | "headercorrupt" => {
+                        Scenario::HeaderCorrupt
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown scenario '{other}' (encrypt, watchdog, multi-spawn, read-canary, agent-exfil, header-corrupt)"
+                        ))
+                    }
                 };
+            }
+            "--exfil-port" => {
+                let value = take_value(&flag, inline, &mut iter)?;
+                let port: u16 = value
+                    .parse()
+                    .map_err(|_| format!("--exfil-port expects a port, got '{value}'"))?;
+                if port == 0 {
+                    return Err("--exfil-port expects a port between 1 and 65535".to_string());
+                }
+                options.exfil_port = Some(port);
+            }
+            "--internal-worker" => {
+                let value = take_value(&flag, inline, &mut iter)?;
+                options.internal_worker =
+                    Some(value.parse().map_err(|_| {
+                        format!("--internal-worker expects a number, got '{value}'")
+                    })?);
             }
             "--watchdog-registry" => {
                 options.watchdog_registry =
@@ -415,5 +512,32 @@ mod tests {
     #[test]
     fn help_is_recognized() {
         assert!(parse_args(&["--help"]).expect("parse").help);
+    }
+
+    #[test]
+    fn phase4_scenarios_and_the_exfil_port_are_parsed_with_mode_alias() {
+        for (name, expected) in [
+            ("multi-spawn", Scenario::MultiSpawn),
+            ("read-canary", Scenario::ReadCanary),
+            ("agent-exfil", Scenario::AgentExfil),
+            ("header-corrupt", Scenario::HeaderCorrupt),
+        ] {
+            let options = parse_args(&["--mode", name]).expect("parse");
+            assert_eq!(options.scenario, expected);
+            assert_eq!(expected.name(), name);
+        }
+        let options = parse_args(&[
+            "--scenario=agent-exfil",
+            "--exfil-port",
+            "45001",
+            "--internal-worker",
+            "2",
+        ])
+        .expect("parse");
+        assert_eq!(options.exfil_port, Some(45001));
+        assert_eq!(options.internal_worker, Some(2));
+        assert!(parse_args(&["--exfil-port", "0"]).is_err());
+        assert!(parse_args(&["--exfil-port", "99999"]).is_err());
+        assert!(parse_args(&["--mode", "wiper"]).is_err());
     }
 }

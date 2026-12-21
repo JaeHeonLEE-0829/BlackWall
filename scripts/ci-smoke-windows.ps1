@@ -42,7 +42,7 @@
          a deleted output must be the only file redone, a truncated checkpoint must be a
          warning rather than a failed batch, and `--progress-jsonl` must stream one JSON
          line per finished file on stderr,
-     12. runs `--doctor --json` (sixteen checks, versioned document, no failure on a host
+     12. runs `--doctor --json` (seventeen checks, versioned document, no failure on a host
          without the driver) and `--sync-feed-only` against a closed port (the real TLS
          transport must report `status=offline` and exit 0); a stale isolation marker must be
          cleaned by the repairing run and left alone by `--no-repair`, and the intel database
@@ -146,6 +146,8 @@ $allowlistPath = Join-Path $quarantineDir "allowlist.json"
 $watchdogDir = Join-Path $quarantineDir "watchdogs"
 $watchdogRegistry = Join-Path $watchdogDir "registry.json"
 $watchdogReportDir = Join-Path $quarantineDir "watchdog-attempts"
+# Phase 4: loopback test-sink port for the exfiltration gate (CI hook; --doctor reports it as WARN).
+$exfilTestPort = 45123
 
 $script:svcProcess = $null
 $script:simProcess = $null
@@ -1105,6 +1107,52 @@ function Invoke-MsiBuild {
     $script:msiPath = $msiOutput
 }
 
+function Invoke-ExeBuild {
+    # Phase 4: `installer\build-exe.ps1` wraps the MSI in installer\inplace-launcher.cs with
+    # the csc.exe that ships with .NET Framework 4.x. The launcher stops the tray, the service
+    # and the minifilter, runs msiexec with REBOOT=ReallySuppress (no reboot) and brings the
+    # service and tray back. Here we only prove the artifact: it builds, it is larger than the
+    # MSI it embeds, and its compiled strings carry the embedded resource name and the
+    # no-reboot property list.
+    param([string]$MsiPath)
+
+    Write-Summary "[smoke] ---- in-place one-click EXE (Phase 4) ----"
+    $buildExe = Join-Path $installerDir "build-exe.ps1"
+    if (-not (Test-Path -LiteralPath $buildExe)) {
+        Write-Failure "installer/build-exe.ps1 is missing: the one-click in-place EXE cannot be built"
+        return
+    }
+    $exeOutput = Join-Path $artifactsDir ("BlackWall-Setup-x64-smoke-" + $stamp + ".exe")
+    $exeArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $buildExe, "-OutputPath", $exeOutput)
+    if (-not [string]::IsNullOrWhiteSpace($MsiPath) -and (Test-Path -LiteralPath $MsiPath)) {
+        $exeArgs += @("-MsiPath", $MsiPath)
+    } else {
+        Write-Summary "[smoke] exe build: no MSI from this run; build-exe.ps1 will try build-msi.ps1 itself"
+    }
+    $exeCaptured = Invoke-NativeCaptured -FilePath "powershell.exe" -Arguments $exeArgs
+    foreach ($line in ($exeCaptured.Output -split "`r?`n")) {
+        if (-not [string]::IsNullOrWhiteSpace($line)) { Write-Summary ("[smoke] " + $line) }
+    }
+    Assert-True -Condition ($exeCaptured.ExitCode -eq 0) -Message ("build-exe.ps1 produced the one-click in-place EXE (exit " + $exeCaptured.ExitCode + ")") | Out-Null
+    if ($exeCaptured.ExitCode -eq 0 -and (Test-Path -LiteralPath $exeOutput)) {
+        $exeLen = (Get-Item -LiteralPath $exeOutput).Length
+        $msiLen = 0
+        if (-not [string]::IsNullOrWhiteSpace($MsiPath) -and (Test-Path -LiteralPath $MsiPath)) {
+            $msiLen = (Get-Item -LiteralPath $MsiPath).Length
+        }
+        Write-Summary ("[smoke] one-click EXE: " + $exeOutput + " (" + $exeLen + " bytes, embedded MSI " + $msiLen + " bytes)")
+        Assert-True -Condition ($exeLen -gt $msiLen -and $msiLen -gt 0) -Message "the one-click EXE embeds the MSI (EXE is larger than the MSI)" | Out-Null
+        $exeBytes = [System.IO.File]::ReadAllBytes($exeOutput)
+        $exeLatin = [System.Text.Encoding]::GetEncoding(28591).GetString($exeBytes)
+        $exeUnicode = [System.Text.Encoding]::Unicode.GetString($exeBytes)
+        Assert-True -Condition ($exeLatin.Contains("BlackWall.msi") -or $exeUnicode.Contains("BlackWall.msi")) -Message "the one-click EXE names its embedded resource BlackWall.msi" | Out-Null
+        Assert-True -Condition ($exeUnicode.Contains("REBOOT=ReallySuppress")) -Message "the one-click EXE passes REBOOT=ReallySuppress to msiexec" | Out-Null
+    }
+    if ($exeCaptured.ExitCode -ne 0 -and (Test-Path -LiteralPath $exeOutput)) {
+        Remove-Item -LiteralPath $exeOutput -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Read-MsiTable {
     # Reads every row of one MSI table into objects, with the columns asked for.
     #
@@ -1793,6 +1841,9 @@ try {
     #     ships nothing useful is the failure `wix build` cannot see.
     Invoke-MsiUnpackCheck -MsiPath $script:msiPath -DriverDir $script:driverStagingDir
 
+    # 0d-1. Phase 4: the one-click in-place .exe wraps the MSI (compiled with csc.exe).
+    Invoke-ExeBuild -MsiPath $script:msiPath
+
     # 0d-2. The program (MSI) update pipeline against a local release folder: key generation,
     #      manifest signing, the verification order, staging, and the three refusals.
     Invoke-AppUpdateCheck -MsiPath $script:msiPath
@@ -2252,7 +2303,10 @@ Set-Content -LiteralPath $CountPath -Value ("done " + [string]$served) -Encoding
         "--max-dump-mb", "64",
         # Test harness only: the simulator reports its own kill attempt here so the
         # KilledProcessCanary path is deterministic (a real attacker writes nothing).
-        "--watchdog-report-dir", $watchdogReportDir
+        "--watchdog-report-dir", $watchdogReportDir,
+        # Phase 4 test hook: only 127.0.0.1:<port> is scored as an external destination, so
+        # the exfiltration gate is exercised offline (--doctor reports this flag as WARN).
+        "--test-exfil-loopback-port", ([string]$exfilTestPort)
     ) + $protectArgs
     Write-Summary ("[smoke] starting service: " + $svcExe + " " + ($svcArgs -join " "))
     $script:svcProcess = Start-Process -FilePath $svcExe -ArgumentList (ConvertTo-ArgumentLine $svcArgs) -PassThru -NoNewWindow -RedirectStandardOutput $svcOut -RedirectStandardError $svcErr
@@ -3204,7 +3258,7 @@ Set-Content -LiteralPath $CountPath -Value ("done " + [string]$served) -Encoding
         }
     }
 
-    # 10c. Self-diagnostics: sixteen checks, a versioned JSON document, and a non-failing run
+    # 10c. Self-diagnostics: seventeen checks, a versioned JSON document, and a non-failing run
     #      on a host that has no driver loaded (warnings are not failures).
     $doctorDir = Join-Path $env:TEMP ("BlackWallDoctor_CI_" + $stamp)
     $doctorRun = Invoke-Svc -SvcArgs @(
@@ -3223,7 +3277,7 @@ Set-Content -LiteralPath $CountPath -Value ("done " + [string]$served) -Encoding
         $doctorOverall = Get-JsonField -Document $doctorDocument -Name "overall"
         Write-Summary ("[smoke] doctor: schema=" + $doctorSchema + " overall=" + $doctorOverall + " checks=" + $doctorChecks.Count)
         Assert-True -Condition ($doctorSchema -eq 1) -Message ("doctor JSON schema_version is 1 (got " + $doctorSchema + ")") | Out-Null
-        Assert-True -Condition ($doctorChecks.Count -eq 16) -Message ("doctor reported 16 checks (got " + $doctorChecks.Count + ")") | Out-Null
+        Assert-True -Condition ($doctorChecks.Count -eq 17) -Message ("doctor reported 17 checks (got " + $doctorChecks.Count + ")") | Out-Null
         $doctorIds = @()
         foreach ($check in $doctorChecks) {
             $checkId = Get-JsonField -Document $check -Name "id"
@@ -3232,7 +3286,7 @@ Set-Content -LiteralPath $CountPath -Value ("done " + [string]$served) -Encoding
             Write-Summary ("[smoke] doctor check: " + $checkId + " = " + $checkStatus)
             Assert-True -Condition (@("PASS", "WARN", "FAIL") -contains [string]$checkStatus) -Message ("doctor check " + $checkId + " has a valid status") | Out-Null
         }
-        foreach ($requiredId in @("kernel-port", "etw", "intel-db", "config-json", "font", "data-dir", "driver-staging", "isolation-state", "retention", "startup-lock", "intel-rules", "service-recovery", "firewall-engine", "crash-loop", "ipc-pipe", "allowlist-integrity")) {
+        foreach ($requiredId in @("kernel-port", "etw", "intel-db", "config-json", "font", "data-dir", "driver-staging", "isolation-state", "retention", "startup-lock", "intel-rules", "service-recovery", "firewall-engine", "crash-loop", "ipc-pipe", "allowlist-integrity", "read-canary")) {
             Assert-True -Condition ($doctorIds -contains $requiredId) -Message ("doctor reports the " + $requiredId + " check") | Out-Null
         }
         # No driver is loaded on a runner, so that check must never claim PASS.
@@ -3257,6 +3311,37 @@ Set-Content -LiteralPath $CountPath -Value ("done " + [string]$served) -Encoding
         if ($null -ne $doctorDocument) {
             $doctorDocument | ConvertTo-Json -Depth 8 | Out-File -FilePath $doctorCopy -Encoding utf8
             Write-Summary ("[smoke] saved the doctor report to " + $doctorCopy)
+        }
+        foreach ($check in $doctorChecks) {
+            if ([string](Get-JsonField -Document $check -Name "id") -eq "read-canary") {
+                $canaryStatus = [string](Get-JsonField -Document $check -Name "status")
+                $canaryDetail = [string](Get-JsonField -Document $check -Name "detail")
+                Write-Summary ("[smoke] doctor read-canary: " + $canaryStatus + " " + $canaryDetail)
+                Assert-True -Condition ($canaryStatus -ne "FAIL") -Message ("read-canary is never a failure on a host without the driver (got " + $canaryStatus + ")") | Out-Null
+                Assert-True -Condition ($canaryDetail.Contains("driver not loaded") -or $canaryDetail.Contains("no Read-Canary honey-token")) -Message ("read-canary reports the passive tripwire state: " + $canaryDetail) | Out-Null
+            }
+        }
+        # Phase 4: the CI loopback hook must be visible to --doctor as a WARN naming the port.
+        $loopFlagRun = Invoke-Svc -SvcArgs @(
+            "--doctor", "--json",
+            "--test-exfil-loopback-port", ([string]$exfilTestPort),
+            "--intel-dir", (Join-Path $doctorDir "intel"),
+            "--quarantine-dir", (Join-Path $doctorDir "Quarantine"),
+            "--allowlist-file", (Join-Path $doctorDir "allowlist.json"),
+            "--watch-dir", $SandboxDir
+        ) -Label "doctor-loopback-flag"
+        $loopFlagDocument = ConvertFrom-JsonDocument -Text $loopFlagRun.Output
+        Assert-True -Condition ($null -ne $loopFlagDocument) -Message "--doctor --test-exfil-loopback-port printed a JSON document" | Out-Null
+        if ($null -ne $loopFlagDocument) {
+            foreach ($check in @(Get-JsonField -Document $loopFlagDocument -Name "checks")) {
+                if ([string](Get-JsonField -Document $check -Name "id") -eq "read-canary") {
+                    $flagStatus = [string](Get-JsonField -Document $check -Name "status")
+                    $flagDetail = [string](Get-JsonField -Document $check -Name "detail")
+                    Write-Summary ("[smoke] doctor read-canary (loopback hook): " + $flagStatus + " " + $flagDetail)
+                    Assert-True -Condition ($flagStatus -eq "WARN") -Message ("--doctor reports --test-exfil-loopback-port as WARN (got " + $flagStatus + ")") | Out-Null
+                    Assert-True -Condition ($flagDetail.Contains([string]$exfilTestPort)) -Message ("--doctor names the active test loopback port in the read-canary detail: " + $flagDetail) | Out-Null
+                }
+            }
         }
     }
 
@@ -3301,7 +3386,7 @@ Set-Content -LiteralPath $CountPath -Value ("done " + [string]$served) -Encoding
         $elevSchema = Get-JsonField -Document $elevDocument -Name "schema_version"
         Write-Summary ("[smoke] doctor --out document: schema=" + $elevSchema + " checks=" + $elevChecks.Count)
         Assert-True -Condition ($elevSchema -eq 1) -Message ("the --out document keeps schema 1 (got " + $elevSchema + ")") | Out-Null
-        Assert-True -Condition ($elevChecks.Count -eq 16) -Message ("the --out document carries 16 checks (got " + $elevChecks.Count + ")") | Out-Null
+        Assert-True -Condition ($elevChecks.Count -eq 17) -Message ("the --out document carries 17 checks (got " + $elevChecks.Count + ")") | Out-Null
     }
 
     # (b) The tray reads it back exactly as the elevated worker would, and deletes it.
@@ -3309,7 +3394,7 @@ Set-Content -LiteralPath $CountPath -Value ("done " + [string]$served) -Encoding
     Write-Summary ("[smoke] tray --doctor-from-out: exit=" + $fromOut.ExitCode)
     Assert-True -Condition ($fromOut.ExitCode -eq 0) -Message ("--doctor-from-out reads an elevated report (got " + $fromOut.ExitCode + ")") | Out-Null
     Assert-True -Condition ($fromOut.Output.Contains("doctor overall=")) -Message ("the read-back became the doctor view model") | Out-Null
-    Assert-True -Condition ($fromOut.Output.Contains("checks=16")) -Message ("the read-back carries all 16 checks") | Out-Null
+    Assert-True -Condition ($fromOut.Output.Contains("checks=17")) -Message ("the read-back carries all 17 checks") | Out-Null
     Assert-True -Condition ($fromOut.Output.Contains("elevated=")) -Message "the read-back carries the run's own elevation field" | Out-Null
     Assert-True -Condition (Test-Path -LiteralPath $elevOut) -Message "reading a named report does not delete it (only the live repair discards its own temp file)" | Out-Null
 
@@ -5049,7 +5134,7 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
             Assert-True -Condition ($null -ne $idleMarker -and [int]$idleMarker.count -ge 1) -Message ("the index counts the silent peers the flood above evicted (" + [int]$idleMarker.count + ")") | Out-Null
             Write-Summary ("[smoke] bundle log index: markers=" + @($bundleHighlights.markers).Count + " present=" + $bundleHighlights.markers_present + " evicted=" + [int]$idleMarker.count)
             $bundleDoctor = Get-Content -LiteralPath (Join-Path $bundleDir "doctor.json") -Raw -Encoding UTF8 | ConvertFrom-Json
-            Assert-True -Condition (@($bundleDoctor.checks).Count -eq 16) -Message ("the bundle's doctor report has all sixteen checks (got " + @($bundleDoctor.checks).Count + ")") | Out-Null
+            Assert-True -Condition (@($bundleDoctor.checks).Count -eq 17) -Message ("the bundle's doctor report has all seventeen checks (got " + @($bundleDoctor.checks).Count + ")") | Out-Null
             Assert-True -Condition ([int]$bundleDoctor.fixed -eq 0) -Message "exporting a bundle repaired nothing (fixed=0)" | Out-Null
             $bundleText = ""
             foreach ($bundleJson in @(Get-ChildItem -LiteralPath $bundleDir -Recurse -Filter *.json -File)) {
@@ -5478,13 +5563,13 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
         }
     }
     Assert-True -Condition ($doctorTabRun.Output.Contains("loaded=true")) -Message "the doctor tab loaded a report" | Out-Null
-    Assert-True -Condition ($doctorTabRun.Output.Contains("checks=16")) -Message "the doctor tab shows all sixteen checks" | Out-Null
+    Assert-True -Condition ($doctorTabRun.Output.Contains("checks=17")) -Message "the doctor tab shows all seventeen checks" | Out-Null
     Assert-True -Condition ($doctorTabRun.Output.Contains("fixed=0")) -Message "the doctor tab reports the auto-fixed count (nothing to fix here)" | Out-Null
     # Korean is built from code points: this file is UTF-8 without a BOM and PowerShell 5.1
     # would read a literal as ANSI mojibake (KH-004).
     $autoFixedLabel = [string]([char]0xC790) + [char]0xB3D9 + " " + [char]0xBCF5 + [char]0xAD6C
     Assert-True -Condition ($doctorTabRun.Output.Contains($autoFixedLabel)) -Message "the doctor tab says the auto-fixed count in Korean" | Out-Null
-    foreach ($doctorCheckId in @("kernel-port", "etw", "intel-db", "config-json", "font", "data-dir", "driver-staging", "isolation-state", "retention", "startup-lock", "intel-rules", "service-recovery")) {
+    foreach ($doctorCheckId in @("kernel-port", "etw", "intel-db", "config-json", "font", "data-dir", "driver-staging", "isolation-state", "retention", "startup-lock", "intel-rules", "service-recovery", "read-canary")) {
         Assert-True -Condition ($doctorTabRun.Output.Contains("check id=" + $doctorCheckId + " status=")) -Message ("the doctor tab lists " + $doctorCheckId) | Out-Null
     }
     Assert-True -Condition ($doctorTabRun.Output.Contains("button id=dashboard:doctor_rescan enabled=true")) -Message "the doctor tab offers a rescan" | Out-Null
@@ -5980,6 +6065,202 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
             Start-Sleep -Milliseconds 200
         }
         Assert-True -Condition ($script:simProcess.HasExited) -Message "the watchdog simulator exited after the explicit terminate" | Out-Null
+    }
+
+    # 16-ter. Phase 4 scenarios (Task 4-5.2): multi-spawn, read-canary, agent-exfil,
+    #        header-corrupt. Each starts its own simulator in the sandbox, waits for the
+    #        service's `detection` line with that pid, resumes and terminates it afterwards.
+    if (-not $script:svcProcess.HasExited) {
+        $phase4Text = ""
+        if (Test-Path $svcLog) { $phase4Text = Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue }
+        if ($null -eq $phase4Text) { $phase4Text = "" }
+        $fltConnected = $phase4Text.Contains('msg="flt_port_connected"')
+        Write-Summary ("[smoke] phase4: minifilter connected=" + $fltConnected + " loopback_test_port=" + $exfilTestPort)
+
+        # (1) multi-spawn: the parent spawns 3 workers; the whole tree is frozen together.
+        $msOut = Join-Path $artifactsDir ("multispawn-stdout-" + $stamp + ".log")
+        $msErr = Join-Path $artifactsDir ("multispawn-stderr-" + $stamp + ".log")
+        $msArgs = @("--target-dir", $SandboxDir, "--scenario", "multi-spawn", "--run-seconds", "20")
+        Write-Summary ("[smoke] phase4 multi-spawn: " + $simExe + " " + ($msArgs -join " "))
+        $script:simProcess = Start-Process -FilePath $simExe -ArgumentList (ConvertTo-ArgumentLine $msArgs) -PassThru -NoNewWindow -RedirectStandardOutput $msOut -RedirectStandardError $msErr
+        if ($null -eq $script:simProcess) { throw "failed to start blackwall-sim (multi-spawn)" }
+        $msPid = $script:simProcess.Id
+        $msFrozen = $false
+        $msDeadline = (Get-Date).AddSeconds(25)
+        while ((Get-Date) -lt $msDeadline) {
+            if ($script:simProcess.HasExited) { break }
+            if (Test-Path $svcLog) {
+                $msText = Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue
+                if ($null -ne $msText -and $msText.Contains('msg="detection" pid=' + $msPid)) { $msFrozen = $true; break }
+            }
+            Start-Sleep -Milliseconds 200
+        }
+        Start-Sleep -Milliseconds 500
+        if (Test-Path $msOut) { Show-LogTail -Path $msOut }
+        $msChildPids = @()
+        if (Test-Path $msOut) {
+            $msSimText = Get-Content -Path $msOut -Raw -ErrorAction SilentlyContinue
+            if ($null -ne $msSimText) {
+                foreach ($m in [regex]::Matches($msSimText, 'child_pid=([0-9]+)')) {
+                    $childId = [int]$m.Groups[1].Value
+                    if ($msChildPids -notcontains $childId) { $msChildPids += $childId }
+                }
+            }
+        }
+        Assert-True -Condition $msFrozen -Message ("phase4 multi-spawn: the service froze the attacking tree (parent pid " + $msPid + ")") | Out-Null
+        Assert-True -Condition ($msChildPids.Count -ge 3) -Message ("phase4 multi-spawn: the parent spawned at least 3 workers (" + $msChildPids.Count + ")") | Out-Null
+        $msTreeAlive = $true
+        foreach ($cpid in $msChildPids) {
+            $cp = Get-Process -Id $cpid -ErrorAction SilentlyContinue
+            if ($null -eq $cp -or $cp.HasExited) { $msTreeAlive = $false }
+        }
+        Assert-True -Condition $msTreeAlive -Message "phase4 multi-spawn: every worker is still alive (suspended, not terminated)" | Out-Null
+        $msResume = Invoke-Tray -TrayArgs @("--action", "false-positive-resume", "--pid", [string]$msPid, "--note", "ci_smoke_phase4_multispawn")
+        Write-Summary ("[smoke] phase4 multi-spawn resume: exit=" + $msResume.ExitCode)
+        foreach ($cpid in $msChildPids) { Stop-Process -Id $cpid -Force -ErrorAction SilentlyContinue }
+        $null = Invoke-Tray -TrayArgs @("--action", "terminate", "--pid", [string]$msPid)
+        if (-not $script:simProcess.HasExited) { Stop-Process -Id $msPid -Force -ErrorAction SilentlyContinue }
+
+        # (2) read-canary: with the driver loaded a data read of a honey-token freezes at once;
+        #     on a runner without the driver the passive fallback holds (no false freeze) and
+        #     the honey-tokens are intact.
+        $rcOut = Join-Path $artifactsDir ("readcanary-stdout-" + $stamp + ".log")
+        $rcErr = Join-Path $artifactsDir ("readcanary-stderr-" + $stamp + ".log")
+        $rcArgs = @("--target-dir", $SandboxDir, "--scenario", "read-canary", "--run-seconds", "8")
+        Write-Summary ("[smoke] phase4 read-canary: " + $simExe + " " + ($rcArgs -join " "))
+        $script:simProcess = Start-Process -FilePath $simExe -ArgumentList (ConvertTo-ArgumentLine $rcArgs) -PassThru -NoNewWindow -RedirectStandardOutput $rcOut -RedirectStandardError $rcErr
+        if ($null -eq $script:simProcess) { throw "failed to start blackwall-sim (read-canary)" }
+        $rcPid = $script:simProcess.Id
+        if ($fltConnected) {
+            $rcFrozen = $false
+            $rcDeadline = (Get-Date).AddSeconds(20)
+            while ((Get-Date) -lt $rcDeadline) {
+                if ($script:simProcess.HasExited) { break }
+                if (Test-Path $svcLog) {
+                    $rcText = Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue
+                    if ($null -ne $rcText -and $rcText.Contains('msg="detection" pid=' + $rcPid)) { $rcFrozen = $true; break }
+                }
+                Start-Sleep -Milliseconds 200
+            }
+            if (Test-Path $rcOut) { Show-LogTail -Path $rcOut }
+            Assert-True -Condition $rcFrozen -Message ("phase4 read-canary: the service froze the process that read a honey-token (pid " + $rcPid + ")") | Out-Null
+            Assert-True -Condition (-not $script:simProcess.HasExited) -Message "phase4 read-canary: the reader is suspended, not terminated" | Out-Null
+            $rcResume = Invoke-Tray -TrayArgs @("--action", "false-positive-resume", "--pid", [string]$rcPid, "--note", "ci_smoke_phase4_readcanary")
+            Write-Summary ("[smoke] phase4 read-canary resume: exit=" + $rcResume.ExitCode)
+            $null = Invoke-Tray -TrayArgs @("--action", "terminate", "--pid", [string]$rcPid)
+            if (-not $script:simProcess.HasExited) { Stop-Process -Id $rcPid -Force -ErrorAction SilentlyContinue }
+        } else {
+            $rcExited = $script:simProcess.WaitForExit(30000)
+            $rcExit = -1
+            if ($rcExited) { $script:simProcess.Refresh(); $rcExit = $script:simProcess.ExitCode }
+            if (Test-Path $rcOut) { Show-LogTail -Path $rcOut }
+            Write-Summary ("[smoke] phase4 read-canary passive fallback: exited=" + $rcExited + " exit=" + $rcExit)
+            Assert-True -Condition ($rcExited -and $rcExit -eq 3) -Message ("phase4 read-canary: without the driver the read is not frozen (passive fallback, exit 3; got " + $rcExit + ")") | Out-Null
+            $rcFile = Join-Path $SandboxDir (".env." + "bw_rcanary")
+            $rcIntact = $false
+            if (Test-Path -LiteralPath $rcFile) {
+                $rcContent = Get-Content -LiteralPath $rcFile -Raw -ErrorAction SilentlyContinue
+                if ($null -ne $rcContent -and $rcContent.Contains("BWLK-READ-CANARY")) { $rcIntact = $true }
+            }
+            Assert-True -Condition $rcIntact -Message ("phase4 read-canary: the honey-token is intact after the read (" + $rcFile + ")") | Out-Null
+            Assert-True -Condition ($phase4Text.Contains('msg="read_canaries_deployed"')) -Message "phase4 read-canary: the service deployed the honey-tokens (read_canaries_deployed)" | Out-Null
+        }
+
+        # (3) agent-exfil: 64 distinct reads (zero writes) then a stream to 127.0.0.1:<hook port>.
+        $sinkJob = Start-Job -ScriptBlock {
+            param([int]$port)
+            $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, $port)
+            $total = 0
+            try {
+                $listener.Start()
+                $deadline = (Get-Date).AddSeconds(80)
+                while ((Get-Date) -lt $deadline) {
+                    if ($listener.Pending()) {
+                        $client = $listener.AcceptTcpClient()
+                        try {
+                            $stream = $client.GetStream()
+                            $stream.ReadTimeout = 500
+                            $buffer = New-Object byte[] 8192
+                            while ($client.Connected) {
+                                try {
+                                    $n = $stream.Read($buffer, 0, $buffer.Length)
+                                    if ($n -le 0) { break }
+                                    $total += $n
+                                } catch { break }
+                            }
+                        } catch { } finally { $client.Close() }
+                    } else {
+                        Start-Sleep -Milliseconds 50
+                    }
+                }
+            } finally {
+                try { $listener.Stop() } catch { }
+            }
+            Write-Output ("sink bytes=" + $total)
+        } -ArgumentList $exfilTestPort
+        Start-Sleep -Milliseconds 900
+        $exfilOut = Join-Path $artifactsDir ("agentexfil-stdout-" + $stamp + ".log")
+        $exfilErr = Join-Path $artifactsDir ("agentexfil-stderr-" + $stamp + ".log")
+        $exfilArgs = @("--target-dir", $SandboxDir, "--scenario", "agent-exfil", "--exfil-port", ([string]$exfilTestPort), "--run-seconds", "20")
+        Write-Summary ("[smoke] phase4 agent-exfil: " + $simExe + " " + ($exfilArgs -join " "))
+        $script:simProcess = Start-Process -FilePath $simExe -ArgumentList (ConvertTo-ArgumentLine $exfilArgs) -PassThru -NoNewWindow -RedirectStandardOutput $exfilOut -RedirectStandardError $exfilErr
+        if ($null -eq $script:simProcess) { throw "failed to start blackwall-sim (agent-exfil)" }
+        $exfilPid = $script:simProcess.Id
+        $exfilFrozen = $false
+        $exfilDeadline = (Get-Date).AddSeconds(30)
+        while ((Get-Date) -lt $exfilDeadline) {
+            if ($script:simProcess.HasExited) { break }
+            if (Test-Path $svcLog) {
+                $exfilText = Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue
+                if ($null -ne $exfilText -and $exfilText.Contains('msg="detection" pid=' + $exfilPid)) { $exfilFrozen = $true; break }
+            }
+            Start-Sleep -Milliseconds 200
+        }
+        if (Test-Path $exfilOut) { Show-LogTail -Path $exfilOut }
+        $exfilLogText = ""
+        if (Test-Path $svcLog) { $exfilLogText = Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue }
+        if ($null -eq $exfilLogText) { $exfilLogText = "" }
+        Assert-True -Condition $exfilFrozen -Message ("phase4 agent-exfil: the service froze the reading + streaming tree (pid " + $exfilPid + ")") | Out-Null
+        Assert-True -Condition ($exfilLogText.Contains("exfil_outbound_confirmed")) -Message "phase4 agent-exfil: the freeze names the exfil_outbound_confirmed signal" | Out-Null
+        Assert-True -Condition ($exfilLogText.Contains("mass_unique_read")) -Message "phase4 agent-exfil: the freeze names the mass_unique_read signal" | Out-Null
+        $exfilResume = Invoke-Tray -TrayArgs @("--action", "false-positive-resume", "--pid", [string]$exfilPid, "--note", "ci_smoke_phase4_agentexfil")
+        Write-Summary ("[smoke] phase4 agent-exfil resume: exit=" + $exfilResume.ExitCode)
+        $null = Invoke-Tray -TrayArgs @("--action", "terminate", "--pid", [string]$exfilPid)
+        if (-not $script:simProcess.HasExited) { Stop-Process -Id $exfilPid -Force -ErrorAction SilentlyContinue }
+        try { $sinkOut = Receive-Job -Job $sinkJob -Wait -Timeout 10 -ErrorAction SilentlyContinue } catch { $sinkOut = $null }
+        Stop-Job -Job $sinkJob -ErrorAction SilentlyContinue
+        Remove-Job -Job $sinkJob -Force -ErrorAction SilentlyContinue
+        if ($null -ne $sinkOut) { Write-Summary ("[smoke] phase4 agent-exfil sink: " + (($sinkOut | Out-String).Trim())) }
+
+        # (4) header-corrupt: only the first 4 KiB of four valid-magic files become random.
+        $hcOut = Join-Path $artifactsDir ("headercorrupt-stdout-" + $stamp + ".log")
+        $hcErr = Join-Path $artifactsDir ("headercorrupt-stderr-" + $stamp + ".log")
+        $hcArgs = @("--target-dir", $SandboxDir, "--scenario", "header-corrupt", "--run-seconds", "20")
+        Write-Summary ("[smoke] phase4 header-corrupt: " + $simExe + " " + ($hcArgs -join " "))
+        $script:simProcess = Start-Process -FilePath $simExe -ArgumentList (ConvertTo-ArgumentLine $hcArgs) -PassThru -NoNewWindow -RedirectStandardOutput $hcOut -RedirectStandardError $hcErr
+        if ($null -eq $script:simProcess) { throw "failed to start blackwall-sim (header-corrupt)" }
+        $hcPid = $script:simProcess.Id
+        $hcFrozen = $false
+        $hcDeadline = (Get-Date).AddSeconds(30)
+        while ((Get-Date) -lt $hcDeadline) {
+            if ($script:simProcess.HasExited) { break }
+            if (Test-Path $svcLog) {
+                $hcText = Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue
+                if ($null -ne $hcText -and $hcText.Contains('msg="detection" pid=' + $hcPid)) { $hcFrozen = $true; break }
+            }
+            Start-Sleep -Milliseconds 200
+        }
+        if (Test-Path $hcOut) { Show-LogTail -Path $hcOut }
+        $hcLogText = ""
+        if (Test-Path $svcLog) { $hcLogText = Get-Content -Path $svcLog -Raw -ErrorAction SilentlyContinue }
+        if ($null -eq $hcLogText) { $hcLogText = "" }
+        Assert-True -Condition $hcFrozen -Message ("phase4 header-corrupt: the service froze the process after three 4 KiB header destructions (pid " + $hcPid + ")") | Out-Null
+        Assert-True -Condition ($hcLogText.Contains("header_destruction")) -Message "phase4 header-corrupt: the freeze names the header_destruction signal" | Out-Null
+        $hcResume = Invoke-Tray -TrayArgs @("--action", "false-positive-resume", "--pid", [string]$hcPid, "--note", "ci_smoke_phase4_headercorrupt")
+        Write-Summary ("[smoke] phase4 header-corrupt resume: exit=" + $hcResume.ExitCode)
+        $null = Invoke-Tray -TrayArgs @("--action", "terminate", "--pid", [string]$hcPid)
+        if (-not $script:simProcess.HasExited) { Stop-Process -Id $hcPid -Force -ErrorAction SilentlyContinue }
+        $script:simProcess = $null
     }
 
     # 16-bis. Issue #7: a decoy that cannot start is not an attack.
@@ -6634,7 +6915,7 @@ finally {
 
     if ($script:failures -eq 0) {
         Write-Summary ("[smoke] packaging: driver staged in the MSI=" + $script:msiDriverStaged + " msi_bytes=" + $script:msiBytes + " driver_dir=" + $script:driverStagingDir)
-        Write-Summary "[smoke] RESULT: PASS - canary detection, suspension, dump, key recovery, the AES recovery assistant (dry run + byte-identical files), the extreme-condition recovery resilience (BOM, 0-byte and truncated key files, a file held open by another program, Korean/spaced names), the sixteen doctor checks (the IPC pipe-ownership and allowlist-integrity checks included), the offline feed-sync fallback, the WFP emergency escape (--unisolate deleting another process's filters and the live service reconciling), the retention/disk guard (--prune-only) including 0-byte and read-only quarantine artifacts, the single-instance guards for service and tray, the installer upgrade/uninstall audit, the ProgramData ACL (18 PermissionEx rows in the source and in the built MSI), kernel ETW attribution, the decoy watchdog freeze, a decoy that cannot start is an end and not a kill (backoff, breaker, nothing frozen, and the decoy copy needs no VC++ runtime), the three-tab dashboard view model (protection cards, threat banner, timeline, recovery wizard, doctor tab), the recovery selection (--recover-only), the resumable recovery batch (--resume twice, a deleted output redone, a truncated checkpoint survived, JSONL progress on stderr), the free-space gate (a real GetDiskFreeSpaceExW plan and a rehearsed full disk refusing with exit 5 before writing a byte), the shell-restart recovery of both tray icons (TaskbarCreated re-add, folded broadcast, storm, balloon repair), the firewall-engine check and the escape hatch reporting BFE state, the doctor cleaning a stale isolation and leaving a locked database alone, the MSI unpacked content (both binaries byte-identical to the release build, the driver staged, no user data), the installer close handshake (WM_CLOSE stops the tray loop), the three --on-conflict policies (numbered neighbour, skip, no third copy on a rerun), the wizard's on-conflict choice reaching the service, the crash-history ledger and its FAIL/WARN/PASS doctor check, the allowlist edited by something other than the service (an added entry reported, a re-bound digest put back, a removal not mistaken for tampering, the tamper record and the doctor's sixteenth check), the read-only and empty decoys repaired in place, the runtime audit of both IPC lanes (a stranger and a vacant lane named in ipc-lanes.json, the doctor reading it, the running service auditing itself), the sighting history that record now keeps (one event per stranger, not per minute, and an unreadable record preserved beside it), the status-reply budget measured at the product's own cap and four times past it, the allowlist read ceiling (a file past it refused, left byte-for-byte and explained), the last known good rule bundle that is there but does not compile (reported and replaced, the broken copy kept), the read ceiling every state file is now read with (an oversized crash ledger, degradation marker and isolation marker refused by the reader that owns the limit and named by the doctor), the ledger a crash cannot panic and a clock cannot freeze (a file kept beside its old name byte for byte, future stamps dropped, a saturated counter clamped), a watched folder that is deleted and comes back (watch_lost, watch_rearm_failed, watch_rearmed, and the service still protecting), the recovery wizard's 300-key file read as 256 with the truncation said out loud, the tray IPC actions (resume/terminate/host isolation) verified, and the signed program update (a local release folder staged and byte-compared, a tampered MSI / a foreign signature / an older version refused with nothing left behind, the policy file and the tray's read-only view)"
+        Write-Summary "[smoke] RESULT: PASS - canary detection, suspension, dump, key recovery, the AES recovery assistant (dry run + byte-identical files), the extreme-condition recovery resilience (BOM, 0-byte and truncated key files, a file held open by another program, Korean/spaced names), the seventeen doctor checks (the IPC pipe-ownership and allowlist-integrity checks included), the offline feed-sync fallback, the WFP emergency escape (--unisolate deleting another process's filters and the live service reconciling), the retention/disk guard (--prune-only) including 0-byte and read-only quarantine artifacts, the single-instance guards for service and tray, the installer upgrade/uninstall audit, the ProgramData ACL (18 PermissionEx rows in the source and in the built MSI), kernel ETW attribution, the decoy watchdog freeze, a decoy that cannot start is an end and not a kill (backoff, breaker, nothing frozen, and the decoy copy needs no VC++ runtime), the three-tab dashboard view model (protection cards, threat banner, timeline, recovery wizard, doctor tab), the recovery selection (--recover-only), the resumable recovery batch (--resume twice, a deleted output redone, a truncated checkpoint survived, JSONL progress on stderr), the free-space gate (a real GetDiskFreeSpaceExW plan and a rehearsed full disk refusing with exit 5 before writing a byte), the shell-restart recovery of both tray icons (TaskbarCreated re-add, folded broadcast, storm, balloon repair), the firewall-engine check and the escape hatch reporting BFE state, the doctor cleaning a stale isolation and leaving a locked database alone, the MSI unpacked content (both binaries byte-identical to the release build, the driver staged, no user data), the installer close handshake (WM_CLOSE stops the tray loop), the three --on-conflict policies (numbered neighbour, skip, no third copy on a rerun), the wizard's on-conflict choice reaching the service, the crash-history ledger and its FAIL/WARN/PASS doctor check, the allowlist edited by something other than the service (an added entry reported, a re-bound digest put back, a removal not mistaken for tampering, the tamper record and the doctor's sixteenth check), the read-only and empty decoys repaired in place, the runtime audit of both IPC lanes (a stranger and a vacant lane named in ipc-lanes.json, the doctor reading it, the running service auditing itself), the sighting history that record now keeps (one event per stranger, not per minute, and an unreadable record preserved beside it), the status-reply budget measured at the product's own cap and four times past it, the allowlist read ceiling (a file past it refused, left byte-for-byte and explained), the last known good rule bundle that is there but does not compile (reported and replaced, the broken copy kept), the read ceiling every state file is now read with (an oversized crash ledger, degradation marker and isolation marker refused by the reader that owns the limit and named by the doctor), the ledger a crash cannot panic and a clock cannot freeze (a file kept beside its old name byte for byte, future stamps dropped, a saturated counter clamped), a watched folder that is deleted and comes back (watch_lost, watch_rearm_failed, watch_rearmed, and the service still protecting), the recovery wizard's 300-key file read as 256 with the truncation said out loud, the tray IPC actions (resume/terminate/host isolation) verified, and the signed program update (a local release folder staged and byte-compared, a tampered MSI / a foreign signature / an older version refused with nothing left behind, the policy file and the tray's read-only view)"
     } else {
         Write-Summary ("[smoke] RESULT: FAIL - " + $script:failures + " assertion(s) failed")
     }

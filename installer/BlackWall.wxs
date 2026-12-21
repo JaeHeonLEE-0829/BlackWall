@@ -218,6 +218,23 @@
     <Property Id="ARPNOMODIFY" Value="1" />
     <Property Id="ARPHELPLINK" Value="https://github.com/JaeHeonLEE-0829/BlackWall" />
 
+    <!-- Phase 4: in-place upgrade without a reboot (the user's PC cannot be restarted).
+         A Windows Installer upgrade asks for a restart only when a file it must replace is
+         still in use, or when the Restart Manager / a custom action schedules one. The
+         launcher installer\inplace-launcher.cs stops the tray, the BlackWall service and the
+         minifilter before msiexec runs, and passes these properties explicitly; the defaults
+         are set here too so a hand-run `msiexec /i BlackWall-Setup-x64.msi` behaves the same.
+           REBOOT=ReallySuppress            never schedule a reboot (error 3010 is not requested)
+           REBOOTPROMPT=Suppress            never show the "restart now?" prompt
+           MSIRESTARTMANAGERCONTROL=Disable    Restart Manager is replaced by the launcher's
+                                            ordered stop (tray -> service -> fltmc unload)
+           MSIDISABLERMRESTART=1 / MSIRMREBOOT=1  never schedule a Restart Manager reboot -->
+    <Property Id="REBOOT" Value="ReallySuppress" />
+    <Property Id="REBOOTPROMPT" Value="Suppress" />
+    <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />
+    <Property Id="MSIDISABLERMRESTART" Value="1" />
+    <Property Id="MSIRMREBOOT" Value="1" />
+
     <!-- Issue #8: the data folders' DACL, protected from the parent's inherited ACEs.
 
          `util:PermissionEx` (below) writes the three entries but leaves the DACL inheriting, and

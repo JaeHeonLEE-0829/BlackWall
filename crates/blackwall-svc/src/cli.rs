@@ -455,7 +455,7 @@ OPTIONS:
                              running service does every minute. Exit 0 when this product serves
                              and answers both lanes, 3 when another program answers, 5 when no
                              one does, 4 when the platform could not be asked.
-    --doctor                 Self-diagnostics: 16 checks with PASS/WARN/FAIL and a hint.
+    --doctor                 Self-diagnostics: 17 checks with PASS/WARN/FAIL and a hint.
     --status-frame-load N    Measure the status-reply frame budget on a synthetic snapshot of N
                              frozen records (the real cap is 512): bytes before and after
                              `fit_status_frame`, how many records it had to drop, whether the

@@ -511,7 +511,7 @@ Phase 1~3 + 하드닝 Wave 1~23(`v1.2.0`) 위에 **프로세스 계보 추적, �
 
 ### 7.3 무암호화 유출 2단계 게이트와 WFP 3중 격리
 
-- **Gate 1 `MassUniqueRead`(+45, 단독 동결 절대 금지)**: 기존 `FileAttributor`(쓰기 귀속 캐시)는 건드리지 않고, ETW `Kernel-File` `Create` 레코드 중 쓰기 비트가 없고 읽기 의도가 있는 보호 폴더 내부 파일 오픈만 경량 추출한다. `ExfilReadTracker`(고정 `1,024` 활성 `ProcessGroupId` 슬롯, 슬롯당 인라인 미니 블룸 필터 `[u64; 4]` = 256 bit로 동일 파일 반복 Read 중복 제외)가 10초 윈도우 내 고유 파일 `>= 50`이면 `Signal::MassUniqueRead`(+45)를 **그룹당 윈도우 내 최대 1회** 기록하고 트리를 `ExfilSuspect`로 승격한다. `git`/`rg`/`cargo`/컴파일러는 단독으로 `45 < 60`을 넘지 못한다.
+- **Gate 1 `MassUniqueRead`(+45, 단독 동결 절대 금지)**: 기존 `FileAttributor`(쓰기 귀속 캐시)는 건드리지 않고, ETW `Kernel-File` `Create` 레코드 중 쓰기 비트가 없고 읽기 의도가 있는 보호 폴더 내부 파일 오픈만 경량 추출한다. `ExfilReadTracker`(고정 `1,024` 활성 `ProcessGroupId` 슬롯, 슬롯당 인라인 미니 블룸 필터 `[u64; 16]` = 1,024 bit(4-프로브, 256 bit는 50개 삽입에서 포화되어 거짓 중복이 생긴다)로 동일 파일 반복 Read 중복 제외)가 10초 윈도우 내 고유 파일 `>= 50`이면 `Signal::MassUniqueRead`(+45)를 **그룹당 윈도우 내 최대 1회** 기록하고 트리를 `ExfilSuspect`로 승격한다. `git`/`rg`/`cargo`/컴파일러는 단독으로 `45 < 60`을 넘지 못한다.
 - **Gate 2 `ExfilOutboundConfirmed`(+65 → 합산 110 Critical)**: `ExfilSuspect` 트리 소속 **모든 PID**의 활성 TCP/UDP 세션을 `GetExtendedTcpTable`/`GetExtendedUdpTable`(IPv4·IPv6)로 조회해 비로컬 공인 IP와의 `ESTABLISHED`/`SYN_SENT`/활성 외부 UDP가 있으면 기록한다. 루프백(`127.0.0.0/8`, `::1`), 링크로컬(`169.254.0.0/16`, `fe80::/10`), 미지정(`0.0.0.0`, `::`)은 제외하며, 테스트 전용 `--test-exfil-loopback-port <PORT>`가 지정된 때에만 `127.0.0.1:<PORT>`를 외부 아웃바운드와 동등하게 취급한다(실서비스에서 이 플래그가 켜져 있으면 `--doctor`가 WARN).
 - **0순위 3중 격리**(덤프보다 앞): ① 활성 외부 IPv4 TCP 연결에 `SetTcpEntry(MIB_TCP_STATE_DELETE_TCB = 12)`로 즉시 절단(IPv6/UDP는 아래 + 2-Pass 동결 스레드 정지로 멈춤). ② 공격 트리가 통신하던 외부 원격 IP에 `ConnectV4`/`ConnectV6` `FWP_ACTION_BLOCK`(`BLOCK_WEIGHT = 0x1_0000`) 필터 삽입(`Condition::RemoteIpV4`는 `FWP_UINT32` **호스트 바이트 오더**, `RemoteIpV6`는 `FWP_BYTE_ARRAY16_TYPE` 16바이트). `Condition::AppId(image)` 차단은 대상 이미지가 정규화된 `%SystemRoot%` **밖**의 비시스템 바이너리일 때만 추가하고, LOLBins(`powershell.exe`, `cmd.exe`, `curl.exe` 등)는 전역 AppId 필터를 생략해 시스템 도구 전역 먹통을 막는다. ③ `--unisolate` 불변성: 모든 신규 필터는 기존 `SUBLAYER_KEY`와 `FilterLayer::ALL` 범위 안에서만 관리하고 `purge()`가 전 레이어를 열거하므로 `FwpmSubLayerDeleteByKey0`가 `FWP_E_IN_USE`로 실패하지 않는다. `PERMIT_WEIGHT > BLOCK_WEIGHT` 루프백/DHCP 허용과 Named Pipe IPC(`BlackWallIPC`, `BlackWallIPCControl`)는 어떤 격리 상태에서도 정상 동작한다.
 
@@ -534,12 +534,12 @@ Phase 1~3 + 하드닝 Wave 1~23(`v1.2.0`) 위에 **프로세스 계보 추적, �
 | :--- | ---: | ---: | ---: |
 | `LineageTable` | 4,096 엔트리 | ~96 B (`ProcessKey` 16 + ppid 4 + product 4 + image 12 + flags) | ~384 KB |
 | `ReadCanary` 식별 테이블 | 64 엔트리 | 24 B `(VolumeSerial u32 + FileId 16 + flags 4)` | ~1.5 KB (`< 16 KB`) |
-| `ExfilReadTracker` 슬롯 | 1,024 활성 슬롯 | ~128 B (group 8 + window 8 + count 4 + bloom `[u64;4]` 32 + path hash 8 + flags) | ~128 KB |
-| `OpenMagicCache` + 정적 매직 테이블 | 512 LRU 슬롯 | ~64 B (path hash 8 + kind 1 + len 4 + stamp 8 + flags) | ~32 KB (`< 64 KB`) |
+| `ExfilReadTracker` 슬롯 | 1,024 활성 슬롯 | ~160 B (group 8 + pid 4 + window 8 + count 4 + flags + bloom `[u64;16]` 128) | ~160 KB |
+| `OpenMagicCache` + 정적 매직 테이블 | 512 LRU 슬롯 | ~300 B (정규화 경로 문자열 최대 ~260자 + kind 1 + tick 8 + Vec 헤더) | ~150 KB |
 | 소켓 테이블 조회/진단 스크래치 | 상한 고정 | `GetExtendedTcpTable` 1회 버퍼(최대 256 KB) | `< 400 KB` |
-| **합계** | | | **`~945 KB <= 1.2 MB`** |
+| **합계** | | | **`~1,095 KB <= 1.2 MB`** |
 
-서비스 유휴 Private Bytes `5.3~6.5 MB` + `0.95 MB` = `~6.3~7.5 MB < 10 MB` 상한. Working Set 상한(`32/14/46 MB`)은 변경하지 않는다. 모든 표는 `purge_expired` 후 최고령 퇴거를 강제한다.
+서비스 유휴 Private Bytes `5.3~6.5 MB` + `1.10 MB` = `~6.4~7.6 MB < 10 MB` 상한. Working Set 상한(`32/14/46 MB`)은 변경하지 않는다. 모든 표는 `purge_expired` 후 최고령 퇴거를 강제한다.
 
 ### 7.7 통합 스코어링 표 (기존 7종 + Phase 4 5종 = 12종, `T = 100` Critical)
 
@@ -575,8 +575,9 @@ Phase 1~3 + 하드닝 Wave 1~23(`v1.2.0`) 위에 **프로세스 계보 추적, �
   1. 관리자 토큰이 없으면 `ShellExecuteW(..., "runas")`로 자기 자신을 승격 재실행한다.
   2. 내장 MSI 리소스를 `%ProgramData%\BlackWall\Staging\inplace\BlackWall-Setup-x64.msi`에 추출한다(데이터 폴더는 SYSTEM/Administrators 쓰기 가능, 사용자 데이터 `allowlist.json`·`config.json`·`Quarantine`은 MSI가 건드리지 않으므로 그대로 유지된다).
   3. **사전 정리(무재부팅 핵심)**: `fltmc unload BlackWallFlt`(로드된 경우에만, 실패해도 계속) → `sc stop BlackWall`(없으면 무시) → `blackwall-tray.exe`에 정상 종료 요청(같은 이름 프로세스에 `WM_CLOSE`/10초 뒤 종료).
-  4. `msiexec /i <msi> /qn /norestart /l*v <log> REBOOT=ReallySuppress REBOOTPROMPT=Suppress MSIRESTARTMANAGERCONTROL=Disable MSIDISABLERMRESTART=1 REINSTALLMODE=vomus` 실행·대기. 종료 코드 `0`·`3010`·`1641`을 성공으로 보되 `3010/1641`은 "재부팅 없이 교체 완료, 일부 파일만 다음 부팅 반영"으로 기록한다. 실패(`1603` 등)면 MSI 로그 꼬리 + 안내를 띄우고 비-0 종료.
-     - 같은 이유로 `BlackWall.wxs`에도 `<Property Id="REBOOT" Value="ReallySuppress" />`, `<Property Id="REBOOTPROMPT" Value="Suppress" />`, `<Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />`, `<Property Id="MSIDISABLERMRESTART" Value="1" />`를 넣어 어떤 호출 경로(`app_update` 자동 업데이트, 수동 msiexec, exe)에서도 재부팅을 요구하지 않게 한다.
+  4. `msiexec /i <msi> /qn /norestart /l*v <log> REBOOT=ReallySuppress REBOOTPROMPT=Suppress MSIRESTARTMANAGERCONTROL=Disable MSIDISABLERMRESTART=1 MSIRMREBOOT=1 REINSTALLMODE=vomus` 실행·대기. 종료 코드 `0`·`3010`·`1641`을 성공으로 보되 `3010/1641`은 "재부팅 없이 교체 완료, 일부 파일만 다음 부팅 반영"으로 기록한다. 실패(`1603` 등)면 MSI 로그 꼬리 + 안내를 띄우고 비-0 종료.
+     - 같은 이유로 `BlackWall.wxs`에도 `<Property Id="REBOOT" Value="ReallySuppress" />`, `<Property Id="REBOOTPROMPT" Value="Suppress" />`, `<Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />`, `<Property Id="MSIDISABLERMRESTART" Value="1" />`, `<Property Id="MSIRMREBOOT" Value="1" />`를 넣어 어떤 호출 경로(`app_update` 자동 업데이트, 수동 msiexec, exe)에서도 재부팅을 요구하지 않게 한다.
+     - 구현 노트: 런처는 C# 5 문법만 쓴다(.NET Framework 4.x 내장 `csc.exe`). 서비스 재기동 뒤 트레이는 `explorer.exe "<install>\blackwall-tray.exe"`로 띄워 승격된 런처가 아니라 로그인 사용자 세션의 비승격 프로세스가 되게 한다. `build-exe.ps1 -MsiPath <msi>`는 이미 빌드된 MSI를 받아 감싸기만 한다(릴리즈 워크플로가 그 경로).
   5. 서비스가 멈춰 있으면 `sc start BlackWall`로 즉시 재기동한다(보호 공백 최소화 — MSI의 `ServiceControl Start="install"`이 이미 시작하지만 한 번 더 확인).
   6. 트레이 복귀: 승격 프로세스에서 직접 띄우면 관리자 토큰 트레이가 되므로(보안 모델 위반), `explorer.exe "<install>\blackwall-tray.exe"`로 셸(비승격 사용자 토큰)에 위임한다. 실패하면 시작 메뉴 바로가기를 안내한다.
   7. 임시 MSI 정리 후 조용히 종료(성공) 또는 `MessageBoxW`로 결과 표시(실패/3010).

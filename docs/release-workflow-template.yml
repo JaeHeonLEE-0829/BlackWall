@@ -137,6 +137,18 @@ jobs:
           Copy-Item $msi.FullName "BlackWall-Setup-x64.msi" -Force
           Write-Output ("msi=" + $msi.FullName + " bytes=" + $msi.Length)
 
+      - name: Build the one-click in-place EXE (Phase 4)
+        shell: pwsh
+        run: |
+          # Wraps the MSI built above in installer\inplace-launcher.cs with csc.exe (ships with
+          # .NET Framework 4.x on windows-latest). One double-click swaps BlackWall in place
+          # without a reboot. `docs/release-workflow-template.yml` is the editable copy of this
+          # workflow (the development token has no workflows permission, KH-021).
+          ./installer/build-exe.ps1 -Configuration Release -SourceDir target/release -MsiPath ./BlackWall-Setup-x64.msi -OutputPath ./BlackWall-Setup-x64.exe -ProductVersion '${{ steps.version.outputs.msi_version }}'
+          if ($LASTEXITCODE -ne 0) { throw "build-exe.ps1 failed (exit $LASTEXITCODE)" }
+          $exe = Get-Item -LiteralPath ./BlackWall-Setup-x64.exe
+          Write-Output ("exe=" + $exe.FullName + " bytes=" + $exe.Length)
+
       - name: Write the manifest
         shell: pwsh
         run: |
@@ -196,7 +208,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = '${{ steps.version.outputs.tag }}'
-          $assets = @("BlackWall-Setup-x64.msi", "blackwall-app-manifest.json", "blackwall-app-manifest.json.sig")
+          $assets = @("BlackWall-Setup-x64.msi", "BlackWall-Setup-x64.exe", "blackwall-app-manifest.json", "blackwall-app-manifest.json.sig")
           # A re-run must not fail because the release already exists.
           gh release view $tag 2>$null
           if ($LASTEXITCODE -eq 0) {
