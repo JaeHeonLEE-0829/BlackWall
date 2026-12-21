@@ -18,6 +18,7 @@
 //! | [`entropy`] | 3-chunk (head/mid/tail, max 12 KiB) sampled Shannon entropy |
 //! | [`scorer`] | 10-second sliding-window weighted behavioural scorer per PID / process group |
 //! | [`ipc`] | Named-pipe JSON schemas ([`ipc::AlertEvent`], [`ipc::StatusSnapshot`], [`ipc::UserAction`]) |
+//! | [`lineage`] | Process lineage (upward + downward), PID-reuse defence and the two-layer trust boundary |
 //! | [`canary`] | Canary file naming, low-entropy decoy content and path matcher |
 //! | [`decoy`] | Decoy-watchdog registry and kill-attempt report shared with the test harness |
 //! | [`key_scanner`] | AES-128/192/256 key-schedule consistency scanner |
@@ -41,6 +42,7 @@ pub mod entropy;
 pub mod high_entropy;
 pub mod ipc;
 pub mod key_scanner;
+pub mod lineage;
 pub mod links;
 pub mod pipeline;
 pub mod recover;
@@ -60,6 +62,9 @@ pub use high_entropy::{
 };
 pub use ipc::{AlertEvent, IpcMessage, SignalHit, StatusSnapshot, UserAction};
 pub use key_scanner::{AesVariant, ScheduleHit};
+pub use lineage::{
+    classify_image, is_system_binary, AttackRoot, LineageTable, ProcessKey, TrustClass,
+};
 pub use links::{is_link, link_at, link_kind_of, LinkKind};
 pub use pipeline::{DefenderPipeline, ResponseOutcome, ResponseStep};
 pub use recover::{AesMode, KeyCandidate, RecoveryScan, RecoveryStatus};

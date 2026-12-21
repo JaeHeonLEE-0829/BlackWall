@@ -877,6 +877,12 @@ pub enum EtwOutcome {
         /// Matched recovery-disable command.
         recovery: Option<RecoveryDisable>,
     },
+    /// A process exited (used to forget it from the recent-process table and the lineage
+    /// table).
+    ProcessStopped {
+        /// Exiting process.
+        pid: u32,
+    },
     /// A canary was modified by `pid` — the exact-PID detection path.
     CanaryTouched {
         /// Issuing process.
@@ -946,7 +952,7 @@ impl EtwProcessor {
             }
             KernelEvent::ProcessStop { pid } => {
                 self.recent.forget(*pid);
-                EtwOutcome::Ignored("process_stop")
+                EtwOutcome::ProcessStopped { pid: *pid }
             }
             KernelEvent::File {
                 pid,
@@ -1985,7 +1991,7 @@ mod tests {
         );
         assert_eq!(
             processor.on_record(&stop, 2_200),
-            EtwOutcome::Ignored("process_stop")
+            EtwOutcome::ProcessStopped { pid: 4 }
         );
         assert_eq!(recent.len(), 1);
     }

@@ -31,10 +31,12 @@ use std::sync::Arc;
 use blackwall_core::canary;
 use blackwall_core::high_entropy::{RenameVerdict, WeakSignalGuard};
 use blackwall_core::ipc::{AlertEvent, FrozenProcess, SignalHit, StatusSnapshot, UserAction};
+use blackwall_core::lineage::{AttackRoot, LineageTable, ProcessKey};
 use blackwall_core::pipeline::{DefenderPipeline, ResponseOutcome, FAST_DUMP_FILE};
 use blackwall_core::scorer::{BehavioralScorer, ScoreSnapshot, Severity, Signal};
 use blackwall_core::traits::{
-    FileEvent, IsolationState, NetworkIsolator, OsError, ProcessControl, ProcessId, ProcessInfo,
+    FileEvent, IsolationState, NetworkIsolator, OsError, ProcessControl, ProcessGroupId, ProcessId,
+    ProcessInfo,
 };
 
 use blackwall_intel::{Answer, ScanDepth};
@@ -402,6 +404,10 @@ pub struct Runtime<C: ProcessControl, N: NetworkIsolator> {
     /// ordinary canary event; when an upgrade is in flight it turns the installer into an
     /// `excluded_upgrade_installer` instead of a suspect (`blackwall_core::upgrade`).
     upgrade_marker: Option<PathBuf>,
+    /// Phase 4: process lineage keyed by `(pid, create_time)`, fed by ETW `ProcessStart`/
+    /// `ProcessStop` and Toolhelp snapshots. Gives every worker of one attack tree the same
+    /// `ProcessGroupId` (its Attack Root's pid) so split signals sum into one group score.
+    lineage: LineageTable,
 }
 
 impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
@@ -446,6 +452,67 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
             exclusions: ExclusionTable::for_this_process(),
             weak: WeakSignalGuard::new(),
             upgrade_marker: None,
+            lineage: LineageTable::new(default_system_root()),
+        }
+    }
+
+    /// Records a process start in the lineage table (ETW `ProcessStart` / snapshot).
+    pub fn note_process(
+        &mut self,
+        pid: u32,
+        parent_pid: u32,
+        create_time_100ns: u64,
+        image: Option<&Path>,
+        now_ms: u64,
+    ) -> ProcessKey {
+        self.lineage
+            .note_process(pid, parent_pid, create_time_100ns, image, now_ms)
+    }
+
+    /// Forgets a process that exited.
+    pub fn note_process_exit(&mut self, pid: u32) -> bool {
+        self.lineage.note_exit(pid)
+    }
+
+    /// Sets the OS system root the trust-boundary classifier compares against.
+    pub fn set_system_root(&mut self, root: impl Into<PathBuf>) {
+        self.lineage.set_system_root(root);
+    }
+
+    /// The lineage table in use (tests, diagnostics).
+    pub fn lineage(&self) -> &LineageTable {
+        &self.lineage
+    }
+
+    /// The Attack Root resolution for `pid`, when the process is tracked.
+    pub fn attack_root_for(&self, pid: u32) -> Option<AttackRoot> {
+        self.lineage
+            .latest_key_for_pid(pid, u64::MAX)
+            .map(|key| self.lineage.resolve_attack_root(key))
+    }
+
+    /// Process group a PID is scored under: its Attack Root's pid when lineage knows the
+    /// tree, otherwise the PID itself.
+    pub fn group_for(&self, pid: u32) -> ProcessGroupId {
+        self.lineage
+            .latest_key_for_pid(pid, u64::MAX)
+            .map(|key| self.lineage.group_of(key))
+            .unwrap_or_else(|| ProcessGroupId::for_pid(pid))
+    }
+
+    /// Folds a process-group total (sum over every PID of the Attack Root's tree) into the
+    /// per-process snapshot so a split attack reaches Critical as one score.
+    fn with_group_total(&self, snapshot: ScoreSnapshot, now_ms: u64) -> ScoreSnapshot {
+        let group = self.scorer.group_score(snapshot.group, now_ms);
+        if group.score > snapshot.score {
+            ScoreSnapshot {
+                score: group.score,
+                severity: group.severity,
+                contributions: group.contributions,
+                ..snapshot
+            }
+        } else {
+            snapshot
         }
     }
 
@@ -587,9 +654,10 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
             return EventVerdict::Ignored(exclusion.reason());
         }
 
+        let group = self.group_for(pid.as_u32());
         let snapshot = self
             .scorer
-            .record_for_pid(pid.as_u32(), Signal::CanaryModify, now_ms);
+            .record(pid.as_u32(), group, Signal::CanaryModify, now_ms);
         // The strongest evidence there is, remembered for the weak-signal guard: a canary
         // touch makes the next high-entropy write on a `.zip` score instead of being
         // dismissed as archive work.
@@ -599,6 +667,9 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
         // a suspicious process, a `yara-x` scan. A match adds +100 and escalates to Critical
         // in the same call (TDD 3.1.B / 4.1).
         let snapshot = self.maybe_intel_escalation(pid, &root, snapshot, event.at_ms, now_ms);
+        // Multi-process group total: a canary touch by one worker plus the workers' other
+        // signals is one Critical score for the whole Attack Root tree.
+        let snapshot = self.with_group_total(snapshot, now_ms);
 
         if snapshot.severity != Severity::Critical {
             return EventVerdict::Suspicious {
@@ -686,9 +757,12 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
             return EventVerdict::Ignored(exclusion.reason());
         }
 
-        let snapshot = self.scorer.record_for_pid(pid.as_u32(), signal, now_ms);
+        let group = self.group_for(pid.as_u32());
+        let snapshot = self.scorer.record(pid.as_u32(), group, signal, now_ms);
         let snapshot = escalate_definitive_signal(snapshot, signal);
         let snapshot = self.maybe_intel_escalation(pid, &root, snapshot, now_ms, now_ms);
+        let snapshot = self.with_group_total(snapshot, now_ms);
+        let snapshot = escalate_definitive_signal(snapshot, signal);
 
         match snapshot.severity {
             Severity::Critical => {
@@ -818,9 +892,10 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
         }
 
         let root = ProcessInfo::root(pid.as_u32(), image.display().to_string(), 0);
+        let group = self.group_for(pid.as_u32());
         let snapshot =
             self.scorer
-                .record_for_pid(pid.as_u32(), Signal::ThreatIntelOrYaraMatch, now_ms);
+                .record(pid.as_u32(), group, Signal::ThreatIntelOrYaraMatch, now_ms);
         match self.respond_critical(pid, &root, &snapshot, &Trigger::BinaryScan, now_ms, now_ms) {
             EventVerdict::Frozen(outcome) => IntelVerdict::Frozen(outcome),
             _ => IntelVerdict::AlreadyFrozen { pid: pid.as_u32() },
@@ -860,8 +935,12 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
             return snapshot;
         }
 
-        self.scorer
-            .record_for_pid(pid.as_u32(), Signal::ThreatIntelOrYaraMatch, signal_at_ms)
+        self.scorer.record(
+            pid.as_u32(),
+            snapshot.group,
+            Signal::ThreatIntelOrYaraMatch,
+            signal_at_ms,
+        )
     }
 
     /// Runs the freeze → isolate → dump pipeline for a critical score and writes the
@@ -914,6 +993,9 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
             // Why the score justified the freeze (hardening wave 8): the arithmetic plus the
             // measurements behind it, so the banner and the support bundle can answer "why".
             let breakdown = self.score_breakdown_for(root, &alert, trigger, now_ms);
+            let spawn_broker_boundary = self
+                .attack_root_for(root.pid.as_u32())
+                .is_some_and(|root| root.spawn_broker_boundary);
             match artifacts::write_quarantine_artifacts_full(
                 dir,
                 &reported,
@@ -923,6 +1005,7 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
                 artifacts::IncidentEvidence {
                     allowlist: allowlist_evidence.as_ref(),
                     breakdown: Some(&breakdown),
+                    spawn_broker_boundary,
                 },
             ) {
                 Ok(report) => artifacts = Some(report),
@@ -1554,6 +1637,18 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
             quarantine_dir: None,
             frozen: false,
         }
+    }
+}
+
+/// Default OS system root used by the pure classifier when the platform has not supplied
+/// the real one (Windows: `GetSystemWindowsDirectoryW`, wired in `main.rs`).
+fn default_system_root() -> PathBuf {
+    if cfg!(windows) {
+        std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+    } else {
+        PathBuf::from(r"C:\Windows")
     }
 }
 
@@ -2536,21 +2631,21 @@ mod tests {
     }
 
     #[test]
-    fn a_recovery_disable_command_alone_is_suspicious_not_frozen() {
+    fn a_recovery_disable_command_alone_freezes_immediately() {
+        // Phase 4 (brief §2): the weight was raised 80 -> 100 so the first recovery-disable
+        // command from an untrusted process freezes instead of sitting at Suspicious.
         let mut runtime = runtime_with_image(6002, "vssadmin");
-        assert_eq!(
-            runtime.on_signal(
-                ProcessId(6002),
-                Path::new(r"C:\Windows\System32\vssadmin.exe"),
-                Signal::RecoveryDisableCmd,
-                7_000
-            ),
-            EventVerdict::Suspicious {
-                pid: 6002,
-                score: 80
-            }
+        let verdict = runtime.on_signal(
+            ProcessId(6002),
+            Path::new(r"C:\Windows\System32\vssadmin.exe"),
+            Signal::RecoveryDisableCmd,
+            7_000,
         );
-        assert!(runtime.frozen_records().is_empty());
+        match verdict {
+            EventVerdict::Frozen(outcome) => assert_eq!(outcome.alert.score, 100),
+            other => panic!("expected Frozen at 100, got {other:?}"),
+        }
+        assert_eq!(runtime.frozen_records().len(), 1);
     }
 
     #[test]
@@ -3279,6 +3374,141 @@ mod tests {
                 .any(|step| step.as_str().unwrap_or("").contains("failed:dump")),
             "the step list names the failed dump: {steps:?}"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_shared_lineage_group_sums_split_worker_signals_into_one_critical_score() {
+        let dir = quarantine_root("lineage_group");
+        let log = CallLog::new();
+        let control = MockProcessControl::with_log(log.clone());
+        let root_image = dir.join("python.exe");
+        let worker_image = PathBuf::from(r"C:\Windows\System32\cmd.exe");
+        let mut root = ProcessInfo::root(500, root_image, 1);
+        root.parent = Some(ProcessId(400));
+        let mut worker = ProcessInfo::root(501, worker_image, 2);
+        worker.parent = Some(ProcessId(500));
+        control.set_tree(vec![root, worker]);
+        let mut runtime = Runtime::new(
+            RuntimeConfig::new(dir.clone()),
+            control,
+            MockNetworkIsolator::with_log(log),
+            Box::new(NoFastPathFilter),
+        );
+        runtime.set_system_root(r"C:\Windows");
+        // explorer (boundary) -> python agent (Attack Root) -> cmd worker
+        runtime.note_process(400, 4, 100, Some(Path::new(r"C:\Windows\explorer.exe")), 0);
+        runtime.note_process(500, 400, 200, Some(Path::new(r"C:\Users\me\python.exe")), 0);
+        runtime.note_process(
+            501,
+            500,
+            300,
+            Some(Path::new(r"C:\Windows\System32\cmd.exe")),
+            0,
+        );
+        assert_eq!(runtime.group_for(501).as_u64(), 500);
+        assert_eq!(runtime.group_for(500).as_u64(), 500);
+
+        // +50 on the parent and +50 on the worker: neither is Critical alone (50 < 60/100),
+        // but the shared Attack Root group reaches 100 and freezes as one score.
+        let first = runtime.on_signal(
+            ProcessId(500),
+            Path::new(r"C:\Users\me\python.exe"),
+            Signal::MassModifyOrExtChange,
+            1_000,
+        );
+        assert_eq!(
+            first,
+            EventVerdict::Watched {
+                pid: 500,
+                score: 50
+            }
+        );
+        let second = runtime.on_signal(
+            ProcessId(501),
+            Path::new(r"C:\Windows\System32\cmd.exe"),
+            Signal::MassModifyOrExtChange,
+            1_100,
+        );
+        match second {
+            EventVerdict::Frozen(outcome) => {
+                assert_eq!(outcome.alert.group_id, 500);
+                assert_eq!(outcome.alert.score, 100);
+                assert!(outcome.response.fully_frozen);
+                // The tree root (the Attack Root) is suspended first, the worker after.
+                let suspended: Vec<u32> = outcome.response.suspended_pids();
+                assert_eq!(suspended, vec![500, 501]);
+            }
+            other => panic!("expected the group total to freeze, got {other:?}"),
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_incident_carries_frozen_lineage_and_the_spawn_broker_flag() {
+        let dir = quarantine_root("lineage_incident");
+        let control = MockProcessControl::with_log(CallLog::new());
+        let root_image = PathBuf::from(r"C:\Windows\System32\cmd.exe");
+        let worker_image = dir.join("payload.exe");
+        std::fs::write(&worker_image, b"MZ-lineage-worker").expect("image");
+        let mut root = ProcessInfo::root(810, root_image, 11);
+        root.parent = Some(ProcessId(800));
+        let mut worker = ProcessInfo::root(811, worker_image.clone(), 12);
+        worker.parent = Some(ProcessId(810));
+        control.set_tree(vec![root, worker]);
+        let mut runtime = Runtime::new(
+            RuntimeConfig::new(dir.clone()),
+            control,
+            MockNetworkIsolator::default(),
+            Box::new(NoFastPathFilter),
+        );
+        runtime.set_system_root(r"C:\Windows");
+        runtime.note_process(
+            800,
+            4,
+            100,
+            Some(Path::new(r"C:\Windows\System32\WmiPrvSE.exe")),
+            0,
+        );
+        runtime.note_process(
+            810,
+            800,
+            200,
+            Some(Path::new(r"C:\Windows\System32\cmd.exe")),
+            0,
+        );
+        runtime.note_process(811, 810, 300, Some(&worker_image), 0);
+
+        let event = FileEvent {
+            path: PathBuf::from(r"C:\Docs\!00_bw_canary_01.docx"),
+            action: FileAction::Modified,
+            at_ms: 5_000,
+            pid: Some(ProcessId(811)),
+            old_path: None,
+        };
+        let EventVerdict::Frozen(outcome) = runtime.on_file_event(&event, 5_000) else {
+            panic!("expected the canary write to freeze the tree");
+        };
+        let artifacts = outcome.artifacts.expect("incident written");
+        let document: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&artifacts.incident_path).expect("incident"))
+                .expect("json");
+
+        // Backward compatible single-PID fields still describe the primary offender.
+        assert_eq!(document["pid"], serde_json::json!(811));
+        assert_eq!(document["group_id"], serde_json::json!(810));
+        assert_eq!(document["spawn_broker_boundary"], serde_json::json!(true));
+        let lineage = document["frozen_lineage"]
+            .as_array()
+            .expect("frozen_lineage");
+        assert_eq!(lineage.len(), 2);
+        assert_eq!(lineage[0]["pid"], serde_json::json!(810));
+        assert_eq!(lineage[0]["role"], serde_json::json!("attack_root"));
+        assert_eq!(lineage[0]["ppid"], serde_json::json!(800));
+        assert_eq!(lineage[1]["pid"], serde_json::json!(811));
+        assert_eq!(lineage[1]["role"], serde_json::json!("primary_offender"));
+        assert_eq!(lineage[1]["ppid"], serde_json::json!(810));
+        assert!(lineage[1]["sha256"].is_string());
         std::fs::remove_dir_all(&dir).ok();
     }
 }

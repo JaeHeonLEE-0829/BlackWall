@@ -1,35 +1,55 @@
-//! Process control: tree discovery, `NtSuspendProcess` / `NtResumeProcess` freezing.
+//! Process control: lineage-resolved tree discovery, `NtSuspendProcess` / `NtResumeProcess`.
 //!
 //! BlackWall's first invariant is that a critical score **never** calls
 //! `TerminateProcess`. The process tree is suspended instead, which keeps the encryption
 //! keys (and the chance of recovery) alive in RAM for the dumper:
 //!
 //! 1. `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS)` lists every process with its parent,
-//! 2. the tree rooted at the suspect is walked breadth-first (depth ≤ 8) so children that
-//!    encrypt in parallel are frozen too,
-//! 3. each process is opened with `PROCESS_SUSPEND_RESUME` and frozen through
-//!    `ntdll!NtSuspendProcess`.
+//! 2. every row is opened for its image path and `GetProcessTimes` creation time, which keys
+//!    a [`LineageTable`] (`(pid, create_time_100ns)`) — Windows recycles PIDs, so a parent
+//!    link is only valid when the parent was created no later than the child,
+//! 3. the tree is resolved **upward first**: the detected PID's highest untrusted ancestor
+//!    is the *Attack Root*; a never-suspend trust boundary (OS core/broker, BlackWall
+//!    itself, Explorer, Defender, …) stops the walk and is never included,
+//! 4. the tree below the Attack Root is walked breadth-first (depth ≤ 8). System LOLBins
+//!    such as `cmd.exe`, `powershell.exe` or `curl.exe` **are** included — they are
+//!    suspendable inside an attack tree (Phase 4, brief v4.4 Task 4-1),
+//! 5. each process is opened with `PROCESS_SUSPEND_RESUME` and frozen through
+//!    `ntdll!NtSuspendProcess`; the responder freezes the Attack Root first and runs a
+//!    second snapshot sweep to catch children spawned while Pass 1 was running.
 //!
 //! `terminate` exists only because [`ProcessControl`] requires it: it is reachable from an
 //! explicit user decision in the tray, never from the detection path.
 //!
-//! Safety rail: PIDs 0/4, the service itself, and any image below `C:\Windows` are
-//! refused, so a misattributed canary event can never freeze a system service.
+//! Safety rail: PIDs 0/4, the service itself, and images classified as a never-suspend
+//! trust boundary ([`blackwall_core::lineage::TrustClass`]) are refused. A spoofed
+//! `C:\Temp\windows\system32\evil.exe` is **not** a system image any more: the comparison
+//! is against the real OS system root, not a substring.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use blackwall_core::lineage::{classify_image, TrustClass};
 use blackwall_core::traits::{DumpReport, OsError, ProcessControl, ProcessId, ProcessInfo};
 
 /// Maximum depth of the process tree walk (matches the responder).
 pub const MAX_TREE_DEPTH: u8 = 8;
 
 /// Platform process controller used by the service.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct PlatformProcessControl {
     /// Extra PIDs that must never be suspended.
     pub protected: Vec<u32>,
     /// Per-process dump cap in bytes.
     pub max_dump_bytes: u64,
+    /// Real OS system root (`GetSystemWindowsDirectoryW` on Windows) used by the trust
+    /// boundary classifier.
+    pub system_root: PathBuf,
+}
+
+impl Default for PlatformProcessControl {
+    fn default() -> Self {
+        Self::new(0)
+    }
 }
 
 impl PlatformProcessControl {
@@ -38,6 +58,7 @@ impl PlatformProcessControl {
         Self {
             protected: Vec::new(),
             max_dump_bytes,
+            system_root: platform_system_root(),
         }
     }
 
@@ -47,13 +68,26 @@ impl PlatformProcessControl {
             self.protected.push(pid);
         }
     }
+
+    /// Replaces the OS system root (tests, or a host whose Windows directory moved).
+    pub fn set_system_root(&mut self, root: impl Into<PathBuf>) {
+        let root = root.into();
+        if !root.as_os_str().is_empty() {
+            self.system_root = root;
+        }
+    }
+
+    /// Classifies an image against this controller's system root.
+    pub fn classify(&self, image: &Path) -> TrustClass {
+        classify_image(image, &self.system_root)
+    }
 }
 
 impl ProcessControl for PlatformProcessControl {
     fn process_tree(&self, root: ProcessId, max_depth: u8) -> Result<Vec<ProcessInfo>, OsError> {
         #[cfg(windows)]
         {
-            imp::process_tree(&self.protected, root, max_depth)
+            imp::process_tree(&self.protected, &self.system_root, root, max_depth)
         }
 
         #[cfg(not(windows))]
@@ -66,7 +100,7 @@ impl ProcessControl for PlatformProcessControl {
     fn suspend(&self, pid: ProcessId) -> Result<(), OsError> {
         #[cfg(windows)]
         {
-            imp::suspend(&self.protected, pid)
+            imp::suspend(&self.protected, &self.system_root, pid)
         }
 
         #[cfg(not(windows))]
@@ -122,13 +156,29 @@ pub const fn available() -> bool {
     cfg!(windows)
 }
 
-/// `true` when the image path belongs to a protected system directory.
+/// The OS system root of this host (`GetSystemWindowsDirectoryW` on Windows).
+pub fn platform_system_root() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(root) = imp::system_windows_directory() {
+            return root;
+        }
+    }
+    std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .filter(|value| !value.as_os_str().is_empty())
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+}
+
+/// `true` when the image path is a never-suspend Windows image (legacy helper).
+///
+/// Phase 4 replaced the old substring test (`\windows\system32`) with the real-system-root
+/// classifier. This function keeps the old call shape for tests and callers that only have a
+/// path: it uses the conventional `C:\Windows` root and answers `true` for a trust boundary
+/// or BlackWall's own images. `cmd.exe` under `System32` is a **suspendable LOLBin** and is
+/// therefore `false` here — the service's `suspend` uses the host's real system root.
 pub fn is_system_image(path: &Path) -> bool {
-    let text = path.to_string_lossy().to_ascii_lowercase();
-    text.contains("\\windows\\system32")
-        || text.contains("\\windows\\syswow64")
-        || text.contains("\\windows\\winsxs")
-        || text.ends_with("\\windows\\explorer.exe")
+    classify_image(path, Path::new(r"C:\Windows")).is_never_suspend()
 }
 
 /// `true` when the PID is one the service must never touch.
@@ -136,23 +186,41 @@ pub fn is_protected_pid(protected: &[u32], pid: u32) -> bool {
     pid <= 4 || pid == std::process::id() || protected.contains(&pid)
 }
 
+/// Parent PID and creation time (100 ns ticks) of a live process, for lineage fed by ETW.
+///
+/// Returns `None` off Windows or when the process has already exited.
+pub fn process_identity(pid: u32) -> Option<(u32, u64)> {
+    #[cfg(windows)]
+    {
+        imp::process_identity(pid)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 #[cfg(windows)]
 mod imp {
     use std::mem::size_of;
+    use std::path::{Path, PathBuf};
 
+    use blackwall_core::lineage::{classify_image, LineageTable};
     use blackwall_core::traits::{OsError, ProcessGroupId, ProcessId, ProcessInfo};
     use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
     };
+    use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
     use windows::Win32::System::Threading::{
         GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
         PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SUSPEND_RESUME,
         PROCESS_TERMINATE,
     };
 
-    use super::{is_protected_pid, is_system_image};
+    use super::{is_protected_pid, MAX_TREE_DEPTH};
 
     #[link(name = "ntdll")]
     extern "system" {
@@ -175,57 +243,152 @@ mod imp {
         }
     }
 
-    /// One row of the Toolhelp snapshot.
-    struct SnapshotEntry {
+    /// One row of the Toolhelp snapshot, enriched with what opening the process told us.
+    struct SnapshotRow {
         pid: u32,
         parent: u32,
-        name: String,
+        image: PathBuf,
+        /// Process creation time, 100 ns ticks since 1601 (the lineage key).
+        created_100ns: u64,
+        /// Creation time in Unix epoch milliseconds (the `ProcessInfo` field).
+        started_ms: u64,
+    }
+
+    /// Real OS Windows directory from `GetSystemWindowsDirectoryW`.
+    pub fn system_windows_directory() -> Option<PathBuf> {
+        let mut buffer = [0u16; 520];
+        // SAFETY: a live buffer and its length; the call returns the number of WCHARs used.
+        let length = unsafe { GetSystemWindowsDirectoryW(Some(&mut buffer)) } as usize;
+        if length == 0 || length >= buffer.len() {
+            return None;
+        }
+        Some(PathBuf::from(String::from_utf16_lossy(&buffer[..length])))
     }
 
     pub fn process_tree(
         protected: &[u32],
+        system_root: &Path,
         root: ProcessId,
         max_depth: u8,
     ) -> Result<Vec<ProcessInfo>, OsError> {
-        let entries = snapshot_entries()?;
-
-        let mut tree: Vec<ProcessInfo> = Vec::new();
-        let mut frontier = vec![root.as_u32()];
-        let mut seen: Vec<u32> = vec![root.as_u32()];
-
-        for depth in 0..=max_depth {
-            if frontier.is_empty() {
-                break;
+        let rows = snapshot_rows()?;
+        let now = 0u64;
+        let mut table = LineageTable::with_limits(system_root, 4_096, 0);
+        for row in &rows {
+            if row.pid == 0 {
+                continue;
             }
-            let mut next = Vec::new();
-            for pid in frontier {
-                if let Some(info) = describe(&entries, pid, root) {
-                    tree.push(info);
-                }
-                if depth == max_depth {
-                    continue;
-                }
-                for entry in &entries {
-                    if entry.parent == pid && !seen.contains(&entry.pid) {
-                        seen.push(entry.pid);
-                        next.push(entry.pid);
-                    }
-                }
-            }
-            frontier = next;
+            let image = (!row.image.as_os_str().is_empty()).then_some(row.image.as_path());
+            table.note_process(row.pid, row.parent, row.created_100ns, image, now);
         }
 
-        if tree.is_empty() {
+        let Some(root_key) = table.latest_key_for_pid(root.as_u32(), u64::MAX) else {
             return Err(OsError::new(
                 "process_tree",
                 format!("process {root} is gone"),
             ));
+        };
+        let attack = table.resolve_attack_root(root_key);
+        let Some(attack_root) = attack.root else {
+            return Err(OsError::new(
+                "process_tree",
+                format!(
+                    "process {root} is a never-suspend trust boundary ({})",
+                    attack
+                        .boundary_class
+                        .map(|class| class.name())
+                        .unwrap_or("unknown")
+                ),
+            ));
+        };
+
+        let row_of = |key: blackwall_core::lineage::ProcessKey| -> Option<&SnapshotRow> {
+            rows.iter()
+                .find(|row| row.pid == key.pid && row.created_100ns == key.create_time_100ns)
+        };
+
+        let Some(root_row) = row_of(attack_root) else {
+            return Err(OsError::new(
+                "process_tree",
+                format!("attack root {} has no snapshot row", attack_root.pid),
+            ));
+        };
+
+        let mut tree: Vec<ProcessInfo> = Vec::new();
+        let mut info = ProcessInfo::root(root_row.pid, root_row.image.clone(), root_row.started_ms);
+        // The real parent (the trust boundary we stopped at, when there was one) is kept in
+        // `ProcessInfo::parent` for the incident's `frozen_lineage[].ppid`; the tree order
+        // still puts the Attack Root first, which is what the responder freezes first.
+        info.parent = (root_row.parent != 0 && root_row.parent != root_row.pid)
+            .then_some(ProcessId(root_row.parent));
+        info.group = ProcessGroupId::for_pid(attack_root.pid);
+        tree.push(info);
+
+        let mut frontier: Vec<blackwall_core::lineage::ProcessKey> = vec![attack_root];
+        let mut seen: Vec<blackwall_core::lineage::ProcessKey> = vec![attack_root];
+        for depth in 0..max_depth.min(MAX_TREE_DEPTH) {
+            if frontier.is_empty() {
+                break;
+            }
+            let mut next = Vec::new();
+            for current in frontier {
+                for row in &rows {
+                    if row.parent != current.pid || row.created_100ns < current.create_time_100ns {
+                        continue;
+                    }
+                    let key = blackwall_core::lineage::ProcessKey::new(row.pid, row.created_100ns);
+                    if seen.contains(&key) || protected.contains(&row.pid) {
+                        continue;
+                    }
+                    if table.resolve_parent(key) != Some(current) {
+                        continue; // PID reuse: the recorded parent is another instance
+                    }
+                    let class = classify_image(&row.image, system_root);
+                    if class.is_never_suspend() {
+                        continue; // trust boundary children are never part of the tree
+                    }
+                    seen.push(key);
+                    next.push(key);
+                    let mut child = ProcessInfo::root(row.pid, row.image.clone(), row.started_ms);
+                    child.parent = Some(ProcessId(row.parent));
+                    child.group = ProcessGroupId::for_pid(attack_root.pid);
+                    tree.push(child);
+                }
+            }
+            let _ = depth;
+            frontier = next;
         }
 
-        // The root is always first so the responder freezes it before its children.
-        tree.sort_by_key(|info| info.pid != root);
-        let _ = protected;
         Ok(tree)
+    }
+
+    fn snapshot_rows() -> Result<Vec<SnapshotRow>, OsError> {
+        let entries = snapshot_entries()?;
+        let mut rows = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let (image, started_ms, created_100ns) =
+                query_process(entry.pid).unwrap_or_else(|| {
+                    (
+                        PathBuf::from(format!(r"C:\unknown\{}.exe", entry.name)),
+                        0,
+                        0,
+                    )
+                });
+            rows.push(SnapshotRow {
+                pid: entry.pid,
+                parent: entry.parent,
+                image,
+                created_100ns,
+                started_ms,
+            });
+        }
+        Ok(rows)
+    }
+
+    struct SnapshotEntry {
+        pid: u32,
+        parent: u32,
+        name: String,
     }
 
     fn snapshot_entries() -> Result<Vec<SnapshotEntry>, OsError> {
@@ -258,28 +421,8 @@ mod imp {
         Ok(entries)
     }
 
-    fn describe(entries: &[SnapshotEntry], pid: u32, root: ProcessId) -> Option<ProcessInfo> {
-        let entry = entries.iter().find(|entry| entry.pid == pid);
-        let image_path = open_and_query(pid)
-            .map(|(path, _)| path)
-            .unwrap_or_default();
-        let start_time_ms = open_and_query(pid).map(|(_, started)| started).unwrap_or(0);
-
-        let name = entry.map(|entry| entry.name.clone()).unwrap_or_default();
-        if name.is_empty() && image_path.as_os_str().is_empty() && pid != root.as_u32() {
-            return None;
-        }
-
-        let mut info = ProcessInfo::root(pid, image_path, start_time_ms);
-        info.parent = entry.and_then(|entry| {
-            let parent = entry.parent;
-            (parent != 0 && parent != pid).then_some(ProcessId(parent))
-        });
-        info.group = ProcessGroupId::for_pid(root.as_u32());
-        Some(info)
-    }
-
-    fn open_and_query(pid: u32) -> Option<(std::path::PathBuf, u64)> {
+    /// Image path, start time (epoch ms) and creation time (100 ns ticks) of one PID.
+    fn query_process(pid: u32) -> Option<(PathBuf, u64, u64)> {
         // SAFETY: plain Win32 call; the handle is closed by the guard.
         let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
         let handle = OwnedHandle(handle);
@@ -296,28 +439,39 @@ mod imp {
             )
         }
         .ok()
-        .map(|()| std::path::PathBuf::from(String::from_utf16_lossy(&buffer[..length as usize])))?;
+        .map(|()| PathBuf::from(String::from_utf16_lossy(&buffer[..length as usize])))?;
 
         let mut creation = FILETIME::default();
         let mut exit = FILETIME::default();
         let mut kernel = FILETIME::default();
         let mut user = FILETIME::default();
         // SAFETY: four valid out-parameters.
-        let started =
+        let created =
             unsafe { GetProcessTimes(handle.0, &mut creation, &mut exit, &mut kernel, &mut user) }
                 .ok()
-                .map(|()| filetime_to_unix_ms(&creation))
+                .map(|()| filetime_to_ticks(&creation))
                 .unwrap_or(0);
 
-        Some((path, started))
+        Some((path, created / 10_000, created))
     }
 
-    fn filetime_to_unix_ms(time: &FILETIME) -> u64 {
-        let ticks = (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
-        ticks / 10_000
+    fn filetime_to_ticks(time: &FILETIME) -> u64 {
+        (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
     }
 
-    pub fn suspend(protected: &[u32], pid: ProcessId) -> Result<(), OsError> {
+    /// Parent PID (Toolhelp) and creation time (100 ns ticks) for one live process.
+    pub fn process_identity(pid: u32) -> Option<(u32, u64)> {
+        let entries = snapshot_entries().ok()?;
+        let parent = entries
+            .iter()
+            .filter(|entry| entry.pid == pid)
+            .map(|entry| entry.parent)
+            .next()?;
+        let created = query_process(pid)?.2;
+        Some((parent, created))
+    }
+
+    pub fn suspend(protected: &[u32], system_root: &Path, pid: ProcessId) -> Result<(), OsError> {
         if is_protected_pid(protected, pid.as_u32()) {
             return Err(OsError::new(
                 "NtSuspendProcess",
@@ -336,11 +490,16 @@ mod imp {
         .map_err(|err| OsError::new("OpenProcess", format!("{pid}: {err}")))?;
         let handle = OwnedHandle(handle);
 
-        if let Some((image, _)) = open_and_query(pid.as_u32()) {
-            if is_system_image(&image) {
+        if let Some((image, _, _)) = query_process(pid.as_u32()) {
+            let class = classify_image(&image, system_root);
+            if class.is_never_suspend() {
                 return Err(OsError::new(
                     "NtSuspendProcess",
-                    format!("{pid} is a Windows system image ({})", image.display()),
+                    format!(
+                        "{pid} is a Windows trust boundary ({}, {})",
+                        class.name(),
+                        image.display()
+                    ),
                 ));
             }
         }
@@ -422,6 +581,51 @@ mod tests {
         assert!(!is_system_image(Path::new(
             r"C:\BlackWallSandbox_CI\blackwall-sim.exe"
         )));
+    }
+
+    #[test]
+    fn child_lolbins_are_suspendable_but_core_system_images_and_spoofs_are_not() {
+        let root = Path::new(r"C:\Windows");
+        for name in ["cmd.exe", "powershell.exe", "curl.exe", "robocopy.exe"] {
+            let path = PathBuf::from(format!(r"C:\Windows\System32\{name}"));
+            assert_eq!(
+                classify_image(&path, root),
+                TrustClass::SuspendableLolbin,
+                "{name}"
+            );
+            assert!(!is_system_image(&path), "{name}");
+        }
+        assert_eq!(
+            classify_image(Path::new(r"C:\Windows\System32\lsass.exe"), root),
+            TrustClass::TrustBoundary
+        );
+        assert_eq!(
+            classify_image(Path::new(r"C:\Temp\windows\system32\evil.exe"), root),
+            TrustClass::Untrusted
+        );
+        assert!(is_system_image(Path::new(r"C:\Windows\explorer.exe")));
+        assert!(is_system_image(Path::new(
+            r"C:\Program Files\BlackWall\blackwall-svc.exe"
+        )));
+        assert!(is_system_image(Path::new(r"C:\x\blackwall-wd-1.exe")));
+    }
+
+    #[test]
+    fn the_system_root_is_configurable_on_the_controller() {
+        let mut control = PlatformProcessControl::new(1024);
+        control.set_system_root(r"D:\WinNT");
+        assert_eq!(
+            control.classify(Path::new(r"D:\WinNT\System32\lsass.exe")),
+            TrustClass::TrustBoundary
+        );
+        assert_eq!(
+            control.classify(Path::new(r"C:\Windows\System32\lsass.exe")),
+            TrustClass::Untrusted
+        );
+        assert_eq!(
+            control.classify(Path::new(r"D:\WinNT\System32\cmd.exe")),
+            TrustClass::SuspendableLolbin
+        );
     }
 
     #[test]

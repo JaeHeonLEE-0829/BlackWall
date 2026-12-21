@@ -75,29 +75,57 @@ pub enum Signal {
     MassModifyOrExtChange,
     /// Sampled entropy jumped to >= 7.2 bits/byte (delta >= 1.5).
     EntropySpike,
+    /// Phase 4 (Task 4-2): a credential honey-token was opened with data-read access.
+    ReadCanaryAccess,
+    /// Phase 4 (Task 4-4): the minifilter denied a volume lock/dismount/direct write.
+    VolumeTamper,
+    /// Phase 4 (Task 4-3): one attack tree opened 50+ distinct protected files inside the
+    /// window. Capped at one occurrence per process group per window — never freezes alone.
+    MassUniqueRead,
+    /// Phase 4 (Task 4-3): an exfiltration suspect tree holds an active external session.
+    ExfilOutboundConfirmed,
+    /// Phase 4 (Task 4-4): a file with a known magic header lost it and its first 4 KiB
+    /// became high entropy (intermittent header destruction). +45 per destroyed file.
+    HeaderDestruction,
 }
 
 impl Signal {
     /// All signals, ordered by descending weight.
-    pub const ALL: [Signal; 7] = [
+    pub const ALL: [Signal; 12] = [
         Signal::CanaryModify,
         Signal::ThreatIntelOrYaraMatch,
-        Signal::WatchdogKillAttempt,
+        Signal::ReadCanaryAccess,
+        Signal::VolumeTamper,
         Signal::RecoveryDisableCmd,
+        Signal::WatchdogKillAttempt,
         Signal::C2NetworkAttempt,
+        Signal::ExfilOutboundConfirmed,
         Signal::MassModifyOrExtChange,
+        Signal::MassUniqueRead,
         Signal::EntropySpike,
+        Signal::HeaderDestruction,
     ];
 
     /// Weight contributed by one occurrence of the signal.
+    ///
+    /// `RecoveryDisableCmd` was raised from 80 to 100 in Phase 4 (brief §2): a recovery-disable
+    /// command from an untrusted process must freeze on the first command, not stay
+    /// `Suspicious` waiting for a second signal. The cost is that a false positive on the
+    /// matcher would freeze immediately — which is why the matcher rejects every normal
+    /// command (`vssadmin list shadows`, `bcdedit /enum`, `recoveryenabled Yes`, ...) and is
+    /// covered by tests for each.
     pub const fn weight(self) -> u32 {
         match self {
-            Signal::CanaryModify | Signal::ThreatIntelOrYaraMatch => 100,
+            Signal::CanaryModify
+            | Signal::ThreatIntelOrYaraMatch
+            | Signal::ReadCanaryAccess
+            | Signal::VolumeTamper
+            | Signal::RecoveryDisableCmd => 100,
             Signal::WatchdogKillAttempt => 90,
-            Signal::RecoveryDisableCmd => 80,
             Signal::C2NetworkAttempt => 75,
+            Signal::ExfilOutboundConfirmed => 65,
             Signal::MassModifyOrExtChange => 50,
-            Signal::EntropySpike => 45,
+            Signal::MassUniqueRead | Signal::EntropySpike | Signal::HeaderDestruction => 45,
         }
     }
 
@@ -111,6 +139,11 @@ impl Signal {
             Signal::C2NetworkAttempt => "c2_network_attempt",
             Signal::MassModifyOrExtChange => "mass_modify_or_ext_change",
             Signal::EntropySpike => "entropy_spike",
+            Signal::ReadCanaryAccess => "read_canary_access",
+            Signal::VolumeTamper => "volume_tamper",
+            Signal::MassUniqueRead => "mass_unique_read",
+            Signal::ExfilOutboundConfirmed => "exfil_outbound_confirmed",
+            Signal::HeaderDestruction => "header_destruction",
         }
     }
 
@@ -552,11 +585,49 @@ mod tests {
     fn weights_match_tdd_table() {
         assert_eq!(Signal::CanaryModify.weight(), 100);
         assert_eq!(Signal::WatchdogKillAttempt.weight(), 90);
-        assert_eq!(Signal::RecoveryDisableCmd.weight(), 80);
+        assert_eq!(Signal::RecoveryDisableCmd.weight(), 100);
         assert_eq!(Signal::ThreatIntelOrYaraMatch.weight(), 100);
         assert_eq!(Signal::C2NetworkAttempt.weight(), 75);
         assert_eq!(Signal::MassModifyOrExtChange.weight(), 50);
         assert_eq!(Signal::EntropySpike.weight(), 45);
+        assert_eq!(Signal::ReadCanaryAccess.weight(), 100);
+        assert_eq!(Signal::VolumeTamper.weight(), 100);
+        assert_eq!(Signal::MassUniqueRead.weight(), 45);
+        assert_eq!(Signal::ExfilOutboundConfirmed.weight(), 65);
+        assert_eq!(Signal::HeaderDestruction.weight(), 45);
+    }
+
+    #[test]
+    fn phase4_combinations_land_on_the_documented_thresholds() {
+        // Exfil: mass read alone never reaches suspicious; read + outbound is critical (110).
+        let mut scorer = BehavioralScorer::new();
+        scorer.record_for_pid(31, Signal::MassUniqueRead, 1_000);
+        assert_eq!(scorer.score(31, 1_500), 45);
+        assert_eq!(Severity::from_score(45), Severity::Normal);
+        scorer.record_for_pid(31, Signal::ExfilOutboundConfirmed, 1_100);
+        assert_eq!(scorer.score(31, 1_500), 110);
+        assert_eq!(Severity::from_score(110), Severity::Critical);
+
+        // Header destruction: one file 45, two 90 (suspicious), three 135 (critical).
+        let mut scorer = BehavioralScorer::new();
+        assert_eq!(
+            scorer
+                .record_for_pid(32, Signal::HeaderDestruction, 1_000)
+                .score,
+            45
+        );
+        assert_eq!(
+            scorer
+                .record_for_pid(32, Signal::HeaderDestruction, 1_100)
+                .score,
+            90
+        );
+        assert_eq!(
+            scorer
+                .record_for_pid(32, Signal::HeaderDestruction, 1_200)
+                .score,
+            135
+        );
     }
 
     #[test]

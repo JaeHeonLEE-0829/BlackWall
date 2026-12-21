@@ -2910,6 +2910,14 @@ fn handle_etw_outcome(
             recovery,
         } => {
             let image = image.unwrap_or_default();
+            // Phase 4 lineage: keyed by (pid, creation time) so a recycled PID is never a
+            // parent. `process_identity` reads the parent from Toolhelp and the creation
+            // time from GetProcessTimes; when the process is already gone nothing is
+            // recorded (the snapshot path in the freezer fills the gap).
+            if let Some((parent_pid, created_100ns)) = freezer::process_identity(pid) {
+                let image_opt = (!image.as_os_str().is_empty()).then_some(image.as_path());
+                state.note_process(pid, parent_pid, created_100ns, image_opt, now);
+            }
             let Some(kind) = recovery else {
                 if config.scan_process_starts && !image.as_os_str().is_empty() {
                     let verdict = state.on_binary(ProcessId(pid), &image, now);
@@ -2929,6 +2937,9 @@ fn handle_etw_outcome(
             );
             let verdict = state.on_signal(ProcessId(pid), &image, Signal::RecoveryDisableCmd, now);
             log_verdict(logger, &verdict);
+        }
+        EtwOutcome::ProcessStopped { pid } => {
+            state.note_process_exit(pid);
         }
         EtwOutcome::CanaryTouched { pid, path, op } => {
             logger.info(

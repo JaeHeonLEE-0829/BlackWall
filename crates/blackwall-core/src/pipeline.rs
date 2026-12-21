@@ -14,6 +14,7 @@
 //! sequence is verified on Linux with mocks (see the tests), which is the Phase 1 DoD
 //! "Mock pipeline: detect → freeze → isolate → dump order".
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -96,6 +97,24 @@ impl ResponseTimings {
     }
 }
 
+/// One process of the frozen tree, as written into `incident.json` (`frozen_lineage[]`).
+///
+/// Phase 4 (brief v4.4 §1 Task 4-1.4): the incident keeps its single-PID fields (primary
+/// offender) unchanged for older readers and adds this list beside them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrozenLineageMember {
+    /// Process ID.
+    pub pid: u32,
+    /// Parent process ID, when known.
+    pub ppid: Option<u32>,
+    /// Creation time in Unix epoch milliseconds (the process start time).
+    pub create_time_ms: u64,
+    /// Executable path.
+    pub image_path: String,
+    /// `attack_root` | `primary_offender` | `worker`.
+    pub role: String,
+}
+
 /// Result of one response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResponseOutcome {
@@ -111,6 +130,8 @@ pub struct ResponseOutcome {
     pub errors: Vec<String>,
     /// Per-stage durations, including the freeze the TDD's `< 150 ms` is about.
     pub timings: ResponseTimings,
+    /// Every process that was really suspended, with its role in the tree (Phase 4).
+    pub frozen_lineage: Vec<FrozenLineageMember>,
 }
 
 impl ResponseOutcome {
@@ -193,26 +214,59 @@ impl<C: ProcessControl, N: NetworkIsolator> DefenderPipeline<C, N> {
         });
         let tree_expand_ms = started.elapsed().as_millis() as u64;
 
+        // The tree root is the Attack Root the freezer resolved upward (tree[0]); the detected
+        // process is its descendant. Both are frozen; the Attack Root goes first so the
+        // parent's CreateProcess spawn loop is the first thing that stops (Task 4-1.3).
+        let attack_root = tree
+            .first()
+            .map(|info| info.pid)
+            .unwrap_or(ProcessId(alert.pid));
+
         let suspend_started = Instant::now();
         let mut root_suspended = false;
-        // Root first, and its children only when it is really suspended: children frozen
-        // under a root that keeps running (a system image, a protected process) would have
-        // no record, so nothing would ever resume them.
+        let mut attempted: HashSet<u32> = HashSet::new();
+        let mut suspended: HashSet<u32> = HashSet::new();
+        let mut lineage: Vec<FrozenLineageMember> = Vec::new();
+        let mut record_member = |info: &ProcessInfo, ok: bool| {
+            if !ok {
+                return;
+            }
+            let role = if info.pid == attack_root {
+                "attack_root"
+            } else if info.pid == root {
+                "primary_offender"
+            } else {
+                "worker"
+            };
+            lineage.push(FrozenLineageMember {
+                pid: info.pid.as_u32(),
+                ppid: info.parent.map(|parent| parent.as_u32()),
+                create_time_ms: info.start_time_ms,
+                image_path: info.image_path.display().to_string(),
+                role: role.to_string(),
+            });
+        };
+        // Attack root first, and its descendants only when it is really suspended: children
+        // frozen under a root that keeps running (a system image, a protected process) would
+        // have no record, so nothing would ever resume them.
         let root_first = tree
             .iter()
-            .filter(|info| info.pid == root)
-            .chain(tree.iter().filter(|info| info.pid != root));
+            .filter(|info| info.pid == attack_root)
+            .chain(tree.iter().filter(|info| info.pid != attack_root));
         for info in root_first {
-            if info.pid != root && !root_suspended {
+            if info.pid != attack_root && !root_suspended {
                 break;
             }
+            attempted.insert(info.pid.as_u32());
             match self.control.suspend(info.pid) {
                 Ok(()) => {
+                    suspended.insert(info.pid.as_u32());
+                    record_member(info, true);
                     steps.push(ResponseStep::Suspend {
                         pid: info.pid.as_u32(),
                         ok: true,
                     });
-                    if info.pid == root {
+                    if info.pid == attack_root {
                         root_suspended = true;
                     }
                 }
@@ -222,6 +276,40 @@ impl<C: ProcessControl, N: NetworkIsolator> DefenderPipeline<C, N> {
                         ok: false,
                     });
                     errors.push(err.to_string());
+                }
+            }
+        }
+
+        // Pass 2 (spawn race sweep): re-enumerate right after Pass 1 and freeze any child that
+        // was spawned in the few milliseconds while Pass 1 was walking the tree. The second
+        // snapshot re-runs the same lineage resolution, so it also catches grandchildren of
+        // the Attack Root that did not exist in the first snapshot.
+        let mut pass2_count = 0usize;
+        if root_suspended {
+            if let Ok(refreshed) = self.control.process_tree(attack_root, MAX_TREE_DEPTH) {
+                for info in refreshed {
+                    if attempted.contains(&info.pid.as_u32()) {
+                        continue;
+                    }
+                    attempted.insert(info.pid.as_u32());
+                    match self.control.suspend(info.pid) {
+                        Ok(()) => {
+                            pass2_count += 1;
+                            suspended.insert(info.pid.as_u32());
+                            record_member(&info, true);
+                            steps.push(ResponseStep::Suspend {
+                                pid: info.pid.as_u32(),
+                                ok: true,
+                            });
+                        }
+                        Err(err) => {
+                            steps.push(ResponseStep::Suspend {
+                                pid: info.pid.as_u32(),
+                                ok: false,
+                            });
+                            errors.push(err.to_string());
+                        }
+                    }
                 }
             }
         }
@@ -290,7 +378,7 @@ impl<C: ProcessControl, N: NetworkIsolator> DefenderPipeline<C, N> {
                         path: report.path.clone(),
                         bytes: report.bytes_written,
                     });
-                    quarantine_dir = Some(dir);
+                    quarantine_dir = Some(dir.clone());
                     dump = Some(report);
                 }
                 Err(err) => {
@@ -301,6 +389,42 @@ impl<C: ProcessControl, N: NetworkIsolator> DefenderPipeline<C, N> {
                     errors.push(err.to_string());
                 }
             }
+            // Second (and last) dump: the Attack Root, when it is a different process from
+            // the primary offender. Capped at two dumps per incident so disk and latency stay
+            // bounded (Task 4-1.3); written into its own sub-directory so the primary
+            // `fast_rw_dump.bin` (which the key scan and the recovery wizard read) is intact.
+            if attack_root != root && root_suspended && suspended.contains(&attack_root.as_u32()) {
+                let attack_dir = dir.join(format!("attack_root_{}", attack_root.as_u32()));
+                let attack_started = Instant::now();
+                if let Err(err) = std::fs::create_dir_all(&attack_dir) {
+                    steps.push(ResponseStep::Failed {
+                        stage: "dump_attack_root",
+                        detail: err.to_string(),
+                    });
+                    errors.push(err.to_string());
+                }
+                match self
+                    .control
+                    .dump_private_readwrite(attack_root, &attack_dir)
+                {
+                    Ok(report) => {
+                        dump_ms += attack_started.elapsed().as_millis() as u64;
+                        steps.push(ResponseStep::Dump {
+                            pid: attack_root.as_u32(),
+                            path: report.path.clone(),
+                            bytes: report.bytes_written,
+                        });
+                    }
+                    Err(err) => {
+                        dump_ms += attack_started.elapsed().as_millis() as u64;
+                        steps.push(ResponseStep::Failed {
+                            stage: "dump_attack_root",
+                            detail: err.to_string(),
+                        });
+                        errors.push(err.to_string());
+                    }
+                }
+            }
         } else {
             steps.push(ResponseStep::DumpSkipped {
                 pid: alert.pid,
@@ -308,6 +432,7 @@ impl<C: ProcessControl, N: NetworkIsolator> DefenderPipeline<C, N> {
             });
         }
 
+        let _ = pass2_count;
         ResponseOutcome {
             steps,
             fully_frozen: root_suspended,
@@ -323,6 +448,7 @@ impl<C: ProcessControl, N: NetworkIsolator> DefenderPipeline<C, N> {
                 dump_ms,
                 total_ms: started.elapsed().as_millis() as u64,
             },
+            frozen_lineage: lineage,
         }
     }
 
@@ -646,5 +772,159 @@ mod tests {
             outcome.steps[0],
             ResponseStep::TreeDiscovered { pids: vec![9] }
         );
+    }
+
+    fn worker_tree(attack_root: u32, worker: u32) -> Vec<ProcessInfo> {
+        let mut root = ProcessInfo::root(attack_root, r"C:\BlackWallSandbox\agent.exe", 1);
+        root.parent = Some(ProcessId(400));
+        let mut child = ProcessInfo::root(worker, r"C:\Windows\System32\cmd.exe", 2);
+        child.parent = Some(ProcessId(attack_root));
+        child.group = crate::traits::ProcessGroupId::for_pid(attack_root);
+        vec![root, child]
+    }
+
+    #[test]
+    fn the_attack_root_is_suspended_before_the_detected_worker() {
+        let log = CallLog::new();
+        let control = MockProcessControl::with_log(log.clone());
+        control.set_tree(worker_tree(4242, 4243));
+        let isolator = MockNetworkIsolator::with_log(log.clone());
+        let root_dir = std::env::temp_dir().join(format!(
+            "bw_pipeline_lineage_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let pipeline = DefenderPipeline::new(control, isolator, root_dir.clone());
+
+        // The detected process is the worker 4243; the tree root 4242 is the Attack Root.
+        let outcome = pipeline.respond(&alert(4243));
+        assert!(outcome.fully_frozen);
+        let suspends: Vec<u32> = log
+            .calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                PlatformCall::Suspend(pid) => Some(pid.0),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            suspends,
+            vec![4242, 4243],
+            "the parent stops spawning first"
+        );
+        let roles: Vec<(u32, &str)> = outcome
+            .frozen_lineage
+            .iter()
+            .map(|member| (member.pid, member.role.as_str()))
+            .collect();
+        assert_eq!(
+            roles,
+            vec![(4242, "attack_root"), (4243, "primary_offender")]
+        );
+        // Two dumps at most: the primary offender and the Attack Root in its own folder.
+        let dumps: Vec<u32> = log
+            .calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                PlatformCall::Dump(pid) => Some(pid.0),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(dumps, vec![4243, 4242]);
+        let dir = outcome.quarantine_dir.clone().expect("quarantine dir");
+        assert!(dir.join("attack_root_4242").is_dir());
+        std::fs::remove_dir_all(&root_dir).ok();
+    }
+
+    /// A controller whose snapshot grows between Pass 1 and Pass 2.
+    struct GrowingControl {
+        calls: std::cell::Cell<usize>,
+        log: CallLog,
+    }
+
+    impl ProcessControl for GrowingControl {
+        fn process_tree(
+            &self,
+            root: ProcessId,
+            _max_depth: u8,
+        ) -> Result<Vec<ProcessInfo>, OsError> {
+            let call = self.calls.get();
+            self.calls.set(call + 1);
+            let mut tree = vec![ProcessInfo::root(root.0, r"C:\BlackWallSandbox\sim.exe", 1)];
+            let mut first = ProcessInfo::root(11, r"C:\BlackWallSandbox\a.exe", 2);
+            first.parent = Some(root);
+            tree.push(first);
+            if call >= 1 {
+                let mut late = ProcessInfo::root(12, r"C:\BlackWallSandbox\late.exe", 3);
+                late.parent = Some(root);
+                tree.push(late);
+            }
+            Ok(tree)
+        }
+
+        fn suspend(&self, pid: ProcessId) -> Result<(), OsError> {
+            self.log.record(PlatformCall::Suspend(pid));
+            Ok(())
+        }
+
+        fn resume(&self, _pid: ProcessId) -> Result<(), OsError> {
+            Ok(())
+        }
+
+        fn terminate(&self, _pid: ProcessId) -> Result<(), OsError> {
+            Ok(())
+        }
+
+        fn dump_private_readwrite(
+            &self,
+            pid: ProcessId,
+            out_dir: &Path,
+        ) -> Result<DumpReport, OsError> {
+            Ok(DumpReport {
+                pid,
+                path: out_dir.join(FAST_DUMP_FILE),
+                bytes_written: 1,
+                regions: 1,
+                elapsed_ms: 0,
+                full_dump: false,
+            })
+        }
+    }
+
+    #[test]
+    fn a_two_pass_sweep_suspends_a_child_spawned_during_pass_one() {
+        let log = CallLog::new();
+        let control = GrowingControl {
+            calls: std::cell::Cell::new(0),
+            log: log.clone(),
+        };
+        let root_dir = std::env::temp_dir().join(format!(
+            "bw_pipeline_pass2_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let pipeline =
+            DefenderPipeline::new(control, MockNetworkIsolator::default(), root_dir.clone());
+
+        let outcome = pipeline.respond(&alert(10));
+        assert!(outcome.fully_frozen);
+        assert_eq!(outcome.suspended_pids(), vec![10, 11, 12]);
+        let suspends: Vec<u32> = log
+            .calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                PlatformCall::Suspend(pid) => Some(pid.0),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(suspends, vec![10, 11, 12], "pass 2 closes the spawn race");
+        assert!(outcome.frozen_lineage.iter().any(|member| member.pid == 12));
+        std::fs::remove_dir_all(&root_dir).ok();
     }
 }

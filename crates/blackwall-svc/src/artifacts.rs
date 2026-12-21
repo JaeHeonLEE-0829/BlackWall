@@ -20,7 +20,9 @@ use serde::{Deserialize, Serialize};
 
 use blackwall_core::ipc::{AlertEvent, SignalHit};
 use blackwall_core::key_scanner::{self, AesVariant};
-use blackwall_core::pipeline::{ResponseOutcome, ResponseStep, ResponseTimings};
+use blackwall_core::pipeline::{
+    FrozenLineageMember, ResponseOutcome, ResponseStep, ResponseTimings,
+};
 use blackwall_core::traits::DumpReport;
 
 /// Incident report file name.
@@ -282,6 +284,8 @@ pub struct IncidentEvidence<'a> {
     pub allowlist: Option<&'a AllowlistSection>,
     /// The score arithmetic and its measured facts.
     pub breakdown: Option<&'a ScoreBreakdown>,
+    /// `true` when the upward lineage walk stopped at a spawn broker (`WmiPrvSE`, `svchost`).
+    pub spawn_broker_boundary: bool,
 }
 
 /// Inputs the responder knows and the artifact writer does not.
@@ -330,6 +334,11 @@ pub fn signal_label(code: &str) -> &'static str {
         "c2_network_attempt" => "C2 네트워크 시도",
         "mass_modify_or_ext_change" => "대량 변경/확장자 변조",
         "entropy_spike" => "고엔트로피 쓰기",
+        "read_canary_access" => "크레덴셜 허니토큰 열람",
+        "volume_tamper" => "볼륨 잠금/직접 쓰기 시도",
+        "mass_unique_read" => "대량 고유 파일 읽기",
+        "exfil_outbound_confirmed" => "외부로의 활성 유출 연결",
+        "header_destruction" => "파일 매직 헤더 파괴",
         _ => "알 수 없는 신호",
     }
 }
@@ -338,7 +347,12 @@ pub fn signal_label(code: &str) -> &'static str {
 fn is_decisive(code: &str) -> bool {
     matches!(
         code,
-        "canary_modify" | "threat_intel_or_yara_match" | "watchdog_kill_attempt"
+        "canary_modify"
+            | "threat_intel_or_yara_match"
+            | "watchdog_kill_attempt"
+            | "read_canary_access"
+            | "volume_tamper"
+            | "recovery_disable_cmd"
     )
 }
 
@@ -545,6 +559,53 @@ pub struct IncidentDocument {
     pub response_steps: Vec<String>,
     /// Non-fatal errors collected during the response.
     pub errors: Vec<String>,
+    /// Phase 4 (Task 4-1.4): every process really suspended in this response, with its role
+    /// in the attack tree (`attack_root` | `primary_offender` | `worker`).
+    ///
+    /// Defaulted and omitted when empty so reports written before this field existed — and
+    /// reports from responses that froze nothing — stay byte-compatible with older readers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frozen_lineage: Vec<FrozenProcessEntry>,
+    /// `true` when the upward walk stopped at a spawn broker (`WmiPrvSE.exe`, `svchost.exe`).
+    /// The broker itself was left running; only its untrusted child subtree was frozen.
+    #[serde(default)]
+    pub spawn_broker_boundary: bool,
+}
+
+/// One entry of `incident.json`'s `frozen_lineage[]` (Phase 4, Task 4-1.4).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FrozenProcessEntry {
+    /// Process ID.
+    pub pid: u32,
+    /// Parent process ID, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ppid: Option<u32>,
+    /// Creation time in Unix epoch milliseconds.
+    #[serde(default)]
+    pub create_time_ms: u64,
+    /// Executable path.
+    pub image_path: String,
+    /// SHA-256 of the executable, when it could be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// `attack_root` | `primary_offender` | `worker`.
+    pub role: String,
+}
+
+fn frozen_process_entry(member: &FrozenLineageMember) -> FrozenProcessEntry {
+    let sha256 = if member.image_path.is_empty() {
+        None
+    } else {
+        crate::runtime::sha256_file(Path::new(&member.image_path))
+    };
+    FrozenProcessEntry {
+        pid: member.pid,
+        ppid: member.ppid,
+        create_time_ms: member.create_time_ms,
+        image_path: member.image_path.clone(),
+        sha256,
+        role: member.role.clone(),
+    }
 }
 
 /// Result of writing the bundle.
@@ -635,6 +696,7 @@ pub fn write_quarantine_artifacts_with(
         IncidentEvidence {
             allowlist,
             breakdown: None,
+            ..IncidentEvidence::default()
         },
     )
 }
@@ -718,6 +780,12 @@ pub fn write_quarantine_artifacts_full(
         score_breakdown: breakdown.cloned(),
         response_steps: outcome.steps.iter().map(describe_step).collect(),
         errors,
+        frozen_lineage: outcome
+            .frozen_lineage
+            .iter()
+            .map(frozen_process_entry)
+            .collect(),
+        spawn_broker_boundary: evidence.spawn_broker_boundary,
     };
 
     let incident_path = directory.join(INCIDENT_FILE);
@@ -885,6 +953,13 @@ mod tests {
                 dump_ms: 6,
                 total_ms: 13,
             },
+            frozen_lineage: vec![FrozenLineageMember {
+                pid: 4242,
+                ppid: None,
+                create_time_ms: 1,
+                image_path: r"C:\BlackWallSandbox\sim.exe".to_string(),
+                role: "attack_root".to_string(),
+            }],
         }
     }
 
@@ -1099,10 +1174,10 @@ mod tests {
     fn an_accumulated_score_lists_every_line_and_the_measurements() {
         let alert = breakdown_alert(
             vec![
-                SignalHit::new(Signal::RecoveryDisableCmd, 1, 1),
+                SignalHit::new(Signal::C2NetworkAttempt, 1, 1),
                 SignalHit::new(Signal::EntropySpike, 1, 2),
             ],
-            125,
+            120,
         );
         let input = BreakdownInput {
             trigger: "signal".to_string(),
@@ -1116,14 +1191,22 @@ mod tests {
 
         assert!(breakdown.decisive.is_empty(), "neither signal is decisive");
         assert_eq!(breakdown.lines.len(), 2);
-        assert_eq!(breakdown.lines[0].code, "recovery_disable_cmd");
+        assert_eq!(breakdown.lines[0].code, "c2_network_attempt");
         assert_eq!(breakdown.facts.rename_burst, 42);
         assert_eq!(breakdown.facts.allowlist.as_deref(), Some("not_listed"));
         assert_eq!(breakdown.suppressed.len(), 1);
         assert!(breakdown
             .note
             .contains("약한 신호 일부는 근거 부족으로 제외"));
-        assert!(breakdown.note.contains("복구 기능 무력화 명령 +80"));
+        assert!(breakdown.note.contains("C2 네트워크 시도 +75"));
+
+        // Phase 4 raised RecoveryDisableCmd to 100, so it is now decisive on its own.
+        let recovery = breakdown_alert(vec![SignalHit::new(Signal::RecoveryDisableCmd, 1, 1)], 100);
+        let recovery_breakdown = score_breakdown(&recovery, &BreakdownInput::default());
+        assert_eq!(recovery_breakdown.decisive, vec!["recovery_disable_cmd"]);
+        assert!(recovery_breakdown
+            .note
+            .contains("복구 기능 무력화 명령 +100"));
     }
 
     #[test]
@@ -1145,6 +1228,7 @@ mod tests {
             IncidentEvidence {
                 allowlist: None,
                 breakdown: Some(&breakdown),
+                ..IncidentEvidence::default()
             },
         )
         .expect("artifacts");

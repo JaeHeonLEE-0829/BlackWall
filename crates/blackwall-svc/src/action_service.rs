@@ -173,6 +173,30 @@ impl<C: ProcessControl + Send, N: NetworkIsolator + Send> ServiceState<C, N> {
         }
     }
 
+    /// Phase 4: records a process start in the runtime's lineage table (ETW `ProcessStart`).
+    pub fn note_process(
+        &self,
+        pid: u32,
+        parent_pid: u32,
+        create_time_100ns: u64,
+        image: Option<&std::path::Path>,
+        now_ms: u64,
+    ) -> Option<blackwall_core::lineage::ProcessKey> {
+        match self.runtime.lock() {
+            Ok(mut runtime) => {
+                Some(runtime.note_process(pid, parent_pid, create_time_100ns, image, now_ms))
+            }
+            Err(_) => None,
+        }
+    }
+
+    /// Phase 4: forgets a process that exited (ETW `ProcessStop`).
+    pub fn note_process_exit(&self, pid: u32) {
+        if let Ok(mut runtime) = self.runtime.lock() {
+            runtime.note_process_exit(pid);
+        }
+    }
+
     /// Feeds one behavioural signal from the ETW consumer into the detector.
     /// Feeds one ordinary file event to the weak-signal guard (renames and canary touches).
     ///
