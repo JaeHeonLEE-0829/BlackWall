@@ -6247,8 +6247,12 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
         Write-Summary ("[smoke] phase4 agent-exfil resume: exit=" + $exfilResume.ExitCode)
         $null = Invoke-Tray -TrayArgs @("--action", "terminate", "--pid", [string]$exfilPid)
         if (-not $script:simProcess.HasExited) { Stop-Process -Id $exfilPid -Force -ErrorAction SilentlyContinue }
-        try { $sinkOut = Receive-Job -Job $sinkJob -Wait -Timeout 10 -ErrorAction SilentlyContinue } catch { $sinkOut = $null }
+        # The sink job loops until its own 80 s deadline, and `Receive-Job -Wait -Timeout 10` still
+        # waited for that deadline on Windows PowerShell 5.1 (run 50813668403: a 78 s stall that
+        # outlived the main service's 150 s lifetime, so header-corrupt ran with no service).
+        # Stop the job first and then drain what it printed: the sink output is informational.
         Stop-Job -Job $sinkJob -ErrorAction SilentlyContinue
+        try { $sinkOut = Receive-Job -Job $sinkJob -ErrorAction SilentlyContinue } catch { $sinkOut = $null }
         Remove-Job -Job $sinkJob -Force -ErrorAction SilentlyContinue
         if ($null -ne $sinkOut) { Write-Summary ("[smoke] phase4 agent-exfil sink: " + (($sinkOut | Out-String).Trim())) }
 

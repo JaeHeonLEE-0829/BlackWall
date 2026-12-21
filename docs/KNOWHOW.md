@@ -223,6 +223,7 @@
 | [KH-201](#kh-201-kernel-file-cleanupclose로-fileobjecttracker-엔트리를-evict하고-namecreate의-filekey를-fileobject로-쓰지-마라--dwarfaxe-오탐) | `Kernel-File` `Cleanup`/`Close`로 `FileObjectTracker` 엔트리를 evict하고 `NameCreate`의 `FileKey`를 `FileObject`로 쓰지 마라 — DwarfAxe 오탐 | `crates/blackwall-svc/src/etw.rs` | `#etw` `#windows-api` `#security` | 2026-12-21 |
 | [KH-202](#kh-202-etw-카나리-터치의-이중-가드--배포된-카나리의-결정적-바이트와-비교해-변하지-않았음을-증명할-때만-무시하라) | ETW 카나리 터치의 이중 가드 — 배포된 카나리의 결정적 바이트와 비교해 "변하지 않음"을 증명할 때만 무시하라 | `crates/blackwall-svc/src/canary_guard.rs`, `main.rs` | `#etw` `#security` | 2026-12-21 |
 | [KH-203](#kh-203-동결-실패--wfp-차단-단독도-격리-상태로-기록하고-해제-버튼을-열어라--fully_frozen만으로-산출물을-가르지-마라) | 동결 실패 + WFP 차단 단독도 격리 상태로 기록하고 해제 버튼을 열어라 — `fully_frozen`만으로 산출물을 가르지 마라 | `crates/blackwall-core/src/pipeline.rs`, `crates/blackwall-svc/src/runtime.rs`, `crates/blackwall-core/src/ipc.rs`, `crates/blackwall-tray/src/{model.rs,dashboard/overview.rs}` | `#windows-api` `#wfp` `#ui` | 2026-12-21 |
+| [KH-204](#kh-204-powershell-51에서-receive-job--wait은--timeout을-무시한다--스모크의-sink-job-을-먼저-stop-job하고-받아라) | PowerShell 5.1에서 `Receive-Job -Wait`은 `-Timeout`을 무시한다 — 스모크의 sink job을 먼저 `Stop-Job`하고 받아라 | `scripts/ci-smoke-windows.ps1` | `#tooling` `#vm-test` | 2026-12-21 |
 
 ---
 
@@ -3049,3 +3050,13 @@
   - `runtime.rs`: `FrozenRecord.suspended: bool`과 `Runtime.isolated: HashSet<u32>`를 추가. 동결이면 `frozen`에, 격리 단독이면 `isolated`에 넣고 둘 다 레코드를 push한다. `prune_stale`은 `frozen || isolated` 레코드를 유지한다(예전 `retain`은 격리 단독 레코드를 곧바로 지웠다). `status_snapshot`은 `FrozenProcess { dump_path, quarantine_dir, suspended }`를 싣는다. SQLite `action_taken`은 `ISOLATED_ONLY`. `false_positive_resume`은 레코드가 `suspended:false`면 `resume`을 부르지 않고(`resume:<pid>:skipped(not_suspended)`) `unblock_process(pid)`로 WFP 필터를 지우며 `isolated`에서도 뺀다. `shutdown`도 `isolated`의 `unblock_process`를 불러 종료 시 차단이 남지 않는다.
   - IPC/트레이: `FrozenProcess`에 `serde(default)` 필드 `quarantine_dir`·`suspended`(`default_true`, 정상 동결은 JSON에 `suspended`를 쓰지 않아 이전 서비스와 호환). 트레이는 `suspended:false` 항목을 "동결"이 아니라 "네트워크 차단(동결 실패)"로 말하고(메뉴 `[오탐: 격리 해제]`, 상태줄·배너·배지·풍선), 대시보드 버튼은 같은 `dashboard:resume:<pid>` ID로 라벨만 `격리 해제`로 바꿔 활성화한다(같은 `FalsePositiveResume` IPC — 격리 해제가 곧 같은 액션). `incident.rs`는 `response_steps`의 `isolate:<pid>:ok`로 `network_isolated`를 계산해 `freeze_label` "네트워크 차단", 배너 "위협 탐지 — 동결 실패, 네트워크 차단"으로 표시하고, `dump_path` 없이도 `quarantine_dir`로 `incident.json`을 읽는다.
 - **재발 방지 주의사항**: 대응 단계의 결과(동결·격리·덤프)는 각각 따로 기록하고 사용자에게 노출하라. 기존 테스트 `a_failed_suspend_is_attempted_only_once_per_process`는 "기록 0건"을 기대했는데, 이제 격리가 성공했으면 1건(`suspended:false`)이 맞다. `fit_status_frame`의 경로 축약에 `quarantine_dir`도 포함시켰다.
+
+### [KH-204] PowerShell 5.1에서 `Receive-Job -Wait`은 `-Timeout`을 무시한다 — 스모크의 sink job을 먼저 `Stop-Job`하고 받아라
+
+- **작성일**: 2026-12-21
+- **관련 크레이트/파일**: `scripts/ci-smoke-windows.ps1` (Phase 4 `agent-exfil`의 `Start-Job` TCP sink)
+- **태그**: `#tooling` `#vm-test`
+- **상황 / 증상**: 이슈 #35 수정 푸시의 Windows CI(run [50813668403](https://github.com/JaeHeonLEE-0829/BlackWall/actions/runs/50813668403))에서 Linux 잡과 Windows 빌드·clippy·테스트·MSI는 전부 PASS했는데 스모크만 4개 단언이 실패했다 — `phase4 header-corrupt` 동결 미발생 2건과 그 뒤 `allowlist_reloaded removed=1` 류 2건. 로그를 보면 `agent-exfil resume`(13:54:10) 뒤 `header-corrupt`(13:55:28)까지 78초 빈 틈이 있었고, 그 사이에 메인 서비스의 `--max-seconds 150` 수명이 끝나 pipe 가 `file not found`가 됐다.
+- **원인**: `agent-exfil`의 sink job은 `deadline = now + 80s`까지 도는 `Start-Job`이다. 스크립트의 `Receive-Job -Job $sinkJob -Wait -Timeout 10`은 Windows PowerShell 5.1에서 `-Wait`을 만나면 `-Timeout`을 지키지 않고 잡이 스스로 끝날 때까지 기다렸다(=80초). 타이밍이 맞을 때(본 프로세스가 만든 1.3.0 그린 런)는 sink job이 먼저 에러로 끝나 틈이 없었고, 이번엔 잡이 살아 있어 틈이 났다. 즉 이번 변경과는 무관한 스크립트의 잠복 레이스다.
+- **검증된 해결책**: `Stop-Job`을 먼저 부르고 `Receive-Job`(대기 없음)으로 출력을 받은 뒤 `Remove-Job -Force`한다. sink 출력(`sink bytes=…`)은 요약용 정보일 뿐 단언이 아니다. 단언·대기 조건·상한은 하나도 바꾸지 않았다.
+- **재발 방지 주의사항**: PS 5.1의 `Receive-Job -Wait -Timeout`을 쓰지 마라. 백그라운드 잡이 스스로 끝나기를 기대하는 코드는 "메인 서비스 수명(150s)"을 소비한다 — 스모크 블록의 잡·대기에는 항상 명시적인 `Stop-Job`/짧은 deadline을 둔다.
