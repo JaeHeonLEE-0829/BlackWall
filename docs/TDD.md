@@ -199,7 +199,7 @@ sequenceDiagram
 | :--- | :--- | :---: | :--- |
 | **카나리 파일 변조** | 등록된 카나리 파일에 대한 Write / Rename / Delete (`!00_bw_canary_*` 등) | **+100** | `canary-driver` |
 | **디코이 워치독 종료 시도** | BlackWall 워치독 프로세스/서비스에 대한 `Terminate` / `OpenProcess(PROCESS_TERMINATE)` 시도 | **+90** | `KilledProcessCanary` |
-| **백업/복구 무력화 명령** | `vssadmin delete shadows`, `wmic shadowcopy delete`, `wbadmin delete catalog`, `bcdedit /set {default} recoveryenabled No` 커맨드라인 탐지 | **+80** | ETW ProcessStart / `RansomGuard` |
+| **백업/복구 무력화 명령** | `vssadmin delete shadows`, `wmic shadowcopy delete`, `wbadmin delete catalog`, `bcdedit /set {default} recoveryenabled No` 커맨드라인 탐지 (Phase 4에서 `bcdedit bootstatuspolicy ignoreallfailures`, `wbadmin delete systemstatebackup`, PowerShell WMI/CIM `Win32_ShadowCopy` 삭제 추가) | **+100** *(v4.4에서 80 → 100 상향: 비신뢰 트리의 첫 복구 무력화 명령에서 즉시 동결, 정상 `list`/`enum`/`recoveryenabled Yes` 비오탐 유지)* | ETW ProcessStart / `RansomGuard` |
 | **로컬 위협 DB / YARA 일치** | 실행 바이너리 SHA-256이 `ioc_hashes`에 일치 또는 `yara-x` 랜섬웨어 룰 매칭 | **+100** | `kestrel-edr` / MalwareBazaar |
 | **C2 IP/도메인 통신 시도** | 프로세스 아웃바운드 목적지가 `ioc_network` C2 목록과 일치 | **+75** | ThreatFox / ETW Network |
 | **대량 파일 변조/확장자 변경** | 5초 내 서로 다른 15개 이상 파일 Write + 확장자 일괄 변경(`.locked`, `.enc` 등 신규 확장자 생성) | **+50** | `RansomGuard` |
@@ -481,6 +481,107 @@ BlackWall의 핵심 차별점은 **상시 대기 시 존재감이 없는 초경�
 - **허들**: Abuse.ch API의 `Auth-Key` 의무화, 레이트 리밋, 기업/개인 네트워크의 오프라인·방화벽 환경.
 - **대응 방안**:
   - 로컬 SQLite + Bloom Filter 기반 **오프라인 우선(Offline-First)** 동작을 보장하고, 키 없이 동작하는 Tier 1 공개 스냅샷과 선택적 Tier 2 `Auth-Key` 실시간 API 연동을 분리해 설치 직후부터 즉시 보호가 작동하도록 설계한다.
+
+---
+
+## 7. Phase 4 확장 — 다중 프로세스 속도전 · 무암호화 유출 · 파괴형 위협 대응 (명령서 v4.4)
+
+Phase 1~3 + 하드닝 Wave 1~23(`v1.2.0`) 위에 **프로세스 계보 추적, 제로-IRP 읽기 허니토큰, 2단계 유출 탐지, 와이퍼/매직 헤더 파괴 탐지, 무해 시뮬레이터·자가진단·CI 스모크**를 추가한다. 모든 순수 로직은 `blackwall-core`(`#![forbid(unsafe_code)]`, OS 무의존)에 두고 Linux에서 결정적으로 검증하며, Windows FFI(`GetProcessTimes`, `QueryInformationJobObject`, `GetExtendedTcpTable`, `SetTcpEntry`, WFP, `FilterSendMessage`)는 `blackwall-svc`의 `#[cfg(windows)]` 뒤에 격리한다.
+
+### 7.1 프로세스 계보(Lineage) · 신뢰 경계 2계층 · 2-Pass 동결
+
+- **복합 키**: `ProcessKey { pid: u32, create_time_100ns: u64 }` (`GetProcessTimes`의 생성 시각, 100 ns 단위). Windows PID는 재사용되므로 PID 단독 추적은 금지한다. 고정 상한 `LineageTable`(`MAX_LINEAGE = 4_096`)이 ETW `ProcessStart`/`ProcessStop`과 Toolhelp 스냅샷 보강으로 채워지며, 만료 우선 정리 후 최고령 엔트리 퇴거(`KH-084` 원칙).
+- **부모 유효성**: `parent.create_time_100ns <= child.create_time_100ns` 일 때만 부모로 인정한다. 시각 역전은 PID 재사용으로 판정해 상향 역추적을 즉시 중단한다.
+- **상향 역추적(Attack Root)**: 탐지 PID에서 부모로 거슬러 올라가다 `Stop-at-Boundary`를 만나면 멈추고, 그 직전 비신뢰 자식을 `Attack Root`로 확정한다. 확정된 `Attack Root`의 `ProcessGroupId`를 트리 전체가 공유해 `BehavioralScorer::group_score`가 분산 행위를 한 점수로 합산한다.
+- **계층 A — 절대 동결 금지 신뢰 경계(Never-Suspend, Stop-at-Boundary)**: 자체 보호(`blackwall-svc.exe`, `blackwall-tray.exe`, `blackwall-wd-*.exe`)와 `Exclusion::AntiCheat`; 정규화된 실제 OS `SystemRoot`(`GetSystemWindowsDirectoryW`) 접두사(`\SystemRoot\System32\`, `\SysWOW64\`, `\WinSxS\`, `\explorer.exe`)로 확인한 OS 핵심(`System` PID≤4, `Registry`, `smss`, `csrss`, `wininit`, `services`, `lsass`, `svchost`, `winlogon`, `dwm`, `sihost`, `taskhostw`, `spoolsv`, `WmiPrvSE`, `taskeng`, `VSSVC`, `SearchIndexer`, `SearchProtocolHost`, `explorer`, Windows Defender `MsMpEng`/`NisSrv`)과 대화형 셸/IDE 호스트(`WindowsTerminal`, `OpenConsole`, `conhost`, `Code`). 우회 스폰(부모가 진짜 `WmiPrvSE`/`svchost`)이면 브로커는 건드리지 않고 하위 비신뢰 서브트리만 동결하며 `incident.json`에 `spawn_broker_boundary: true`를 남긴다.
+- **계층 B — 동결 가능 LOLBins(Suspendable-in-Attack-Tree)**: `cmd.exe`, `powershell.exe`, `pwsh.exe`, `cscript.exe`, `wscript.exe`, `mshta.exe`, `rundll32.exe`, `regsvr32.exe`, `curl.exe`, `certutil.exe`, `bitsadmin.exe`, `robocopy.exe`, `tar.exe`. `%SystemRoot%\System32` 아래에 있어도 비신뢰 부모 밑이거나 스스로 Primary Offender 시그널을 발생시켰다면 동결 대상이다.
+- **부분 경로 위장 방어**: 기존 `\windows\system32` 부분 문자열 비교를 폐기하고 실제 `SystemRoot` 기준 정규화 접두사 비교로 바꾼다. `C:\Temp\windows\system32\evil.exe`는 시스템 이미지가 아니다.
+- **2-Pass 동결**: Pass 1은 `Attack Root`부터 하향식 BFS로 `NtSuspendProcess`(부모의 스폰 루프를 먼저 차단, 비시스템 전용 Job Object 소속 비신뢰 PID 포함) → Pass 2는 `CreateToolhelp32Snapshot` 재실행으로 Pass 1 중 스폰된 신규 미동결 자식 PID를 마저 동결. 실제 `Suspended` 성공한 모든 PID를 런타임이 기억해 오탐 재개·종료·서비스 종료 시 고아 정지가 없게 한다(PR #23 불변성).
+- **덤프 상한**: 1순위 `Primary Offender`, 2순위 `Attack Root`(사건당 최대 2개)까지만 `fast_rw_dump.bin`을 수행하고 후자는 `attack_root_<pid>/fast_rw_dump.bin`으로 분리해 지연·디스크 폭주를 막는다. `freeze_latency_ms`는 `NtSuspendProcess` 루프 완료 시점 기준 `< 150 ms`.
+- **`incident.json` 하위 호환 확장**: 기존 스키마 버전·단일 `pid`/`image`/`freeze_latency_ms`/`response_timings`/`score_breakdown` 필드는 Primary Offender 기준 그대로. `#[serde(default, skip_serializing_if = "Vec::is_empty")] frozen_lineage: Vec<FrozenProcessEntry>`(`pid`, `ppid`, `create_time_ms`, `image_path`, `sha256`, `role: attack_root|primary_offender|worker`)와 `#[serde(default)] spawn_broker_boundary: bool` 추가.
+
+### 7.2 Read-Canary — 제로-IRP 게이트와 `FileId` 매칭
+
+- **미끼 파일**: 실제 `%USERPROFILE%\.ssh`/`.aws` 정상 설정은 절대 건드리지 않는다. 보호 폴더/전용 미끼 폴더 안에만 `.env.bw_rcanary`, `id_ed25519_bw_rcanary.pem`, `wallet_seed_bw_rcanary.txt`(헤더 `BWLK-READ-CANARY` + 무해 더미)를 배치하고, `links.rs` 불변 규칙대로 심볼릭 링크·정션은 따라가지 않는다(`skipped_links`).
+- **드라이버 프로토콜**: `BW_POLICY` 패턴 슬롯에 `bw_rcanary`를 추가(최대 4개 중 2개 사용). 새 operation 코드 `BW_OP_READ_CANARY = 4`(Pre-Create 이름 매칭으로 실제 Read 오픈이 확인된 경우), `BW_OP_HARDLINK_DENY = 5`(등록 카나리 하드링크 시도 차단→이벤트), `BW_OP_VOLUME_TAMPER = 6`(볼륨 Lock/Dismount/직접 쓰기 차단→이벤트). `BW_POLICY` 끝에 `(VolumeSerial, FileId128) [64]` 테이블을 append하되 기존 `BW_POLICY_ACK` 24/28 바이트 하위 호환 규칙과 마찬가지로 `Size`로 구·신 레이아웃을 구분한다(`BW_POLICY_LEGACY_BYTES = 344`, 신규 `BW_POLICY_BYTES = 344 + 8 + 64*24`).
+- **2단계 제로-IRP 게이트**: ① Pre-Create에서 `DesiredAccess`에 실제 데이터 읽기(`FILE_READ_DATA | GENERIC_READ | GENERIC_ALL | MAXIMUM_ALLOWED`)가 있을 때만 검사하고, 속성 조회만 있는 탐색기 오픈은 즉시 `FLT_PREOP_SUCCESS_NO_CALLBACK`. 데이터 읽기 오픈 중 파일 이름이 `bw_rcanary` 패턴과 일치하거나 `FILE_OPEN_BY_FILE_ID` 플래그가 켜진 경우에만 Post-Create 콜백을 요청한다(일반 파일 오픈의 99.999%는 추가 IRP 0). ② Post-Create에서 성공한 비디렉터리 핸들만 `FltQueryInformationFile(FileInternalInformation)`의 `IndexNumber`(128-bit `FileId`)를 서비스가 등록한 최대 64개 `(VolumeSerialNumber, FileId)` 테이블과 비교해 일치 시 `BW_OP_READ_CANARY` 이벤트를 올린다.
+- **하드링크 차단**: `BwPreSetInformation`에서 등록 카나리(FileId 매칭 또는 이름 패턴)에 대한 `FileLinkInformation`/`FileLinkInformationEx`를 `STATUS_ACCESS_DENIED`로 즉시 거부하고 `BW_OP_HARDLINK_DENY` 이벤트로 보고한다.
+- **유저모드 폴백**: 드라이버 미로드 시 SACL을 임의로 바꾸지 않고, 미끼 파일은 배치하되 실시간 Read 트립와이어는 패시브 상태다. `--doctor`는 FAIL이 아닌 `WARN`(`read-canary: driver not loaded, read tripwire passive`)으로 보고한다.
+- **정상 스캐너 제외**: `System`(PID 4), `blackwall-svc.exe`, `MsMpEng.exe`, `SearchIndexer.exe`, `VSSVC.exe`, `OneDrive.exe`, `Exclusion::AntiCheat`, 경로+SHA-256 결속을 통과한 `allowlist` 프로세스.
+
+### 7.3 무암호화 유출 2단계 게이트와 WFP 3중 격리
+
+- **Gate 1 `MassUniqueRead`(+45, 단독 동결 절대 금지)**: 기존 `FileAttributor`(쓰기 귀속 캐시)는 건드리지 않고, ETW `Kernel-File` `Create` 레코드 중 쓰기 비트가 없고 읽기 의도가 있는 보호 폴더 내부 파일 오픈만 경량 추출한다. `ExfilReadTracker`(고정 `1,024` 활성 `ProcessGroupId` 슬롯, 슬롯당 인라인 미니 블룸 필터 `[u64; 4]` = 256 bit로 동일 파일 반복 Read 중복 제외)가 10초 윈도우 내 고유 파일 `>= 50`이면 `Signal::MassUniqueRead`(+45)를 **그룹당 윈도우 내 최대 1회** 기록하고 트리를 `ExfilSuspect`로 승격한다. `git`/`rg`/`cargo`/컴파일러는 단독으로 `45 < 60`을 넘지 못한다.
+- **Gate 2 `ExfilOutboundConfirmed`(+65 → 합산 110 Critical)**: `ExfilSuspect` 트리 소속 **모든 PID**의 활성 TCP/UDP 세션을 `GetExtendedTcpTable`/`GetExtendedUdpTable`(IPv4·IPv6)로 조회해 비로컬 공인 IP와의 `ESTABLISHED`/`SYN_SENT`/활성 외부 UDP가 있으면 기록한다. 루프백(`127.0.0.0/8`, `::1`), 링크로컬(`169.254.0.0/16`, `fe80::/10`), 미지정(`0.0.0.0`, `::`)은 제외하며, 테스트 전용 `--test-exfil-loopback-port <PORT>`가 지정된 때에만 `127.0.0.1:<PORT>`를 외부 아웃바운드와 동등하게 취급한다(실서비스에서 이 플래그가 켜져 있으면 `--doctor`가 WARN).
+- **0순위 3중 격리**(덤프보다 앞): ① 활성 외부 IPv4 TCP 연결에 `SetTcpEntry(MIB_TCP_STATE_DELETE_TCB = 12)`로 즉시 절단(IPv6/UDP는 아래 + 2-Pass 동결 스레드 정지로 멈춤). ② 공격 트리가 통신하던 외부 원격 IP에 `ConnectV4`/`ConnectV6` `FWP_ACTION_BLOCK`(`BLOCK_WEIGHT = 0x1_0000`) 필터 삽입(`Condition::RemoteIpV4`는 `FWP_UINT32` **호스트 바이트 오더**, `RemoteIpV6`는 `FWP_BYTE_ARRAY16_TYPE` 16바이트). `Condition::AppId(image)` 차단은 대상 이미지가 정규화된 `%SystemRoot%` **밖**의 비시스템 바이너리일 때만 추가하고, LOLBins(`powershell.exe`, `cmd.exe`, `curl.exe` 등)는 전역 AppId 필터를 생략해 시스템 도구 전역 먹통을 막는다. ③ `--unisolate` 불변성: 모든 신규 필터는 기존 `SUBLAYER_KEY`와 `FilterLayer::ALL` 범위 안에서만 관리하고 `purge()`가 전 레이어를 열거하므로 `FwpmSubLayerDeleteByKey0`가 `FWP_E_IN_USE`로 실패하지 않는다. `PERMIT_WEIGHT > BLOCK_WEIGHT` 루프백/DHCP 허용과 Named Pipe IPC(`BlackWallIPC`, `BlackWallIPCControl`)는 어떤 격리 상태에서도 정상 동작한다.
+
+### 7.4 Wiper 방어와 `HeaderDestruction`
+
+- **복구 무력화 파서 확장(`etw.rs::detect_recovery_disable`)**: 따옴표·다중 공백·`^` 캐럿 난독화 제거 토크나이저 위에서 `bcdedit` + `bootstatuspolicy` + `ignoreallfailures`, `wbadmin delete (systemstatebackup|backup|catalog)`, PowerShell WMI/CIM 섀도 삭제((`get-ciminstance`|`gcim`|`get-wmiobject`|`gwmi`) + `win32_shadowcopy` + (`remove-ciminstance`|`rcim`|`remove-wmiobject`|`rwmi`|`delete`)) 추가. 정상 명령(`vssadmin list shadows`, `vssadmin resize shadowstorage`, `bcdedit /enum`, `recoveryenabled Yes`, `wbadmin start backup`)은 100% 비오탐. 가중치 `80 → 100`으로 첫 명령에서 즉시 동결.
+- **볼륨 직접 파괴 차단(미니필터 계층 범위 명시)**: FltMgr 미니필터는 마운트된 볼륨 스택에서 동작하므로 디스크 클래스 드라이버의 Raw 섹터 접근(`\\.\PhysicalDriveN`)까지 단독 보장하지 않는다. 미니필터 계층에서는 비신뢰 유저 프로세스의 `IRP_MJ_FILE_SYSTEM_CONTROL` 중 `FSCTL_LOCK_VOLUME`/`FSCTL_DISMOUNT_VOLUME`과 볼륨 직접 쓰기 오픈(`FILE_OPEN_FOR_BACKUP_INTENT`/`FO_VOLUME_OPEN` 계열 + 쓰기 접근, `file_object->FileName`이 볼륨 디바이스 이름인 오픈)을 Pre-op에서 `STATUS_ACCESS_DENIED`로 거부하고 `BW_OP_VOLUME_TAMPER`(+100 즉시 동결) 이벤트를 보낸다.
+- **매직 시그니처(`blackwall-core::magic`)**: `GGUF`(0..4 = `GGUF`), `Safetensors`(0..8 LE u64 `N`, `0 < N <= 100_000_000` 그리고 오프셋 8이 `{`, 공백·빈 `{}` 허용), `SQLite3`(0..16 = `SQLite format 3\0`), `ZIP/DOCX/XLSX/PPTX/JAR`(`PK\x03\x04`), `7z`(`37 7A BC AF 27 1C`), `PNG`, `JPEG`, `PDF`(`%PDF-`), `Parquet`(`PAR1`). `.lance`의 `LANC`는 파일 끝 40바이트 Footer이므로 헤더 매직 테이블에 넣지 않는다.
+- **`OpenMagicCache`(고정 512슬롯 LRU, `< 64 KB`)**: 디스크 헤더 사전 전수 스캔 없이, 보호 폴더 내 기존 파일(`>= 4 KiB`)이 쓰기 권한으로 오픈될 때 첫 16바이트만 읽어 유효 `KnownMagicKind`(1바이트 enum)를 기록한다. 오프셋 `0..4096` 쓰기 또는 핸들 클린업 시 첫 4 KiB를 재확인해 원래 유효 매직이 소실되고 동시에 첫 4 KiB 샤논 엔트로피 `>= 7.2 bits/byte`이면 `Signal::HeaderDestruction`(파일당 `+45`, `BENIGN_CONTAINERS` 억제 면제)을 기록한다. 서로 다른 파일 3개 훼손 시 `135 >= 100` Critical. SQLite 정상 트랜잭션(`SQLite format 3\0` 유지, 카운터만 갱신)과 Atomic Save(새 파일도 유효 매직 보유)는 0점.
+
+### 7.5 시뮬레이터 · 자가진단 · CI 스모크
+
+- `blackwall-sim --scenario` 4종 추가: `multi-spawn`(부모 + 3개 이상의 자식 워커 변조 → 트리 전체 동결·추가 스폰 정지), `read-canary`(미끼 `FILE_READ_DATA` 열람 → 즉시 동결; 드라이버 미로드 시 패시브 폴백·무결성 검증), `agent-exfil --exfil-port <PORT>`(쓰기 0바이트, 고유 더미 60개 이상 고속 Read 후 `127.0.0.1:<PORT>` 스트리밍 → 연결 절단·WFP 차단·트리 동결), `header-corrupt`(`GGUF`/`Safetensors`/`SQLite`/`ZIP` 매직 + 1 MiB 고엔트로피 본문 더미 4개 생성 뒤 첫 4 KiB만 난수 덮기 → `HeaderDestruction` 누적으로 동결). `--mode`는 `--scenario`의 별칭.
+- `--doctor`는 기존 16개 항목과 JSON 스키마·`--repair`/`--out`·비승격 원칙(PR #34, `KH-194`)을 유지하며 17번째 `read-canary`(미끼 배치 무결성, 드라이버 미로드 시 WARN)와 테스트 루프백 플래그 활성 시 WARN을 추가한다.
+- Tier 2 스모크는 `.github/workflows/*.yml`을 수정하지 않고 `scripts/ci-smoke-windows.ps1`(UTF-8 BOM·PowerShell 5.1 `Invoke-NativeCaptured`) 안에 통합한다.
+
+### 7.6 2중 메모리 예산 계산서 (Phase 4 추가분 Private Bytes `<= +1.2 MB`)
+
+| 구조 | 고정 상한 | 1슬롯 크기(추정) | 합계 |
+| :--- | ---: | ---: | ---: |
+| `LineageTable` | 4,096 엔트리 | ~96 B (`ProcessKey` 16 + ppid 4 + product 4 + image 12 + flags) | ~384 KB |
+| `ReadCanary` 식별 테이블 | 64 엔트리 | 24 B `(VolumeSerial u32 + FileId 16 + flags 4)` | ~1.5 KB (`< 16 KB`) |
+| `ExfilReadTracker` 슬롯 | 1,024 활성 슬롯 | ~128 B (group 8 + window 8 + count 4 + bloom `[u64;4]` 32 + path hash 8 + flags) | ~128 KB |
+| `OpenMagicCache` + 정적 매직 테이블 | 512 LRU 슬롯 | ~64 B (path hash 8 + kind 1 + len 4 + stamp 8 + flags) | ~32 KB (`< 64 KB`) |
+| 소켓 테이블 조회/진단 스크래치 | 상한 고정 | `GetExtendedTcpTable` 1회 버퍼(최대 256 KB) | `< 400 KB` |
+| **합계** | | | **`~945 KB <= 1.2 MB`** |
+
+서비스 유휴 Private Bytes `5.3~6.5 MB` + `0.95 MB` = `~6.3~7.5 MB < 10 MB` 상한. Working Set 상한(`32/14/46 MB`)은 변경하지 않는다. 모든 표는 `purge_expired` 후 최고령 퇴거를 강제한다.
+
+### 7.7 통합 스코어링 표 (기존 7종 + Phase 4 5종 = 12종, `T = 100` Critical)
+
+| 시그널 (`snake_case`) | 가중치 | 단독 동결 | 누적 규칙·오탐 가드 |
+| :--- | :---: | :---: | :--- |
+| `canary_modify` | +100 | 즉시 | 기존 |
+| `threat_intel_or_yara_match` | +100 | 즉시 | 기존 |
+| `read_canary_access` | +100 | 즉시 | `FILE_READ_DATA` 실제 열람 한정, 서명 OS/백신/인덱서/`allowlist` 제외 |
+| `recovery_disable_cmd` | +100 *(80→100)* | 즉시 | 정규화 커맨드 매칭, 정상 `list`/`enum`/`recoveryenabled Yes` 비오탐 |
+| `volume_tamper` | +100 | 즉시 | 미니필터 `FSCTL_LOCK_VOLUME`/`FSCTL_DISMOUNT_VOLUME`/볼륨 직접 쓰기 차단 |
+| `watchdog_kill_attempt` | +90 | (승격) | 기존 |
+| `c2_network_attempt` | +75 | 아니오 | 기존 |
+| `exfil_outbound_confirmed` | +65 | `mass_unique_read` 결합 시 110 | `ExfilSuspect` 트리의 전 PID 외부 활성 세션 |
+| `mass_modify_or_ext_change` | +50 | 아니오 | 기존(리네임 폭주) |
+| `mass_unique_read` | +45 | **절대 금지** | 10초 윈도우 그룹당 최대 1회 Cap, `git`/`rg`/`cargo` 보호 |
+| `entropy_spike` | +45 | 아니오 | 기존 |
+| `header_destruction` | 파일당 +45 | 3파일 누적 135 | 유효 `KnownMagicKind` 보유 파일(`>=4 KiB`)의 매직 소실 + 첫 4 KiB 엔트로피 `>=7.2` 동시 충족, `BENIGN_CONTAINERS` 억제 면제 |
+
+### 7.8 무재부팅 원클릭 `.exe` 인플레이스 업그레이드 설계 (`BlackWall-Setup-x64.exe`)
+
+**왜 MSI 업그레이드가 재부팅을 요구할 수 있는가**
+
+1. `blackwall-tray.exe`가 자기 `.exe` 핸들을 쥔 채 실행 중이면 파일 대체가 "사용 중"으로 판정된다(MSI `CloseApplication`이 있지만 트레이가 멈춰 10초 뒤 강제 종료되는 경우 실패 가능).
+2. `blackwall-svc.exe`가 SCM `ServiceControl Stop="both" Wait="yes"`로 멈춘 뒤에도 잔여 핸들/자식(디코이 워치독 `blackwall-wd-*.exe`, `--app-update-watch` 감시자)이 남으면 대체 지연.
+3. `blackwall_flt.sys`가 `fltmc load`된 상태면 `%ProgramFiles%\BlackWall\driver\blackwall_flt.sys`가 사용 중일 수 있고, Windows Installer는 사용 중 파일을 다음 부팅에 교체하도록 스케줄하며 `3010`(재부팅 필요)을 반환한다.
+4. Restart Manager가 사용 중 파일을 감지하면 재부팅을 요구/유발한다.
+5. `msiexec` 인자에 `REBOOT=ReallySuppress`가 없거나 호출자가 3010을 재부팅 신호로 해석하면 재부팅 흐름으로 간다.
+
+**구조: 자체 추출 런처 `.exe` (`installer/inplace-launcher.cs` + `installer/build-exe.ps1`)**
+
+- `build-exe.ps1`은 MSI(기존 `build-msi.ps1`)를 만든 뒤 내장 `csc.exe`(Windows/.NET Framework 4.x, 모든 Windows 10/11과 `windows-latest`에 존재)로 `inplace-launcher.cs`를 `/target:winexe /resource:<msi>,BlackWall.msi`로 컴파일해 `BlackWall-Setup-x64.exe`를 만든다. 외부 도구(7z/IExpress)에 의존하지 않는다.
+- 런처 실행 순서(사용자는 **더블클릭 한 번 → UAC 한 번**):
+  1. 관리자 토큰이 없으면 `ShellExecuteW(..., "runas")`로 자기 자신을 승격 재실행한다.
+  2. 내장 MSI 리소스를 `%ProgramData%\BlackWall\Staging\inplace\BlackWall-Setup-x64.msi`에 추출한다(데이터 폴더는 SYSTEM/Administrators 쓰기 가능, 사용자 데이터 `allowlist.json`·`config.json`·`Quarantine`은 MSI가 건드리지 않으므로 그대로 유지된다).
+  3. **사전 정리(무재부팅 핵심)**: `fltmc unload BlackWallFlt`(로드된 경우에만, 실패해도 계속) → `sc stop BlackWall`(없으면 무시) → `blackwall-tray.exe`에 정상 종료 요청(같은 이름 프로세스에 `WM_CLOSE`/10초 뒤 종료).
+  4. `msiexec /i <msi> /qn /norestart /l*v <log> REBOOT=ReallySuppress REBOOTPROMPT=Suppress MSIRESTARTMANAGERCONTROL=Disable MSIDISABLERMRESTART=1 REINSTALLMODE=vomus` 실행·대기. 종료 코드 `0`·`3010`·`1641`을 성공으로 보되 `3010/1641`은 "재부팅 없이 교체 완료, 일부 파일만 다음 부팅 반영"으로 기록한다. 실패(`1603` 등)면 MSI 로그 꼬리 + 안내를 띄우고 비-0 종료.
+     - 같은 이유로 `BlackWall.wxs`에도 `<Property Id="REBOOT" Value="ReallySuppress" />`, `<Property Id="REBOOTPROMPT" Value="Suppress" />`, `<Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />`, `<Property Id="MSIDISABLERMRESTART" Value="1" />`를 넣어 어떤 호출 경로(`app_update` 자동 업데이트, 수동 msiexec, exe)에서도 재부팅을 요구하지 않게 한다.
+  5. 서비스가 멈춰 있으면 `sc start BlackWall`로 즉시 재기동한다(보호 공백 최소화 — MSI의 `ServiceControl Start="install"`이 이미 시작하지만 한 번 더 확인).
+  6. 트레이 복귀: 승격 프로세스에서 직접 띄우면 관리자 토큰 트레이가 되므로(보안 모델 위반), `explorer.exe "<install>\blackwall-tray.exe"`로 셸(비승격 사용자 토큰)에 위임한다. 실패하면 시작 메뉴 바로가기를 안내한다.
+  7. 임시 MSI 정리 후 조용히 종료(성공) 또는 `MessageBoxW`로 결과 표시(실패/3010).
+- **검증**: CI 스모크(`ci-smoke-windows.ps1`)에서 `build-exe.ps1`을 실행해 `.exe`가 생성되고 내장 MSI 리소스가 있는지, `BlackWall.wxs`에 `REBOOT=ReallySuppress` 계열 속성과 `MajorUpgrade Schedule=afterInstallValidate AllowSameVersionUpgrades=yes`가 있는지 검증한다. 실제 인플레이스 업그레이드 실기(기존 버전 → 새 버전, 데이터 보존, 재부팅 요구 없음)는 `[PENDING_WINDOWS_HOST_VERIFY]`로 남긴다.
+- **릴리즈 자산**: `.github/workflows/release.yml`은 토큰 권한상 이 에이전트가 고칠 수 없으므로 `docs/release-workflow-template.yml`에 `build-exe.ps1` 실행과 `BlackWall-Setup-x64.exe` 자산 업로드를 반영하고, 설치된 워크플로 사본은 소유자/협업 에이전트가 같은 내용으로 갱신해야 함을 보고한다.
 
 ---
 
