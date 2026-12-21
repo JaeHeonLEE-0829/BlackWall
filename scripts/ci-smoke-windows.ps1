@@ -6283,6 +6283,15 @@ Set-Content -LiteralPath $CountPath -Value ([string]$connected) -Encoding ASCII
         $null = Invoke-Tray -TrayArgs @("--action", "terminate", "--pid", [string]$hcPid)
         if (-not $script:simProcess.HasExited) { Stop-Process -Id $hcPid -Force -ErrorAction SilentlyContinue }
         $script:simProcess = $null
+
+        # The false-positive resumes above wrote the Phase 4 simulator copies into
+        # allowlist.json. Remove those entries again so the later live-removal check (16b)
+        # starts from the same single-entry allowlist it had before Phase 4.
+        foreach ($p4Name in @("bw-p4-ms-sim.exe", "bw-p4-rc-sim.exe", "bw-p4-exfil-sim.exe", "bw-p4-hc-sim.exe")) {
+            $p4Image = Join-Path $SandboxDir $p4Name
+            $p4Clean = Invoke-Svc -SvcArgs @("--allowlist-remove", $p4Image, "--allowlist-file", $allowlistPath, "--json") -Label ("phase4-allowlist-cleanup-" + $p4Name) -TimeoutMs 15000
+            Write-Summary ("[smoke] phase4 allowlist cleanup " + $p4Name + ": exit=" + $p4Clean.ExitCode)
+        }
     }
 
     # 16-bis. Issue #7: a decoy that cannot start is not an attack.
