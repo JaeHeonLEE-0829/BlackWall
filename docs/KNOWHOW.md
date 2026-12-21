@@ -224,6 +224,7 @@
 | [KH-202](#kh-202-etw-카나리-터치의-이중-가드--배포된-카나리의-결정적-바이트와-비교해-변하지-않았음을-증명할-때만-무시하라) | ETW 카나리 터치의 이중 가드 — 배포된 카나리의 결정적 바이트와 비교해 "변하지 않음"을 증명할 때만 무시하라 | `crates/blackwall-svc/src/canary_guard.rs`, `main.rs` | `#etw` `#security` | 2026-12-21 |
 | [KH-203](#kh-203-동결-실패--wfp-차단-단독도-격리-상태로-기록하고-해제-버튼을-열어라--fully_frozen만으로-산출물을-가르지-마라) | 동결 실패 + WFP 차단 단독도 격리 상태로 기록하고 해제 버튼을 열어라 — `fully_frozen`만으로 산출물을 가르지 마라 | `crates/blackwall-core/src/pipeline.rs`, `crates/blackwall-svc/src/runtime.rs`, `crates/blackwall-core/src/ipc.rs`, `crates/blackwall-tray/src/{model.rs,dashboard/overview.rs}` | `#windows-api` `#wfp` `#ui` | 2026-12-21 |
 | [KH-204](#kh-204-powershell-51에서-receive-job--wait은--timeout을-무시한다--스모크의-sink-job-을-먼저-stop-job하고-받아라) | PowerShell 5.1에서 `Receive-Job -Wait`은 `-Timeout`을 무시한다 — 스모크의 sink job을 먼저 `Stop-Job`하고 받아라 | `scripts/ci-smoke-windows.ps1` | `#tooling` `#vm-test` | 2026-12-21 |
+| [KH-205](#kh-205-비승격-트레이대시보드의-제어-액션은-같은-바이너리를-runas-one-shot으로-재진입시켜라--elevation_required-거부는-클라이언트-책임) | 비승격 트레이·대시보드의 제어 액션은 같은 바이너리를 `runas` one-shot으로 재진입시켜라 — `elevation_required` 거부는 클라이언트 책임 | `crates/blackwall-tray/src/{elevate.rs,main.rs,tray_win.rs,dashboard.rs,dashboard/run.rs}` | `#windows-api` `#ui` `#security` | 2026-12-21 |
 
 ---
 
@@ -3060,3 +3061,18 @@
 - **원인**: `agent-exfil`의 sink job은 `deadline = now + 80s`까지 도는 `Start-Job`이다. 스크립트의 `Receive-Job -Job $sinkJob -Wait -Timeout 10`은 Windows PowerShell 5.1에서 `-Wait`을 만나면 `-Timeout`을 지키지 않고 잡이 스스로 끝날 때까지 기다렸다(=80초). 타이밍이 맞을 때(본 프로세스가 만든 1.3.0 그린 런)는 sink job이 먼저 에러로 끝나 틈이 없었고, 이번엔 잡이 살아 있어 틈이 났다. 즉 이번 변경과는 무관한 스크립트의 잠복 레이스다.
 - **검증된 해결책**: `Stop-Job`을 먼저 부르고 `Receive-Job`(대기 없음)으로 출력을 받은 뒤 `Remove-Job -Force`한다. sink 출력(`sink bytes=…`)은 요약용 정보일 뿐 단언이 아니다. 단언·대기 조건·상한은 하나도 바꾸지 않았다.
 - **재발 방지 주의사항**: PS 5.1의 `Receive-Job -Wait -Timeout`을 쓰지 마라. 백그라운드 잡이 스스로 끝나기를 기대하는 코드는 "메인 서비스 수명(150s)"을 소비한다 — 스모크 블록의 잡·대기에는 항상 명시적인 `Stop-Job`/짧은 deadline을 둔다.
+
+### [KH-205] 비승격 트레이·대시보드의 제어 액션은 같은 바이너리를 `runas` one-shot으로 재진입시켜라 — `elevation_required` 거부는 클라이언트 책임
+
+- **작성일**: 2026-12-21
+- **관련 크레이트/파일**: `crates/blackwall-tray/src/elevate.rs` (`action_plan`·`action_args`·`ActionLaunch`·`ActionOutcome`·`parse_action_report`), `dashboard/run.rs` (`action_outcome`·`tray_program`), `dashboard.rs` (`ActionJob`·`start_action`), `tray_win.rs`, `main.rs` (`send_action`)
+- **태그**: `#windows-api` `#ui` `#security`
+- **상황 / 증상**: 이슈 #36 — 표준(비승격) 사용자 세션의 트레이/대시보드에서 `[오탐: 재개]`·`[프로세스 종료]`·`[호스트 전체 격리/해제]`를 누르면 UAC 창 없이 비승격 토큰으로 IPC를 보내 서비스가 `... 거부됨: elevation_required`로 거부했다. 이슈 #35의 오탐 때 일반 사용자가 GUI로는 Brave 트리를 되살릴 수 없었다.
+- **원인**: 서비스 `authz.rs`가 비승격 클라이언트의 제어 액션 4종을 fail-closed로 거부하는 것은 **정상**이다. 클라이언트가 승격 헬퍼 경로를 타지 않고 `crate::send(action)`을 그대로 불렀다. `--doctor --repair`·`--allowlist-remove`·업데이트 버튼은 이미 `ShellExecuteExW runas` + `--out` 회수 패턴이 있었다.
+- **검증된 해결책**:
+  - `elevate.rs`: `action_plan(action, already_elevated, out_dir, stamp, pid) -> ActionLaunch::{Direct{action}, Elevated{args, out_path}}`. 이미 승격이면 `Direct`(기존처럼 `client.action(action)` 직접 전송 — 권한을 이미 가진 프로세스에 UAC를 또 띄우지 않는다), 비승격이면 `Elevated`: `blackwall-tray --action <name> [--pid N] [--no-whitelist] [--note …] --out <tmp>`. `--out` 회수 파일은 `action-elevated-<stamp>-<pid>.txt`. 취소 안내 `ACTION_DECLINED_NOTICE`, 시간 초과 안내 `ACTION_STILL_RUNNING_NOTICE`.
+  - `dashboard/run.rs::action_outcome(launcher, tray_program, action, already_elevated, out_dir, stamp)`: `Direct`는 `crate::send(action)`의 `ActionReply`를 `ActionOutcome::{Accepted, Refused, Failed}`로 접고, `Elevated`는 기존 `elevate::finish`(링크·크기 가드로 `--out` 읽고 삭제)를 거쳐 자식의 텍스트 보고서(`action=…`, `pid=…`, `accepted=true|false|unknown`, `detail=…`)를 `parse_action_report`로 해석한다. `StillRunning`은 "계속 진행 중일 수 있음" 안내, `Declined`는 오류가 아닌 안내다.
+  - 승격 자식은 **같은 `blackwall-tray.exe`**의 기존 헤드리스 `--action … --out <file>` 모드다(새 실행 파일·새 프로토콜 없음). `main.rs::send_action`은 전송 실패(`Err`) 때도 `accepted=unknown`/`detail=<오류>`를 보고서에 기록해 부모가 이유를 읽을 수 있게 했다(자식에게는 콘솔이 없다).
+  - `dashboard.rs`: 응답 버튼이 UI 스레드에서 `crate::send`를 동기 호출하던 것을 `ActionJob`(워커 스레드 + mpsc, `AllowlistJob`과 같은 모양)으로 옮겼다 — UAC 대기 중에도 창이 멈추지 않는다. 결과 문장은 `footer`/`last_action`에 남고, 수락 또는 실패면 상태를 새로 읽는다. `tray_win.rs`도 메뉴 클릭을 워커 스레드로 보내고 루프가 `try_recv`로 결과를 회수한다(한 번에 한 조치만).
+  - 회귀 테스트: `action_plan` 승격=`Direct`(runas 없음)/비승격=`Elevated`(정확한 인자·`--out`), 4종 액션의 인자, 생성된 인자를 `options::parse`가 그대로 받는지, 보고서 파싱(Accepted/Refused/unknown/손상), `action_outcome`의 승격 자식 성공·취소·시간 초과·거부, 취소 안내가 실패로 분류되지 않음.
+- **재발 방지 주의사항**: 서비스의 `elevation_required` 거부를 제거하지 마라 — 그건 보안 경계다. 새 제어 액션을 추가하면 `options::build_action`·`elevate::action_args`·`dashboard`/`tray_win` 경로를 함께 늘려야 한다. 자식에게는 콘솔이 없으므로 결과는 반드시 `--out`에 남겨야 하고, 부모는 링크를 따라가지 않고 상한을 두고 읽는다. `tray_program()`은 `current_exe`의 형제 `blackwall-tray(.exe)`를 우선한다(테스트 바이너리에서도 실제 트레이를 찾는다).

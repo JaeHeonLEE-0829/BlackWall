@@ -648,6 +648,14 @@ fn send_action(report: &mut String, action: &UserAction) -> ExitCode {
             ExitCode::from(EXIT_REFUSED)
         }
         Err(message) => {
+            // The elevated child of a standard-user control action (issue #36) has no console:
+            // its `--out` file is the only report the parent reads back, so the transport error
+            // goes there as well as to stderr.
+            report.push_str(&format!(
+                "action={}\naccepted=unknown\ndetail={}\n",
+                action.name(),
+                message.replace(['\r', '\n'], " ")
+            ));
             eprintln!("[tray] {message}");
             ExitCode::from(EXIT_UNAVAILABLE)
         }

@@ -891,6 +891,40 @@ impl AllowlistJob {
     }
 }
 
+/// The control-action worker (issue #36): sends `[오탐: 재개]` / `[격리 해제]` / `[프로세스 종료]` /
+/// `[호스트 전체 격리·해제]` the way the caller's token allows.
+///
+/// An elevated tray sends the IPC action directly; a standard-user tray asks the shell for an
+/// elevated `blackwall-tray --action … --out <file>` child, which means a UAC prompt and a
+/// wait. That cannot run on the frame thread, so it runs here and the frame loop polls the
+/// channel — the same shape as [`AllowlistJob`].
+struct ActionJob {
+    rx: std::sync::mpsc::Receiver<crate::elevate::ActionOutcome>,
+}
+
+#[cfg(windows)]
+impl ActionJob {
+    fn spawn(work: impl FnOnce() -> crate::elevate::ActionOutcome + Send + 'static) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(work());
+        });
+        Self { rx }
+    }
+
+    fn poll(&self) -> Option<crate::elevate::ActionOutcome> {
+        match self.rx.try_recv() {
+            Ok(result) => Some(result),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Some(crate::elevate::ActionOutcome::Failed(
+                    "조치 작업이 예기치 않게 중단되었습니다".to_string(),
+                ))
+            }
+        }
+    }
+}
+
 /// The one-click update worker: runs the elevated `--app-update-check --app-update-apply`
 /// and returns its [`update::UpdateOutcome`].
 ///
@@ -955,6 +989,7 @@ struct DashboardApp {
     bundle_job: Option<Job>,
     recover_job: Option<Job>,
     allowlist_job: Option<AllowlistJob>,
+    action_job: Option<ActionJob>,
     status_job: Option<StatusJob>,
     update_job: Option<UpdateJob>,
     update_state: update::UpdateState,
@@ -1008,6 +1043,7 @@ impl DashboardApp {
             bundle_job: None,
             recover_job: None,
             allowlist_job: None,
+            action_job: None,
             status_job: None,
             update_job: None,
             update_state,
@@ -1116,6 +1152,44 @@ impl DashboardApp {
                 stamp,
             )
         }));
+    }
+
+    /// Sends one control action from the response buttons on a worker thread (issue #36).
+    ///
+    /// Before this, the button called the IPC pipe synchronously in this (usually standard-user)
+    /// process, and the service refused it with `elevation_required` — no UAC prompt, no way to
+    /// lift a false-positive block from the window. Now an elevated tray sends the action
+    /// directly, and a standard user gets the elevated one-shot child
+    /// (`elevate::action_plan`). A declined prompt or a wait that ran out is a sentence in the
+    /// footer, not a failure dialog.
+    fn start_action(&mut self, action: UserAction) {
+        if self.action_job.is_some() {
+            return;
+        }
+        let program = run::tray_program();
+        let elevated = crate::elevate::is_elevated();
+        let out_dir = crate::paths::temp_dir();
+        let stamp = crate::elevate::now_ms();
+        self.footer = Some(if elevated {
+            format!("{} 요청을 실행하는 중… (관리자 권한)", action.name())
+        } else {
+            format!(
+                "{} 요청을 실행하는 중… (관리자 권한 승인 창이 뜨면 [예]를 눌러 주십시오)",
+                action.name()
+            )
+        });
+        let worker_action = action.clone();
+        self.action_job = Some(ActionJob::spawn(move || {
+            run::action_outcome(
+                &run::ShellLauncher,
+                &program,
+                &worker_action,
+                elevated,
+                &out_dir,
+                stamp,
+            )
+        }));
+        self.rebuild();
     }
 
     /// Removes one stale allowlist approval on a worker thread (`[허용 목록에서 제거]`).
@@ -1374,6 +1448,24 @@ impl DashboardApp {
             }
         }
 
+        if let Some(job) = &self.action_job {
+            if let Some(outcome) = job.poll() {
+                // The sentence is the whole result (accepted / refused / declined / still
+                // running / failed). The service may just have lifted a block, so ask for a
+                // fresh snapshot.
+                let message = outcome.message();
+                self.footer = Some(message.clone());
+                self.last_action = Some(message);
+                self.action_job = None;
+                // An accepted action may just have lifted a block, and a failure may mean the
+                // pipe moved: refresh then. A declined prompt changed nothing.
+                if outcome.accepted() || outcome.is_failure() {
+                    self.refresh();
+                }
+                self.rebuild();
+            }
+        }
+
         if let Some(job) = &self.allowlist_job {
             if let Some(outcome) = job.poll() {
                 // The sentence is the whole result: removed / not listed / no file / damaged /
@@ -1518,26 +1610,14 @@ impl DashboardApp {
                 self.footer = Some(self.recover.summary_line());
                 self.rebuild();
             }
-            // The response buttons send the same authorized IPC action the menu does.
+            // The response buttons send the same authorized IPC action the menu does — over the
+            // pipe when this window is elevated, or through the elevated one-shot child when it
+            // is a standard user (issue #36).
             action => {
                 let Some(user_action) = action.to_user_action() else {
                     return;
                 };
-                let outcome = match crate::send(&user_action) {
-                    Ok(crate::pipe_client::ActionReply::Confirmed(result)) => {
-                        if result.accepted {
-                            format!("{}: {}", result.action, result.detail)
-                        } else {
-                            format!("{} 거부됨: {}", result.action, result.detail)
-                        }
-                    }
-                    Ok(crate::pipe_client::ActionReply::Unconfirmed(_)) => {
-                        format!("{}: 서비스 응답 확인 불가", user_action.name())
-                    }
-                    Err(err) => format!("{}: {err}", user_action.name()),
-                };
-                self.last_action = Some(outcome);
-                self.refresh();
+                self.start_action(user_action);
             }
         }
     }

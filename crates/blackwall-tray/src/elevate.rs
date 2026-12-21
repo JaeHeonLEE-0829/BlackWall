@@ -62,6 +62,14 @@ pub const DECLINED_NOTICE: &str = "관리자 권한 승인을 취소했습니다
 /// The user-facing sentence for a declined UAC prompt on `[허용 목록에서 제거]`.
 pub const ALLOWLIST_DECLINED_NOTICE: &str = "관리자 권한 승인을 취소했습니다 — 허용 목록은 그대로이고, 그 경로의 프로그램은 계속 차단됩니다. 보호 상태는 바뀌지 않았습니다.";
 
+/// The user-facing sentence for a declined UAC prompt on a control action
+/// (`[오탐: 재개]` / `[격리 해제]` / `[프로세스 종료]` / `[호스트 전체 격리·해제]`, issue #36).
+pub const ACTION_DECLINED_NOTICE: &str =
+    "관리자 권한 승인을 취소했습니다 — 요청한 조치는 실행하지 않았고, 보호 상태는 그대로입니다.";
+
+/// The notice when the elevated control-action child did not finish inside the wait.
+pub const ACTION_STILL_RUNNING_NOTICE: &str = "관리자 권한 조치가 제한 시간 안에 끝나지 않았습니다. 승인 창을 [예]로 누르셨다면 조치는 계속 진행 중이며, 잠시 뒤 상태를 다시 확인해 주십시오.";
+
 /// How long to wait for the elevated child.
 pub fn timeout() -> Duration {
     std::env::var(TIMEOUT_ENV)
@@ -190,6 +198,217 @@ pub fn allowlist_plan(
         Launch::Direct { args }
     } else {
         Launch::Elevated { args, out_path }
+    }
+}
+
+/// How one control action reaches the service (issue #36).
+///
+/// The service's [`authz`] refuses a control action from a standard user token with
+/// `elevation_required` (fail-closed, by design) — the dashboard and the tray therefore have to
+/// ask the shell for elevation themselves, the same way the doctor repair and the allowlist
+/// removal do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActionLaunch {
+    /// This process already holds an elevated token: send the action over the IPC pipe as
+    /// before. Asking UAC for rights the process already has would only add a prompt.
+    Direct {
+        /// The action to send in-process.
+        action: blackwall_core::ipc::UserAction,
+    },
+    /// Ask the shell for an elevated `blackwall-tray --action … --out <file>` child.
+    Elevated {
+        /// Arguments for the child, including `--out <path>`.
+        args: Vec<String>,
+        /// File the elevated child writes its report to.
+        out_path: PathBuf,
+    },
+}
+
+impl ActionLaunch {
+    /// `true` when this action needs a UAC prompt.
+    pub fn needs_elevation(&self) -> bool {
+        matches!(self, ActionLaunch::Elevated { .. })
+    }
+
+    /// The child's arguments, empty for the direct path.
+    pub fn args(&self) -> &[String] {
+        match self {
+            ActionLaunch::Direct { .. } => &[],
+            ActionLaunch::Elevated { args, .. } => args,
+        }
+    }
+
+    /// The file the answer is expected in, for the elevated case.
+    pub fn out_path(&self) -> Option<&Path> {
+        match self {
+            ActionLaunch::Elevated { out_path, .. } => Some(out_path),
+            ActionLaunch::Direct { .. } => None,
+        }
+    }
+}
+
+/// Arguments for one headless `--action` run (the elevated child of a standard-user tray).
+///
+/// The same command line the user would type (`blackwall-tray --action false-positive-resume
+/// --pid 4242 --out <file>`): the elevated child sends the action over its own elevated token,
+/// and its report text is read back from `--out`.
+pub fn action_args(action: &blackwall_core::ipc::UserAction, out: &Path) -> Vec<String> {
+    use blackwall_core::ipc::UserAction;
+    let mut args = vec!["--action".to_string(), action.name().to_string()];
+    match action {
+        UserAction::FalsePositiveResume {
+            pid,
+            add_to_whitelist,
+            note,
+        } => {
+            args.push("--pid".to_string());
+            args.push(pid.to_string());
+            if !*add_to_whitelist {
+                args.push("--no-whitelist".to_string());
+            }
+            if let Some(note) = note {
+                args.push("--note".to_string());
+                args.push(note.clone());
+            }
+        }
+        UserAction::Terminate { pid, .. } => {
+            args.push("--pid".to_string());
+            args.push(pid.to_string());
+        }
+        UserAction::HostIsolate { reason } => {
+            if let Some(reason) = reason {
+                args.push("--note".to_string());
+                args.push(reason.clone());
+            }
+        }
+        UserAction::HostUnisolate => {}
+    }
+    args.push("--out".to_string());
+    args.push(out.display().to_string());
+    args
+}
+
+/// The report file one elevated control action writes (per run and per process).
+pub fn action_out_path(out_dir: &Path, stamp: u64, pid: u32) -> PathBuf {
+    out_dir.join(format!("action-elevated-{stamp}-{pid}.txt"))
+}
+
+/// Decides what one control action needs.
+///
+/// * **Already elevated** (the CI runner, or a tray started with `runas`): send it over the pipe
+///   in-process — exactly what the tray did before issue #36.
+/// * **Standard user**: run `blackwall-tray --action … --out <file>` through `ShellExecuteExW
+///   runas`; the elevated child holds the token the service's `authz` requires, and its report
+///   is read back from the file.
+pub fn action_plan(
+    action: &blackwall_core::ipc::UserAction,
+    already_elevated: bool,
+    out_dir: &Path,
+    stamp: u64,
+    pid: u32,
+) -> ActionLaunch {
+    if already_elevated {
+        return ActionLaunch::Direct {
+            action: action.clone(),
+        };
+    }
+    let out_path = action_out_path(out_dir, stamp, pid);
+    let args = action_args(action, &out_path);
+    ActionLaunch::Elevated { args, out_path }
+}
+
+/// What one control action answered, in the words the tray shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActionOutcome {
+    /// The service executed the decision.
+    Accepted {
+        /// Action name as the service reports it.
+        action: String,
+        /// Affected PID, when the action targets one.
+        pid: Option<u32>,
+        /// The service's own detail line.
+        detail: String,
+    },
+    /// The service refused the decision (for example `elevation_required`).
+    Refused {
+        /// Action name.
+        action: String,
+        /// The service's refusal detail.
+        detail: String,
+    },
+    /// The user declined the UAC prompt (`ERROR_CANCELLED`). Not an error.
+    Declined,
+    /// The elevated child did not finish inside the wait; it may still be running.
+    StillRunning(String),
+    /// The action could not be attempted or its report could not be read.
+    Failed(String),
+}
+
+impl ActionOutcome {
+    /// The one sentence the tray/dashboard shows for this outcome.
+    pub fn message(&self) -> String {
+        match self {
+            ActionOutcome::Accepted { action, detail, .. } => format!("{action}: {detail}"),
+            ActionOutcome::Refused { action, detail } => {
+                format!("{action} 거부됨: {detail}")
+            }
+            ActionOutcome::Declined => ACTION_DECLINED_NOTICE.to_string(),
+            ActionOutcome::StillRunning(message) => message.clone(),
+            ActionOutcome::Failed(error) => error.clone(),
+        }
+    }
+
+    /// `true` when the service executed the decision.
+    pub fn accepted(&self) -> bool {
+        matches!(self, ActionOutcome::Accepted { .. })
+    }
+
+    /// `true` when the action failed loudly (a declined prompt is a notice, not a failure).
+    pub fn is_failure(&self) -> bool {
+        matches!(self, ActionOutcome::Failed(_))
+    }
+}
+
+/// Parses the text report a headless `--action … --out <file>` run wrote.
+///
+/// The report is the same `key=value` lines `blackwall-tray --action` prints:
+/// `action=…`, `pid=…`, `accepted=true|false|unknown`, `detail=…`.
+pub fn parse_action_report(text: &str) -> ActionOutcome {
+    let mut action: Option<String> = None;
+    let mut pid: Option<u32> = None;
+    let mut accepted: Option<String> = None;
+    let mut detail = String::new();
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        match key.trim() {
+            "action" => action = Some(value.trim().to_string()),
+            "pid" => pid = value.trim().parse::<u32>().ok(),
+            "accepted" => accepted = Some(value.trim().to_string()),
+            "detail" => detail = value.trim().to_string(),
+            _ => {}
+        }
+    }
+    let Some(action) = action.filter(|name| !name.is_empty()) else {
+        return ActionOutcome::Failed(format!(
+            "조치 보고서에 action 항목이 없습니다 ({})",
+            text.trim().chars().take(120).collect::<String>()
+        ));
+    };
+    match accepted.as_deref() {
+        Some("true") => ActionOutcome::Accepted {
+            action,
+            pid,
+            detail,
+        },
+        Some("false") => ActionOutcome::Refused { action, detail },
+        Some("unknown") => {
+            ActionOutcome::Failed(format!("{action}: 서비스 응답 확인 불가 ({detail})"))
+        }
+        other => ActionOutcome::Failed(format!(
+            "{action}: 조치 보고서의 accepted 값이 올바르지 않습니다 ({other:?})"
+        )),
     }
 }
 
@@ -927,5 +1146,210 @@ mod tests {
         let error = parse_document("this is not json").expect_err("bad");
         assert!(error.contains("elevated doctor JSON"), "{error}");
         assert!(error.contains("this is not json"), "{error}");
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Issue #36: control actions from a standard-user tray/dashboard go through UAC
+    // -----------------------------------------------------------------------------------
+
+    #[test]
+    fn an_already_elevated_tray_sends_a_control_action_directly() {
+        let dir = Path::new(r"C:\Temp");
+        let action = blackwall_core::ipc::UserAction::FalsePositiveResume {
+            pid: 4242,
+            add_to_whitelist: true,
+            note: Some("dashboard: false positive resume".to_string()),
+        };
+        let launch = action_plan(&action, true, dir, 1_765_500_000_000, 7700);
+        assert!(
+            !launch.needs_elevation(),
+            "an elevated token is what the service's authz asks for"
+        );
+        assert_eq!(launch, ActionLaunch::Direct { action });
+        assert!(launch.args().is_empty());
+        assert!(launch.out_path().is_none());
+    }
+
+    #[test]
+    fn a_standard_user_resume_runs_an_elevated_action_child_with_out() {
+        let dir = Path::new(r"C:\Users\me\AppData\Local\BlackWall\temp");
+        let action = blackwall_core::ipc::UserAction::FalsePositiveResume {
+            pid: 22412,
+            add_to_whitelist: true,
+            note: Some("dashboard: false positive resume".to_string()),
+        };
+        let launch = action_plan(&action, false, dir, 1_765_500_000_000, 7700);
+        assert!(launch.needs_elevation(), "runas=true for a standard user");
+        let out = launch.out_path().expect("an out file").to_path_buf();
+        assert_eq!(out, dir.join("action-elevated-1765500000000-7700.txt"));
+        assert_eq!(
+            launch.args(),
+            vec![
+                "--action",
+                "false_positive_resume",
+                "--pid",
+                "22412",
+                "--note",
+                "dashboard: false positive resume",
+                "--out",
+                out.display().to_string().as_str(),
+            ]
+        );
+    }
+
+    #[test]
+    fn every_control_action_has_its_headless_command_line() {
+        let dir = Path::new(r"C:\Temp");
+        // The resume without whitelisting carries `--no-whitelist`.
+        let no_whitelist = action_plan(
+            &blackwall_core::ipc::UserAction::FalsePositiveResume {
+                pid: 7,
+                add_to_whitelist: false,
+                note: None,
+            },
+            false,
+            dir,
+            10,
+            20,
+        );
+        let out = action_out_path(dir, 10, 20).display().to_string();
+        assert_eq!(
+            no_whitelist.args(),
+            vec![
+                "--action",
+                "false_positive_resume",
+                "--pid",
+                "7",
+                "--no-whitelist",
+                "--out",
+                out.as_str(),
+            ]
+        );
+        // Terminate names the PID.
+        let terminate = action_plan(
+            &blackwall_core::ipc::UserAction::Terminate {
+                pid: 99,
+                group_id: Some(99),
+            },
+            false,
+            dir,
+            11,
+            20,
+        );
+        assert_eq!(
+            &terminate.args()[..4],
+            ["--action", "terminate", "--pid", "99"]
+        );
+        // Host isolate carries its reason as `--note` and never a PID.
+        let isolate = action_plan(
+            &blackwall_core::ipc::UserAction::HostIsolate {
+                reason: Some("tray: one-click host isolation".to_string()),
+            },
+            false,
+            dir,
+            12,
+            20,
+        );
+        assert_eq!(
+            &isolate.args()[..4],
+            [
+                "--action",
+                "host_isolate",
+                "--note",
+                "tray: one-click host isolation"
+            ]
+        );
+        assert!(!isolate.args().iter().any(|arg| arg == "--pid"));
+        // Host unisolate is the bare command.
+        let unisolate = action_plan(
+            &blackwall_core::ipc::UserAction::HostUnisolate,
+            false,
+            dir,
+            13,
+            20,
+        );
+        assert_eq!(&unisolate.args()[..2], ["--action", "host_unisolate"]);
+        assert!(unisolate.args().contains(&"--out".to_string()));
+    }
+
+    #[test]
+    fn the_action_arguments_read_back_as_the_headless_options_parser() {
+        // The elevated command line must be accepted by the same binary's `--action` parser.
+        for action in [
+            blackwall_core::ipc::UserAction::FalsePositiveResume {
+                pid: 4242,
+                add_to_whitelist: false,
+                note: Some("note with space".to_string()),
+            },
+            blackwall_core::ipc::UserAction::Terminate {
+                pid: 4242,
+                group_id: Some(4242),
+            },
+            blackwall_core::ipc::UserAction::HostIsolate {
+                reason: Some("why".to_string()),
+            },
+            blackwall_core::ipc::UserAction::HostUnisolate,
+        ] {
+            let args = action_args(&action, Path::new(r"C:\Temp\a.txt"));
+            let parsed = crate::options::parse(args).expect("the child's own parser accepts it");
+            assert_eq!(
+                parsed.command,
+                crate::options::Command::Action(action.clone()),
+                "{action:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_action_report_is_read_into_the_outcome_the_ui_shows() {
+        let accepted = parse_action_report(
+            "action=false_positive_resume\npid=22412\naccepted=true\ndetail=resume:22412:ok unblock:22412:ok\n",
+        );
+        assert_eq!(
+            accepted,
+            ActionOutcome::Accepted {
+                action: "false_positive_resume".to_string(),
+                pid: Some(22412),
+                detail: "resume:22412:ok unblock:22412:ok".to_string(),
+            }
+        );
+        assert!(accepted.accepted());
+        assert!(!accepted.is_failure());
+        assert_eq!(
+            accepted.message(),
+            "false_positive_resume: resume:22412:ok unblock:22412:ok"
+        );
+
+        let refused =
+            parse_action_report("action=host_isolate\naccepted=false\ndetail=elevation_required\n");
+        assert_eq!(
+            refused,
+            ActionOutcome::Refused {
+                action: "host_isolate".to_string(),
+                detail: "elevation_required".to_string(),
+            }
+        );
+        assert!(refused.message().contains("거부됨"));
+        assert!(refused.message().contains("elevation_required"));
+        assert!(!refused.accepted());
+
+        let unconfirmed = parse_action_report(
+            "action=terminate\naccepted=unknown\ndetail=service_replied_with_status_only\n",
+        );
+        assert!(unconfirmed.message().contains("서비스 응답 확인 불가"));
+
+        assert!(parse_action_report("not a report").is_failure());
+        assert!(parse_action_report("action=x\naccepted=maybe\n").is_failure());
+    }
+
+    #[test]
+    fn a_declined_action_prompt_is_a_notice_not_a_failure() {
+        assert!(ACTION_DECLINED_NOTICE.contains("취소"));
+        assert!(ACTION_DECLINED_NOTICE.contains("보호 상태는 그대로"));
+        let outcome = ActionOutcome::Declined;
+        assert_eq!(outcome.message(), ACTION_DECLINED_NOTICE);
+        assert!(!outcome.accepted());
+        assert!(!outcome.is_failure());
+        assert!(ACTION_STILL_RUNNING_NOTICE.contains("계속 진행"));
     }
 }

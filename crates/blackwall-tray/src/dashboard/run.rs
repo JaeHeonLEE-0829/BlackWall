@@ -39,6 +39,36 @@ pub const fn svc_exe_name() -> &'static str {
     }
 }
 
+/// Executable name of the tray itself (the elevated child of a control action).
+pub const fn tray_exe_name() -> &'static str {
+    if cfg!(windows) {
+        "blackwall-tray.exe"
+    } else {
+        "blackwall-tray"
+    }
+}
+
+/// Resolved path of the running tray binary.
+///
+/// A control action from a standard user elevates **this** executable as a headless
+/// `blackwall-tray --action … --out <file>` child (issue #36), so the elevated child is the same
+/// build that runs in the notification area.
+pub fn tray_program() -> PathBuf {
+    std::env::current_exe()
+        .map(|exe| {
+            // Tests and development builds name the test binary; the tray's own sibling is the
+            // real one, so prefer a sibling with the tray's name when one exists.
+            if let Some(dir) = exe.parent() {
+                let sibling = dir.join(tray_exe_name());
+                if sibling.is_file() {
+                    return sibling;
+                }
+            }
+            exe
+        })
+        .unwrap_or_else(|_| PathBuf::from(tray_exe_name()))
+}
+
 /// Resolved path of `blackwall-svc`.
 pub fn svc_program() -> PathBuf {
     if let Some(explicit) = std::env::var_os(SVC_ENV) {
@@ -848,6 +878,73 @@ pub fn parse_allowlist_outcome(text: &str) -> AllowlistOutcome {
             "the service answered with an unknown allowlist status ({other:?})"
         )),
     }
+}
+
+/// Runs one control action the way the caller's token and the requested action allow (issue
+/// #36).
+///
+/// * **Already elevated**: the decision is [`elevate::action_plan`]'s `Direct` — send the action
+///   over the IPC pipe in this process, exactly as before.
+/// * **Standard user**: the service's `authz` refuses a control action from a standard token
+///   with `elevation_required`, so the plan is `Elevated`: run `blackwall-tray --action … --out
+///   <file>` through `ShellExecuteExW runas`, then read the report back with the same link and
+///   size guard as every other elevated run.
+///
+/// Every ending is an [`elevate::ActionOutcome`] sentence for the user: a declined UAC prompt
+/// is a notice, a wait that ran out says the child may still be running.
+pub fn action_outcome(
+    launcher: &dyn ElevatedLauncher,
+    program: &Path,
+    action: &blackwall_core::ipc::UserAction,
+    already_elevated: bool,
+    out_dir: &Path,
+    stamp: u64,
+) -> elevate::ActionOutcome {
+    let launch = elevate::action_plan(action, already_elevated, out_dir, stamp, std::process::id());
+    if !launch.needs_elevation() {
+        return match crate::send(action) {
+            Ok(crate::pipe_client::ActionReply::Confirmed(result)) => {
+                if result.accepted {
+                    elevate::ActionOutcome::Accepted {
+                        action: result.action,
+                        pid: result.pid,
+                        detail: result.detail,
+                    }
+                } else {
+                    elevate::ActionOutcome::Refused {
+                        action: result.action,
+                        detail: result.detail,
+                    }
+                }
+            }
+            Ok(crate::pipe_client::ActionReply::Unconfirmed(status)) => {
+                elevate::ActionOutcome::Failed(format!(
+                    "{}: 서비스 응답 확인 불가 (동결 프로세스 {}건)",
+                    action.name(),
+                    status.frozen_processes.len()
+                ))
+            }
+            Err(err) => elevate::ActionOutcome::Failed(format!("{}: {err}", action.name())),
+        };
+    }
+    let args = launch.args();
+    let out_path = launch
+        .out_path()
+        .expect("an elevated action launch always has an --out file");
+    let outcome = launcher.launch(program, args, elevate::timeout());
+    let text = match elevate::finish(out_path, outcome) {
+        elevate::ElevatedAnswer::Document(text) => text,
+        elevate::ElevatedAnswer::Declined => return elevate::ActionOutcome::Declined,
+        elevate::ElevatedAnswer::StillRunning(_) => {
+            return elevate::ActionOutcome::StillRunning(
+                elevate::ACTION_STILL_RUNNING_NOTICE.to_string(),
+            )
+        }
+        elevate::ElevatedAnswer::Failed(error) => {
+            return elevate::ActionOutcome::Failed(format!("{}: {error}", action.name()))
+        }
+    };
+    elevate::parse_action_report(&text)
 }
 
 /// Runs the recovery assistant and builds the tab's view model.
@@ -1788,6 +1885,139 @@ mod tests {
         assert!(outcome
             .message(r"C:\Apps\agent.exe")
             .contains("제거하지 못했습니다"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Issue #36: a standard-user control action through UAC
+    // -----------------------------------------------------------------------------------
+
+    #[test]
+    fn a_standard_user_action_goes_through_runas_and_reads_its_report_back() {
+        let dir = temp_dir("action_elevated");
+        let action = blackwall_core::ipc::UserAction::FalsePositiveResume {
+            pid: 33952,
+            add_to_whitelist: true,
+            note: Some("dashboard: false positive resume".to_string()),
+        };
+        let launcher = FakeLauncher::new(ElevationOutcome::Finished {
+            exit_code: 0,
+            elapsed_ms: 900,
+        })
+        .writing(
+            "action=false_positive_resume\npid=33952\naccepted=true\ndetail=resume:33952:ok unblock:33952:ok\n",
+        );
+        let outcome = action_outcome(
+            &launcher,
+            Path::new("blackwall-tray.exe"),
+            &action,
+            false,
+            &dir,
+            1_765_500_000_000,
+        );
+        assert!(launcher.called(), "a standard user must get the UAC child");
+        let calls = launcher.calls.borrow();
+        let (program, args) = calls.last().expect("a launch");
+        assert_eq!(program, Path::new("blackwall-tray.exe"));
+        assert_eq!(args[0], "--action");
+        assert_eq!(args[1], "false_positive_resume");
+        assert_eq!(&args[2..4], ["--pid", "33952"]);
+        assert_eq!(args[args.len() - 2], "--out");
+        // The report file the child wrote is removed after reading.
+        let out = dir.join(format!(
+            "action-elevated-1765500000000-{}.txt",
+            std::process::id()
+        ));
+        assert!(!out.exists(), "the temporary report is cleaned up");
+        assert_eq!(
+            outcome,
+            elevate::ActionOutcome::Accepted {
+                action: "false_positive_resume".to_string(),
+                pid: Some(33952),
+                detail: "resume:33952:ok unblock:33952:ok".to_string(),
+            }
+        );
+        assert_eq!(
+            outcome.message(),
+            "false_positive_resume: resume:33952:ok unblock:33952:ok"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_declined_action_prompt_is_a_notice_and_no_report_is_left() {
+        let dir = temp_dir("action_declined");
+        let action = blackwall_core::ipc::UserAction::HostIsolate {
+            reason: Some("tray: one-click host isolation".to_string()),
+        };
+        let launcher = FakeLauncher::new(ElevationOutcome::Declined).writing("stale action report");
+        let outcome = action_outcome(
+            &launcher,
+            Path::new("blackwall-tray.exe"),
+            &action,
+            false,
+            &dir,
+            42,
+        );
+        assert_eq!(outcome, elevate::ActionOutcome::Declined);
+        assert_eq!(outcome.message(), elevate::ACTION_DECLINED_NOTICE);
+        assert!(!outcome.is_failure(), "a declined prompt is not an error");
+        assert!(launcher.called());
+        assert_eq!(launcher.calls.borrow().last().unwrap().1[1], "host_isolate");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_action_child_that_times_out_without_a_report_says_it_may_still_be_running() {
+        let dir = temp_dir("action_timeout");
+        let action = blackwall_core::ipc::UserAction::Terminate {
+            pid: 22412,
+            group_id: Some(22412),
+        };
+        let launcher = FakeLauncher::new(ElevationOutcome::TimedOut {
+            elapsed_ms: 180_000,
+        });
+        let outcome = action_outcome(
+            &launcher,
+            Path::new("blackwall-tray.exe"),
+            &action,
+            false,
+            &dir,
+            7,
+        );
+        assert_eq!(
+            outcome,
+            elevate::ActionOutcome::StillRunning(elevate::ACTION_STILL_RUNNING_NOTICE.to_string())
+        );
+        assert!(!outcome.accepted());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_refused_elevated_action_is_reported_with_the_service_reason() {
+        let dir = temp_dir("action_refused");
+        let action = blackwall_core::ipc::UserAction::HostUnisolate;
+        let launcher = FakeLauncher::new(ElevationOutcome::Finished {
+            exit_code: 4,
+            elapsed_ms: 300,
+        })
+        .writing("action=host_unisolate\naccepted=false\ndetail=not_authorized\n");
+        let outcome = action_outcome(
+            &launcher,
+            Path::new("blackwall-tray.exe"),
+            &action,
+            false,
+            &dir,
+            9,
+        );
+        assert_eq!(
+            outcome,
+            elevate::ActionOutcome::Refused {
+                action: "host_unisolate".to_string(),
+                detail: "not_authorized".to_string(),
+            }
+        );
+        assert!(outcome.message().contains("거부됨"));
         std::fs::remove_dir_all(&dir).ok();
     }
 }

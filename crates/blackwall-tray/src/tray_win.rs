@@ -25,6 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::dashboard::Tab;
 use crate::model::{self, Command, MenuItemModel, MenuModel, ShieldColor, TrayState, ICON_SIZE};
 use crate::notify::{self, NotificationCenter};
+#[cfg(test)]
 use crate::pipe_client::ActionReply;
 use crate::reconnect::{ReconnectTracker, Transition};
 
@@ -96,6 +97,14 @@ pub fn run() -> ExitCode {
     let sink = notify::ToastSink;
     // The dashboard window lives in a child process (#27); this is the one that is open.
     let mut dashboard_child: Option<std::process::Child> = None;
+    // A control action sent off the UI thread (issue #36): a standard-user tray asks the shell
+    // for an elevated `blackwall-tray --action … --out <file>` child, which means a UAC prompt
+    // and a wait. The loop keeps pumping messages while the worker thread waits; the answer is
+    // folded into the status row when it arrives.
+    let mut action_pending: Option<(
+        std::sync::mpsc::Receiver<crate::elevate::ActionOutcome>,
+        String,
+    )> = None;
 
     loop {
         // 0. Did anything ask this process to exit? `util:CloseApplication` during an MSI
@@ -108,6 +117,29 @@ pub fn run() -> ExitCode {
             drop(close_window);
             drop(tray);
             return ExitCode::SUCCESS;
+        }
+
+        // 0-bis. Did the pending control action answer?
+        if let Some((rx, name)) = &action_pending {
+            match rx.try_recv() {
+                Ok(outcome) => {
+                    let message = outcome.message();
+                    eprintln!(
+                        "[tray] action_result {name} {}",
+                        crate::dashboard::one_line(&message)
+                    );
+                    last_result = Some(message);
+                    state.last_result = last_result.clone();
+                    action_pending = None;
+                    last_poll = Instant::now() - POLL_INTERVAL;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    last_result = Some(format!("{name}: 조치 작업이 예기치 않게 중단되었습니다"));
+                    state.last_result = last_result.clone();
+                    action_pending = None;
+                }
+            }
         }
 
         // 1. Menu clicks.
@@ -137,10 +169,38 @@ pub fn run() -> ExitCode {
                 }
                 command => {
                     if let Some(action) = command.to_user_action() {
-                        let outcome = describe_reply(action.name(), crate::send(&action));
-                        last_result = Some(outcome);
-                        state.last_result = last_result.clone();
-                        last_poll = Instant::now() - POLL_INTERVAL;
+                        // One action at a time: another click while a UAC prompt or the elevated
+                        // child is in flight is ignored rather than queued twice.
+                        if action_pending.is_none() {
+                            let program = crate::dashboard::run::tray_program();
+                            let elevated = crate::elevate::is_elevated();
+                            let out_dir = crate::paths::temp_dir();
+                            let stamp = crate::elevate::now_ms();
+                            last_result = Some(if elevated {
+                                format!("{} 요청을 실행하는 중… (관리자 권한)", action.name())
+                            } else {
+                                format!(
+                                    "{} 요청을 실행하는 중… (관리자 권한 승인 창이 뜨면 [예]를 눌러 주십시오)",
+                                    action.name()
+                                )
+                            });
+                            state.last_result = last_result.clone();
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            let worker = action.clone();
+                            std::thread::spawn(move || {
+                                let outcome = crate::dashboard::run::action_outcome(
+                                    &crate::dashboard::run::ShellLauncher,
+                                    &program,
+                                    &worker,
+                                    elevated,
+                                    &out_dir,
+                                    stamp,
+                                );
+                                let _ = tx.send(outcome);
+                            });
+                            action_pending = Some((rx, action.name().to_string()));
+                            last_poll = Instant::now() - POLL_INTERVAL;
+                        }
                     }
                 }
             }
@@ -285,6 +345,10 @@ fn open_dashboard(child: &mut Option<std::process::Child>, tab: Tab) -> Result<(
 }
 
 /// One-line description of an action outcome, shown on the status row.
+///
+/// Since issue #36 the loop renders outcomes through [`crate::elevate::ActionOutcome::message`]
+/// (a standard-user click runs an elevated child); this helper stays for the rendering tests.
+#[cfg(test)]
 fn describe_reply(action: &str, reply: Result<ActionReply, String>) -> String {
     match reply {
         Ok(ActionReply::Confirmed(result)) => {
