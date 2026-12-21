@@ -145,6 +145,11 @@ pub const KERNEL_FILE_KEYWORDS: u64 = KEYWORD_FILENAME
 pub const GENERIC_WRITE: u32 = 0x4000_0000;
 /// `FILE_DIRECTORY_FILE` in the ZwCreateFile options (low 24 bits).
 pub const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
+/// `FILE_OPEN` in the ZwCreateFile `CreateDisposition` field (high 8 bits of ETW
+/// `CreateOptions`). Creation/overwrite dispositions (`FILE_SUPERSEDE=0`, `FILE_CREATE=2`,
+/// `FILE_OPEN_IF=3`, `FILE_OVERWRITE=4`, `FILE_OVERWRITE_IF=5`) create or replace a file rather
+/// than reading an existing document, so they must not count toward `MassUniqueRead`.
+pub const FILE_OPEN_DISPOSITION: u32 = 1;
 /// Bits that mark a *write* open in a mock/legacy `CreateOptions` field. Only `GENERIC_WRITE`
 /// is used: the low access bits collide with real create options (`FILE_WRITE_DATA` 0x2 is
 /// FILE_WRITE_THROUGH, `FILE_APPEND_DATA` 0x4 is FILE_SEQUENTIAL_ONLY).
@@ -1339,13 +1344,18 @@ impl EtwProcessor {
                     return EtwOutcome::Ignored("unnamed_file_event");
                 };
                 // Phase 4 Gate 1: a real `Create` carries no DesiredAccess, so a data read
-                // cannot be told from an attribute-only open here. Any non-directory create
-                // that is not marked as a write is a read candidate; the runtime checks the
-                // protected roots and the exclusion table (explorer, indexers, AV, ...)
-                // before counting it. The write-attribution cache is left untouched.
+                // cannot be told from an attribute-only open here. Only a non-directory open
+                // with disposition `FILE_OPEN` (opening an *existing* file) is a read candidate;
+                // creation/overwrite dispositions (`FILE_CREATE`, `FILE_OVERWRITE_IF`, ...) must
+                // not trigger `MassUniqueRead` when a user extracts archives, saves temp files,
+                // or builds code. The runtime checks protected roots and exclusions before
+                // counting it. The write-attribution cache is left untouched.
                 if *op == FileOp::Create {
                     if let Some(options) = create_options {
-                        if options & FILE_DIRECTORY_FILE == 0 {
+                        let disposition = options >> 24;
+                        if options & FILE_DIRECTORY_FILE == 0
+                            && disposition == FILE_OPEN_DISPOSITION
+                        {
                             return EtwOutcome::FileRead {
                                 pid: *pid,
                                 path: resolved,
@@ -2424,6 +2434,27 @@ mod tests {
             processor.on_record(&directory, 1_100),
             EtwOutcome::Ignored("file_open")
         );
+
+        // Creating/overwriting new files (dispositions other than FILE_OPEN = 1) must not count
+        // toward `MassUniqueRead` (caught live by `benign-workloads` on CI run 50847241745).
+        for (idx, disposition) in [0u32, 2, 3, 4, 5].into_iter().enumerate() {
+            let create = etw_record(
+                EtwProvider::KernelFile,
+                FILE_CREATE_ID,
+                79,
+                RawFields {
+                    file_name: Some(format!(r"\Device\HarddiskVolume3\docs\new_{idx}.tmp")),
+                    file_object: Some(0x90 + idx as u64),
+                    create_options: Some((disposition << 24) | 0x0000_0060),
+                    ..RawFields::default()
+                },
+            );
+            assert_eq!(
+                processor.on_record(&create, 1_200 + idx as u64),
+                EtwOutcome::Ignored("file_open"),
+                "disposition={disposition} must not emit FileRead"
+            );
+        }
     }
 
     #[test]
