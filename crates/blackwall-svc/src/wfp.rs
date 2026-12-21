@@ -133,6 +133,15 @@ pub struct FilterSpec {
     pub name: &'static str,
 }
 
+/// `true` when it is safe to attach a persistent WFP `AppId` block filter to `image`.
+///
+/// Empty paths and OS system binaries (including suspendable LOLBins such as `powershell.exe`
+/// or `curl.exe`) are refused so a misattribution can never globally cut off networking for
+/// the user's system tools.
+pub fn is_safe_app_id_target(image: &Path, system_root: &Path) -> bool {
+    !image.as_os_str().is_empty() && !blackwall_core::lineage::is_system_binary(image, system_root)
+}
+
 /// Filters that block one process image's outbound connections.
 pub fn process_block_specs(image: &Path) -> Vec<FilterSpec> {
     let image = image.to_path_buf();
@@ -523,6 +532,13 @@ mod imp {
 
         /// Blocks outbound connections for one process image.
         pub fn block_process(&mut self, pid: u32, image: &Path) -> Result<(), OsError> {
+            let system_root = crate::freezer::platform_system_root();
+            if !super::is_safe_app_id_target(image, &system_root) {
+                return Err(OsError::new(
+                    "WFP",
+                    "refused global AppId block for empty or system binary",
+                ));
+            }
             if self.processes.iter().any(|entry| entry.pid == pid) {
                 return Ok(());
             }
@@ -1366,5 +1382,23 @@ mod tests {
                 FilterLayer::RecvAcceptV6
             ]
         );
+    }
+
+    #[test]
+    fn app_id_block_guard_rejects_empty_and_system_binaries() {
+        let root = Path::new(r"C:\Windows");
+        assert!(!is_safe_app_id_target(Path::new(""), root));
+        assert!(!is_safe_app_id_target(
+            Path::new(r"C:\Windows\System32\powershell.exe"),
+            root
+        ));
+        assert!(!is_safe_app_id_target(
+            Path::new(r"C:\Windows\System32\svchost.exe"),
+            root
+        ));
+        assert!(is_safe_app_id_target(
+            Path::new(r"C:\BlackWallSandbox\blackwall-sim.exe"),
+            root
+        ));
     }
 }

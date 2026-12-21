@@ -120,6 +120,13 @@ pub const TRUST_BOUNDARY_IMAGES: &[&str] = &[
     "vssvc.exe",
     "searchindexer.exe",
     "searchprotocolhost.exe",
+    "searchapp.exe",
+    "searchhost.exe",
+    "prevhost.exe",
+    "shellexperiencehost.exe",
+    "startmenuexperiencehost.exe",
+    "smartscreen.exe",
+    "securityhealthservice.exe",
     "explorer.exe",
     "msmpeng.exe",
     "nissrv.exe",
@@ -132,6 +139,32 @@ pub const INTERACTIVE_HOST_IMAGES: &[&str] = &[
     "conhost.exe",
     "code.exe",
 ];
+
+/// Installed IDE / terminal hosts trusted when running from a standard install root.
+pub const INSTALLED_HOST_IMAGES: &[&str] = &[
+    "code.exe",
+    "cursor.exe",
+    "antigravity.exe",
+    "windsurf.exe",
+    "devenv.exe",
+    "idea64.exe",
+    "pycharm64.exe",
+    "clion64.exe",
+    "rider64.exe",
+    "webstorm64.exe",
+    "goland64.exe",
+    "wezterm-gui.exe",
+    "alacritty.exe",
+    "windowsterminal.exe",
+    "openconsole.exe",
+];
+
+fn is_installed_app_dir(normalized: &str) -> bool {
+    normalized.contains("\\program files\\")
+        || normalized.contains("\\program files (x86)\\")
+        || normalized.contains("\\appdata\\local\\programs\\")
+        || normalized.contains("\\appdata\\local\\jetbrains\\toolbox\\apps\\")
+}
 
 /// Layer A boundaries whose child was spawned *through* a broker (`WmiPrvSE` → `cmd.exe`,
 /// `svchost` → scheduled task). The broker is left alone; the child subtree is frozen and
@@ -256,14 +289,12 @@ pub fn classify_image(image: &Path, system_root: &Path) -> TrustClass {
         return TrustClass::Untrusted;
     }
 
-    // `Code.exe` lives in `%LOCALAPPDATA%\Programs\Microsoft VS Code` or `Program Files`.
-    // Only there is it the IDE host; a `code.exe` copied into `%TEMP%` is not trusted.
-    if name == "code.exe" {
+    // Installed IDE / terminal hosts live in `Program Files` (including `WindowsApps`),
+    // `%LOCALAPPDATA%\Programs`, or JetBrains Toolbox. A copy in `%TEMP%` or `Public` is not
+    // trusted.
+    if INSTALLED_HOST_IMAGES.contains(&name.as_str()) {
         let text = normalize_path(image);
-        let looks_installed = text.contains("\\program files\\")
-            || text.contains("\\program files (x86)\\")
-            || text.contains("\\appdata\\local\\programs\\");
-        if looks_installed {
+        if is_installed_app_dir(&text) {
             return TrustClass::TrustBoundary;
         }
     }
@@ -762,6 +793,33 @@ mod tests {
             classify_image(Path::new(r"C:\Temp\Code.exe"), root),
             TrustClass::Untrusted
         );
+        for installed in [
+            r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_1.20\WindowsTerminal.exe",
+            r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_1.20\OpenConsole.exe",
+            r"C:\Program Files\Microsoft Visual Studio\2022\Community\Common7\IDE\devenv.exe",
+            r"C:\Users\me\AppData\Local\Programs\cursor\Cursor.exe",
+            r"C:\Users\me\AppData\Local\JetBrains\Toolbox\apps\IDEA-U\ch-0\bin\idea64.exe",
+            r"C:\Windows\System32\smartscreen.exe",
+            r"C:\Windows\SystemApps\Microsoft.Windows.Search_cw5n1h2txyewy\SearchApp.exe",
+        ] {
+            assert_eq!(
+                classify_image(Path::new(installed), root),
+                TrustClass::TrustBoundary,
+                "{installed}"
+            );
+        }
+        for spoofed in [
+            r"C:\Temp\Cursor.exe",
+            r"C:\Users\Public\idea64.exe",
+            r"C:\Users\Public\WindowsTerminal.exe",
+            r"C:\Temp\devenv.exe",
+        ] {
+            assert_eq!(
+                classify_image(Path::new(spoofed), root),
+                TrustClass::Untrusted,
+                "{spoofed}"
+            );
+        }
     }
 
     #[test]

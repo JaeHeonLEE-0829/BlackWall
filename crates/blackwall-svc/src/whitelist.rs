@@ -65,6 +65,7 @@ impl WhitelistCache {
 
     /// Authenticode verdict for `image`, cached per `(pid, image)`.
     pub fn verdict(&self, pid: ProcessId, image: &Path) -> Verdict {
+        let image = crate::runtime::dos_path(image);
         if image.as_os_str().is_empty() {
             return Verdict::Unknown;
         }
@@ -80,7 +81,7 @@ impl WhitelistCache {
             }
         }
 
-        let verdict = verify_authenticode(image);
+        let verdict = verify_authenticode(&image);
 
         if let Ok(mut cache) = self.verdicts.lock() {
             // Bound the cache: a runaway process table must not grow the service.
@@ -95,6 +96,7 @@ impl WhitelistCache {
 
     /// SHA-256 of `image`, cached by path.
     pub fn sha256(&self, image: &Path) -> Option<String> {
+        let image = crate::runtime::dos_path(image);
         let key = image.display().to_string();
         if let Ok(cache) = self.hashes.lock() {
             if let Some(cached) = cache.get(&key) {
@@ -102,7 +104,7 @@ impl WhitelistCache {
             }
         }
 
-        let digest = crate::runtime::sha256_file(image);
+        let digest = crate::runtime::sha256_file(&image);
         if let Ok(mut cache) = self.hashes.lock() {
             if cache.len() > 4096 {
                 cache.clear();
@@ -147,22 +149,25 @@ impl ServiceFastPathFilter {
 
     /// The allowlist decision for `image` (`Verified`, `Allowed`, `HashMismatch`, …).
     pub fn allowlist_match(&self, image: &Path) -> AllowlistMatch {
-        self.allowlist.check(image)
+        let image = crate::runtime::dos_path(image);
+        self.allowlist.check(&image)
     }
 
     /// `true` when the user allowlisted this image **and** the file is still the one they
     /// cleared.
     pub fn is_allowlisted(&self, image: &Path) -> bool {
-        self.allowlist.check(image).bypasses()
+        let image = crate::runtime::dos_path(image);
+        self.allowlist.check(&image).bypasses()
     }
 }
 
 impl FastPathFilter for ServiceFastPathFilter {
     fn skip_reason(&self, pid: ProcessId, image: &Path) -> Option<&'static str> {
-        if self.allowlist.check(image).bypasses() {
+        let image = crate::runtime::dos_path(image);
+        if self.allowlist.check(&image).bypasses() {
             return Some(Self::ALLOWLISTED_REASON);
         }
-        self.signatures.skip_reason(pid, image)
+        self.signatures.skip_reason(pid, &image)
     }
 }
 
@@ -173,9 +178,10 @@ impl ServiceFastPathFilter {
 
 /// Verifies the Authenticode signature of an executable.
 pub fn verify_authenticode(image: &Path) -> Verdict {
+    let image = crate::runtime::dos_path(image);
     #[cfg(windows)]
     {
-        imp::verify(image)
+        imp::verify(&image)
     }
 
     #[cfg(not(windows))]

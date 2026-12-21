@@ -2113,6 +2113,16 @@ pub(crate) fn run_service_loop(
 
         for event in events.drain(..) {
             let now = now_ms();
+            if event.action == blackwall_core::traits::FileAction::Modified
+                && blackwall_core::canary::is_canary_path(&event.path)
+                && canary_guard::is_pristine_decoy(&event.path)
+            {
+                logger.info(
+                    "watcher_canary_write_unconfirmed",
+                    &[("path", event.path.display().to_string())],
+                );
+                continue;
+            }
             // Weak evidence is collected for every event (a rename burst and a canary touch),
             // and only the rare burst scores something (hardening wave 8).
             if let Some(verdict) = state.note_file_activity(&event, now) {
@@ -2145,7 +2155,7 @@ pub(crate) fn run_service_loop(
                     flt_port::FileOperation::ReadCanary | flt_port::FileOperation::HardlinkDeny => {
                         let verdict = state.on_signal(
                             ProcessId(kernel_event.pid),
-                            &path,
+                            Path::new(""),
                             Signal::ReadCanaryAccess,
                             now,
                         );
@@ -2155,7 +2165,7 @@ pub(crate) fn run_service_loop(
                     flt_port::FileOperation::VolumeTamper => {
                         let verdict = state.on_signal(
                             ProcessId(kernel_event.pid),
-                            &path,
+                            Path::new(""),
                             Signal::VolumeTamper,
                             now,
                         );
@@ -3016,7 +3026,10 @@ fn handle_etw_outcome(
             command_line,
             recovery,
         } => {
-            let image = image.unwrap_or_default();
+            let image = image
+                .filter(|path| !path.as_os_str().is_empty())
+                .map(|path| runtime::dos_path(&path))
+                .unwrap_or_default();
             // Phase 4 lineage: keyed by (pid, creation time) so a recycled PID is never a
             // parent. `process_identity` reads the parent from Toolhelp and the creation
             // time from GetProcessTimes; when the process is already gone nothing is

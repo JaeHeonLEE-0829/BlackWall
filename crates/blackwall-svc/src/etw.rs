@@ -431,7 +431,7 @@ pub fn decode_record(record: &EtwRecord) -> Option<KernelEvent> {
 /// grow without bound.
 #[derive(Debug, Default)]
 pub struct FileObjectTracker {
-    entries: HashMap<u64, (PathBuf, u64)>,
+    entries: HashMap<u64, (PathBuf, u32, u64)>,
     order: VecDeque<u64>,
     capacity: usize,
 }
@@ -461,12 +461,22 @@ impl FileObjectTracker {
         self.entries.is_empty()
     }
 
-    /// Records the name a file object was opened with.
+    /// Records the name a file object was opened with (PID unknown / wildcard).
     ///
     /// A recycled address is a new entry; refreshing the timestamp of a live one keeps a
     /// single order slot (see [`Self::remove`]).
     pub fn insert(&mut self, file_object: u64, path: PathBuf, at_ms: u64) {
-        if self.entries.insert(file_object, (path, at_ms)).is_none() {
+        self.insert_for_pid(file_object, 0, path, at_ms);
+    }
+
+    /// Records the name and opening PID for a file object so a recycled kernel address
+    /// used by a different PID before `Close` arrives cannot inherit the old path.
+    pub fn insert_for_pid(&mut self, file_object: u64, opener_pid: u32, path: PathBuf, at_ms: u64) {
+        if self
+            .entries
+            .insert(file_object, (path, opener_pid, at_ms))
+            .is_none()
+        {
             self.order.push_back(file_object);
         }
         while self.entries.len() > self.capacity {
@@ -494,17 +504,26 @@ impl FileObjectTracker {
 
     /// Path a file object was opened with, if it is still remembered and fresh.
     pub fn resolve(&self, file_object: u64, now_ms: u64) -> Option<&PathBuf> {
+        self.resolve_for_pid(file_object, 0, now_ms)
+    }
+
+    /// Path a file object was opened with when it is fresh and opened by `pid` (or when
+    /// either side is unknown / `0`).
+    pub fn resolve_for_pid(&self, file_object: u64, pid: u32, now_ms: u64) -> Option<&PathBuf> {
         self.entries
             .get(&file_object)
-            .filter(|(_, at_ms)| now_ms.saturating_sub(*at_ms) <= FILE_OBJECT_TTL_MS)
-            .map(|(path, _)| path)
+            .filter(|(_, opener_pid, at_ms)| {
+                now_ms.saturating_sub(*at_ms) <= FILE_OBJECT_TTL_MS
+                    && (*opener_pid == 0 || pid == 0 || *opener_pid == pid)
+            })
+            .map(|(path, _, _)| path)
     }
 
     /// Drops entries older than [`FILE_OBJECT_TTL_MS`].
     pub fn prune(&mut self, now_ms: u64) {
         let before = self.entries.len();
         self.entries
-            .retain(|_, (_, at_ms)| now_ms.saturating_sub(*at_ms) <= FILE_OBJECT_TTL_MS);
+            .retain(|_, (_, _, at_ms)| now_ms.saturating_sub(*at_ms) <= FILE_OBJECT_TTL_MS);
         if self.entries.len() != before {
             self.order.retain(|key| self.entries.contains_key(key));
         }
@@ -608,7 +627,9 @@ pub fn admit_to_queue(record: &EtwRecord, canaries: &CanaryFileObjects) -> bool 
                 record.fields.file_object,
                 record.fields.file_name.as_deref(),
             ) {
-                if canary::is_canary_path(Path::new(name)) {
+                if canary::is_canary_path(Path::new(name))
+                    || blackwall_core::read_canary::is_read_canary_path(Path::new(name))
+                {
                     canaries.note(object);
                 }
             }
@@ -955,10 +976,59 @@ impl RecoveryDisable {
 /// and rejects the harmless neighbours (`vssadmin list shadows`, `vssadmin resize
 /// shadowstorage`, `bcdedit /enum`, `bcdedit /set {default} recoveryenabled Yes`,
 /// `wbadmin start backup`).
+/// CLI tools, searchers, build tools, and editors whose arguments routinely *quote*
+/// recovery-disable strings without executing them (e.g. `git commit -m "..."`, `rg "..."`).
+const NON_EXEC_COMMAND_HOSTS: &[&str] = &[
+    "git",
+    "git.exe",
+    "gh",
+    "gh.exe",
+    "rg",
+    "rg.exe",
+    "ripgrep",
+    "grep",
+    "grep.exe",
+    "egrep",
+    "fgrep",
+    "findstr",
+    "findstr.exe",
+    "cargo",
+    "cargo.exe",
+    "rustc",
+    "rustc.exe",
+    "rustfmt",
+    "rustfmt.exe",
+    "clippy-driver",
+    "clippy-driver.exe",
+    "notepad",
+    "notepad.exe",
+    "notepad++",
+    "notepad++.exe",
+    "code",
+    "code.exe",
+    "cursor",
+    "cursor.exe",
+    "antigravity",
+    "antigravity.exe",
+    "less",
+    "more",
+    "head",
+    "tail",
+    "diff",
+    "fc",
+    "sort",
+    "wc",
+];
+
 pub fn detect_recovery_disable(command_line: &str) -> Option<RecoveryDisable> {
     let tokens = tokenize(command_line);
     if tokens.is_empty() {
         return None;
+    }
+    if let Some(host) = binary_name(&tokens[0]) {
+        if NON_EXEC_COMMAND_HOSTS.contains(&host) {
+            return None;
+        }
     }
 
     for (index, token) in tokens.iter().enumerate() {
@@ -1243,7 +1313,8 @@ impl EtwProcessor {
                 // Keep the object table fresh; it is the only link from `Write` to a name.
                 if *op == FileOp::Create {
                     if let (Some(object), Some(path)) = (file_object, path) {
-                        self.tracker.insert(*object, path.clone(), now_ms);
+                        self.tracker
+                            .insert_for_pid(*object, *pid, path.clone(), now_ms);
                         // A mock/legacy field that asks for write access is the moment a
                         // writer announces itself (KH-197: a real Create's `CreateOptions`
                         // has no DesiredAccess bits, so on Windows this comes from `Write`
@@ -1258,7 +1329,9 @@ impl EtwProcessor {
                     }
                 }
                 let resolved = path.clone().or_else(|| {
-                    file_object.and_then(|object| self.tracker.resolve(object, now_ms).cloned())
+                    file_object.and_then(|object| {
+                        self.tracker.resolve_for_pid(object, *pid, now_ms).cloned()
+                    })
                 });
                 let Some(resolved) = resolved else {
                     return EtwOutcome::Ignored("unnamed_file_event");
@@ -2775,5 +2848,75 @@ mod tests {
         assert!(!took_over);
         assert_eq!(stops, 1, "one takeover attempt per start, never a loop");
         assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn cross_pid_recycled_file_object_is_rejected_without_close() {
+        let attributor = Arc::new(FileAttributor::new());
+        let recent = Arc::new(RecentProcessTable::new());
+        let mut processor = EtwProcessor::new(attributor, recent);
+
+        let create = etw_record(
+            EtwProvider::KernelFile,
+            FILE_CREATE_ID,
+            1001,
+            RawFields {
+                file_name: Some(r"C:\Users\me\Documents\!00_bw_canary_01.docx".to_string()),
+                file_object: Some(0xDEAD_BEEF),
+                ..RawFields::default()
+            },
+        );
+        processor.on_record(&create, 1_000);
+
+        // A different PID reuses the same FileObject address before Close arrives.
+        let cross_write = etw_record(
+            EtwProvider::KernelFile,
+            FILE_WRITE_ID,
+            2002,
+            RawFields {
+                file_object: Some(0xDEAD_BEEF),
+                ..RawFields::default()
+            },
+        );
+        assert_eq!(
+            processor.on_record(&cross_write, 1_005),
+            EtwOutcome::Ignored("unnamed_file_event")
+        );
+
+        // The original opener PID still resolves.
+        let own_write = etw_record(
+            EtwProvider::KernelFile,
+            FILE_WRITE_ID,
+            1001,
+            RawFields {
+                file_object: Some(0xDEAD_BEEF),
+                ..RawFields::default()
+            },
+        );
+        assert!(matches!(
+            processor.on_record(&own_write, 1_010),
+            EtwOutcome::CanaryTouched { pid: 1001, .. }
+        ));
+    }
+
+    #[test]
+    fn non_exec_cli_hosts_quoting_recovery_strings_are_not_flagged() {
+        for benign in [
+            r#"git commit -m "fix vssadmin delete shadows /all false positive""#,
+            r#"rg "wbadmin delete catalog" crates/"#,
+            r#"findstr "bcdedit /set {default} recoveryenabled no" docs\PROGRESS.md"#,
+            r#"cargo test -- "wmic shadowcopy delete""#,
+            r#"code.exe notes.md"#,
+        ] {
+            assert_eq!(detect_recovery_disable(benign), None, "{benign}");
+        }
+        assert_eq!(
+            detect_recovery_disable(r#"cmd.exe /c "vssadmin delete shadows /all /quiet""#),
+            Some(RecoveryDisable::VssadminDeleteShadows)
+        );
+        assert_eq!(
+            detect_recovery_disable(r#"powershell.exe -Command "wbadmin delete catalog -quiet""#),
+            Some(RecoveryDisable::WbadminDeleteCatalog)
+        );
     }
 }

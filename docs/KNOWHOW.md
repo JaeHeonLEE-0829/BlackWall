@@ -225,6 +225,10 @@
 | [KH-203](#kh-203-동결-실패--wfp-차단-단독도-격리-상태로-기록하고-해제-버튼을-열어라--fully_frozen만으로-산출물을-가르지-마라) | 동결 실패 + WFP 차단 단독도 격리 상태로 기록하고 해제 버튼을 열어라 — `fully_frozen`만으로 산출물을 가르지 마라 | `crates/blackwall-core/src/pipeline.rs`, `crates/blackwall-svc/src/runtime.rs`, `crates/blackwall-core/src/ipc.rs`, `crates/blackwall-tray/src/{model.rs,dashboard/overview.rs}` | `#windows-api` `#wfp` `#ui` | 2026-12-21 |
 | [KH-204](#kh-204-powershell-51에서-receive-job--wait은--timeout을-무시한다--스모크의-sink-job-을-먼저-stop-job하고-받아라) | PowerShell 5.1에서 `Receive-Job -Wait`은 `-Timeout`을 무시한다 — 스모크의 sink job을 먼저 `Stop-Job`하고 받아라 | `scripts/ci-smoke-windows.ps1` | `#tooling` `#vm-test` | 2026-12-21 |
 | [KH-205](#kh-205-비승격-트레이대시보드의-제어-액션은-같은-바이너리를-runas-one-shot으로-재진입시켜라--elevation_required-거부는-클라이언트-책임) | 비승격 트레이·대시보드의 제어 액션은 같은 바이너리를 `runas` one-shot으로 재진입시켜라 — `elevation_required` 거부는 클라이언트 책임 | `crates/blackwall-tray/src/{elevate.rs,main.rs,tray_win.rs,dashboard.rs,dashboard/run.rs}` | `#windows-api` `#ui` `#security` | 2026-12-21 |
+| [KH-206](#kh-206-exfil-gate-2는-사설cgnatulaudp-로컬-주소를-외부로-보지-말고-소켓-소유자-제외와-critical-이후-차단을-지켜라) | Exfil Gate 2는 사설·CGNAT·ULA·UDP 로컬 주소를 외부로 보지 말고, 소켓 소유자 제외와 Critical 이후 차단을 지켜라 | `crates/blackwall-core/src/exfil.rs`, `crates/blackwall-svc/src/{sockets,runtime}.rs` | `#wfp` `#security` `#windows-api` | 2026-12-22 |
+| [KH-207](#kh-207-호출자-image만으로-서명제외를-판정하지-말고-os-해소-경로에서-다시-검사하라--wfp-appid-시스템-가드) | 호출자 `image`만으로 서명·제외를 판정하지 말고 OS 해소 경로에서 다시 검사하라 — WFP `AppId` 시스템 가드 | `crates/blackwall-svc/src/{runtime,main,whitelist,exclusions,freezer,wfp}.rs` | `#security` `#wfp` `#windows-api` | 2026-12-22 |
+| [KH-208](#kh-208-헤더-파괴리네임-버스트신뢰-경계는-실사용-포맷과-원자적-저장을-먼저-걸러라) | 헤더 파괴·리네임 버스트·신뢰 경계는 실사용 포맷(벤나인 매직)·원자적 저장(`.tmp`)·설치된 IDE/터미널을 먼저 걸러라 | `crates/blackwall-core/src/{high_entropy,lineage}.rs` | `#security` `#rust` | 2026-12-22 |
+| [KH-209](#kh-209-etw-fileobject-pid-결속비실행-cli-호스트-제외와-워처-filetime약한-귀속-캐시-수정) | ETW `FileObject` PID 결속·비실행 CLI 호스트 제외와 워처 `FILETIME`·약한 귀속 캐시 수정 | `crates/blackwall-svc/src/{etw,watcher,main}.rs` | `#etw` `#windows-api` `#security` | 2026-12-22 |
 
 ---
 
@@ -3076,3 +3080,51 @@
   - `dashboard.rs`: 응답 버튼이 UI 스레드에서 `crate::send`를 동기 호출하던 것을 `ActionJob`(워커 스레드 + mpsc, `AllowlistJob`과 같은 모양)으로 옮겼다 — UAC 대기 중에도 창이 멈추지 않는다. 결과 문장은 `footer`/`last_action`에 남고, 수락 또는 실패면 상태를 새로 읽는다. `tray_win.rs`도 메뉴 클릭을 워커 스레드로 보내고 루프가 `try_recv`로 결과를 회수한다(한 번에 한 조치만).
   - 회귀 테스트: `action_plan` 승격=`Direct`(runas 없음)/비승격=`Elevated`(정확한 인자·`--out`), 4종 액션의 인자, 생성된 인자를 `options::parse`가 그대로 받는지, 보고서 파싱(Accepted/Refused/unknown/손상), `action_outcome`의 승격 자식 성공·취소·시간 초과·거부, 취소 안내가 실패로 분류되지 않음.
 - **재발 방지 주의사항**: 서비스의 `elevation_required` 거부를 제거하지 마라 — 그건 보안 경계다. 새 제어 액션을 추가하면 `options::build_action`·`elevate::action_args`·`dashboard`/`tray_win` 경로를 함께 늘려야 한다. 자식에게는 콘솔이 없으므로 결과는 반드시 `--out`에 남겨야 하고, 부모는 링크를 따라가지 않고 상한을 두고 읽는다. `tray_program()`은 `current_exe`의 형제 `blackwall-tray(.exe)`를 우선한다(테스트 바이너리에서도 실제 트레이를 찾는다).
+
+### [KH-206] Exfil Gate 2는 사설·CGNAT·ULA·UDP 로컬 주소를 외부로 보지 말고, 소켓 소유자 제외와 Critical 이후 차단을 지켜라
+
+- **작성일**: 2026-12-22
+- **관련 크레이트/파일**: `crates/blackwall-core/src/exfil.rs`, `crates/blackwall-svc/src/{sockets.rs,runtime.rs}`
+- **태그**: `#wfp` `#security` `#windows-api`
+- **상황 / 증상**: ① `is_public_v4`가 RFC 1918(`10/8`, `172.16/12`, `192.168/16`), CGNAT(`100.64/10`), 벤치마크(`198.18/15`), `0/8`, `240/4`를 외부 주소로 취급했고 `is_public_v6`는 ULA(`fc00::/7`)를 통과시켰다. ② `sockets.rs`가 `UDP_TABLE_OWNER_PID`에 원격 주소가 없는데 로컬 주소를 `remote`에 채워 넣고 있어, 공인 IP가 붙은 호스트에서는 자기 자신 IP를 WFP로 차단할 위험이 있었다. ③ `disconnect_external`이 사설망 연결을 건너뛰지 않았다. ④ `evaluate_exfil_group`이 보호/동결/격리/서명/제외 PID 검사 없이, 그리고 `Severity::Critical` 확인 **전에** `disconnect_external`·`block_remote_endpoint`를 호출하고, 발동 뒤에도 suspect 슬롯을 지우지 않았다.
+- **검증된 해결책**:
+  - `exfil.rs`: `is_public_v4`에서 `is_private()`, `0/8`, `100.64/10`, `198.18/15`, `240/4` 제외, `is_public_v6`에서 `fc00::/7` 제외. `ExfilReadTracker::clear_group(group)` 추가.
+  - `sockets.rs`: `UDP_TABLE_OWNER_PID` 조회 블록과 미사용 UDP 헬퍼 제거(TCP v4/v6 ESTABLISHED·SYN_SENT만 보고). `disconnect_external`은 `!is_public_v4(remote)`일 때 건너뛴다.
+  - `runtime.rs::evaluate_exfil_group`: 보호/동결/격리/동일 이미지 `handled`/서명/제외 PID를 건너뛰고, `ExfilOutboundConfirmed` + `with_group_total`이 `Severity::Critical`일 때만 `exfil.clear_group` 후 `disconnect_external` → `block_remote_endpoint` → `respond_critical` 실행.
+- **재발 방지 주의사항**: 원격 피어를 모르는 API(UDP owner-PID 테이블 등)의 로컬 주소를 절대 `remote` 필드에 채우지 마라. 네트워크 차단/세션 절단은 반드시 `Severity::Critical` 확정과 소유자 제외 검사 **뒤**에 실행한다.
+
+### [KH-207] 호출자 `image`만으로 서명·제외를 판정하지 말고 OS 해소 경로에서 다시 검사하라 — WFP `AppId` 시스템 가드
+
+- **작성일**: 2026-12-22
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/{runtime.rs,main.rs,whitelist.rs,exclusions.rs,freezer.rs,wfp.rs}`
+- **태그**: `#security` `#wfp` `#windows-api`
+- **상황 / 증상**: ① `note_file_activity`가 리네임된 **문서 경로**를 `image`로 넘겼고, `main.rs`의 미니필터 드레인도 `ReadCanaryAccess`/`VolumeTamper`에 데이터 파일 경로를 `image`로 넘겼다. ② `score_and_respond`는 호출자가 준 `image`에만 `filter.skip_reason`을 돌려 빈 경로(`""`)나 데이터 경로가 들어오면 OS에서 해소된 서명/허용 목록 바이너리도 Fast-Path를 우회해 오탐 동결됐다. ③ `on_file_event`는 `protected_roots`가 설정돼도 범위 밖 카나리 이벤트를 무시하지 않았다. ④ `exclusions.rs`/`whitelist.rs`가 `\Device\HarddiskVolume...` NT 경로를 `dos_path`로 변환하지 않았다. ⑤ `exclusions.rs::is_security_root`가 Defender 경로만 허용해 서드파티 백신 목록이 사실상 죽은 코드였고, `freezer.rs::snapshot_rows`가 조회 실패 시 가짜 `C:\unknown\<name>.exe`를 만들었으며, `wfp.rs::block_process`가 빈 경로나 시스템 바이너리 `AppId` 차단을 거부하지 않았다.
+- **검증된 해결책**:
+  - `runtime.rs`: `score_and_respond`가 `dos_path` 정규화 뒤 OS 해소 `root.image_path`가 비어 있지 않고 `caller_image`와 다르면 `filter.skip_reason`과 `exclusion_for`를 재검사. `note_file_activity`와 `main.rs` 미니필터 드레인(`ReadCanaryAccess`/`VolumeTamper`)은 `Path::new("")` 전달. `on_file_event`는 `protected_roots`가 비어 있지 않으면 범위 밖 카나리를 `outside_protected_roots`로 무시. `image_for`는 production Windows에서 단일 `OpenProcess`(`freezer::process_image`)를 우선 사용(`#[cfg(all(windows, not(test)))]`로 테스트의 Mock 격리 유지).
+  - `whitelist.rs`/`exclusions.rs`/`main.rs`(`handle_etw_outcome`): 모든 이미지 분류·해시·서명·허용 목록 진입점에서 `dos_path` 변환. `exclusions.rs`는 OS 프로세스 14종, 국내/외 백신(`V3Svc.exe`, `ASDSvc.exe`, `AYSvc.exe`, `AYAgent.exe`) 및 `Program Files`/`ProgramData` 기반 `is_security_root`, 국내/외 클라우드 동기화(`MYBOX`, `SynologyDrive`, `MEGAsync`, `Box`) 추가.
+  - `freezer.rs`: 조회 실패 폴백을 `PathBuf::new()`로 교체. `wfp.rs`: `is_safe_app_id_target`으로 빈 경로·시스템 바이너리(`powershell.exe`, `curl.exe`, `svchost.exe` 등) 전역 `AppId` 차단 거부.
+- **재발 방지 주의사항**: 이벤트 경로(문서/카나리)를 절대 프로세스 `image` 인자에 넣지 마라. 호출자 입력이 비어 있을 수 있으므로 서명·제외 검사의 최종 게이트는 항상 OS 해소 이미지여야 한다.
+
+### [KH-208] 헤더 파괴·리네임 버스트·신뢰 경계는 실사용 포맷(벤나인 매직)·원자적 저장(`.tmp`)·설치된 IDE/터미널을 먼저 걸러라
+
+- **작성일**: 2026-12-22
+- **관련 크레이트/파일**: `crates/blackwall-core/src/{high_entropy.rs,lineage.rs}`, `crates/blackwall-svc/src/runtime.rs`
+- **태그**: `#security` `#rust`
+- **상황 / 증상**: ① `BENIGN_CONTAINERS`에 DB(`.sqlite`, `.ldb`, `.parquet`), AI 모델(`.gguf`, `.safetensors`, `.onnx`), 게임 에셋(`.wz`, `.pak`, `.vpk`, `.assets`), 한글 문서(`.hwp`, `.hwpx`), 폰트(`.woff2`, `.ttf`), 부분 다운로드(`.crdownload`, `.part`)가 빠져 고엔트로피 쓰기가 오탐됐다. ② 원자적 저장(`.tmp`→`.txt`)과 동일 확장자 리네임(`a.txt`→`b.TXT`)이 리네임 버스트에 누적됐다. ③ `HeaderDestructionGuard`가 PNG→JPEG/WebP/ZSTD 등 정상 포맷 변환을 헤더 파괴로 오탐할 수 있었고, `Safetensors`는 offset 8의 `{`만 확인해 랜덤 바이트가 우연히 매치(1/256)될 수 있었다. ④ `note_file_write_event`가 서명/제외 작성자와 4 KiB 미만으로 줄어든 파일을 거르지 않았다. ⑤ `lineage.rs`의 설치형 호스트가 `Code.exe`뿐이라 Cursor/Antigravity/Visual Studio/JetBrains/WindowsTerminal(`WindowsApps`) 등 개발 환경 프로세스가 신뢰 경계로 인정되지 않았다.
+- **검증된 해결책**:
+  - `high_entropy.rs`: 실사용 컨테이너 확장자 대폭 보강(`.bin`은 기존 테스트 계약을 위해 의도적 제외), `is_temp_extension` 기반 `atomic_save_rename` 및 `same_extension_rename` 무시, `Safetensors` offset 9 JSON 문자/공백 검사, `has_benign_magic`으로 정상 포맷 간 전환 무시.
+  - `runtime.rs::note_file_write_event`: `image_for`로 서명/제외 작성자를 즉시 제외·`forget`하고, 재검증 전 파일 존재·크기(`>= 4 KiB`) 재확인.
+  - `lineage.rs`: `TRUST_BOUNDARY_IMAGES`에 셸/보안 프로세스 7종 추가, `INSTALLED_HOST_IMAGES` + `is_installed_app_dir`(`Program Files`, `Program Files (x86)`, `AppData\Local\Programs`, JetBrains Toolbox)로 스푸핑(`%TEMP%`, `Public`)은 차단하면서 정상 IDE/터미널만 신뢰 경계로 보호.
+- **재발 방지 주의사항**: 확장자 허용 목록에 `.bin`을 넣지 마라(`an_unknown_extension_is_scored_once_per_window` 계약). 신뢰 경계 확장은 반드시 이름 + 공식 설치 경로 이중 조건을 유지한다.
+
+### [KH-209] ETW `FileObject` PID 결속·비실행 CLI 호스트 제외와 워처 `FILETIME`·약한 귀속 캐시 수정
+
+- **작성일**: 2026-12-22
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/{etw.rs,watcher.rs,main.rs}`
+- **태그**: `#etw` `#windows-api` `#security`
+- **상황 / 증상**: ① `Close` 이벤트가 큐 드롭으로 유실되거나 처리 전이면 다른 PID가 재활용된 `FileObject` 주소로 쓰기를 했을 때 이전 PID의 카나리 경로로 오귀속됐다. ② `admit_to_queue`가 Read-Canary 경로를 추적하지 않았다. ③ `detect_recovery_disable`이 `git commit -m "vssadmin delete shadows /all"`이나 `rg "wbadmin delete catalog"`처럼 문자열을 인용만 하는 비실행 CLI까지 탐지(+80)했다. ④ `watcher.rs::imp::describe_process`가 Windows `FILETIME`(1601 에포크)에서 Unix 에포크(`116_444_736_000_000_000`)를 빼지 않아 모든 프로세스의 나이가 0처럼 계산됐다. ⑤ `Correlator::attribute`가 약한 추정(`io_counter_delta`, `recent_process`)도 2초 캐시에 넣어 두 번째 폴이 같은 추정을 반복해 `WeakAttributionGate`를 통과할 위험이 있었다. ⑥ `start_watching`이 `FILE_NOTIFY_CHANGE_ATTRIBUTES`로 속성 변경만에도 반응했고, `WeakAttributionGate`를 거치지 않고 `event.pid`를 바로 채웠다. ⑦ `main.rs`의 워처 루프는 `FileAction::Modified` 카나리 이벤트에 `canary_guard::is_pristine_decoy` 이중 가드를 적용하지 않았다.
+- **검증된 해결책**:
+  - `etw.rs`: `FileObjectTracker`에 `opener_pid`를 저장(`insert_for_pid`/`resolve_for_pid`, 서로 다른 non-zero PID면 거부). `admit_to_queue`에 `read_canary::is_read_canary_path` 포함. `detect_recovery_disable`이 `NON_EXEC_COMMAND_HOSTS`(`git`, `gh`, `rg`, `grep`, `findstr`, `cargo`, `rustc`, `code`, `cursor`, `antigravity` 등)로 시작하는 명령줄을 무시.
+  - `watcher.rs`: `filetime_100ns_to_unix_ms`로 에포크 오프셋 차감 및 단위 테스트 고정. `Correlator::attribute`는 `is_conclusive_attribution(method)`일 때만 `self.recent` 캐시. `SYSTEM_IMAGE_NAMES` 보강 + `recent_non_system_processes`에 `ExclusionTable` 적용. `start_watching`에서 `FILE_NOTIFY_CHANGE_ATTRIBUTES` 제거 및 `WeakAttributionGate` 적용(`canary_weak_attribution action=withheld`).
+  - `main.rs`: 워처 `FileAction::Modified` 카나리 이벤트에도 `canary_guard::is_pristine_decoy` 이중 가드 적용(`watcher_canary_write_unconfirmed`).
+- **재발 방지 주의사항**: Windows `FILETIME`을 Unix ms로 바꿀 때는 항상 `116_444_736_000_000_000`을 빼고 `saturating_sub` 후 `10_000`으로 나눠라. 약한 귀속 결과는 절대 버스트 캐시에 넣지 마라.

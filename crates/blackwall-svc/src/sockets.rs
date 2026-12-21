@@ -1,19 +1,18 @@
 //! Phase 4 (Task 4-3): the OS socket table for the exfiltration gate.
 //!
-//! * [`SocketInspector::active_remote`] answers "which active outbound endpoints does this PID
-//!   own?" from `GetExtendedTcpTable(TCP_TABLE_OWNER_PID_ALL)` and
-//!   `GetExtendedUdpTable(UDP_TABLE_OWNER_PID)` for IPv4 and IPv6.
+//! * [`SocketInspector::active_remote`] answers "which active outbound TCP endpoints does this
+//!   PID own?" from `GetExtendedTcpTable(TCP_TABLE_OWNER_PID_ALL)` for IPv4 and IPv6.
 //! * [`SocketInspector::disconnect_external`] cuts the active external IPv4 TCP sessions with
 //!   `SetTcpEntry(MIB_TCP_STATE_DELETE_TCB = 12)` — the zero-priority step that stops an open
 //!   exfiltration stream on the spot, before the WFP remote-IP block and the 2-pass freeze.
 //!
 //! UDP note: the owner-PID UDP table (`UDP_TABLE_OWNER_PID`) has **no remote address** — only
-//! the local endpoint and PID. A UDP socket bound to a concrete non-loopback address is
-//! therefore reported as an active outbound endpoint whose `remote` is that local address;
-//! wildcard-bound (`0.0.0.0` / `::`) sockets are excluded (they have not sent anywhere).
+//! the local endpoint and PID. Reporting the local address as if it were a remote peer could
+//! cause a WFP block against the host's own IP, so UDP rows are intentionally omitted here.
 //!
 //! Everything here is read-only against the OS except `SetTcpEntry`, which only closes
-//! connections owned by the suspect tree. Off Windows the inspector sees no sockets.
+//! public external connections owned by the suspect tree. Off Windows the inspector sees no
+//! sockets.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -40,14 +39,12 @@ mod imp {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::ptr;
 
-    use blackwall_core::exfil::{is_public_v4, is_public_v6, SocketEndpoint};
+    use blackwall_core::exfil::{is_public_v4, SocketEndpoint};
     use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
     use windows::Win32::NetworkManagement::IpHelper::{
-        GetExtendedTcpTable, GetExtendedUdpTable, SetTcpEntry, MIB_TCP6ROW_OWNER_PID,
-        MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_LH, MIB_TCPROW_LH_0, MIB_TCPROW_OWNER_PID,
-        MIB_TCPTABLE_OWNER_PID, MIB_TCP_STATE_DELETE_TCB, MIB_UDP6ROW_OWNER_PID,
-        MIB_UDP6TABLE_OWNER_PID, MIB_UDPROW_OWNER_PID, MIB_UDPTABLE_OWNER_PID,
-        TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
+        GetExtendedTcpTable, SetTcpEntry, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID,
+        MIB_TCPROW_LH, MIB_TCPROW_LH_0, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
+        MIB_TCP_STATE_DELETE_TCB, TCP_TABLE_OWNER_PID_ALL,
     };
 
     const AF_INET: u32 = 2;
@@ -100,33 +97,6 @@ mod imp {
         buffer
     }
 
-    fn fetch_udp(family: u32) -> Vec<u8> {
-        let mut size: u32 = 0;
-        // SAFETY: sizing call only.
-        let first =
-            unsafe { GetExtendedUdpTable(None, &mut size, false, family, UDP_TABLE_OWNER_PID, 0) };
-        if first != ERROR_INSUFFICIENT_BUFFER.0 || size == 0 || size > MAX_TABLE_BYTES {
-            return Vec::new();
-        }
-        let mut buffer = vec![0u8; size as usize];
-        // SAFETY: buffer is exactly the required size.
-        let status = unsafe {
-            GetExtendedUdpTable(
-                Some(buffer.as_mut_ptr().cast::<c_void>()),
-                &mut size,
-                false,
-                family,
-                UDP_TABLE_OWNER_PID,
-                0,
-            )
-        };
-        if status != 0 {
-            return Vec::new();
-        }
-        buffer.truncate(size as usize);
-        buffer
-    }
-
     fn tcp_v4_rows() -> Vec<MIB_TCPROW_OWNER_PID> {
         let buffer = fetch_tcp(AF_INET);
         if buffer.len() < size_of::<u32>() {
@@ -169,48 +139,6 @@ mod imp {
             .collect()
     }
 
-    fn udp_v4_rows() -> Vec<MIB_UDPROW_OWNER_PID> {
-        let buffer = fetch_udp(AF_INET);
-        if buffer.len() < size_of::<u32>() {
-            return Vec::new();
-        }
-        let table = buffer.as_ptr() as *const MIB_UDPTABLE_OWNER_PID;
-        // SAFETY: filled by iphlpapi as MIB_UDPTABLE_OWNER_PID.
-        let count = unsafe { (*table).dwNumEntries as usize };
-        let base = buffer.as_ptr() as usize + 4;
-        let stride = size_of::<MIB_UDPROW_OWNER_PID>();
-        let max = (buffer.len().saturating_sub(4)) / stride;
-        (0..count.min(max))
-            .map(|index| {
-                // SAFETY: within the buffer.
-                unsafe {
-                    ptr::read_unaligned((base + index * stride) as *const MIB_UDPROW_OWNER_PID)
-                }
-            })
-            .collect()
-    }
-
-    fn udp_v6_rows() -> Vec<MIB_UDP6ROW_OWNER_PID> {
-        let buffer = fetch_udp(AF_INET6);
-        if buffer.len() < size_of::<u32>() {
-            return Vec::new();
-        }
-        let table = buffer.as_ptr() as *const MIB_UDP6TABLE_OWNER_PID;
-        // SAFETY: filled by iphlpapi as MIB_UDP6TABLE_OWNER_PID.
-        let count = unsafe { (*table).dwNumEntries as usize };
-        let base = buffer.as_ptr() as usize + 4;
-        let stride = size_of::<MIB_UDP6ROW_OWNER_PID>();
-        let max = (buffer.len().saturating_sub(4)) / stride;
-        (0..count.min(max))
-            .map(|index| {
-                // SAFETY: within the buffer.
-                unsafe {
-                    ptr::read_unaligned((base + index * stride) as *const MIB_UDP6ROW_OWNER_PID)
-                }
-            })
-            .collect()
-    }
-
     pub fn active_remote(pid: u32) -> Vec<SocketEndpoint> {
         let mut endpoints = Vec::new();
         for row in tcp_v4_rows() {
@@ -243,34 +171,6 @@ mod imp {
                 active_outbound: true,
             });
         }
-        for row in udp_v4_rows() {
-            if row.dwOwningPid != pid {
-                continue;
-            }
-            let local = v4_from_u32(row.dwLocalAddr);
-            if !local.is_unspecified() && !local.is_loopback() {
-                endpoints.push(SocketEndpoint {
-                    pid,
-                    remote: IpAddr::V4(local),
-                    remote_port: port(row.dwLocalPort),
-                    active_outbound: is_public_v4(local),
-                });
-            }
-        }
-        for row in udp_v6_rows() {
-            if row.dwOwningPid != pid {
-                continue;
-            }
-            let local = Ipv6Addr::from(row.ucLocalAddr);
-            if !local.is_unspecified() && !local.is_loopback() {
-                endpoints.push(SocketEndpoint {
-                    pid,
-                    remote: IpAddr::V6(local),
-                    remote_port: port(row.dwLocalPort),
-                    active_outbound: is_public_v6(local),
-                });
-            }
-        }
         endpoints
     }
 
@@ -287,7 +187,7 @@ mod imp {
                 continue;
             }
             let remote = v4_from_u32(row.dwRemoteAddr);
-            if remote.is_loopback() || remote.is_unspecified() || remote.is_link_local() {
+            if !is_public_v4(remote) {
                 continue;
             }
             let entry = MIB_TCPROW_LH {

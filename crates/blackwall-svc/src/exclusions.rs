@@ -110,6 +110,20 @@ const OS_IMAGES: &[&str] = &[
     "sppsvc.exe",
     "vssvc.exe",
     "compattelrunner.exe",
+    "searchapp.exe",
+    "searchhost.exe",
+    "applicationframehost.exe",
+    "prevhost.exe",
+    "consent.exe",
+    "werfault.exe",
+    "wermgr.exe",
+    "cleanmgr.exe",
+    "defrag.exe",
+    "dism.exe",
+    "dismhost.exe",
+    "smartscreen.exe",
+    "securityhealthservice.exe",
+    "securityhealthsystray.exe",
 ];
 
 /// Anti-virus engines and their helpers. Freezing these is worse than the ransomware: the
@@ -131,6 +145,10 @@ const SECURITY_IMAGES: &[&str] = &[
     "bdagent.exe",
     "ccsvchst.exe",
     "sophoshealth.exe",
+    "v3svc.exe",
+    "asdsvc.exe",
+    "aysvc.exe",
+    "ayagent.exe",
 ];
 
 /// Cloud-sync clients: reading, renaming and rewriting the user's files *is* their protocol.
@@ -145,6 +163,12 @@ const CLOUD_SYNC_IMAGES: &[&str] = &[
     "icloudservices.exe",
     "nextcloud.exe",
     "pcloud.exe",
+    "mybox.exe",
+    "ndrive.exe",
+    "synologydrive.exe",
+    "cloud-drive-daemon.exe",
+    "megasync.exe",
+    "box.exe",
 ];
 
 /// Riot Vanguard's user-mode half. Only this vendor is listed because only its install
@@ -185,7 +209,8 @@ impl ExclusionTable {
 
     /// Classifies `image`; `None` means "the process may be frozen".
     pub fn classify(&self, image: &Path) -> Option<Exclusion> {
-        let normalized = normalize(image);
+        let translated = crate::runtime::dos_path(image);
+        let normalized = normalize(&translated);
         // The file name is taken from the *normalised text*, not from `Path::file_name`:
         // this table is unit-tested on Linux, where `C:\Windows\System32\svchost.exe` is a
         // single path component and `file_name()` returns the whole string (KH-030).
@@ -284,7 +309,8 @@ const INSTALLER_IMAGES: &[&str] = &["msiexec.exe"];
 /// The directory check is the same anti-spoof rule as everywhere else in this table:
 /// `C:\Users\Public\msiexec.exe` is not the installer.
 pub fn is_installer_image(image: &Path) -> bool {
-    let normalized = normalize(image);
+    let translated = crate::runtime::dos_path(image);
+    let normalized = normalize(&translated);
     let Some(name) = normalized.rsplit('/').next() else {
         return false;
     };
@@ -299,9 +325,39 @@ fn is_anti_cheat_root(normalized: &str) -> bool {
 
 /// `true` when the path is inside Defender's or another AV vendor's install folder.
 fn is_security_root(normalized: &str) -> bool {
-    normalized.contains("/windows defender/")
+    if normalized.contains("/windows defender/")
         || normalized.contains("/microsoft security client/")
         || normalized.contains("/program files/windows defender")
+    {
+        return true;
+    }
+    let under_install_root = normalized.contains("/program files/")
+        || normalized.contains("/program files (x86)/")
+        || normalized.contains("/programdata/");
+    if !under_install_root {
+        return false;
+    }
+    let mut parts: Vec<&str> = normalized.split('/').collect();
+    parts.pop();
+    parts.iter().any(|part| {
+        matches!(
+            *part,
+            "kaspersky"
+                | "avast"
+                | "avira"
+                | "eset"
+                | "mcafee"
+                | "bitdefender"
+                | "norton"
+                | "symantec"
+                | "sophos"
+                | "ahnlab"
+                | "estsoft"
+        ) || part.contains("kaspersky")
+            || part.contains("bitdefender")
+            || part.contains("ahnlab")
+            || part.contains("estsoft")
+    })
 }
 
 /// `true` when the path is a cloud-sync client's install folder.
@@ -318,7 +374,17 @@ fn is_cloud_sync_root(normalized: &str) -> bool {
         part.contains("onedrive")
             || matches!(
                 *part,
-                "dropbox" | "icloud" | "nextcloud" | "pcloud" | "google drive"
+                "dropbox"
+                    | "icloud"
+                    | "nextcloud"
+                    | "pcloud"
+                    | "google drive"
+                    | "mybox"
+                    | "naver"
+                    | "synology"
+                    | "synologydrive"
+                    | "megasync"
+                    | "box"
             )
     })
 }
@@ -496,5 +562,52 @@ mod tests {
     fn the_default_table_uses_this_process_as_the_own_directory() {
         let table = ExclusionTable::for_this_process();
         assert!(table.own_dir.is_some() || cfg!(not(windows)));
+    }
+
+    #[test]
+    fn extra_os_third_party_av_and_korean_cloud_sync_exclusions_respect_install_roots() {
+        let table = table();
+        for path in [
+            r"C:\Windows\System32\smartscreen.exe",
+            r"C:\Windows\SystemApps\Microsoft.Windows.Search_cw5n1h2txyewy\SearchApp.exe",
+            r"C:\Windows\System32\prevhost.exe",
+        ] {
+            assert_eq!(
+                table.classify(Path::new(path)),
+                Some(Exclusion::OperatingSystem),
+                "{path}"
+            );
+        }
+        for path in [
+            r"C:\Program Files\ESET\ESET Security\ekrn.exe",
+            r"C:\Program Files\AhnLab\V3Lite\V3Svc.exe",
+            r"C:\Program Files (x86)\ESTsoft\ALYac\AYAgent.exe",
+            r"C:\Program Files (x86)\Kaspersky Lab\Kaspersky 21.18\avp.exe",
+        ] {
+            assert_eq!(
+                table.classify(Path::new(path)),
+                Some(Exclusion::SecurityProduct),
+                "{path}"
+            );
+        }
+        for path in [
+            r"C:\Program Files\Naver\MYBOX\MyBox.exe",
+            r"C:\Users\me\AppData\Local\SynologyDrive\SynologyDrive.app\bin\cloud-drive-daemon.exe",
+            r"C:\Program Files\Synology\SynologyDrive\SynologyDrive.exe",
+        ] {
+            assert_eq!(
+                table.classify(Path::new(path)),
+                Some(Exclusion::CloudSync),
+                "{path}"
+            );
+        }
+        for spoofed in [
+            r"C:\Users\Public\ekrn.exe",
+            r"C:\Users\me\Downloads\mybox.exe",
+            r"C:\Temp\V3Svc.exe",
+            r"C:\Temp\smartscreen.exe",
+        ] {
+            assert_eq!(table.classify(Path::new(spoofed)), None, "{spoofed}");
+        }
     }
 }

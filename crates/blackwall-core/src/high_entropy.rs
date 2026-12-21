@@ -51,17 +51,182 @@ pub const MAX_TRACKED_PIDS: usize = 4_096;
 /// is skipped by the Authenticode fast path long before this table matters.
 const BENIGN_CONTAINERS: &[&str] = &[
     // archives and compressed streams
-    "zip", "zipx", "7z", "rar", "cab", "arj", "lzh", "gz", "gzip", "tgz", "bz2", "tbz", "tbz2",
-    "xz", "txz", "zst", "zstd", "lz4", "lzma", "lzo", "tar", "cpio", "iso", "img", "wim", "vhd",
+    "zip",
+    "zipx",
+    "7z",
+    "rar",
+    "cab",
+    "arj",
+    "lzh",
+    "gz",
+    "gzip",
+    "tgz",
+    "bz2",
+    "tbz",
+    "tbz2",
+    "xz",
+    "txz",
+    "zst",
+    "zstd",
+    "lz4",
+    "lzma",
+    "lzo",
+    "tar",
+    "cpio",
+    "iso",
+    "img",
+    "wim",
+    "vhd",
     "vhdx", // packaging formats that are archives underneath
-    "apk", "jar", "war", "ear", "whl", "nupkg", "msix", "appx", "vsix", "crx", "xpi", "deb", "rpm",
-    "pkg", "dmg", // office documents (OOXML and ODF are zipped XML)
-    "docx", "docm", "dotx", "xlsx", "xlsm", "xltx", "pptx", "pptm", "potx", "odt", "ods", "odp",
-    "odg", "epub", "pdf", "xps", // media
-    "jpg", "jpeg", "jpe", "png", "gif", "webp", "heic", "heif", "avif", "tif", "tiff", "bmp",
-    "psd", "raw", "cr2", "nef", "dng", "mp3", "m4a", "aac", "flac", "ogg", "opus", "wav", "mp4",
-    "m4v", "mkv", "webm", "mov", "avi", "wmv", "flv",
+    "apk",
+    "jar",
+    "war",
+    "ear",
+    "whl",
+    "nupkg",
+    "msix",
+    "appx",
+    "vsix",
+    "crx",
+    "xpi",
+    "deb",
+    "rpm",
+    "pkg",
+    "dmg", // office documents (OOXML and ODF are zipped XML)
+    "docx",
+    "docm",
+    "dotx",
+    "xlsx",
+    "xlsm",
+    "xltx",
+    "pptx",
+    "pptm",
+    "potx",
+    "odt",
+    "ods",
+    "odp",
+    "odg",
+    "epub",
+    "pdf",
+    "xps", // media
+    "jpg",
+    "jpeg",
+    "jpe",
+    "png",
+    "gif",
+    "webp",
+    "heic",
+    "heif",
+    "avif",
+    "tif",
+    "tiff",
+    "bmp",
+    "psd",
+    "raw",
+    "cr2",
+    "nef",
+    "dng",
+    "mp3",
+    "m4a",
+    "m4b",
+    "aac",
+    "flac",
+    "ogg",
+    "opus",
+    "wav",
+    "wma",
+    "aiff",
+    "mp4",
+    "m4v",
+    "mkv",
+    "webm",
+    "mov",
+    "avi",
+    "wmv",
+    "flv",
+    "ts",
+    "m2ts",
+    "3gp",
+    "svgz",
+    "jxl",
+    "exr",
+    "tga",
+    "dds",
+    // databases and columnar caches
+    "db",
+    "sqlite",
+    "sqlite3",
+    "db-wal",
+    "db-shm",
+    "ldb",
+    "sst",
+    "parquet",
+    "arrow",
+    "feather",
+    "duckdb",
+    // AI / ML weights
+    "gguf",
+    "safetensors",
+    "onnx",
+    "pt",
+    "pth",
+    "ckpt",
+    // game and engine asset packs
+    "pak",
+    "vpk",
+    "wad",
+    "wz",
+    "nx",
+    "assets",
+    "unity3d",
+    "bundle",
+    "uasset",
+    "upk",
+    "bsa",
+    "ba2",
+    // fonts, design, Korean office, installers, and browser/downloader partials
+    "woff",
+    "woff2",
+    "ttf",
+    "otf",
+    "ico",
+    "cur",
+    "ai",
+    "xcf",
+    "blend",
+    "fbx",
+    "glb",
+    "hwp",
+    "hwpx",
+    "msi",
+    "msp",
+    "crdownload",
+    "part",
+    "download",
 ];
+
+const TEMP_EXTENSIONS: &[&str] = &[
+    "tmp",
+    "temp",
+    "part",
+    "partial",
+    "crdownload",
+    "download",
+    "new",
+    "swp",
+    "swo",
+    "bak",
+    "orig",
+];
+
+/// `true` when `path` has a temporary/staging extension used for atomic-save writes.
+pub fn is_temp_extension(path: &Path) -> bool {
+    let Some(extension) = path.extension() else {
+        return false;
+    };
+    let extension = extension.to_string_lossy().to_ascii_lowercase();
+    TEMP_EXTENSIONS.contains(&extension.as_str())
+}
 
 /// `true` when a write to `path` produces high entropy *by design*.
 ///
@@ -253,6 +418,23 @@ impl WeakSignalGuard {
             return RenameVerdict::Ignored {
                 reason: "benign_target",
             };
+        }
+        if let Some(old_path) = old {
+            if is_temp_extension(old_path) && !is_temp_extension(new) {
+                return RenameVerdict::Ignored {
+                    reason: "atomic_save_rename",
+                };
+            }
+            if let (Some(old_ext), Some(new_ext)) = (old_path.extension(), new.extension()) {
+                if old_ext
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&new_ext.to_string_lossy())
+                {
+                    return RenameVerdict::Ignored {
+                        reason: "same_extension_rename",
+                    };
+                }
+            }
         }
 
         let window = self.window_for(pid, now_ms);
@@ -450,8 +632,15 @@ impl KnownMagicKind {
         if header.len() >= 9 {
             let length = u64::from_le_bytes(header[0..8].try_into().expect("8 bytes"));
             // The official Safetensors spec allows whitespace inside the JSON header (even
-            // `{ }`), so only `{` at offset 8 is required - never the two bytes `{"`.
-            if length > 0 && length <= SAFETENSORS_HEADER_MAX && header[8] == b'{' {
+            // `{ }`), so offset 8 is `{` and (when present) offset 9 must begin JSON content
+            // or whitespace rather than arbitrary binary/random bytes.
+            let valid_after_brace = header.len() < 10
+                || matches!(header[9], b'"' | b'}' | b' ' | b'\t' | b'\r' | b'\n');
+            if length > 0
+                && length <= SAFETENSORS_HEADER_MAX
+                && header[8] == b'{'
+                && valid_after_brace
+            {
                 return Some(Self::Safetensors);
             }
         }
@@ -472,6 +661,50 @@ impl KnownMagicKind {
             Self::Parquet => "parquet",
         }
     }
+}
+
+/// `true` when `header` starts with a known benign container/media/executable magic signature.
+///
+/// Used by [`HeaderDestructionGuard::check_header`] so converting a file from one legitimate
+/// format to another (e.g. PNG → JPEG/WebP, or compressing into GZIP/ZSTD) is never flagged
+/// as header destruction.
+pub fn has_benign_magic(header: &[u8]) -> bool {
+    if KnownMagicKind::from_header(header).is_some() {
+        return true;
+    }
+    if header.len() >= 2
+        && (header[0..2] == [0x1F, 0x8B] || &header[0..2] == b"BM" || &header[0..2] == b"MZ")
+    {
+        return true;
+    }
+    if header.len() >= 3 && (&header[0..3] == b"BZh" || &header[0..3] == b"ID3") {
+        return true;
+    }
+    if header.len() >= 4 {
+        let head4 = &header[0..4];
+        if head4 == [0x28, 0xB5, 0x2F, 0xFD] // ZSTD
+            || head4 == b"Rar!"
+            || head4 == b"RIFF" // WebP / WAV / AVI
+            || head4 == b"GIF8"
+            || head4 == b"OggS"
+            || head4 == b"fLaC"
+            || head4 == [0x1A, 0x45, 0xDF, 0xA3] // EBML (MKV/WebM)
+            || head4 == [0x7F, b'E', b'L', b'F']
+        {
+            return true;
+        }
+    }
+    if header.len() >= 6 && header[0..6] == [0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00] {
+        return true; // XZ
+    }
+    if header.len() >= 8
+        && (&header[4..8] == b"ftyp" // ISO BMFF (MP4/MOV/HEIC/AVIF)
+            || header[0..8] == [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1])
+    // OLE2
+    {
+        return true;
+    }
+    false
 }
 
 fn magic_cache_key(path: &Path) -> String {
@@ -649,6 +882,9 @@ impl HeaderDestructionGuard {
             return None;
         }
         self.cache.remove(path);
+        if has_benign_magic(header_4k) {
+            return None;
+        }
         if header_4k.len() < 64 {
             return None;
         }
@@ -1025,5 +1261,88 @@ mod tests {
         );
         let small = OpenMagicCache::with_capacity(2);
         assert_eq!(small.len(), 0);
+    }
+
+    #[test]
+    fn expanded_containers_and_atomic_or_same_extension_renames_are_ignored() {
+        for name in [
+            r"C:\Users\me\Documents\report.hwpx",
+            r"C:\Games\MapleStory\Data\Base.wz",
+            r"C:\Models\llama.gguf",
+            r"C:\Data\app.sqlite",
+            r"C:\Users\me\Downloads\big.crdownload",
+        ] {
+            assert!(is_benign_container(&path(name)), "{name}");
+        }
+        assert!(!is_benign_container(&path(r"C:\Users\me\Documents\a.bin")));
+
+        let mut guard = WeakSignalGuard::new();
+        for index in 0..50u32 {
+            assert_eq!(
+                guard.note_rename(
+                    Some(12),
+                    Some(&path(&format!(r"C:\Users\me\work\file{index}.tmp"))),
+                    &path(&format!(r"C:\Users\me\work\file{index}.txt")),
+                    1_000 + u64::from(index),
+                ),
+                RenameVerdict::Ignored {
+                    reason: "atomic_save_rename"
+                }
+            );
+            assert_eq!(
+                guard.note_rename(
+                    Some(12),
+                    Some(&path(&format!(r"C:\Users\me\work\old{index}.txt"))),
+                    &path(&format!(r"C:\Users\me\work\new{index}.TXT")),
+                    1_100 + u64::from(index),
+                ),
+                RenameVerdict::Ignored {
+                    reason: "same_extension_rename"
+                }
+            );
+        }
+        assert_eq!(guard.facts(12, 1_200).suspect_renames, 0);
+    }
+
+    #[test]
+    fn safetensors_offset_9_and_benign_format_transitions_do_not_false_positive() {
+        let mut bad_st = vec![0u8; 16];
+        bad_st[0..8].copy_from_slice(&17u64.to_le_bytes());
+        bad_st[8] = b'{';
+        bad_st[9] = 0xAA;
+        assert_eq!(KnownMagicKind::from_header(&bad_st), None);
+
+        let mut guard = HeaderDestructionGuard::new();
+        let img = Path::new(r"C:\Users\me\Pictures\photo.dat");
+        let random = random_bytes(123, HEADER_WINDOW_BYTES);
+        for (index, magic) in [
+            header(KnownMagicKind::Jpeg),
+            {
+                let mut webp = random.clone();
+                webp[0..4].copy_from_slice(b"RIFF");
+                webp
+            },
+            {
+                let mut zstd = random.clone();
+                zstd[0..4].copy_from_slice(&[0x28, 0xB5, 0x2F, 0xFD]);
+                zstd
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            guard.note_write_open(img, 65_536, &header(KnownMagicKind::Png));
+            let mut full = magic;
+            if full.len() < HEADER_WINDOW_BYTES {
+                full.extend_from_slice(&random[full.len()..]);
+            }
+            assert!(
+                guard.check_header(img, &full).is_none(),
+                "case {index} should not flag benign magic transition"
+            );
+        }
+        // Genuine random overwrite still fires.
+        guard.note_write_open(img, 65_536, &header(KnownMagicKind::Png));
+        assert_eq!(guard.check_header(img, &random), Some(KnownMagicKind::Png));
     }
 }

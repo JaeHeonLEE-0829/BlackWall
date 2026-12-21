@@ -390,13 +390,7 @@ mod imp {
         let mut rows = Vec::with_capacity(entries.len());
         for entry in entries {
             let (image, started_ms, created_100ns) =
-                query_process(entry.pid).unwrap_or_else(|| {
-                    (
-                        PathBuf::from(format!(r"C:\unknown\{}.exe", entry.name)),
-                        0,
-                        0,
-                    )
-                });
+                query_process(entry.pid).unwrap_or_else(|| (PathBuf::new(), 0, 0));
             rows.push(SnapshotRow {
                 pid: entry.pid,
                 parent: entry.parent,
@@ -411,7 +405,6 @@ mod imp {
     struct SnapshotEntry {
         pid: u32,
         parent: u32,
-        name: String,
     }
 
     fn snapshot_entries() -> Result<Vec<SnapshotEntry>, OsError> {
@@ -432,7 +425,6 @@ mod imp {
                 entries.push(SnapshotEntry {
                     pid: entry.th32ProcessID,
                     parent: entry.th32ParentProcessID,
-                    name: wide_to_string(&entry.szExeFile),
                 });
                 // SAFETY: same structure, called repeatedly until it fails.
                 if unsafe { Process32NextW(snapshot.0, &mut entry) }.is_err() {
@@ -576,14 +568,6 @@ mod imp {
         // SAFETY: the handle grants PROCESS_TERMINATE.
         unsafe { TerminateProcess(handle.0, 1) }
             .map_err(|err| OsError::new("TerminateProcess", format!("{pid}: {err}")))
-    }
-
-    fn wide_to_string(buffer: &[u16]) -> String {
-        let end = buffer
-            .iter()
-            .position(|value| *value == 0)
-            .unwrap_or(buffer.len());
-        String::from_utf16_lossy(&buffer[..end])
     }
 }
 

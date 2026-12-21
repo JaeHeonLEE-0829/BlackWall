@@ -651,6 +651,35 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
             }
         }
         for pid in pids {
+            if self.protected.contains(&pid)
+                || self.frozen.contains(&pid)
+                || self.isolated.contains(&pid)
+            {
+                continue;
+            }
+            let mut root = self.describe_process(ProcessId(pid), now_ms);
+            if !root.image_path.as_os_str().is_empty() {
+                root.image_path = dos_path(&root.image_path);
+            } else {
+                root.image_path = self.image_for(ProcessId(pid), now_ms);
+            }
+            if let Some(entry) = self.handled.get(&pid) {
+                let current = root.image_path.display().to_string();
+                let recycled = !entry.image_path.is_empty()
+                    && !current.is_empty()
+                    && entry.image_path != current;
+                if !recycled {
+                    continue;
+                }
+            }
+            if self
+                .filter
+                .skip_reason(ProcessId(pid), &root.image_path)
+                .is_some()
+                || self.exclusion_for(&root.image_path, now_ms).is_some()
+            {
+                continue;
+            }
             let endpoints = self.sockets.active_remote(pid);
             let Some(endpoint) = endpoints
                 .into_iter()
@@ -658,9 +687,17 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
             else {
                 continue;
             };
+
+            let snapshot = self
+                .scorer
+                .record(pid, group, Signal::ExfilOutboundConfirmed, now_ms);
+            let snapshot = self.with_group_total(snapshot, now_ms);
+            if snapshot.severity != Severity::Critical {
+                continue;
+            }
+            self.exfil.clear_group(group.as_u64());
             // Priority 0: cut the open TCP stream now, then block the remote IP.
             let _ = self.sockets.disconnect_external(pid);
-            let root = self.describe_process(ProcessId(pid), now_ms);
             let system_root = self.lineage.system_root().to_path_buf();
             let app_id = if !root.image_path.as_os_str().is_empty()
                 && !is_system_binary(&root.image_path, &system_root)
@@ -674,21 +711,14 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
                 endpoint.remote,
                 app_id.as_deref(),
             );
-
-            let snapshot = self
-                .scorer
-                .record(pid, group, Signal::ExfilOutboundConfirmed, now_ms);
-            let snapshot = self.with_group_total(snapshot, now_ms);
-            if snapshot.severity == Severity::Critical {
-                return Some(self.respond_critical(
-                    ProcessId(pid),
-                    &root,
-                    &snapshot,
-                    &Trigger::Signal(Signal::ExfilOutboundConfirmed),
-                    now_ms,
-                    now_ms,
-                ));
-            }
+            return Some(self.respond_critical(
+                ProcessId(pid),
+                &root,
+                &snapshot,
+                &Trigger::Signal(Signal::ExfilOutboundConfirmed),
+                now_ms,
+                now_ms,
+            ));
         }
         None
     }
@@ -713,7 +743,21 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
         if self.protected.contains(&pid.as_u32()) || !self.is_protected_path(path) {
             return None;
         }
+        let writer_image = self.image_for(pid, now_ms);
+        if self.filter.skip_reason(pid, &writer_image).is_some()
+            || self.exclusion_for(&writer_image, now_ms).is_some()
+        {
+            self.header_guard.forget(path);
+            return None;
+        }
         if self.header_guard.cache().peek(path).is_some() {
+            let still_large = std::fs::metadata(path)
+                .map(|meta| meta.is_file() && meta.len() >= HEADER_MIN_FILE_BYTES)
+                .unwrap_or(false);
+            if !still_large {
+                self.header_guard.forget(path);
+                return None;
+            }
             let header = match read_header(path, HEADER_WINDOW_BYTES) {
                 Some(bytes) => bytes,
                 None => {
@@ -724,10 +768,9 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
             };
             let original = self.header_guard.check_header(path, &header)?;
             let _ = original;
-            let image = self.describe_process(pid, now_ms).image_path;
             return Some(self.score_and_respond(
                 pid,
-                &image,
+                &writer_image,
                 Signal::HeaderDestruction,
                 &Trigger::Signal(Signal::HeaderDestruction),
                 now_ms,
@@ -934,6 +977,17 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
             self.ignored += 1;
             return EventVerdict::Ignored("not_a_canary");
         }
+        if !self.protected_roots.is_empty() {
+            let in_root = self.is_protected_path(&event.path)
+                || event
+                    .old_path
+                    .as_deref()
+                    .is_some_and(|old| self.is_protected_path(old));
+            if !in_root {
+                self.ignored += 1;
+                return EventVerdict::Ignored("outside_protected_roots");
+            }
+        }
 
         let Some(pid) = event.pid else {
             self.ignored += 1;
@@ -944,7 +998,12 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
             return EventVerdict::Ignored("protected_process");
         }
 
-        let root = self.describe_process(pid, now_ms);
+        let mut root = self.describe_process(pid, now_ms);
+        if !root.image_path.as_os_str().is_empty() {
+            root.image_path = dos_path(&root.image_path);
+        } else {
+            root.image_path = self.image_for(pid, now_ms);
+        }
         let image_path = root.image_path.clone();
 
         if let Some(reason) = self.filter.skip_reason(pid, &image_path) {
@@ -1047,17 +1106,43 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
         if self.protected.contains(&pid.as_u32()) {
             return EventVerdict::Ignored("protected_process");
         }
-        if let Some(reason) = self.filter.skip_reason(pid, image) {
-            return EventVerdict::Ignored(reason);
+        let caller_image = if image.as_os_str().is_empty() {
+            PathBuf::new()
+        } else {
+            dos_path(image)
+        };
+        if !caller_image.as_os_str().is_empty() {
+            if let Some(reason) = self.filter.skip_reason(pid, &caller_image) {
+                return EventVerdict::Ignored(reason);
+            }
+            if let Some(exclusion) = self.exclusion_for(&caller_image, now_ms) {
+                return EventVerdict::Ignored(exclusion.reason());
+            }
         }
 
-        // Prefer the image the OS reports for the PID; fall back to what the caller saw.
+        // Prefer the image the OS reports for the PID; fall back to lineage/caller.
         let mut root = self.describe_process(pid, now_ms);
-        if root.image_path.as_os_str().is_empty() {
-            root.image_path = image.to_path_buf();
+        if !root.image_path.as_os_str().is_empty() {
+            root.image_path = dos_path(&root.image_path);
+        } else {
+            let fallback = self.image_for(pid, now_ms);
+            root.image_path = if !fallback.as_os_str().is_empty() {
+                fallback
+            } else {
+                caller_image.clone()
+            };
         }
-        if let Some(exclusion) = self.exclusion_for(&root.image_path, now_ms) {
-            return EventVerdict::Ignored(exclusion.reason());
+        if !root.image_path.as_os_str().is_empty() && root.image_path != caller_image {
+            if let Some(reason) = self.filter.skip_reason(pid, &root.image_path) {
+                return EventVerdict::Ignored(reason);
+            }
+            if let Some(exclusion) = self.exclusion_for(&root.image_path, now_ms) {
+                return EventVerdict::Ignored(exclusion.reason());
+            }
+        } else if caller_image.as_os_str().is_empty() {
+            if let Some(exclusion) = self.exclusion_for(&root.image_path, now_ms) {
+                return EventVerdict::Ignored(exclusion.reason());
+            }
         }
 
         let group = self.group_for(pid.as_u32());
@@ -1191,7 +1276,7 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
         };
         Some(self.score_and_respond(
             ProcessId(pid),
-            &event.path,
+            Path::new(""),
             Signal::MassModifyOrExtChange,
             &Trigger::Signal(Signal::MassModifyOrExtChange),
             now_ms,
@@ -1969,16 +2054,23 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
         self.scorer.take_clock_rewind()
     }
 
-    /// Image path of `pid` from the ETW-fed lineage when known, else a Toolhelp snapshot.
+    /// Image path of `pid` from the ETW-fed lineage when known, else a single-process query
+    /// on Windows (outside unit tests) and finally a Toolhelp snapshot.
     fn image_for(&self, pid: ProcessId, now_ms: u64) -> PathBuf {
         if let Some(key) = self.lineage.key_of_pid(pid.as_u32()) {
             if let Some(image) = self.lineage.image_of(key) {
                 if !image.as_os_str().is_empty() {
-                    return image.to_path_buf();
+                    return dos_path(image);
                 }
             }
         }
-        self.describe_process(pid, now_ms).image_path
+        #[cfg(all(windows, not(test)))]
+        if let Some(image) = crate::freezer::process_image(pid.as_u32()) {
+            if !image.as_os_str().is_empty() {
+                return dos_path(&image);
+            }
+        }
+        dos_path(&self.describe_process(pid, now_ms).image_path)
     }
 
     fn describe_process(&self, pid: ProcessId, _now_ms: u64) -> ProcessInfo {
@@ -4452,13 +4544,272 @@ mod tests {
 
         let status = runtime.status_snapshot("1.3.1", 1, &[], 1_100);
         assert_eq!(status.frozen_processes.len(), 1);
-        assert!(
-            status.frozen_processes[0]
-                .image_path
-                .ends_with("DwarfAxe.exe"),
-            "{}",
-            status.frozen_processes[0].image_path
+        assert_eq!(
+            status.frozen_processes[0].image_path,
+            r"D:\Maple\NxOverlay\DwarfAxe.exe"
         );
         assert!(!status.frozen_processes[0].suspended);
+    }
+
+    // --------------------------------------------------------- false-positive hardening
+
+    #[test]
+    fn signed_rename_burst_is_ignored_using_os_image_not_renamed_document() {
+        let log = CallLog::new();
+        let control = MockProcessControl::with_log(log.clone());
+        control
+            .tree
+            .borrow_mut()
+            .push(ProcessInfo::root(810, r"C:\Apps\signed.exe", 1));
+        let mut runtime = Runtime::new(
+            RuntimeConfig::new(quarantine_root("fp_rename_signed")),
+            control,
+            MockNetworkIsolator::with_log(log.clone()),
+            Box::new(SkipSigned),
+        );
+        let mut burst = None;
+        for index in 0..blackwall_core::high_entropy::RENAME_BURST_MIN {
+            let event = FileEvent {
+                path: PathBuf::from(format!(r"C:\Users\me\docs\file{index}.enc")),
+                action: FileAction::Renamed,
+                at_ms: 1_000 + u64::from(index),
+                pid: Some(ProcessId(810)),
+                old_path: Some(PathBuf::from(format!(r"C:\Users\me\docs\file{index}.docx"))),
+            };
+            if let Some(verdict) = runtime.note_file_activity(&event, 1_000 + u64::from(index)) {
+                burst = Some(verdict);
+            }
+        }
+        assert_eq!(burst, Some(EventVerdict::Ignored("authenticode_signed")));
+        assert!(log.calls().is_empty());
+    }
+
+    #[test]
+    fn watchdog_kill_with_empty_image_still_skips_signed_os_binary() {
+        let log = CallLog::new();
+        let control = MockProcessControl::with_log(log.clone());
+        control
+            .tree
+            .borrow_mut()
+            .push(ProcessInfo::root(811, r"C:\Apps\signed.exe", 1));
+        let mut runtime = Runtime::new(
+            RuntimeConfig::new(quarantine_root("fp_wd_signed")),
+            control,
+            MockNetworkIsolator::with_log(log.clone()),
+            Box::new(SkipSigned),
+        );
+        let verdict = runtime.on_watchdog_kill(ProcessId(811), Path::new(""), 1_000);
+        assert_eq!(verdict, EventVerdict::Ignored("authenticode_signed"));
+        assert!(log.calls().is_empty());
+    }
+
+    #[test]
+    fn canary_outside_protected_roots_is_ignored_when_roots_are_configured() {
+        let dir = quarantine_root("fp_canary_scope");
+        let log = CallLog::new();
+        let control = MockProcessControl::with_log(log.clone());
+        control
+            .tree
+            .borrow_mut()
+            .push(ProcessInfo::root(812, r"C:\Temp\sim.exe", 1));
+        let mut runtime = Runtime::new(
+            RuntimeConfig::new(dir.clone()),
+            control,
+            MockNetworkIsolator::with_log(log.clone()),
+            Box::new(NoFastPathFilter),
+        );
+        runtime.set_protected_roots(vec![dir.clone()]);
+
+        let outside = FileEvent {
+            path: PathBuf::from(r"C:\Users\me\AppData\Local\Temp\!00_bw_canary_01.docx"),
+            action: FileAction::Modified,
+            at_ms: 1_000,
+            pid: Some(ProcessId(812)),
+            old_path: None,
+        };
+        assert_eq!(
+            runtime.on_file_event(&outside, 1_000),
+            EventVerdict::Ignored("outside_protected_roots")
+        );
+        assert!(log.calls().is_empty());
+
+        let inside = FileEvent {
+            path: dir.join("!00_bw_canary_01.docx"),
+            action: FileAction::Modified,
+            at_ms: 1_100,
+            pid: Some(ProcessId(812)),
+            old_path: None,
+        };
+        assert!(matches!(
+            runtime.on_file_event(&inside, 1_100),
+            EventVerdict::Frozen(_)
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn exfil_gate_2_skips_signed_and_excluded_socket_owners_without_disconnecting() {
+        let dir = quarantine_root("fp_exfil_signed");
+        let log = CallLog::new();
+        let control = MockProcessControl::with_log(log.clone());
+        let parent = ProcessInfo::root(820, dir.join("reader.exe"), 1);
+        let mut child_signed = ProcessInfo::root(821, r"C:\Apps\signed.exe", 2);
+        child_signed.parent = Some(ProcessId(820));
+        child_signed.group = ProcessGroupId::for_pid(820);
+        let mut child_excluded = ProcessInfo::root(822, r"C:\Windows\System32\svchost.exe", 3);
+        child_excluded.parent = Some(ProcessId(820));
+        child_excluded.group = ProcessGroupId::for_pid(820);
+        control.set_tree(vec![parent, child_signed, child_excluded]);
+        let mut runtime = Runtime::new(
+            RuntimeConfig::new(dir.clone()),
+            control,
+            MockNetworkIsolator::with_log(log.clone()),
+            Box::new(SkipSigned),
+        );
+        runtime.set_system_root(r"C:\Windows");
+        runtime.set_protected_roots(vec![dir.clone()]);
+        runtime.note_process(820, 4, 100, Some(&dir.join("reader.exe")), 0);
+        runtime.note_process(821, 820, 200, Some(Path::new(r"C:\Apps\signed.exe")), 0);
+        runtime.note_process(
+            822,
+            820,
+            300,
+            Some(Path::new(r"C:\Windows\System32\svchost.exe")),
+            0,
+        );
+
+        let mut endpoints = HashMap::new();
+        endpoints.insert(821, vec![endpoint(821, "203.0.113.9", 443)]);
+        endpoints.insert(822, vec![endpoint(822, "203.0.113.10", 443)]);
+        let disconnected = Arc::new(std::sync::Mutex::new(Vec::new()));
+        runtime.set_socket_inspector(Box::new(FakeSockets {
+            endpoints,
+            disconnected: disconnected.clone(),
+        }));
+
+        for index in 0..64u32 {
+            runtime.note_read_open(
+                ProcessId(820),
+                &dir.join(format!("doc_{index}.txt")),
+                1_000 + u64::from(index),
+            );
+        }
+        assert!(runtime.check_exfil_suspects(2_000).is_empty());
+        assert!(disconnected.lock().expect("lock").is_empty());
+        assert!(log.calls().is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn exfil_gate_2_ignores_rfc1918_and_clears_suspect_slot_after_firing() {
+        let dir = quarantine_root("fp_exfil_rfc1918");
+        let log = CallLog::new();
+        let control = MockProcessControl::with_log(log.clone());
+        let image = dir.join("agent.exe");
+        std::fs::write(&image, b"MZ-agent").expect("image");
+        control.set_tree(vec![ProcessInfo::root(830, image.clone(), 1)]);
+        let mut runtime = Runtime::new(
+            RuntimeConfig::new(dir.clone()),
+            control,
+            MockNetworkIsolator::with_log(log.clone()),
+            Box::new(NoFastPathFilter),
+        );
+        runtime.set_protected_roots(vec![dir.clone()]);
+        runtime.note_process(830, 4, 100, Some(&image), 0);
+
+        let mut lan_endpoints = HashMap::new();
+        lan_endpoints.insert(830, vec![endpoint(830, "172.30.1.93", 443)]);
+        runtime.set_socket_inspector(Box::new(FakeSockets {
+            endpoints: lan_endpoints,
+            disconnected: Arc::new(std::sync::Mutex::new(Vec::new())),
+        }));
+        for index in 0..64u32 {
+            runtime.note_read_open(
+                ProcessId(830),
+                &dir.join(format!("f_{index}.txt")),
+                1_000 + u64::from(index),
+            );
+        }
+        assert!(runtime.check_exfil_suspects(2_000).is_empty());
+        assert!(log.calls().is_empty());
+
+        let mut pub_endpoints = HashMap::new();
+        pub_endpoints.insert(830, vec![endpoint(830, "203.0.113.9", 443)]);
+        let disconnected = Arc::new(std::sync::Mutex::new(Vec::new()));
+        runtime.set_socket_inspector(Box::new(FakeSockets {
+            endpoints: pub_endpoints,
+            disconnected: disconnected.clone(),
+        }));
+        let verdicts = runtime.check_exfil_suspects(2_100);
+        assert_eq!(verdicts.len(), 1);
+        assert!(matches!(verdicts[0], EventVerdict::Frozen(_)));
+        assert!(!runtime.exfil.is_suspect(830, 2_100));
+        assert!(runtime.check_exfil_suspects(2_200).is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn header_write_event_skips_signed_writers_and_benign_png_to_jpeg_conversions() {
+        let dir = quarantine_root("fp_header_guard");
+        let log = CallLog::new();
+        let control = MockProcessControl::with_log(log.clone());
+        let unsigned = dir.join("writer.exe");
+        std::fs::write(&unsigned, b"MZ-writer").expect("unsigned");
+        control.set_tree(vec![
+            ProcessInfo::root(840, r"C:\Apps\signed.exe", 1),
+            ProcessInfo::root(841, unsigned.clone(), 2),
+        ]);
+        let mut runtime = Runtime::new(
+            RuntimeConfig::new(dir.clone()),
+            control,
+            MockNetworkIsolator::with_log(log.clone()),
+            Box::new(SkipSigned),
+        );
+        runtime.set_protected_roots(vec![dir.clone()]);
+        runtime.note_process(840, 4, 100, Some(Path::new(r"C:\Apps\signed.exe")), 0);
+        runtime.note_process(841, 4, 200, Some(&unsigned), 0);
+
+        let mut png = vec![0u8; 8_192];
+        png[0..8].copy_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        let target = dir.join("photo.dat");
+        std::fs::write(&target, &png).expect("png");
+
+        // Signed writer is ignored completely (even on random overwrite).
+        assert!(runtime
+            .note_file_write_event(ProcessId(840), &target, 1_000)
+            .is_none());
+        let mut random = pseudo_random(42, 8_192);
+        std::fs::write(&target, &random).expect("overwrite");
+        assert!(runtime
+            .note_file_write_event(ProcessId(840), &target, 1_100)
+            .is_none());
+        assert_eq!(runtime.score(840, 1_100), 0);
+
+        // Unsigned PNG -> JPEG conversion is ignored.
+        std::fs::write(&target, &png).expect("png");
+        assert!(runtime
+            .note_file_write_event(ProcessId(841), &target, 1_200)
+            .is_none());
+        random[0..3].copy_from_slice(&[0xFF, 0xD8, 0xFF]);
+        std::fs::write(&target, &random).expect("jpeg");
+        assert!(runtime
+            .note_file_write_event(ProcessId(841), &target, 1_300)
+            .is_none());
+        assert_eq!(runtime.score(841, 1_300), 0);
+
+        // Three genuine random 4 KiB header destructions by unsigned writer still freeze.
+        let mut last = None;
+        for index in 0..3u32 {
+            let file = dir.join(format!("img_{index}.dat"));
+            std::fs::write(&file, &png).expect("seed");
+            let now = 2_000 + u64::from(index) * 100;
+            assert!(runtime
+                .note_file_write_event(ProcessId(841), &file, now)
+                .is_none());
+            std::fs::write(&file, pseudo_random(70 + u64::from(index), 8_192)).expect("corrupt");
+            last = runtime.note_file_write_event(ProcessId(841), &file, now + 20);
+        }
+        assert!(matches!(last, Some(EventVerdict::Frozen(_))));
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

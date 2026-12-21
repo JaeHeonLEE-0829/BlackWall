@@ -113,26 +113,30 @@ fn is_public_remote(address: &IpAddr) -> bool {
     }
 }
 
-/// IPv4 address that is not loopback / unspecified / link-local / multicast / broadcast.
+/// IPv4 address that is globally routable (excludes loopback, unspecified, link-local,
+/// multicast, broadcast, RFC 1918 private, `0.0.0.0/8`, CGNAT `100.64.0.0/10`,
+/// benchmark `198.18.0.0/15` and reserved `240.0.0.0/4`).
 pub fn is_public_v4(address: Ipv4Addr) -> bool {
     let octets = address.octets();
-    if address.is_loopback() || address.is_unspecified() || address.is_link_local() {
-        return false;
-    }
-    if address.is_multicast() || octets == [255, 255, 255, 255] {
-        return false;
-    }
-    true
+    !(address.is_loopback()
+        || address.is_unspecified()
+        || address.is_link_local()
+        || address.is_multicast()
+        || address.is_private()
+        || octets[0] == 0
+        || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 64)
+        || (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19))
+        || octets[0] >= 240)
 }
 
-/// IPv6 address outside `::`, `::1`, `fe80::/10` and `ff00::/8`.
+/// IPv6 address outside `::`, `::1`, `fe80::/10`, `fc00::/7` (ULA) and `ff00::/8`.
 pub fn is_public_v6(address: Ipv6Addr) -> bool {
     if address.is_unspecified() || address.is_loopback() || address.is_multicast() {
         return false;
     }
     let segments = address.segments();
-    // fe80::/10
-    (segments[0] & 0xffc0) != 0xfe80
+    // fe80::/10 (link-local) and fc00::/7 (unique local addresses)
+    (segments[0] & 0xffc0) != 0xfe80 && (segments[0] & 0xfe00) != 0xfc00
 }
 
 /// What one read-open did to the tracker.
@@ -341,6 +345,12 @@ impl ExfilReadTracker {
             .map_or(0, |slot| slot.distinct)
     }
 
+    /// Removes all tracking slots belonging to `group` (called after an exfil verdict fires
+    /// so the same window cannot repeatedly re-trigger against a lingering socket).
+    pub fn clear_group(&mut self, group: u64) {
+        self.slots.retain(|slot| slot.group != group);
+    }
+
     /// Drops slots whose window has expired. Returns how many went.
     pub fn purge(&mut self, now_ms: u64) -> usize {
         let window_ms = self.window_ms;
@@ -455,5 +465,48 @@ mod tests {
         let mut idle = tcp("203.0.113.9", 443);
         idle.active_outbound = false;
         assert!(!is_external_endpoint(&idle, None));
+    }
+
+    #[test]
+    fn rfc1918_cgnat_benchmark_reserved_and_ipv6_ula_are_not_external() {
+        let tcp = |ip: &str, port: u16| SocketEndpoint {
+            pid: 1,
+            remote: ip.parse().expect("ip"),
+            remote_port: port,
+            active_outbound: true,
+        };
+        for ip in [
+            "10.0.0.1",
+            "172.30.1.93",
+            "192.168.1.1",
+            "100.64.1.2",
+            "198.18.0.1",
+            "198.19.255.254",
+            "0.1.2.3",
+            "240.0.0.1",
+            "255.255.255.255",
+            "fc00::1",
+            "fd12:3456::1",
+            "::ffff:10.0.0.1",
+            "::ffff:172.30.1.93",
+            "::ffff:192.168.1.1",
+        ] {
+            assert!(!is_external_endpoint(&tcp(ip, 443), None), "{ip}");
+        }
+    }
+
+    #[test]
+    fn clear_group_removes_matching_slots_only() {
+        let mut tracker = ExfilReadTracker::with_limits(8, 10_000, 2);
+        tracker.note_read(10, 100, &path(0), 1_000);
+        tracker.note_read(10, 100, &path(1), 1_001);
+        tracker.note_read(20, 200, &path(0), 1_000);
+        tracker.note_read(20, 200, &path(1), 1_001);
+        assert!(tracker.is_suspect(10, 1_100));
+        assert!(tracker.is_suspect(20, 1_100));
+        tracker.clear_group(10);
+        assert!(!tracker.is_suspect(10, 1_100));
+        assert_eq!(tracker.distinct_for(10, 1_100), 0);
+        assert!(tracker.is_suspect(20, 1_100));
     }
 }

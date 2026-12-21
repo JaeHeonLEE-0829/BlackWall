@@ -25,6 +25,14 @@ use std::path::{Path, PathBuf};
 
 use blackwall_core::traits::{FileEvent, FsWatcher, OsError};
 
+/// Converts a Windows `FILETIME` (100 ns ticks since 1601-01-01) to Unix epoch milliseconds.
+///
+/// Timestamps before the Unix epoch saturate to `0`.
+pub fn filetime_100ns_to_unix_ms(ticks: u64) -> u64 {
+    const WINDOWS_TO_UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
+    ticks.saturating_sub(WINDOWS_TO_UNIX_EPOCH_100NS) / 10_000
+}
+
 /// Directory notification buffer (64 KiB, the largest `ReadDirectoryChangesW` accepts).
 pub const WATCH_BUFFER_BYTES: usize = 64 * 1024;
 /// Interval of the I/O counter sampler.
@@ -682,10 +690,10 @@ mod imp {
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, ReadDirectoryChangesW, FILE_ACTION_ADDED, FILE_ACTION_MODIFIED,
         FILE_ACTION_REMOVED, FILE_ACTION_RENAMED_NEW_NAME, FILE_ACTION_RENAMED_OLD_NAME,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_ATTRIBUTES,
-        FILE_NOTIFY_CHANGE_CREATION, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
-        FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_CREATION,
+        FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
+        FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        OPEN_EXISTING,
     };
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
@@ -755,6 +763,16 @@ mod imp {
         "backgroundtaskhost.exe",
         "textinputhost.exe",
         "systemsettings.exe",
+        "onedrive.exe",
+        "filecoauth.exe",
+        "blackwall-svc.exe",
+        "blackwall-tray.exe",
+        "vgc.exe",
+        "vgtray.exe",
+        "searchapp.exe",
+        "searchhost.exe",
+        "prevhost.exe",
+        "smartscreen.exe",
     ];
 
     /// Opens a directory for change notifications.
@@ -918,8 +936,10 @@ mod imp {
 
             let (pid, method) = self.attribute_slow(path);
             if let Some(pid) = pid {
-                if let Ok(mut recent) = self.recent.lock() {
-                    *recent = Some((Instant::now(), pid, method));
+                if super::is_conclusive_attribution(method) {
+                    if let Ok(mut recent) = self.recent.lock() {
+                        *recent = Some((Instant::now(), pid, method));
+                    }
                 }
             }
             (pid, method)
@@ -1075,6 +1095,7 @@ mod imp {
         let Ok(entries) = snapshot_entries() else {
             return Vec::new();
         };
+        let exclusions = crate::exclusions::ExclusionTable::for_this_process();
         let mut out = Vec::new();
         for entry in entries {
             if entry.pid <= 4 || entry.pid == self_pid {
@@ -1084,7 +1105,10 @@ mod imp {
                 continue;
             };
             let lowered = path.to_string_lossy().to_ascii_lowercase();
-            if lowered.is_empty() || lowered.contains("\\windows\\") {
+            if lowered.is_empty()
+                || lowered.contains("\\windows\\")
+                || exclusions.classify(&path).is_some()
+            {
                 continue;
             }
             if let Some(started_ms) = started_ms {
@@ -1167,7 +1191,7 @@ mod imp {
                 .map(|()| {
                     let ticks = (u64::from(creation.dwHighDateTime) << 32)
                         | u64::from(creation.dwLowDateTime);
-                    ticks / 10_000
+                    super::filetime_100ns_to_unix_ms(ticks)
                 });
 
         Some((path, started))
@@ -1348,9 +1372,9 @@ mod imp {
                     | FILE_NOTIFY_CHANGE_DIR_NAME
                     | FILE_NOTIFY_CHANGE_SIZE
                     | FILE_NOTIFY_CHANGE_LAST_WRITE
-                    | FILE_NOTIFY_CHANGE_CREATION
-                    | FILE_NOTIFY_CHANGE_ATTRIBUTES;
+                    | FILE_NOTIFY_CHANGE_CREATION;
                 let mut health = super::WatchHealth::default();
+                let mut weak_gate = super::WeakAttributionGate::default();
                 let mut attempt = 0u32;
 
                 if let Some(logger) = &logger {
@@ -1505,7 +1529,25 @@ mod imp {
                                 .is_some_and(canary::is_canary_path)
                         {
                             let started = Instant::now();
-                            let (pid, method) = correlator.attribute(&event.path);
+                            let (raw_pid, method) = correlator.attribute(&event.path);
+                            let pid = raw_pid.filter(|candidate| {
+                                if weak_gate.accept(*candidate, method, event.at_ms) {
+                                    true
+                                } else {
+                                    if let Some(logger) = &logger {
+                                        logger.info(
+                                            "canary_weak_attribution",
+                                            &[
+                                                ("path", event.path.display().to_string()),
+                                                ("pid", candidate.to_string()),
+                                                ("attribution", method.to_string()),
+                                                ("action", "withheld".to_string()),
+                                            ],
+                                        );
+                                    }
+                                    false
+                                }
+                            });
                             event.pid = pid.map(ProcessId);
                             if let Some(logger) = &logger {
                                 logger.info(
@@ -1871,5 +1913,15 @@ mod tests {
         let running = AtomicBool::new(false);
         assert!(sleep_interruptible(&running, 0));
         assert!(sleep_interruptible(&running, 120));
+    }
+
+    #[test]
+    fn filetime_100ns_to_unix_ms_converts_windows_epoch_to_unix_ms() {
+        // 2026-01-01T00:00:00Z in Unix ms = 1_767_225_600_000
+        let unix_ms = 1_767_225_600_000u64;
+        let ticks = 116_444_736_000_000_000u64 + unix_ms * 10_000;
+        assert_eq!(filetime_100ns_to_unix_ms(ticks), unix_ms);
+        assert_eq!(filetime_100ns_to_unix_ms(0), 0);
+        assert_eq!(filetime_100ns_to_unix_ms(116_444_736_000_000_000), 0);
     }
 }

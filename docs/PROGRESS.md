@@ -251,6 +251,23 @@ Tier 1(Linux) · Tier 2(`windows-latest`)는 컴파일·단위 테스트·스모
 
 ## 3. 누적 커밋 및 UI·실검증 보고 아카이브
 
+### [2026-12-22 00:26 KST] — **1.3.2 준비**: 유저모드 전면 오탐 하드닝 (`driver/` 미변경)
+
+- **배경**: 1.3.1 배포 뒤 실사용 환경(브라우저·게임·개발 도구·사설망·국내 백신/클라우드·원자적 저장)에서 발생할 수 있는 오탐 경로를 코드 전반에서 전수 점검해 유저모드(`blackwall-core`, `blackwall-svc`)만으로 봉쇄. `driver/`는 전혀 건드리지 않아 다음 릴리즈(`v1.3.2`) 시 `driver_changed=false`로 `auto` 자동 업데이트가 그대로 동작한다.
+- **주요 변경점**:
+  - `crates/blackwall-core/src/exfil.rs` · `crates/blackwall-svc/src/sockets.rs`: `is_public_v4`에서 RFC 1918·CGNAT(`100.64/10`)·벤치마크(`198.18/15`)·`0/8`·`240/4` 제외, `is_public_v6`에서 ULA(`fc00::/7`) 제외, `ExfilReadTracker::clear_group` 추가, 원격 주소 없는 `UDP_TABLE_OWNER_PID` 조회 제거, `disconnect_external`이 `!is_public_v4`를 건너뛰게 수정 (`KH-206`).
+  - `crates/blackwall-core/src/high_entropy.rs`: DB/AI/게임/폰트/한글문서/다운로드 임시 등 실사용 확장자 대폭 보강(`.bin`은 기존 테스트 계약 유지를 위해 제외), 원자적 저장(`.tmp`→실명) 및 동일 확장자 리네임 무시, `Safetensors` offset 9 JSON 문자/공백 검사, `has_benign_magic`으로 PNG→JPEG/WebP/ZSTD 등 정상 포맷 전환 무시 (`KH-208`).
+  - `crates/blackwall-core/src/lineage.rs`: `TRUST_BOUNDARY_IMAGES` 7종 추가, `INSTALLED_HOST_IMAGES` + `is_installed_app_dir`(`Program Files`/`WindowsApps`/`AppData\Local\Programs`/JetBrains Toolbox)로 스푸핑을 막으면서 주요 IDE·터미널 보호 (`KH-208`).
+  - `crates/blackwall-svc/src/exclusions.rs` · `whitelist.rs` · `freezer.rs` · `wfp.rs`: NT 장치 경로 `dos_path` 변환, OS 프로세스 14종·서드파티 백신(`V3Svc.exe` 등 + `Program Files`/`ProgramData` 기반 `is_security_root`)·클라우드 동기화(`MYBOX`/`SynologyDrive`/`MEGAsync`/`Box`) 추가, 조회 실패 시 가짜 `C:\unknown\...` 폴백 제거, WFP `AppId` 시스템/빈 경로 차단 가드 `is_safe_app_id_target` (`KH-207`).
+  - `crates/blackwall-svc/src/etw.rs` · `watcher.rs` · `main.rs`: `FileObjectTracker` PID 결속(`insert_for_pid`/`resolve_for_pid`), `admit_to_queue` Read-Canary 포함, `detect_recovery_disable` 비실행 CLI 호스트(`git`/`rg`/`findstr`/`cargo`/`code` 등) 제외, 워처 `filetime_100ns_to_unix_ms` 에포크 보정, 약한 귀속 2초 캐시 금지, `SYSTEM_IMAGE_NAMES` + `ExclusionTable` 적용, `FILE_NOTIFY_CHANGE_ATTRIBUTES` 제거 및 `WeakAttributionGate` 적용, 워처 `FileAction::Modified` 카나리 이중 가드 및 미니필터 `ReadCanaryAccess`/`VolumeTamper` 빈 `image` 전달 (`KH-209`).
+  - `crates/blackwall-svc/src/runtime.rs`: `on_file_event` `protected_roots` 범위 제한, `score_and_respond` OS 해소 이미지 기준 Fast-Path/제외 재검사, `note_file_activity` 빈 `image` 전달, `note_file_write_event` 서명/제외 작성자 제외·4 KiB 재확인, `evaluate_exfil_group` 보호/동결/격리/서명/제외 스킵 및 `Critical` 확인 뒤 `clear_group`·차단·절단 순서 고정, production Windows `image_for` 단일 `OpenProcess` 우선 (`#[cfg(all(windows, not(test)))]`) (`KH-206`·`KH-207`).
+- **로컬 안전 검증 (Tier 1 부분집합 — 라이브 1.3.1 보호 간섭 회피, 로컬 `rc.exe` 부재)**:
+  - `cargo fmt --all -- --check`: PASS
+  - `cargo clippy -p blackwall-core -p blackwall-svc --all-targets -- -D warnings`: PASS (0 warnings)
+  - 안전 단위 테스트: `blackwall-core` 60 passed · `blackwall-svc` 95 passed (exclusions/whitelist/etw/watcher/wfp 86 + runtime 9), 0 failed
+- **신규 노하우**: `KH-206`~`KH-209`
+- **Tier 2 Windows CI**: 푸시 후 갱신 예정. (`v1.3.2` 태그는 아직 생성하지 않음 — 소유자 판단)
+
 ### [2026-12-21 23:27 KST] — **1.3.1** 버전 (이슈 #35·#36 수정 + 멀티사이즈 아이콘)
 
 - 1.3.0 이후 `ba765e1`(트레이 exe·대시보드·MSI·설치 exe 멀티사이즈 사이버펑크 아이콘) + 이슈 #35(`a5c0062`: FileObject 재사용 카나리 오탐 · `Cleanup`/`Close` evict · 카나리 바이트 이중 가드 · 동결 실패+WFP 단독 차단의 격리 기록/해제 · `describe_process` 전체 트리로 `image_path`·Authenticode 보강) + 스모크 수정(`de0a3fd`: `Receive-Job -Wait` 78초 정지 → `Stop-Job` 후 회수) + 이슈 #36(`872cdd9`: 비승격 트레이·대시보드 제어 액션 4종의 `ShellExecuteExW runas` + `--out` 회수 승격 경로)을 포함. `Cargo.toml`·`Cargo.lock`의 워크스페이스 버전 5패키지만 1.3.0 → 1.3.1로 올렸고 기능 코드는 바뀌지 않았다.
