@@ -631,11 +631,21 @@ mod tests {
     #[test]
     fn process_tree_lists_at_least_the_root() {
         let control = PlatformProcessControl::new(1024);
+        let me = std::process::id();
         let tree = control
-            .process_tree(ProcessId(std::process::id()), MAX_TREE_DEPTH)
+            .process_tree(ProcessId(me), MAX_TREE_DEPTH)
             .expect("tree");
         assert!(!tree.is_empty());
-        assert_eq!(tree[0].pid.as_u32(), std::process::id());
+        // Phase 4 (Task 4-1): the tree is rooted at the Attack Root, which can be an ancestor
+        // of the requesting process (the test runner's parent), so index 0 is not necessarily
+        // `me`. The requesting process itself is still part of the tree.
+        assert!(
+            tree.iter().any(|info| info.pid.as_u32() == me),
+            "the tree must contain pid {me}: {:?}",
+            tree.iter()
+                .map(|info| info.pid.as_u32())
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
