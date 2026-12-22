@@ -522,7 +522,7 @@ mod windows_impl {
         CreateEventW, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, ResetEvent,
         WaitForSingleObject, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     };
-    use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+    use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
     use super::{
         judge_server, read_reply, PipeTransport, ServerIdentity, ServerVerdict, TransportError,
@@ -810,6 +810,18 @@ mod windows_impl {
         ) -> Result<usize, TransportError> {
             // SAFETY: our own event handle.
             let waited = unsafe { WaitForSingleObject(self.event.0, IO_TIMEOUT_MS) };
+            if waited != WAIT_OBJECT_0 {
+                // Still pending: the kernel keeps pointing at `overlapped` and at the caller's
+                // buffer, and both die when this returns. Cancel, then wait for the cancel to
+                // land, so a late reply cannot be written into freed memory.
+                let pending: *const OVERLAPPED = overlapped;
+                let mut ignored: u32 = 0;
+                // SAFETY: our own handle; `pending` is the structure of the operation in flight.
+                let _ = unsafe { CancelIoEx(self.handle.0, Some(pending)) };
+                // SAFETY: as above; waits on our own event until the cancelled operation ends.
+                let _ =
+                    unsafe { GetOverlappedResult(self.handle.0, overlapped, &mut ignored, true) };
+            }
             if waited == WAIT_TIMEOUT {
                 return Err(TransportError::Io(format!(
                     "{what}: the service did not answer within {IO_TIMEOUT_MS} ms"

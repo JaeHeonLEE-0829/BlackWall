@@ -401,7 +401,11 @@ impl PidWindow {
     }
 
     fn is_open(&self, now_ms: u64, window_ms: u64) -> bool {
-        now_ms.saturating_sub(self.started_ms) < window_ms
+        // A window that starts ahead of the clock was opened before a backwards clock step;
+        // `saturating_sub` alone would hold it (and its "already counted" flags) open until
+        // the clock caught up, the same trap the scorer closes with this tolerance.
+        now_ms.saturating_add(crate::scorer::CLOCK_REWIND_TOLERANCE_MS) >= self.started_ms
+            && now_ms.saturating_sub(self.started_ms) < window_ms
     }
 }
 
@@ -445,8 +449,7 @@ impl WeakSignalGuard {
     /// Drops windows that have expired; called by the service's periodic sweep.
     pub fn prune(&mut self, now_ms: u64) {
         let window = self.window_ms;
-        self.pids
-            .retain(|_, pid| now_ms.saturating_sub(pid.started_ms) < window);
+        self.pids.retain(|_, pid| pid.is_open(now_ms, window));
     }
 
     /// Records that `pid` touched a canary (the strongest evidence there is).
@@ -1011,6 +1014,20 @@ mod tests {
 
     fn path(text: &str) -> std::path::PathBuf {
         std::path::PathBuf::from(text)
+    }
+
+    #[test]
+    fn a_backwards_clock_step_closes_the_window_instead_of_muting_the_pid() {
+        let mut guard = WeakSignalGuard::new();
+        let hour = 3_600_000;
+        let first = guard.judge_entropy(7, &path(r"C:\Users\me\Documents\a.bin"), false, hour);
+        assert!(first.records());
+        // The clock stepped back an hour: the old window must not stay "already counted".
+        let after = guard.judge_entropy(7, &path(r"C:\Users\me\Documents\b.bin"), false, 1_000);
+        assert!(after.records(), "{after:?}");
+        guard.note_canary(8, hour);
+        guard.prune(1_000);
+        assert!(!guard.facts(8, 1_000).canary_touched);
     }
 
     #[test]

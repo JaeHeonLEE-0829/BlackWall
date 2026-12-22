@@ -540,9 +540,20 @@ impl AppUpdateService {
                 conditional = false;
             }
         }
+        // Read before anything below can replace it: a failure state hides an announcement,
+        // and the ETag remembered for that announcement would then answer every later
+        // periodic check `304`, leaving the failure on screen and the release unseen. Only an
+        // announcement is re-opened this way; a started installer stays the user's to retry.
+        let announced = matches!(
+            self.state().map(|state| state.phase),
+            Some(AppUpdatePhase::Available)
+        );
         let outcome = match updater.check_with(conditional) {
             Ok(outcome) => outcome,
             Err(error) => {
+                if announced {
+                    self.forget_etag(&updater, logger);
+                }
                 self.fail(logger, format!("check failed: {error}"), policy, now_ms);
                 return CycleOutcome::Failed {
                     detail: error.to_string(),
@@ -628,6 +639,9 @@ impl AppUpdateService {
         let package = match updater.fetch_and_stage(&release) {
             Ok(package) => package,
             Err(error) => {
+                if announced {
+                    self.forget_etag(&updater, logger);
+                }
                 self.fail(logger, format!("stage failed: {error}"), policy, now_ms);
                 return CycleOutcome::Failed {
                     detail: error.to_string(),
@@ -685,6 +699,16 @@ impl AppUpdateService {
                 self.fail(logger, detail.clone(), policy, now_ms);
                 CycleOutcome::Failed { detail }
             }
+        }
+    }
+
+    /// Drops the remembered ETag, so the next periodic check decides the release again.
+    fn forget_etag(&self, updater: &AppUpdater<Box<dyn HttpTransport>>, logger: &Logger) {
+        if let Err(error) = updater.forget() {
+            logger.warn(
+                "app_update_etag_unremovable",
+                &[("detail", error.to_string())],
+            );
         }
     }
 
@@ -829,11 +853,18 @@ impl AppUpdateService {
             }
             HandoffState::Failed => {
                 let _ = UpgradeHandoff::clear(&path);
-                StartupReconcile::Failed {
-                    detail: handoff
-                        .detail
-                        .unwrap_or_else(|| "installer failed".to_string()),
+                let detail = handoff
+                    .detail
+                    .unwrap_or_else(|| "installer failed".to_string());
+                // Recorded by the supervisor, not by this service: the state the tray reads
+                // still says the installer is running, and no later check rewrites it.
+                if matches!(
+                    self.state().map(|state| state.phase),
+                    Some(AppUpdatePhase::Applying)
+                ) {
+                    self.fail(logger, detail.clone(), self.policy(), now_ms);
                 }
+                StartupReconcile::Failed { detail }
             }
             HandoffState::Installing | HandoffState::Preparing => {
                 if handoff.to_version == self.current_version {
@@ -1982,6 +2013,37 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_check_does_not_hide_an_announced_release_for_good() {
+        // notify: announced, ETag remembered. One check that cannot reach the release host
+        // replaces the announcement with "check failed"; the check after it must announce
+        // the release again instead of being answered `304` with the failure left on screen.
+        let fixture = Fixture::new("announced_then_offline", AppUpdatePolicy::Notify);
+        fixture.publish("0.2.0", false, &msi_bytes(0x41));
+        assert!(matches!(
+            fixture.cycle(ApplyMode::PerPolicy, &RecordingLauncher::new()),
+            CycleOutcome::Announced { .. }
+        ));
+
+        let server = fixture.dir.join("server");
+        let offline = fixture.dir.join("server-offline");
+        std::fs::rename(&server, &offline).expect("take the release host away");
+        let outcome = fixture.cycle(ApplyMode::PerPolicy, &RecordingLauncher::new());
+        assert!(
+            matches!(outcome, CycleOutcome::Failed { .. }),
+            "{outcome:?}"
+        );
+
+        std::fs::rename(&offline, &server).expect("bring the release host back");
+        let outcome = fixture.cycle(ApplyMode::PerPolicy, &RecordingLauncher::new());
+        assert!(
+            matches!(outcome, CycleOutcome::Announced { .. }),
+            "{outcome:?}"
+        );
+        let state = fixture.service.state().expect("state");
+        assert_eq!(state.phase, AppUpdatePhase::Available);
+    }
+
+    #[test]
     fn a_download_that_failed_under_auto_is_tried_again_by_the_next_periodic_check() {
         let fixture = Fixture::new("auto_stage_retry", AppUpdatePolicy::Auto);
         let msi = msi_bytes(0x41);
@@ -2202,6 +2264,34 @@ mod tests {
         let state = service.state().expect("state");
         assert_eq!(state.phase, AppUpdatePhase::Failed);
         assert!(dir.join("logs/app-update.log").is_file());
+    }
+
+    #[test]
+    fn a_failure_recorded_by_the_supervisor_replaces_the_applying_state() {
+        // The installer never finished: the supervisor wrote the failed marker and started
+        // the old service again, while the state the tray reads still said "applying".
+        let dir = scratch("reconcile_supervisor_failed");
+        let service = service_with_trust(&dir, Some(AppUpdatePolicy::Auto));
+        let now = 1_800_000_000_000u64;
+        let msi = dir.join("BlackWall.msi");
+        UpgradeHandoff::preparing("0.1.0", "0.2.0", &msi, &sha256(b"x"), now)
+            .finished(HandoffState::Failed, "installer did not finish", now)
+            .write(&service.paths().handoff())
+            .expect("write");
+        let applying = AppUpdateState {
+            phase: AppUpdatePhase::Applying,
+            ..AppUpdateState::idle(AppUpdatePolicy::Auto, "0.1.0", now)
+        };
+        service.write_state(&applying, &logger());
+
+        assert_eq!(
+            service.reconcile_startup(now + 1_000, &logger()),
+            StartupReconcile::Failed {
+                detail: "installer did not finish".to_string(),
+            }
+        );
+        let state = service.state().expect("state");
+        assert_eq!(state.phase, AppUpdatePhase::Failed);
     }
 
     #[test]

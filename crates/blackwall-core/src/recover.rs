@@ -2245,6 +2245,16 @@ fn already_identical(path: &Path, digest: &str) -> bool {
 /// "protect this document" tick leaves behind. The attribute is cleared only after the plain
 /// rename fails, and the caller reports that it happened.
 fn move_to_backup(source: &Path, destination: &Path) -> io::Result<bool> {
+    // `fs::rename` replaces what is at the destination: a second run into the same backup
+    // folder must not destroy the encrypted original an earlier run saved under this name.
+    if crate::links::path_key(source) != crate::links::path_key(destination)
+        && fs::symlink_metadata(robust::long_path(destination)).is_ok()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "the backup folder already holds a file with this name; it was left as it is",
+        ));
+    }
     match fs::rename(robust::long_path(source), robust::long_path(destination)) {
         Ok(()) => Ok(false),
         Err(err) => {
@@ -5194,6 +5204,40 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "left behind: {leftovers:?}");
 
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_encrypted_original_already_in_the_backup_folder_is_never_replaced() {
+        let dir = temp_dir("backup-no-replace");
+        let (keys, scan) = one_verified_file(&dir, "a.docx.locked", 15);
+        let backup = dir.join("encrypted-backup");
+        fs::create_dir_all(&backup).expect("mkdir");
+        // What an earlier run saved under the same name: possibly the only copy left.
+        fs::write(backup.join("a.docx.locked"), b"earlier encrypted original").expect("write");
+
+        let report = apply_scan(
+            &scan,
+            &keys,
+            &ApplyOptions {
+                backup_dir: Some(backup.clone()),
+                ..ApplyOptions::default()
+            },
+        );
+
+        assert_eq!(
+            fs::read(backup.join("a.docx.locked")).expect("read"),
+            b"earlier encrypted original"
+        );
+        assert!(
+            dir.join("a.docx.locked").is_file(),
+            "the new original stays put"
+        );
+        assert!(
+            !report.failed.is_empty(),
+            "the user is told: {:?}",
+            report.failed
+        );
         fs::remove_dir_all(&dir).ok();
     }
 

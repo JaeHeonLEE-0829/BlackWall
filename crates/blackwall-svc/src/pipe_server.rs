@@ -1468,10 +1468,12 @@ mod imp {
                         blackwall_core::ipc::IpcMessage::Status(_) => super::Request::Status,
                         // `Alert` and `ActionResult` are service → tray only. A client that
                         // sends one is not asking anything, so the health check answers.
-                        other => {
-                            return Received::Malformed(format!(
-                                "message kind is not a request: {other:?}"
-                            ))
+                        // The body is not logged: `{other:?}` put up to 64 KiB of text chosen by
+                        // any interactive user into the service log on every connection.
+                        _ => {
+                            return Received::Malformed(
+                                "message kind is not a request (alert/action_result)".to_string(),
+                            )
                         }
                     };
                     return Received::Request(request);

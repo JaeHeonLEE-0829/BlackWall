@@ -221,7 +221,8 @@ impl TrayState {
         if !status.frozen_processes.is_empty() {
             return ShieldColor::Red;
         }
-        if status.host_isolated {
+        // `protected: false` is the pipe server's placeholder: no runtime vouches for it.
+        if status.host_isolated || !status.protected {
             return ShieldColor::Amber;
         }
         ShieldColor::Green
@@ -270,6 +271,14 @@ impl TrayState {
             .unwrap_or(false)
     }
 
+    /// `true` when the service answered but does not report itself as protecting.
+    pub fn reports_unprotected(&self) -> bool {
+        self.status
+            .as_ref()
+            .map(|status| !status.protected)
+            .unwrap_or(false)
+    }
+
     /// One-line status shown at the top of the menu and in the tooltip.
     pub fn status_line(&self) -> String {
         if !self.connected {
@@ -281,7 +290,10 @@ impl TrayState {
         let total = self.frozen_count();
         let suspended = self.suspended_count();
         let blocked = self.network_blocked_count();
-        let mut line = if total == 0 {
+        let mut line = if total == 0 && self.reports_unprotected() {
+            // `protected: false` is the pipe server's placeholder answer, not a guarded host.
+            "보호 확인 안 됨 — 서비스가 보호를 보고하지 않음".to_string()
+        } else if total == 0 {
             "보호 중 · 동결 0건".to_string()
         } else if blocked == 0 {
             format!("위협 감지 — {suspended}건 동결")
@@ -901,6 +913,18 @@ mod tests {
         let menu = build_menu(&state);
         assert!(!menu.item(ID_HOST_TOGGLE).expect("host").enabled);
         assert!(menu.item(ID_QUIT).expect("quit").enabled);
+    }
+
+    #[test]
+    fn a_service_that_does_not_report_protection_is_not_called_protected() {
+        let mut snapshot = status(vec![], false);
+        snapshot.protected = false;
+        let mut state = TrayState::default();
+        state.apply_status(snapshot);
+        let line = state.status_line();
+        assert!(line.contains("보호 확인 안 됨"), "{line}");
+        assert!(!line.contains("보호 중"), "{line}");
+        assert!(matches!(state.shield(), ShieldColor::Amber));
     }
 
     #[test]

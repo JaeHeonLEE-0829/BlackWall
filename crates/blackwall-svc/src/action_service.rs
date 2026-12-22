@@ -17,6 +17,7 @@
 //! Linux with the mocks.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -52,6 +53,9 @@ pub struct ServiceState<C: ProcessControl + Send, N: NetworkIsolator + Send> {
     allowlist_path: Option<PathBuf>,
     /// Written while the host is isolated so a crash is visible after a restart.
     isolation_marker: Option<crate::isolation::IsolationMarker>,
+    /// `true` only while a marker this service wrote is on disk. A marker that could not be
+    /// written must not read as "cleared externally": that would lift the isolation.
+    marker_written: AtomicBool,
 }
 
 impl<C: ProcessControl + Send, N: NetworkIsolator + Send> ServiceState<C, N> {
@@ -71,6 +75,7 @@ impl<C: ProcessControl + Send, N: NetworkIsolator + Send> ServiceState<C, N> {
             started,
             allowlist_path,
             isolation_marker: None,
+            marker_written: AtomicBool::new(false),
         }
     }
 
@@ -83,17 +88,19 @@ impl<C: ProcessControl + Send, N: NetworkIsolator + Send> ServiceState<C, N> {
 
     /// Lifts isolation if the marker disappeared underneath us (someone ran `--unisolate`).
     ///
-    /// Returns the PIDs that were resumed by a shutdown, and `true` when isolation was
-    /// reconciled, so the caller can log exactly once.
+    /// Returns `true` when isolation was reconciled, so the caller can log exactly once.
     pub fn reconcile_isolation(&self, now_ms: u64) -> bool {
         let Some(marker) = self.isolation_marker.as_ref() else {
             return false;
         };
         let isolated = self.status(now_ms).host_isolated;
-        if isolated && !marker.exists() {
+        if isolated && self.marker_written.load(Ordering::Relaxed) && !marker.exists() {
             match self.runtime.lock() {
                 Ok(mut runtime) => {
                     let outcome = runtime.unisolate_host();
+                    if outcome.accepted {
+                        self.marker_written.store(false, Ordering::Relaxed);
+                    }
                     self.logger.warn(
                         "isolation_reconciled",
                         &[
@@ -502,14 +509,16 @@ impl<C: ProcessControl + Send, N: NetworkIsolator + Send> ServiceState<C, N> {
                     crate::wfp::host_isolation_specs().len(),
                     now_ms,
                 );
-                if let Err(err) = marker.write(&state) {
-                    self.logger.warn(
+                match marker.write(&state) {
+                    Ok(()) => self.marker_written.store(true, Ordering::Relaxed),
+                    Err(err) => self.logger.warn(
                         "isolation_marker_write_failed",
                         &[("detail", err.to_string())],
-                    );
+                    ),
                 }
             }
             UserAction::HostUnisolate if outcome.accepted => {
+                self.marker_written.store(false, Ordering::Relaxed);
                 if let Err(err) = marker.clear() {
                     self.logger.warn(
                         "isolation_marker_clear_failed",
@@ -679,6 +688,46 @@ mod tests {
         let lifted = state.dispatch(&UserAction::HostUnisolate, ClientPrivilege::Elevated, 2_000);
         assert!(lifted.accepted);
         assert!(!state.status(2_100).host_isolated);
+    }
+
+    #[test]
+    fn only_a_marker_this_service_wrote_can_lift_the_isolation_by_disappearing() {
+        let isolate = UserAction::HostIsolate {
+            reason: Some("test".to_string()),
+        };
+        let base = std::env::temp_dir().join(format!("bw_marker_{}", std::process::id()));
+        std::fs::create_dir_all(&base).expect("dir");
+
+        // The marker's parent is a regular file, so the write fails: isolation must stay.
+        let blocker = base.join("blocker");
+        std::fs::write(&blocker, b"not a directory").expect("blocker");
+        let (state, _log) = state("marker_unwritable");
+        let state = state.with_isolation_marker(crate::isolation::IsolationMarker::at(
+            blocker.join("isolation.json"),
+        ));
+        assert!(
+            state
+                .dispatch(&isolate, ClientPrivilege::Elevated, 1_000)
+                .accepted
+        );
+        assert!(!state.reconcile_isolation(1_100));
+        assert!(state.status(1_200).host_isolated);
+
+        // A marker that was written and then removed (`--unisolate`) still lifts it.
+        let path = base.join("isolation.json");
+        let (state, _log) = self::state("marker_removed");
+        let state =
+            state.with_isolation_marker(crate::isolation::IsolationMarker::at(path.clone()));
+        assert!(
+            state
+                .dispatch(&isolate, ClientPrivilege::Elevated, 2_000)
+                .accepted
+        );
+        assert!(path.is_file());
+        std::fs::remove_file(&path).expect("remove marker");
+        assert!(state.reconcile_isolation(2_100));
+        assert!(!state.status(2_200).host_isolated);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

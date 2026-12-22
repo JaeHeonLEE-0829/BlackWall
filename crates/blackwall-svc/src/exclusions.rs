@@ -325,17 +325,20 @@ fn is_anti_cheat_root(normalized: &str) -> bool {
 
 /// `true` when the path is inside Defender's or another AV vendor's install folder.
 fn is_security_root(normalized: &str) -> bool {
+    // The install root is the folder directly under the drive, as for the anti-cheat rule: a
+    // `Windows Defender` or `Program Files` folder a user creates elsewhere is not an install.
+    let under_install_root = matches!(
+        normalized.split('/').nth(1),
+        Some("program files" | "program files (x86)" | "programdata")
+    );
+    if !under_install_root {
+        return false;
+    }
     if normalized.contains("/windows defender/")
         || normalized.contains("/microsoft security client/")
         || normalized.contains("/program files/windows defender")
     {
         return true;
-    }
-    let under_install_root = normalized.contains("/program files/")
-        || normalized.contains("/program files (x86)/")
-        || normalized.contains("/programdata/");
-    if !under_install_root {
-        return false;
     }
     let mut parts: Vec<&str> = normalized.split('/').collect();
     parts.pop();
@@ -631,5 +634,20 @@ mod tests {
         ] {
             assert_eq!(table.classify(Path::new(spoofed)), None, "{spoofed}");
         }
+    }
+
+    #[test]
+    fn a_security_product_folder_outside_the_install_roots_is_not_excluded() {
+        for spoofed in [
+            r"C:\Users\Public\Windows Defender\MsMpEng.exe",
+            r"C:\Users\me\Downloads\Program Files\Avast\AvastUI.exe",
+        ] {
+            assert_eq!(table().classify(Path::new(spoofed)), None, "{spoofed}");
+        }
+        let platform = r"C:\ProgramData\Microsoft\Windows Defender\Platform\4.18.1\MsMpEng.exe";
+        assert_eq!(
+            table().classify(Path::new(platform)),
+            Some(Exclusion::SecurityProduct)
+        );
     }
 }

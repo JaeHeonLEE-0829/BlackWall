@@ -369,7 +369,10 @@ impl IntelIndex {
     /// Rebuilds the filter from the live rows (after a feed sync or a purge).
     pub fn rebuild_bloom(&mut self, now: i64) -> Result<usize, IntelError> {
         let live = self.db.all_hashes(now)?;
-        if live.len() > self.bloom.bit_len() as usize {
+        // Bits against bits: `bit_len` is ~14 bits per item at 0.1 %, so comparing the *item*
+        // count against it let a first sync pour ten times the sized load into the filter
+        // (every probe a false positive, every clean binary a SQLite read) before it regrew.
+        if BloomFilter::with_capacity(live.len(), 0.001).bit_len() > self.bloom.bit_len() {
             // The feed outgrew the sizing: re-derive the geometry so the false-positive rate
             // stays at the configured 0.1 % instead of degrading silently.
             let capacity = (live.len() + live.len() / 2).max(1_024);
@@ -444,6 +447,36 @@ mod tests {
         assert!(!bloom_negative);
         assert_eq!(hit.expect("hit").family, "LockBit");
         assert_eq!(index.len(), 1);
+    }
+
+    #[test]
+    fn a_sync_that_outgrows_the_filter_regrows_it_instead_of_saturating_it() {
+        let mut index = IntelIndex::open_in_memory(0).expect("index");
+        let sized_for_empty = index.bloom().bit_len();
+        // Ten times the 1 024-item start-up sizing, written the way a feed sync writes it:
+        // straight into the store, then one rebuild.
+        for n in 0u32..10_240 {
+            let mut sha = [0u8; 32];
+            sha[..4].copy_from_slice(&n.to_le_bytes());
+            let ioc = HashIoc {
+                sha256: sha,
+                family: "Feed".to_string(),
+                source: "feed_snapshot".to_string(),
+                confidence: 90,
+                first_seen: 1,
+                expires_at: None,
+            };
+            index.db().upsert_hash(&ioc).expect("upsert");
+        }
+        assert_eq!(index.rebuild_bloom(2).expect("rebuild"), 10_240);
+        assert!(
+            index.bloom().bit_len() > sized_for_empty,
+            "the filter must grow"
+        );
+        assert!(
+            index.bloom().estimated_false_positive_rate() < 0.01,
+            "a saturated filter sends every clean binary to SQLite"
+        );
     }
 
     #[test]

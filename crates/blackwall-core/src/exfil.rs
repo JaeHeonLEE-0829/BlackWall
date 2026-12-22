@@ -183,7 +183,10 @@ impl Slot {
     }
 
     fn is_open(&self, now_ms: u64, window_ms: u64) -> bool {
-        now_ms.saturating_sub(self.window_start_ms) < window_ms
+        // Ahead of the clock = opened before a backwards clock step (see the scorer's
+        // tolerance); `saturating_sub` alone would keep the tree a suspect until it caught up.
+        now_ms.saturating_add(crate::scorer::CLOCK_REWIND_TOLERANCE_MS) >= self.window_start_ms
+            && now_ms.saturating_sub(self.window_start_ms) < window_ms
     }
 
     /// `true` when the path was already in the filter; inserts it otherwise.
@@ -367,6 +370,18 @@ mod tests {
 
     fn path(index: u32) -> PathBuf {
         PathBuf::from(format!(r"C:\Users\me\Documents\file_{index}.txt"))
+    }
+
+    #[test]
+    fn a_backwards_clock_step_does_not_keep_a_tree_suspect() {
+        let mut tracker = ExfilReadTracker::with_limits(8, 10_000, 2);
+        tracker.note_read(5, 9, &path(0), 3_600_000);
+        tracker.note_read(5, 9, &path(1), 3_600_001);
+        assert!(tracker.is_suspect(5, 3_600_100));
+        // The clock stepped back an hour: the old window is not held open until it catches up.
+        assert!(!tracker.is_suspect(5, 1_000));
+        let fresh = tracker.note_read(5, 9, &path(2), 1_000);
+        assert_eq!(fresh, ReadVerdict::Counted { distinct: 1 });
     }
 
     #[test]

@@ -258,6 +258,8 @@ pub fn run_with_cancel(
     if let Some(log_file) = log_file {
         match retention::rotate_log(log_file, policy.log_max_bytes, policy.log_keep) {
             Ok(outcome) if outcome.rotated => {
+                // The open handle followed the rename; point the logger back at the path.
+                logger.reopen();
                 logger.info(
                     "log_rotated",
                     &[
@@ -267,7 +269,8 @@ pub fn run_with_cancel(
                     ],
                 );
             }
-            Ok(_) => {}
+            // Not rotated here, but `--prune-only` in another process may have renamed it.
+            Ok(_) => logger.reopen(),
             Err(err) => logger.warn(
                 "log_rotate_failed",
                 &[

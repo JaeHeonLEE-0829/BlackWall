@@ -113,10 +113,12 @@ from*에서 그 태그를 골라 시작해야 합니다.
 | `notify` | 확인 → 검증 → **알림만**. 사용자가 설치를 누르면 적용 | ✅ |
 | `auto` | 드라이버 미변경 릴리즈는 백그라운드로 적용. **드라이버 변경은 알림만** | |
 
+`notify`·`auto`의 주기적 확인 간격은 기본 6시간입니다.
+
 바꾸는 방법:
 
 ```powershell
-# 관리자 (파일이 %ProgramData%\BlackWall 안이라 Users는 읽기 전용)
+# 관리자 (정책 파일 %ProgramData%\BlackWall\app_update_policy.json 은 Users에게 읽기 전용)
 & "$env:ProgramFiles\BlackWall\blackwall-svc.exe" --app-update-policy auto
 # 또는 트레이: blackwall-tray.exe --app-update-policy auto   (같은 일을 UAC로 수행)
 ```
@@ -163,8 +165,8 @@ blackwall-tray.exe --print-app-update
 | 증상 | 원인 / 조치 |
 | :--- | :--- |
 | `app_update_no_trust_key` | `app_update_pubkey.txt`가 아직 자리표시자. 1단계를 실행하고 커밋·재빌드 |
-| `failed detail=ed25519 signature verification failed` | 서명이 다른 키. Environment Secret이 최신인지, 공개키 커밋이 빌드에 들어갔는지 확인 |
-| `failed detail=sha256 mismatch` | 매니페스트가 가리키는 MSI와 실제 자산이 다름. 릴리즈 자산을 다시 올림(`gh release upload --clobber`) |
+| `failed detail=… ed25519 signature verification failed` | 서명이 다른 키. Environment Secret이 최신인지, 공개키 커밋이 빌드에 들어갔는지 확인 |
+| `failed detail=… sha256 mismatch: expected …, got …` | 매니페스트가 가리키는 MSI와 실제 자산이 다름. 릴리즈 자산을 다시 올림(`gh release upload --clobber`) |
 | `up_to_date latest=0.1.0` 인데 새 버전이 있음 | 태그의 버전이 설치본보다 높지 않음(`v0.1.0` 태그를 다시 밀었는지 확인) |
 | `Archived / release 가 없다` | 워크플로가 승인 대기 중. *Review deployments*에서 승인 |
 | 릴리즈가 *Sign the manifest*에서 `is not a 32-byte hex Ed25519 seed`로 실패 | Secret 값이 64자 hex와 바이트 단위로 같지 않음(예: 앞에 UTF-8 BOM). PowerShell 파이프(`$seed \| gh secret set`)로 넣지 말고 시드 파일을 그대로 넘김: 키 폴더에서 `cmd /d /c "gh secret set APP_UPDATE_SIGNING_KEY --env app-update-signing --repo <owner>/<repo> < app-update-signing-key.seed"`. 그 뒤 실패한 실행을 다시 돌리고 승인 |

@@ -129,8 +129,9 @@ pub const KEYWORD_DELETE_PATH: u64 = 0x400;
 pub const KEYWORD_RENAME_SETLINK_PATH: u64 = 0x800;
 
 /// Keywords requested from `Microsoft-Windows-Kernel-File`: names, creates, writes and path
-/// teardown. Data-read records (READ 0x100, close/cleanup) stay excluded — the open itself is
-/// already a `Create` (0x80) and a read-only indexer is filtered by the exclusion table.
+/// teardown. The READ keyword (0x100) is not requested — the open itself is already a
+/// `Create` (0x80) — but `KEYWORD_FILEIO` still delivers `Cleanup`/`Close` (consumed, issue
+/// #35) and every other record tagged FileIo; the callback drops those by event id.
 pub const KERNEL_FILE_KEYWORDS: u64 = KEYWORD_FILENAME
     | KEYWORD_FILEIO
     | KEYWORD_CREATE
@@ -1646,18 +1647,27 @@ pub mod windows_impl {
         expected: EtwProvider,
         canaries: &super::CanaryFileObjects,
     ) -> Option<EtwRecord> {
+        // Drop the thousands of Read/SetInformation records *before* paying for anything
+        // (KH-027). The id gate comes first because the GUID check below formats a `String`
+        // per record; a record from another provider fails that check either way.
+        let event_id = record.event_id();
+        if !super::is_consumed_event(expected, event_id) {
+            return None;
+        }
+        // `Cleanup`/`Close` (13/14) are consumed for the `FileObjectTracker` eviction of
+        // issue #35, but `admit_to_queue` passes them only for a file object opened on a
+        // canary. With none open (the usual state) nothing can be claimed, so the machine's
+        // close traffic skips the GUID, schema and parse work as well.
+        if expected == EtwProvider::KernelFile
+            && matches!(event_id, super::FILE_CLEANUP_ID | super::FILE_CLOSE_ID)
+            && canaries.is_empty()
+        {
+            return None;
+        }
         // The callback is registered per provider, but the GUID is checked anyway so a
         // mis-wired session cannot feed Kernel-File records into the process decoder.
         let provider = EtwProvider::from_guid(&guid_string(&record.provider_id()));
         if provider != expected {
-            return None;
-        }
-        // Drop the thousands of Read/SetInformation records *before* paying for a schema
-        // lookup and a queue slot (KH-027). `Cleanup`/`Close` (13/14) are consumed for the
-        // `FileObjectTracker` eviction of issue #35; their schema is parsed for the
-        // `FileObject` alone and, except for a file object that was opened on a canary, dropped
-        // before a queue slot is spent on them (`admit_to_queue`).
-        if !super::is_consumed_event(provider, record.event_id()) {
             return None;
         }
 

@@ -276,6 +276,13 @@ pub fn build_view_with(state: &TrayState, inputs: &DashboardInputs<'_>) -> Dashb
             value: format!("보호 중 — 위협 {suspended}건 동결 · {network_only}건 네트워크 차단"),
             tone: Tone::Bad,
         }
+    } else if state.reports_unprotected() {
+        // The pipe answered with its placeholder (`protected: false`): nothing vouches for it.
+        StatusRow {
+            label: "보호 상태".to_string(),
+            value: "보호 확인 안 됨 — 서비스가 보호를 보고하지 않음".to_string(),
+            tone: Tone::Warn,
+        }
     } else {
         StatusRow {
             label: "보호 상태".to_string(),
@@ -992,6 +999,15 @@ mod tests {
         let mut state = TrayState::disconnected("not queried");
         state.apply_status(snapshot);
         state
+    }
+
+    #[test]
+    fn a_service_that_does_not_report_protection_is_not_shown_as_protected() {
+        let mut snapshot = status(Vec::new(), false);
+        snapshot.protected = false;
+        let view = build_view(&connected(snapshot));
+        assert!(view.status_rows[0].value.starts_with("보호 확인 안 됨"));
+        assert_eq!(view.status_rows[0].tone, Tone::Warn);
     }
 
     #[test]

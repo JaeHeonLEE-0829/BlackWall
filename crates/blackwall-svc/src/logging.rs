@@ -20,6 +20,7 @@ use std::time::Instant;
 #[derive(Debug)]
 pub struct Logger {
     file: Option<Mutex<File>>,
+    path: Option<PathBuf>,
     verbose: bool,
     start: Instant,
 }
@@ -33,6 +34,7 @@ impl Logger {
     /// the volume — and a rotation failure is never fatal, it just means the file keeps
     /// growing.
     pub fn new(log_file: Option<PathBuf>, verbose: bool) -> std::io::Result<Self> {
+        let log_path = log_file.clone();
         let file = match log_file {
             Some(path) => {
                 // A log that appends to whatever a link points at is a write primitive with a
@@ -65,6 +67,7 @@ impl Logger {
         };
         Ok(Self {
             file,
+            path: log_path,
             verbose,
             start: Instant::now(),
         })
@@ -74,6 +77,7 @@ impl Logger {
     pub fn stdout(verbose: bool) -> Self {
         Self {
             file: None,
+            path: None,
             verbose,
             start: Instant::now(),
         }
@@ -87,6 +91,26 @@ impl Logger {
     /// `true` when every event should be logged.
     pub fn is_verbose(&self) -> bool {
         self.verbose
+    }
+
+    /// Re-opens the log at its path after a rotation renamed the old file away.
+    ///
+    /// An open handle follows a rename, so without this every later line of a running service
+    /// lands in `svc.log.1`, `svc.log` never comes back, and the size check that triggers the
+    /// next rotation never fires again.
+    pub fn reopen(&self) {
+        let (Some(path), Some(file)) = (&self.path, &self.file) else {
+            return;
+        };
+        if let Ok(Some(_)) = blackwall_core::links::link_at(path) {
+            return;
+        }
+        if let (Ok(mut current), Ok(fresh)) = (
+            file.lock(),
+            OpenOptions::new().create(true).append(true).open(path),
+        ) {
+            *current = fresh;
+        }
     }
 
     /// Informational line.
@@ -261,6 +285,33 @@ mod tests {
             std::fs::metadata(blackwall_core::retention::slot_path(&path, 1)).is_ok(),
             "the old content must be kept as svc.log.1"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_log_rotated_while_open_is_reopened_at_its_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "bw_log_reopen_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("svc.log");
+        let logger = Logger::new(Some(path.clone()), false).expect("logger");
+        logger.info("before_rotation", &[]);
+        // What the six-hourly hygiene pass does to the log of a running service.
+        let outcome = blackwall_core::retention::rotate_log(&path, 1, 2).expect("rotate");
+        assert!(outcome.rotated);
+        logger.reopen();
+        logger.info("after_rotation", &[]);
+        drop(logger);
+
+        let text = std::fs::read_to_string(&path).expect("active log");
+        assert!(text.contains("after_rotation"), "{text}");
+        assert!(!text.contains("before_rotation"), "{text}");
         std::fs::remove_dir_all(&dir).ok();
     }
 

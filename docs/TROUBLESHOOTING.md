@@ -79,8 +79,8 @@ blackwall-svc --support-bundle "C:\Temp"
 
 | 목적 | 명령 |
 | :--- | :--- |
-| 12개 항목 자동 점검 | `blackwall-svc --doctor` (`--json`으로 기계 판독) |
-| 점검하면서 고칠 수 있는 것은 고치기 | `blackwall-svc --doctor --repair` |
+| 17개 항목 자동 점검 + 고칠 수 있는 것은 고치기(기본 동작) | `blackwall-svc --doctor` (`--json`으로 기계 판독, `--repair`는 같은 동작을 명시) |
+| 아무것도 고치지 않고 점검만 | `blackwall-svc --doctor --no-repair` |
 | 지원 번들 | `blackwall-svc --support-bundle "C:\Temp"` |
 | 네트워크 고립에서 탈출(비상) | `blackwall-svc --unisolate` |
 | 허용 목록 판정 | `blackwall-svc --allowlist-check "<경로>"` |
@@ -90,12 +90,14 @@ blackwall-svc --support-bundle "C:\Temp"
 
 ---
 
-## 4. 업데이트가 적용되지 않을 때
+## 4. 규칙(위협 인텔) 업데이트가 적용되지 않을 때
 
-업데이트는 다음 순서를 **모두** 통과해야 적용됩니다: 서명(Ed25519) → 크기·SHA-256 → 스테이징 임시 기록 → `yara-x` 컴파일 → 검증된 교체 → 적용 후 재검증.
+규칙 번들 업데이트는 다음 순서를 **모두** 통과해야 적용됩니다: 서명(Ed25519) → 크기·SHA-256 → 스테이징 임시 기록 → `yara-x` 컴파일 → 검증된 교체 → 적용 후 재검증.
 
 거부되면 **기존 규칙은 바이트 그대로** 남습니다. 이유는 `%ProgramData%\BlackWall\intel\rollback.json`에, 다음 기동 결과는 서비스 로그와 `--intel-rules-check`에 나옵니다.
 
 - `version … is older than the installed …` — 더 새 규칙을 이미 쓰고 있습니다(다운그레이드는 적용하지 않습니다).
 - `this release requires app …` — BlackWall 본체를 먼저 업데이트해야 하는 릴리스입니다.
 - `… is not a dotted numeric version` — 매니페스트 형식이 잘못되었습니다(손상되었거나 위조).
+
+프로그램(MSI) 자동 업데이트는 규칙과 별개입니다: `blackwall-tray.exe --print-app-update`의 출력과 `%ProgramData%\BlackWall\logs\app-update.log`를 확인하고, 증상별 조치는 `docs/RELEASE_SETUP.md`의 "문제 해결" 표를 보십시오.

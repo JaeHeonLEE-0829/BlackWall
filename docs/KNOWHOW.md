@@ -233,6 +233,7 @@
 | [KH-211](#kh-211-windows-카탈로그-서명-폴백은-lolbins복구-도구msiexec를-거부한-채-사용하라) | Windows 카탈로그 서명 폴백은 LOLBins·복구 도구·`msiexec.exe`를 거부한 채 사용하라 | `Cargo.toml`, `crates/blackwall-svc/src/whitelist.rs` | `#windows-api` `#security` `#rust` | 2026-12-22 |
 | [KH-212](#kh-212-오탐-방어-회귀는-정상-워크로드-시뮬레이터benign-workloads와-비허용목록-복사본으로-ci에서-실증하라) | 오탐 방어 회귀는 정상 워크로드 시뮬레이터(`benign-workloads`)와 비허용목록 복사본으로 CI에서 실증하라 | `crates/blackwall-sim/src/{main,phase4_scenarios}.rs`, `scripts/ci-smoke-windows.ps1`, `crates/blackwall-core/tests/false_positive_matrix.rs` | `#tooling` `#vm-test` `#security` | 2026-12-22 |
 | [KH-217](#kh-217-v132-출시-전-적대적-정합성-감사-카탈로그-복사-우회클라우드-스푸핑단축-매직-충돌이름-변경-호스트-보완) | v1.3.2 출시 전 적대적 정합성 감사 — 카탈로그 복사 우회·클라우드 스푸핑·단축 매직 충돌·이름 변경 호스트 보완 | `crates/blackwall-svc/src/{whitelist,exclusions,etw}.rs`, `crates/blackwall-core/src/high_entropy.rs` | `#security` `#windows-api` `#etw` | 2026-12-22 |
+| [KH-218](#kh-218-v133-전수-감사--호스트-실측-근거-수정과-설치된-호스트에서-테스트-실행-금지) | v1.3.3 전수 감사 — 호스트 실측 근거 수정과 설치된 호스트에서 테스트 실행 금지 | `crates/blackwall-svc/src/{etw,logging,hygiene,exclusions,app_update,runtime,action_service,pipe_server}.rs`, `crates/blackwall-core/src/{exfil,high_entropy,recover}.rs`, `crates/blackwall-intel/src/lib.rs`, `crates/blackwall-tray/src/{model,pipe_client}.rs` | `#audit` `#etw` `#false-positive` `#testing` | 2026-12-22 |
 
 ---
 
@@ -3229,3 +3230,18 @@
   - `high_entropy.rs`: GZIP(`1F 8B 08`), GIF(`GIF87a`/`GIF89a`), BZip2(`BZh[1-9]` + π/EOS 매직), ID3v2(버전 < `0xFF` + syncsafe MSB 0), RIFF(`WEBP`/`WAVE`/`AVI `), BMP(`bfReserved1/2 == 0`), PE(`MZ` + 유효 `e_lfanew` → `PE\0\0`)로 강화. 무작위 64바이트 암호문 10,000건 충돌 `0`건 테스트 고정.
   - `etw.rs`: `is_suspicious_non_exec_invocation`으로 드롭 폴더(`\temp\`, `\tmp\`, `\downloads\`, `\users\public\`) 실행 및 `/c`, `/k`, `-command`, `/command`, `-encodedcommand`, `/encodedcommand`, `-enc`, `/enc` 인자 포함 시 `NON_EXEC_COMMAND_HOSTS` 제외를 해제(`git -c ...`, `findstr /C:...`는 계속 제외).
 - **재발 방지 주의사항**: 해시 기반 신뢰(카탈로그 서명)는 항상 경로 경계와 함께 적용하고, 예외 목록/매직 시그니처는 스펙이 강제하는 불변 바이트와 설치 루트를 요구하라.
+
+### [KH-218] v1.3.3 전수 감사 — 호스트 실측 근거 수정과 설치된 호스트에서 테스트 실행 금지
+- **상황**: 소유자 PC(1.3.2 설치, 가동 6.7시간)의 `logs\blackwall-svc.log`·`Quarantine\*\incident.json`을 근거로 과추론·모순·누락·비효율을 감사했다. 실측: `etw_stats pushed=68.4M dropped=9.9M`(14.5% 유실)·`tracked_objects=4096`(상한에 고정), `memory private_mb=17.35`(목표 10MB 초과), 로그 줄의 92%가 주기 통계(`etw_stats`·`ipc_idle_budget`·`state_caps`), `allowlist_hash_mismatch`(`claude.exe`가 자동 업데이트되어 [오탐: 재개] 결정이 무효). 사건 7건 중 5건은 이 저장소의 테스트 실행 파일(`blackwall_core-*.exe`·`blackwall_svc-*.exe`)의 `canary_modify`였고 트리 확장으로 PID 20여 개(테스트를 실행한 에이전트 세션 포함)가 함께 동결됐다.
+- **수정(1.3.3)**:
+  - `etw.rs` `decode`: 이벤트 id 게이트를 GUID `format!` 앞으로 옮기고, 카나리 FileObject가 하나도 없을 때 `Cleanup`/`Close`를 스키마 조회·파싱 전에 버린다(결과 동일 — `admit_to_queue`가 어차피 버리던 레코드).
+  - `logging.rs`/`hygiene.rs`: 로그 회전 뒤 `Logger::reopen` — 열린 핸들은 rename을 따라가므로 회전 뒤 모든 줄이 `.1`로 가고 다시는 회전하지 않던 결함.
+  - `exclusions.rs` `is_security_root`: 설치 루트(`<드라이브>\Program Files`·`Program Files (x86)`·`ProgramData`) 바로 아래만 인정 — `C:\Users\Public\Windows Defender\x.exe`가 동결 제외되던 우회.
+  - `app_update.rs`: 알림(`Available`) 뒤 확인/내려받기 실패 시 ETag를 잊어 다음 주기에 다시 알리고, 감독자가 기록한 설치 실패가 `Applying` 상태를 `Failed`로 바꾼다.
+  - `runtime.rs`: [오탐: 재개 + 허용 목록]에서 허용 목록 기록이 안 됐으면 `accepted=false`(재개는 수행됨, detail에 사유).
+  - `action_service.rs`: 격리 마커를 쓰지 못한 경우(디스크 가득 등) "마커가 외부에서 지워졌다"로 오인해 2초 안에 격리를 풀던 결함 — 이 서비스가 쓴 마커만 조정 대상.
+  - `pipe_server.rs`: 요청이 아닌 프레임의 본문(최대 64 KiB, 대화형 사용자가 고른 텍스트)을 로그에 쓰지 않는다. `pipe_client.rs`: 타임아웃 시 `CancelIoEx` + `GetOverlappedResult(wait)` 뒤 반환(대기 중인 OVERLAPPED/버퍼가 스택에서 사라지는 UB).
+  - `exfil.rs`/`high_entropy.rs`: 벽시계가 뒤로 가면(>2초) 창을 닫는다(스코어러와 같은 `CLOCK_REWIND_TOLERANCE_MS`). `recover.rs`: 백업 폴더에 같은 이름이 있으면 덮어쓰지 않고 실패로 보고. `intel/lib.rs`: Bloom 재성장 판정을 항목 수 대 비트 수가 아니라 비트 대 비트로.
+  - `model.rs`/`overview.rs`: 서비스가 `protected:false`로 답하면 "보호 중" 대신 "보호 확인 안 됨"(주황).
+- **보고만 한 것(미수정)**: 드라이버 9건(`blackwall_policy.c`의 `sizeof(BW_POLICY)` vs Phase 4 크기 1884 불일치 의심 등 — VM 검증 필요), `MassUniqueRead(45)+ExfilOutboundConfirmed(65)=110` 가중치 설계, 허용 목록의 해시 결속이 자가 업데이트 프로그램에서 매번 무효가 되는 UX(서명자 결속 필요), ETW `try_lock` 유실, 서비스 Private 17MB, 주기 통계 로그 비중.
+- **재발 방지 주의사항**: BlackWall이 **설치된 호스트에서 `cargo test`(core·svc)를 돌리지 마라** — 테스트가 만드는 카나리 이름 파일을 설치된 서비스가 실제 공격으로 보고 테스트와 그 조상 트리(에이전트 세션)를 동결한다. 로컬 게이트는 `cargo fmt` + `cargo clippy --workspace --all-targets -- -D warnings`까지, 테스트는 Windows CI로 한다. 트레이 빌드는 `rc.exe`가 PATH에 있어야 한다(`D:\Windows Kits\10\bin\10.0.22621.0\x64`).

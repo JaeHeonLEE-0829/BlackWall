@@ -1779,6 +1779,8 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
                 .map(|record| record.image_path.clone())
                 .unwrap_or_default();
             if image_path.is_empty() {
+                // The user asked for an allowlist entry and got none: not an accepted outcome.
+                ok = false;
                 details.push("allowlist:skipped(no_image_path)".to_string());
             } else {
                 let sha256 = if Path::new(&image_path).is_file() {
@@ -1789,7 +1791,10 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
                 let entry = AllowlistEntry::new(image_path, sha256, note, now_ms);
                 match self.allowlist.add(entry) {
                     Ok(count) => details.push(format!("allowlist:{count}")),
-                    Err(err) => details.push(format!("allowlist:fail({err})")),
+                    Err(err) => {
+                        ok = false;
+                        details.push(format!("allowlist:fail({err})"));
+                    }
                 }
             }
         }
@@ -2733,6 +2738,32 @@ mod tests {
         assert!(result.accepted);
         assert!(!result.detail.contains("allowlist:"), "{}", result.detail);
         assert!(allowlist.is_empty());
+    }
+
+    #[test]
+    fn a_requested_allowlist_entry_that_was_not_written_is_not_reported_as_accepted() {
+        let mut runtime = runtime_with_image(4343, "fpr_no_entry");
+        runtime.on_file_event(&canary_event(4343), 1_000);
+        // A freeze recorded without an image path (the process tree had no name for it).
+        runtime.records[0].image_path.clear();
+
+        let action = UserAction::FalsePositiveResume {
+            pid: 4343,
+            add_to_whitelist: true,
+            note: None,
+        };
+        let result = runtime.dispatch(&action, 2_000);
+        assert!(
+            result.detail.contains("resume:4343:ok"),
+            "{}",
+            result.detail
+        );
+        assert!(
+            result.detail.contains("allowlist:skipped(no_image_path)"),
+            "{}",
+            result.detail
+        );
+        assert!(!result.accepted, "{}", result.detail);
     }
 
     #[test]

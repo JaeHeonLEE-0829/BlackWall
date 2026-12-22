@@ -11,7 +11,7 @@ BlackWall은 상용 보안 솔루션의 무거운 상시 점유율 없이 개인
 1. **원클릭 설치 및 무인 운영**
    - 단일 MSI 인스톨러 실행만으로 Windows 서비스 등록, 카나리 미끼 배치, 트레이 자동 실행, 위협 DB 초기화를 완료하고 재부팅 후에도 무인 운영됩니다.
 2. **초경량 리소스 최적화**
-   - Rust 코어 엔진과 3단계 이벤트 필터링(Fast/Medium/Slow Path), 인메모리 Bloom Filter를 결합하여 유휴 CPU 0.5% 미만, 총 상시 RAM 25MB 미만(서비스 + 트레이 합산)을 목표로 설계되었습니다.
+   - Rust 코어 엔진과 3단계 이벤트 필터링(Fast/Medium/Slow Path), 인메모리 Bloom Filter를 결합하여 유휴 CPU 0.5% 미만, 총 상시 RAM(서비스 + 트레이 합산) Private Bytes 15MB 미만 · Working Set 46MB 미만을 목표로 설계되었습니다.
 3. **선제적 방어 + 즉각적 사후 대응**
    - 카나리 파일·대량 I/O·엔트로피 급증·디코이 프로세스 종료(`KilledProcessCanary` 패턴)를 실시간 가중치 스코어링으로 포착해 `NtSuspendProcess`로 즉시 동결하고, WFP 네트워크 격리 및 메모리 덤프/키 후보 추출을 수행합니다.
 
@@ -24,6 +24,8 @@ BlackWall은 상용 보안 솔루션의 무거운 상시 점유율 없이 개인
 - **[개발 진행 현황 및 한도 체크포인트](./docs/PROGRESS.md)** — 현재 Phase 상태, 한도 95% 안전 대기/재개 체크포인트, 커밋별 UI·실검증 보고 아카이브
 - **[개발 노하우 지식베이스](./docs/KNOWHOW.md)** — 구현·디버깅·성능 튜닝·Windows API 함정 해결 노하우 (`KH-XXX`)
 - **[에이전트 공통 작업 규칙](./AGENTS.md)** — 본 저장소에서 작업하는 모든 AI 코딩 에이전트가 준수해야 하는 아키텍처 불변 원칙과 안전 가드레일
+- **[문제 해결 안내](./docs/TROUBLESHOOTING.md)** — 화면에서 마주치는 상황별 확인 방법과 진단 명령
+- **[프로그램 자동 업데이트 설정 안내](./docs/RELEASE_SETUP.md)** — 서명 키·릴리즈 워크플로·업데이트 정책(`off`/`notify`/`auto`)
 
 ---
 
@@ -40,7 +42,7 @@ blackwall-svc --recover "…\<incident>" --recover-scan "C:\Users\me\Documents" 
 # 중단된 복구를 이어서 (끝난 파일은 다시 읽지 않습니다) + 진행률을 기계가 읽는 JSON 줄로
 blackwall-svc --recover "…\<incident>" --recover-output "C:\Recovered" --resume --progress-jsonl --json
 
-# 자가진단 12항목 (PASS/WARN/FAIL + 조치 힌트, 기계 판독 JSON, --repair로 자기치유)
+# 자가진단 17항목 (PASS/WARN/FAIL + 조치 힌트, 기계 판독 JSON, 자기치유가 기본 · --no-repair로 끔)
 blackwall-svc --doctor
 blackwall-svc --doctor --json
 
@@ -55,7 +57,7 @@ blackwall-svc --sync-feed-only
 - `--doctor`는 없는 선택 요소(커널 드라이버·폰트·드라이버 스테이징)를 `FAIL`이 아니라 `WARN`으로 보고합니다. 손상된 DB·설정 파일만 `<이름>.corrupt-<시각>`으로 옮기고 새로 만듭니다(`--no-repair`로 끔). 다른 프로세스가 잡고 있는 `intel.db`는 **손상이 아니라 `busy`** 로 보고하고 아무것도 옮기지 않으며, 새 버전이 만든 스키마(`user_version`이 더 높음)는 옛 빌드가 되돌려 쓰지 않고 열기를 거부합니다. 이전 실행이 남긴 **격리 마커·잔여 필터**는 살아있는 서비스가 소유하지 않았을 때만 정리하고 `FIXED`로 보고합니다.
 - 복구는 중단·재개가 안전합니다: 출력 폴더의 `recover_checkpoint.json`이 파일마다 갱신되고, `--resume`은 그 기록을 그대로 믿지 않고 **암호화 파일 크기·mtime과 기록된 평문의 SHA-256을 다시 확인**한 뒤 끝난 파일만 건너뜁니다. 체크포인트가 깨져 있으면 경고만 하고 처음부터 하며, 사본을 만들지 않습니다.
 - 피드 동기화는 `--sync-feed-url`로 미러·오프라인 번들을 가리킬 수 있고, 서비스 기동 시에는 `--sync-feed`가 같은 일을 합니다.
-- `--doctor`의 마지막 검사(`service-recovery`)는 SCM의 재시작 사다리를 **읽어서** 비교합니다(`QueryServiceConfig2W`). `sc failure`나 그룹 정책이 사다리를 약화시킨 상태는 `WARN`, 권한이 있는 `--repair` 실행에서 다시 적용되면 `FIXED`입니다.
+- `--doctor`의 `service-recovery` 검사는 SCM의 재시작 사다리를 **읽어서** 비교합니다(`QueryServiceConfig2W`). `sc failure`나 그룹 정책이 사다리를 약화시킨 상태는 `WARN`, 권한이 있는 `--repair` 실행에서 다시 적용되면 `FIXED`입니다.
 - 허용 목록에 있는 경로의 **바이너리 해시가 바뀌면** 그 결정은 적용되지 않고 평소대로 동결되며, 사건 기록(`incident.json`)·대시보드 배너·타임라인에 "허용 목록 경로에서 바이너리 해시가 변경되어 차단됨"으로 남습니다.
 - 복구·보존·디코이 배치는 폴더 안의 **심볼릭 링크와 정션(리파스 포인트)을 따라가지 않습니다**(`skipped_links`로 보고). 폴더 밖으로 나가는 순회와 무한 루프를 함께 막습니다.
 
@@ -77,15 +79,18 @@ BlackWall/
 ├── .gitattributes            # *.sh/*.yml/*.rs/*.md LF 강제, *.ps1 CRLF 강제
 ├── .github/
 │   └── workflows/
-│       └── windows-ci.yml    # ubuntu 크로스체크 + windows-latest 네이티브 빌드/테스트/스모크 CI
+│       ├── windows-ci.yml    # ubuntu 크로스체크 + windows-latest 네이티브 빌드/테스트/스모크 CI
+│       └── release.yml       # v* 태그 릴리즈: 빌드 → 매니페스트 → Ed25519 서명 → 업로드
 ├── AGENTS.md                 # AI 에이전트 공통 작업 지침
 ├── README.md                 # 프로젝트 개요
-├── Cargo.toml                # Rust Workspace 매니페스트 (구현 단계에서 생성)
+├── Cargo.toml                # Rust Workspace 매니페스트
 ├── docs/
 │   ├── TDD.md                # 상세 기획서 및 기술 설계서
 │   ├── PICKLE_BRIEF.md       # 에이전트 '피클' 전용 개발 브리핑
 │   ├── PROGRESS.md           # 진행 현황, 한도 체크포인트, 커밋 보고 아카이브
 │   ├── KNOWHOW.md            # 엔지니어링 노하우 지식베이스 (KH-XXX)
+│   ├── TROUBLESHOOTING.md    # 사용자용 문제 해결 안내
+│   ├── RELEASE_SETUP.md      # 프로그램 자동 업데이트 소유자 설정 안내
 │   └── reports/
 │       └── screenshots/      # 기능별 UI 및 실검증 스크린샷 저장소
 ├── crates/
