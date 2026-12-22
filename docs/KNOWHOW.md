@@ -3261,7 +3261,7 @@
 - **관련 크레이트/파일**: `crates/blackwall-svc/src/{main.rs,etw.rs,exclusions.rs,runtime.rs}`, `AGENTS.md`
 - **태그**: `#etw` `#exclusions` `#update` `#audit`
 - **상황 / 증상**: `KH-219`의 남은 항목 중 VM 없이 근거를 댈 수 있는 것만 고쳤다.
-  - ETW 유실: 서비스 루프가 틱마다 `etw_queue.drain(.., 512)`로 최대 512건만 꺼냈다. 버스트가 그보다 많으면 큐(8192)가 차서 가장 오래된 레코드를 버렸다(호스트 실측 약 15%, `KH-219`).
+  - ETW 유실: 서비스 루프가 틱마다 `etw_queue.drain(.., 512)`로 최대 512건만 꺼냈다. 버스트가 그보다 많으면 큐(8192)가 차서 가장 오래된 레코드를 버린다고 **추정**했다(호스트 실측 약 15%, `KH-219`) — 아래 적용 후 실측에서 주원인이 아님이 드러났다.
   - `exclusions.rs` `is_own_directory`: 경로에 `/blackwall/` 폴더만 있으면 `blackwall-svc.exe`·`blackwall-tray.exe`를 자기 이미지로 제외했다 → `C:\Users\Public\BlackWall\blackwall-svc.exe`는 동결되지 않았다.
   - `is_system_root`: 모든 사용자가 파일을 만들 수 있는 `C:\Windows\Temp\svchost.exe`를 OS 이미지로 제외했다.
   - 업데이트 확인: 부팅 60초 뒤 첫 확인이 실패하면 "확인 실패"가 6시간 남았다.
@@ -3273,3 +3273,4 @@
   - `AGENTS.md`: 서비스 10MB 상한이 유휴 기준임을 적었다.
 - **고치지 않은 것과 이유(모두 VM 검증 필요)**: `wfp.rs` 필터 삭제 실패 보고 — 필터가 세션 범위(`isolation.rs:643`)라 엔진 세션이 끊긴 실패에서는 필터가 이미 없을 수 있고, 그때 오류를 돌려주면 "격리 중"에 갇힌다. `authz.rs` 파이프 토큰 임퍼소네이션, 허용 목록 서명자 결속, `freezer.rs` `classify_image`의 이름만 보는 `blackwall-wd-*.exe` 규칙(`C:\x\blackwall-wd-1.exe`도 never-suspend), 드라이버 9건(`KH-218`).
 - **재발 방지 주의사항**: 제외 규칙은 폴더·파일 **이름**이 아니라 서비스가 실제로 아는 위치에 묶는다. `Runtime` 테스트에서 자기 이미지 제외를 확인할 때는 `ExclusionTable::with_own_dir`로 폴더를 명시한다(`for_this_process()`는 테스트 실행 파일의 폴더다).
+- **적용 후 실측 (호스트 1.3.4, 2026-12-22 20:14~20:17, `KH-219`와 같은 170초 콜드 `cargo check -j 3`)**: `pushed` +547,948 · `dropped` +72,235, 그중 `dropped_full` 71,637 · `dropped_locked` 598. **드레인 상한 제거만으로는 유실이 해소되지 않았다**(유실 비율 약 15% → 약 12%, 이벤트 양이 달라 개선 근거로 쓸 수 없다). 원인은 락 경합(0.8%)이 아니라 소비 루프가 큐 하나(8192건)만큼 밀리는 것이다 — 다음 단계는 서비스 루프의 틱 소요 시간 계측(어느 단계가 수백 ms를 쓰는지)이고, 큐 용량 증설은 메모리 예산과 맞바꾸는 결정이다. 같은 부하 중 IPC 50회 왕복 실패 0 · 최악 11 ms, 탐지·동결 0건.
