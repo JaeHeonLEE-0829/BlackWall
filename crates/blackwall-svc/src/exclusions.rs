@@ -282,15 +282,36 @@ fn normalize(path: &Path) -> String {
     out.to_ascii_lowercase()
 }
 
+/// `true` when `drive` (a path's first component, `c:`) is the drive Windows runs from.
+///
+/// Install roots count only there: the root of any other drive is usually writable by every
+/// user, so anyone can make a `D:\Program Files\…` or a `D:\Windows\…`.
+fn is_system_drive(drive: Option<&str>) -> bool {
+    // Tests name `C:` whatever drive the machine that runs them boots from.
+    #[cfg(test)]
+    let system = "c:";
+    #[cfg(not(test))]
+    let system = {
+        static DRIVE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        DRIVE
+            .get_or_init(|| {
+                let root = normalize(&crate::freezer::platform_system_root());
+                root.split('/').next().unwrap_or_default().to_string()
+            })
+            .as_str()
+    };
+    drive == Some(system)
+}
+
 /// `true` when the path sits under a Windows installation folder.
 fn is_system_root(normalized: &str) -> bool {
-    // `c:/windows/...`, `d:/windows/...`: the `windows` folder is the second component. A
+    // `c:/windows/...` on the system drive: the `windows` folder is the second component. A
     // user folder that merely *contains* the word (`c:/users/windows-me/explorer.exe`) is not
     // the system root, which is why the check is per component and not a substring.
     let mut parts = normalized.split('/');
     let first = parts.next();
     let second = parts.next();
-    let below = if second == Some("windows") {
+    let below = if second == Some("windows") && (first == Some("") || is_system_drive(first)) {
         parts.next()
     } else if first == Some("windows") && second.is_some() {
         second
@@ -326,17 +347,22 @@ pub fn is_installer_image(image: &Path) -> bool {
 /// `true` when the image sits directly in `<drive>:\Program Files\Riot Vanguard`.
 fn is_anti_cheat_root(normalized: &str) -> bool {
     let parts: Vec<&str> = normalized.split('/').collect();
-    parts.len() == 4 && parts[1] == "program files" && parts[2] == "riot vanguard"
+    parts.len() == 4
+        && is_system_drive(parts.first().copied())
+        && parts[1] == "program files"
+        && parts[2] == "riot vanguard"
 }
 
 /// `true` when the path is inside Defender's or another AV vendor's install folder.
 fn is_security_root(normalized: &str) -> bool {
     // The install root is the folder directly under the drive, as for the anti-cheat rule: a
     // `Windows Defender` or `Program Files` folder a user creates elsewhere is not an install.
-    let under_install_root = matches!(
-        normalized.split('/').nth(1),
-        Some("program files" | "program files (x86)" | "programdata")
-    );
+    let mut roots = normalized.split('/');
+    let under_install_root = is_system_drive(roots.next())
+        && matches!(
+            roots.next(),
+            Some("program files" | "program files (x86)" | "programdata")
+        );
     if !under_install_root {
         return false;
     }
@@ -374,21 +400,20 @@ fn is_security_root(normalized: &str) -> bool {
 /// Matched per directory component: OneDrive ships as both `…\Microsoft\OneDrive\` and
 /// `…\Microsoft OneDrive\`, and a substring test would miss the second.
 fn is_cloud_sync_root(normalized: &str) -> bool {
-    let under_install_root = normalized.contains("/program files/")
-        || normalized.contains("/program files (x86)/")
-        || normalized.contains("/appdata/local/")
-        || normalized.contains("/appdata/roaming/");
-    if !under_install_root
-        || normalized.contains("/temp/")
-        || normalized.contains("/tmp/")
-        || normalized.contains("/downloads/")
-        || normalized.contains("/users/public/")
-        || normalized.contains("/desktop/")
-        || normalized.contains("/documents/")
+    let mut parts: Vec<&str> = normalized.split('/').collect();
+    // Only the install roots a standard user cannot write, directly under the system drive. A
+    // client installed per user (`AppData\Local\Microsoft\OneDrive`) sits in a folder that
+    // anything running as that user can fill, so there a name and a folder prove nothing.
+    // Those clients are signed, and a valid signature takes them out of scoring before this
+    // table is asked (`FastPathFilter`).
+    if !is_system_drive(parts.first().copied())
+        || !matches!(
+            parts.get(1).copied(),
+            Some("program files" | "program files (x86)")
+        )
     {
         return false;
     }
-    let mut parts: Vec<&str> = normalized.split('/').collect();
     // The executable's own name is not a directory: `Downloads\OneDrive.exe` is a download,
     // not the sync client.
     parts.pop();
@@ -511,11 +536,15 @@ mod tests {
 
     #[test]
     fn onedrive_is_excluded_because_replacing_files_is_its_protocol() {
-        let path = r"C:\Users\lje\AppData\Local\Microsoft\OneDrive\OneDrive.exe";
+        let path = r"C:\Program Files\Microsoft OneDrive\OneDrive.exe";
         assert_eq!(
             table().classify(Path::new(path)),
             Some(Exclusion::CloudSync)
         );
+        // The per-user install sits in a folder its user can write, so the table says nothing
+        // there: the client's signature does, and it is asked first.
+        let per_user = r"C:\Users\lje\AppData\Local\Microsoft\OneDrive\OneDrive.exe";
+        assert_eq!(table().classify(Path::new(per_user)), None);
         let helper = r"C:\Program Files\Microsoft OneDrive\FileCoAuth.exe";
         assert_eq!(
             table().classify(Path::new(helper)),
@@ -653,12 +682,9 @@ mod tests {
             );
         }
         for path in [
-            r"C:\Users\me\AppData\Local\Microsoft\OneDrive\OneDrive.exe",
             r"C:\Program Files\Naver\MYBOX\MyBox.exe",
             r"C:\Program Files (x86)\Dropbox\Client\Dropbox.exe",
-            r"C:\Users\me\AppData\Roaming\Dropbox\bin\Dropbox.exe",
             r"C:\Program Files\Box\Box\Box.exe",
-            r"C:\Users\me\AppData\Local\SynologyDrive\SynologyDrive.app\bin\cloud-drive-daemon.exe",
             r"C:\Program Files\Synology\SynologyDrive\SynologyDrive.exe",
         ] {
             assert_eq!(
@@ -669,6 +695,14 @@ mod tests {
         }
         for spoofed in [
             r"C:\Users\Public\ekrn.exe",
+            // Folders a standard user can make: the per-user install roots, a `Program Files`
+            // that is not the one under the system drive, another drive's root.
+            r"C:\Users\me\AppData\Local\Microsoft\OneDrive\OneDrive.exe",
+            r"C:\Users\me\AppData\Roaming\Dropbox\bin\Dropbox.exe",
+            r"C:\ProgramData\x\Program Files\OneDrive\OneDrive.exe",
+            r"D:\Program Files\Microsoft OneDrive\OneDrive.exe",
+            r"D:\Program Files\Windows Defender\MsMpEng.exe",
+            r"D:\Windows\explorer.exe",
             r"C:\Users\me\Downloads\mybox.exe",
             r"C:\Users\me\Downloads\box\payload.exe",
             r"C:\Users\me\AppData\Local\Temp\onedrive\enc.exe",

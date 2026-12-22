@@ -616,10 +616,12 @@ mod tests {
             TrustClass::Untrusted
         );
         assert!(is_system_image(Path::new(r"C:\Windows\explorer.exe")));
+        // BlackWall's own names count only in a folder BlackWall runs from.
+        blackwall_core::lineage::register_own_image_dir(Path::new(r"C:\Program Files\BlackWall"));
         assert!(is_system_image(Path::new(
             r"C:\Program Files\BlackWall\blackwall-svc.exe"
         )));
-        assert!(is_system_image(Path::new(r"C:\x\blackwall-wd-1.exe")));
+        assert!(!is_system_image(Path::new(r"C:\x\blackwall-wd-1.exe")));
     }
 
     #[test]

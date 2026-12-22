@@ -22,7 +22,7 @@
 ### 한 줄로 확인하기
 
 ```bat
-blackwall-svc --allowlist-check "C:\Users\이재헌\AppData\Local\Google\Chrome\Application\120.0.6099.109\chrome.exe"
+blackwall-svc --allowlist-check "C:\Users\me\AppData\Local\Google\Chrome\Application\120.0.6099.109\chrome.exe"
 ```
 
 출력에서 확인할 줄:

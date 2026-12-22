@@ -279,18 +279,62 @@ pub fn is_system_binary(image: &Path, system_root: &Path) -> bool {
     image_text == format!("{root}\\explorer.exe")
 }
 
+/// Folders BlackWall's own programs run from, besides the folder of the running executable.
+static OWN_IMAGE_DIRS: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
+
+/// Registers a folder BlackWall's own programs run from (the service's watchdog folder).
+pub fn register_own_image_dir(dir: &Path) {
+    let dir = normalize_path(dir);
+    let mut dirs = match OWN_IMAGE_DIRS.write() {
+        Ok(dirs) => dirs,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if !dir.is_empty() && !dirs.contains(&dir) {
+        dirs.push(dir);
+    }
+}
+
+/// `true` when `image` is one of BlackWall's own programs (`blackwall-svc.exe`,
+/// `blackwall-tray.exe`, a `blackwall-wd-*.exe` decoy).
+///
+/// The name alone proves nothing — anyone can call a payload `blackwall-tray.exe` — so it
+/// counts only in the folder of the running executable or in one registered with
+/// [`register_own_image_dir`].
+pub fn is_own_image(image: &Path) -> bool {
+    static EXE_DIR: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let text = normalize_path(image);
+    let Some((dir, name)) = text.rsplit_once('\\') else {
+        return false;
+    };
+    let named = name == "blackwall-svc.exe"
+        || name == "blackwall-tray.exe"
+        || (name.starts_with("blackwall-wd-") && name.ends_with(".exe"));
+    if !named {
+        return false;
+    }
+    let exe_dir = EXE_DIR.get_or_init(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(normalize_path))
+    });
+    if exe_dir.as_deref() == Some(dir) {
+        return true;
+    }
+    match OWN_IMAGE_DIRS.read() {
+        Ok(dirs) => dirs.iter().any(|own| own == dir),
+        Err(poisoned) => poisoned.into_inner().iter().any(|own| own == dir),
+    }
+}
+
 /// Classifies one image into the trust boundary layers.
 pub fn classify_image(image: &Path, system_root: &Path) -> TrustClass {
     if image.as_os_str().is_empty() {
         return TrustClass::Untrusted;
     }
-    let name = image_basename(image);
-    if name == "blackwall-svc.exe"
-        || name == "blackwall-tray.exe"
-        || (name.starts_with("blackwall-wd-") && name.ends_with(".exe"))
-    {
+    if is_own_image(image) {
         return TrustClass::SelfProtected;
     }
+    let name = image_basename(image);
 
     let under_root = is_under_system_root(image, system_root);
     if under_root {
@@ -805,17 +849,33 @@ mod tests {
     #[test]
     fn self_protected_images_and_installed_ide_hosts() {
         let root = Path::new(r"C:\Windows");
-        assert_eq!(
-            classify_image(
-                Path::new(r"C:\Program Files\BlackWall\blackwall-svc.exe"),
-                root
-            ),
-            TrustClass::SelfProtected
-        );
-        assert_eq!(
-            classify_image(Path::new(r"C:\x\blackwall-wd-3.exe"), root),
-            TrustClass::SelfProtected
-        );
+        // BlackWall's own names count only in BlackWall's own folders: the running
+        // executable's, and the watchdog folder the service registers.
+        register_own_image_dir(Path::new(r"C:\Program Files\BlackWall"));
+        register_own_image_dir(Path::new(r"C:\ProgramData\BlackWall\Quarantine\watchdogs"));
+        for own in [
+            r"C:\Program Files\BlackWall\blackwall-svc.exe",
+            r"C:\Program Files\BlackWall\blackwall-tray.exe",
+            r"C:\ProgramData\BlackWall\Quarantine\watchdogs\blackwall-wd-3.exe",
+        ] {
+            assert_eq!(
+                classify_image(Path::new(own), root),
+                TrustClass::SelfProtected,
+                "{own}"
+            );
+        }
+        // The same names anywhere else are a disguise, and stay suspendable.
+        for disguised in [
+            r"C:\x\blackwall-wd-3.exe",
+            r"C:\Users\me\Downloads\blackwall-tray.exe",
+            r"C:\Program Files\BlackWall\sub\blackwall-svc.exe",
+        ] {
+            assert_eq!(
+                classify_image(Path::new(disguised), root),
+                TrustClass::Untrusted,
+                "{disguised}"
+            );
+        }
         assert_eq!(
             classify_image(
                 Path::new(r"C:\Users\me\AppData\Local\Programs\Microsoft VS Code\Code.exe"),

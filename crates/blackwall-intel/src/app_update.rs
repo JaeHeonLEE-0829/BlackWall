@@ -64,9 +64,12 @@ pub const MAX_APP_MANIFEST_BYTES: u64 = 64 * 1024;
 pub const MAX_APP_SIGNATURE_BYTES: usize = 4 * 1024;
 /// Upper bound on a program package.
 ///
-/// The MSI is ~30 MB today (two executables, the driver, the rule bundle). 256 MB is eight
-/// times that and still small enough that a hostile mirror cannot fill a disk in one check.
-pub const MAX_APP_MSI_BYTES: u64 = 256 * 1024 * 1024;
+/// It is the transport's own body cap, so the two cannot disagree: a manifest pinning a
+/// package the transport could never deliver is refused at validation, with the size named,
+/// instead of failing its download on every cycle. The MSI is ~5 MB today (two executables
+/// and the rule bundle); a release that outgrows the cap needs the cap raised first,
+/// in the version that has to download it.
+pub const MAX_APP_MSI_BYTES: u64 = crate::transport::MAX_TLS_BODY_BYTES as u64;
 /// Lower bound: an MSI smaller than this is not a package.
 pub const MIN_APP_MSI_BYTES: u64 = 64 * 1024;
 /// Directory (below the update staging root) the program packages are written into.
@@ -672,7 +675,7 @@ fn version_component(version: &RuleVersion) -> String {
 /// attacks: the pinned size stops a *truncated* or swapped package, this one stops a
 /// package the signed manifest already promised is small — a hostile mirror that answers the
 /// MSI URL with an endless stream. It is a function so the boundary is testable without
-/// materialising 256 MB.
+/// materialising a body of that size.
 fn body_within_cap(len: usize) -> Result<(), IntelError> {
     if len as u64 > MAX_APP_MSI_BYTES {
         return Err(IntelError::InvalidManifest(format!(

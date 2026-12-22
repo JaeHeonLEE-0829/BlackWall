@@ -32,7 +32,8 @@ const MAX_BACKOFF_MS: u64 = 640;
 /// Transport failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransportError {
-    /// The service pipe does not exist (service stopped or never started).
+    /// No pipe lane could be opened: the service is stopped, restarting, being updated or busy
+    /// (the client cannot tell which).
     Unavailable(String),
     /// The service is running but this process may not talk to it.
     ///
@@ -79,7 +80,7 @@ impl TransportError {
     pub fn remediation(&self) -> &'static str {
         match self {
             TransportError::Unavailable(_) => {
-                "BlackWall 서비스가 실행 중이 아닙니다. 관리자 명령 창에서 `sc start BlackWall`로 시작한 뒤 다시 시도하십시오. 인터넷이 막혀 있다면(격리 중 서비스가 멈춘 경우) `blackwall-svc --unisolate`를 관리자 권한으로 실행하면 남은 네트워크 필터가 제거됩니다."
+                "BlackWall 서비스에 연결할 수 없습니다. 서비스가 멈췄을 수도 있고, 다시 시작·업데이트 중이거나 바쁠 수도 있습니다. 잠시 후에도 같으면 관리자 명령 창에서 `sc query BlackWall`로 상태를 확인하고, 멈춰 있으면 `sc start BlackWall`로 시작하십시오. 인터넷이 막혀 있다면(격리 중 서비스가 멈춘 경우) `blackwall-svc --unisolate`를 관리자 권한으로 실행하면 남은 네트워크 필터가 제거됩니다."
             }
             TransportError::AccessDenied(_) => {
                 "서비스는 실행 중이나 이 계정에는 연결 권한이 없습니다. 관리자 권한으로 실행하거나 서비스 DACL을 확인하십시오."

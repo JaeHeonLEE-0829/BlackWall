@@ -562,7 +562,15 @@ impl AppUpdateService {
         };
 
         let release = match outcome {
-            AppCheckOutcome::NotModified { .. } => return CycleOutcome::NotModified,
+            AppCheckOutcome::NotModified { .. } => {
+                // Nothing new, but the check itself succeeded, and "last checked" on the tray
+                // reads this timestamp. Only the time moves: phase, release and detail stay.
+                if let Some(mut state) = self.state() {
+                    state.checked_at_ms = now_ms;
+                    self.write_state(&state, logger);
+                }
+                return CycleOutcome::NotModified;
+            }
             AppCheckOutcome::UpToDate { latest, .. } => {
                 let state = AppUpdateState {
                     phase: AppUpdatePhase::UpToDate,
@@ -1946,6 +1954,35 @@ mod tests {
     }
 
     #[test]
+    fn a_not_modified_check_still_moves_the_last_check_time() {
+        let fixture = Fixture::new("etag_checked_at", AppUpdatePolicy::Notify);
+        fixture.publish("0.2.0", false, &msi_bytes(0x41));
+        let service = &fixture.service;
+        let launcher = RecordingLauncher::new();
+        let first = now_ms();
+        assert!(matches!(
+            service.cycle(first, ApplyMode::PerPolicy, &launcher, &logger()),
+            CycleOutcome::Announced { .. }
+        ));
+        let announced = service.state().expect("state");
+        assert_eq!(announced.checked_at_ms, first);
+
+        let later = first + 60_000;
+        assert_eq!(
+            service.cycle(later, ApplyMode::PerPolicy, &launcher, &logger()),
+            CycleOutcome::NotModified
+        );
+        // Only the time moved; the announcement is the one written by the first check.
+        assert_eq!(
+            service.state().expect("state"),
+            AppUpdateState {
+                checked_at_ms: later,
+                ..announced
+            }
+        );
+    }
+
+    #[test]
     fn a_release_announced_under_notify_is_installed_once_the_policy_is_auto() {
         // The VM run of 0.1.0 -> 0.1.1: announced under the default `notify`, then the policy
         // file was set to `auto` and the service restarted. The periodic check must decide
@@ -2480,9 +2517,10 @@ mod tests {
 
     #[test]
     fn the_release_upper_bound_is_the_one_the_intel_layer_enforces() {
+        // One constant: what validation accepts is what the transport can download.
         assert_eq!(
             blackwall_intel::app_update::MAX_APP_MSI_BYTES,
-            256 * 1024 * 1024
+            blackwall_intel::transport::MAX_TLS_BODY_BYTES as u64
         );
         assert_eq!(blackwall_intel::app_update::APP_STAGING_SUBDIR, "app");
     }

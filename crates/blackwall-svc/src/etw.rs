@@ -611,6 +611,15 @@ impl CanaryFileObjects {
         known
     }
 
+    /// `true` while `file_object` is a remembered canary open.
+    pub fn contains(&self, file_object: u64) -> bool {
+        let state = match self.inner.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        state.entries.contains(&file_object)
+    }
+
     /// Number of remembered canary file objects (diagnostics).
     pub fn len(&self) -> usize {
         self.inner
@@ -657,6 +666,25 @@ pub fn admit_to_queue(record: &EtwRecord, canaries: &CanaryFileObjects) -> bool 
             .is_some_and(|object| canaries.claim(object)),
         _ => true,
     }
+}
+
+/// `true` for a record the queue must not drop to make room: a process record (the command
+/// line the recovery matcher reads) or anything on a canary. Asked after [`admit_to_queue`],
+/// which is what remembers a canary `Create`.
+pub fn must_keep(record: &EtwRecord, canaries: &CanaryFileObjects) -> bool {
+    if record.provider != EtwProvider::KernelFile {
+        return true;
+    }
+    // A release is admitted only for a canary file object, so one that got here is one.
+    matches!(record.event_id, FILE_CLEANUP_ID | FILE_CLOSE_ID)
+        || record
+            .fields
+            .file_object
+            .is_some_and(|object| canaries.contains(object))
+        || record.fields.file_name.as_deref().is_some_and(|name| {
+            canary::is_canary_path(Path::new(name))
+                || blackwall_core::read_canary::is_read_canary_path(Path::new(name))
+        })
 }
 
 /// One recent kernel attribution: "this PID wrote this path at this time".
@@ -865,10 +893,11 @@ impl RecentProcessTable {
 /// records and counts them; the count is reported at shutdown so a lossy session is visible.
 #[derive(Debug)]
 pub struct EtwQueue {
-    inner: Mutex<VecDeque<EtwRecord>>,
+    inner: Mutex<VecDeque<(EtwRecord, bool)>>,
     capacity: usize,
     full_drops: std::sync::atomic::AtomicU64,
     lock_drops: std::sync::atomic::AtomicU64,
+    kept_drops: std::sync::atomic::AtomicU64,
     pushed: std::sync::atomic::AtomicU64,
 }
 
@@ -886,29 +915,52 @@ impl EtwQueue {
             capacity: capacity.max(1),
             full_drops: std::sync::atomic::AtomicU64::new(0),
             lock_drops: std::sync::atomic::AtomicU64::new(0),
+            kept_drops: std::sync::atomic::AtomicU64::new(0),
             pushed: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
-    /// Appends a record, dropping the oldest one when full.
+    /// Appends an ordinary record. A full queue drops its oldest ordinary record; a queue the
+    /// consumer is emptying at that instant drops this one (the callback never waits for bulk
+    /// traffic).
     pub fn push(&self, record: EtwRecord) {
-        // `try_lock` first: the callback must not stall behind a long drain.
         match self.inner.try_lock() {
-            Ok(mut queue) => {
-                if queue.len() >= self.capacity {
-                    queue.pop_front();
-                    self.full_drops
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-                queue.push_back(record);
-                self.pushed
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
+            Ok(mut queue) => self.insert(&mut queue, record, false),
             Err(_) => {
                 self.lock_drops
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
+    }
+
+    /// Appends a record the service must not lose (see [`must_keep`]): it waits for the lock —
+    /// the consumer holds it only while it moves records out — and a full queue makes room by
+    /// dropping an ordinary record instead of this one.
+    pub fn push_kept(&self, record: EtwRecord) {
+        let mut queue = match self.inner.lock() {
+            Ok(queue) => queue,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        self.insert(&mut queue, record, true);
+    }
+
+    fn insert(&self, queue: &mut VecDeque<(EtwRecord, bool)>, record: EtwRecord, kept: bool) {
+        if queue.len() >= self.capacity {
+            // The oldest ordinary record goes first. The search is bounded: kept records are
+            // rare, so when none of the oldest 256 is ordinary the queue is being flooded with
+            // kept ones and the oldest of those has to go.
+            let ordinary = queue.iter().take(256).position(|(_, is_kept)| !*is_kept);
+            if ordinary.is_none() {
+                self.kept_drops
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            queue.remove(ordinary.unwrap_or(0));
+            self.full_drops
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        queue.push_back((record, kept));
+        self.pushed
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Moves up to `limit` records into `out`.
@@ -917,7 +969,7 @@ impl EtwQueue {
             return;
         };
         let take = queue.len().min(limit);
-        out.extend(queue.drain(..take));
+        out.extend(queue.drain(..take).map(|(record, _)| record));
     }
 
     /// Records pushed by the provider callback.
@@ -938,6 +990,12 @@ impl EtwQueue {
     /// Records dropped because the consumer held the lock at that instant.
     pub fn dropped_locked(&self) -> u64 {
         self.lock_drops.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Kept records dropped because the queue held nothing else to drop (part of
+    /// [`Self::dropped_full`]).
+    pub fn dropped_kept(&self) -> u64 {
+        self.kept_drops.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Records waiting to be drained.
@@ -1552,7 +1610,7 @@ pub mod windows_impl {
                                 EtwProvider::KernelProcess,
                                 &process_canaries,
                             ) {
-                                process_queue.push(decoded);
+                                process_queue.push_kept(decoded);
                             }
                         }));
                     })
@@ -1567,7 +1625,11 @@ pub mod windows_impl {
                             if let Some(decoded) =
                                 decode(record, schema, EtwProvider::KernelFile, &file_canaries)
                             {
-                                file_queue.push(decoded);
+                                if super::must_keep(&decoded, &file_canaries) {
+                                    file_queue.push_kept(decoded);
+                                } else {
+                                    file_queue.push(decoded);
+                                }
                             }
                         }));
                     })
@@ -2784,6 +2846,93 @@ mod tests {
     }
 
     // ---------------------------------------------------------------- queue
+
+    #[test]
+    fn a_full_queue_drops_ordinary_records_before_kept_ones() {
+        // A burst overflows the queue; what it must not push out is the record of a process
+        // start or of anything on a canary.
+        let record = |pid| {
+            etw_record(
+                EtwProvider::KernelFile,
+                FILE_WRITE_ID,
+                pid,
+                RawFields::default(),
+            )
+        };
+        let queue = EtwQueue::new(3);
+        queue.push_kept(record(1));
+        for pid in 2..=5 {
+            queue.push(record(pid));
+        }
+        let mut drained = Vec::new();
+        queue.drain(&mut drained, usize::MAX);
+        let pids: Vec<u32> = drained.iter().map(|record| record.header_pid).collect();
+        assert_eq!(pids, vec![1, 4, 5]);
+        assert_eq!((queue.dropped_full(), queue.dropped_locked()), (2, 0));
+        assert_eq!(queue.dropped_kept(), 0);
+
+        // A queue full of kept records still stays bounded: the oldest of them goes.
+        let queue = EtwQueue::new(2);
+        for pid in 1..=3 {
+            queue.push_kept(record(pid));
+        }
+        let mut drained = Vec::new();
+        queue.drain(&mut drained, usize::MAX);
+        let pids: Vec<u32> = drained.iter().map(|record| record.header_pid).collect();
+        assert_eq!(pids, vec![2, 3]);
+        assert_eq!(queue.dropped_kept(), 1);
+    }
+
+    #[test]
+    fn process_records_and_anything_on_a_canary_must_be_kept() {
+        let canaries = CanaryFileObjects::new();
+        let file = |event_id, fields| etw_record(EtwProvider::KernelFile, event_id, 100, fields);
+        let on_object = |object| RawFields {
+            file_object: Some(object),
+            ..RawFields::default()
+        };
+
+        let start = etw_record(
+            EtwProvider::KernelProcess,
+            PROCESS_START_ID,
+            100,
+            RawFields::default(),
+        );
+        assert!(must_keep(&start, &canaries));
+
+        // An ordinary file's traffic may be dropped under a burst.
+        let create_other = file(
+            FILE_CREATE_ID,
+            RawFields {
+                file_name: Some(r"C:\Windows\notepad.exe".to_string()),
+                file_object: Some(0x20),
+                ..RawFields::default()
+            },
+        );
+        assert!(admit_to_queue(&create_other, &canaries));
+        assert!(!must_keep(&create_other, &canaries));
+        assert!(!must_keep(&file(FILE_WRITE_ID, on_object(0x20)), &canaries));
+
+        // The Create that names a canary, and a later write through the same file object.
+        let create_canary = file(
+            FILE_CREATE_ID,
+            RawFields {
+                file_name: Some(
+                    r"\Device\HarddiskVolume3\Protected\!00_bw_canary_01.docx".to_string(),
+                ),
+                file_object: Some(0x10),
+                ..RawFields::default()
+            },
+        );
+        assert!(admit_to_queue(&create_canary, &canaries));
+        assert!(must_keep(&create_canary, &canaries));
+        assert!(must_keep(&file(FILE_WRITE_ID, on_object(0x10)), &canaries));
+
+        // Its release is admitted once, and that record is kept as well.
+        let cleanup = file(FILE_CLEANUP_ID, on_object(0x10));
+        assert!(admit_to_queue(&cleanup, &canaries));
+        assert!(must_keep(&cleanup, &canaries));
+    }
 
     #[test]
     fn the_queue_counts_full_and_locked_drops_apart() {

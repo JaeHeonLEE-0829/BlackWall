@@ -1646,6 +1646,8 @@ pub(crate) fn run_service_loop(
     // 3. OS layers + runtime.
     let mut control = freezer::PlatformProcessControl::new(config.max_dump_bytes);
     control.protect(std::process::id());
+    // The decoys run from the watchdog folder: their name is BlackWall's own only there.
+    blackwall_core::lineage::register_own_image_dir(&config.watchdog_dir);
     // Test harness only: a CI runner cannot click "resume" on itself, so its own process
     // chain is exempt (KH-064).
     for pid in &config.protected_pids {
@@ -2197,6 +2199,9 @@ pub(crate) fn run_service_loop(
         // arrival rate, so the queue overflowed and dropped its oldest records. Bounded by the
         // queue's capacity; the lock is held for the move only, the work happens after it.
         etw_queue.drain(&mut etw_records, usize::MAX);
+        // A batch this large means a burst is arriving faster than a tick drains it: the next
+        // drain must not wait out the tick sleep.
+        let etw_backlog = etw_records.len() >= 512;
         for record in etw_records.drain(..) {
             let now = etw::now_ms();
             let outcome = etw_processor.on_record(&record, now);
@@ -2267,6 +2272,7 @@ pub(crate) fn run_service_loop(
                     ),
                     ("dropped_full", etw_queue.dropped_full().to_string()),
                     ("dropped_locked", etw_queue.dropped_locked().to_string()),
+                    ("dropped_kept", etw_queue.dropped_kept().to_string()),
                 ],
             );
             #[cfg(windows)]
@@ -2568,7 +2574,9 @@ pub(crate) fn run_service_loop(
             }
         }
 
-        std::thread::sleep(Duration::from_millis(config.tick_ms));
+        if !etw_backlog {
+            std::thread::sleep(Duration::from_millis(config.tick_ms));
+        }
     }
 
     // 7. Clean shutdown, in the published order (`shutdown::FLUSH_STEPS`, KH-080).

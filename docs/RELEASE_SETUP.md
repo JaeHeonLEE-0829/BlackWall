@@ -18,9 +18,12 @@ BlackWall이 새 버전을 **스스로 내려받아 서명을 검증하고 설�
 powershell -ExecutionPolicy Bypass -File scripts/setup-app-update-key.ps1
 ```
 
-**이 스크립트는 BlackWall을 빌드하거나 실행하지 않습니다.** 소유자 PC에서는 BlackWall을 VM 밖에서
-빌드·실행하지 않는 것이 규칙이고, 그 VM에는 네트워크가 없어 `gh`로 Environment/Secret을 등록할 수
-없기 때문입니다. 서명 키는 결국 숫자 32바이트이므로 범용 도구로 만듭니다 — `openssl genpkey
+**이 스크립트는 BlackWall을 빌드하거나 실행하지 않습니다.** 키를 만드는 데 BlackWall 바이너리가 필요
+없고, 격리 VM에는 네트워크가 없어 `gh`로 Environment/Secret을 등록할 수 없기 때문입니다. (예전 판은
+"소유자 PC에서는 BlackWall을 VM 밖에서 빌드·실행하지 않는다"고 적었지만 지금은 사실이 아닙니다 —
+2026-12-19부터 소유자 호스트 PC에 BlackWall이 설치되어 실행 중입니다. VM에서만 하는 것은 **커널
+드라이버 설치와 공격 파이프라인 시험**입니다. 아래 "소유자 PC의 현재 구성" 참고.) 서명 키는 결국 숫자
+32바이트이므로 범용 도구로 만듭니다 — `openssl genpkey
 -algorithm ed25519`(Git for Windows에 포함된 `openssl.exe`)로 만든 PKCS#8 DER의 **마지막 32바이트가
 시드**, SPKI DER의 **마지막 32바이트가 공개키**이고, 이는 `blackwall-svc --app-update-sign`이 읽는
 64자 hex 시드와 같은 값입니다. (개발 PC에서 이미 빌드된 바이너리가 있다면 `-UseBlackwallBinary`로
@@ -32,7 +35,7 @@ powershell -ExecutionPolicy Bypass -File scripts/setup-app-update-key.ps1
 | :--- | :--- | :--- |
 | 1 | 호스트 안전 경로: `openssl genpkey -algorithm ed25519` → DER에서 시드·공개키 추출 (BlackWall 빌드·실행 없음) | `app-update-signing-key.seed`(64자 hex), `.pem`(openssl로 다시 열 수 있는 원본), `app-update-pubkey.txt` |
 | 2 | 공개키를 `crates/blackwall-intel/app_update_pubkey.txt`의 값 줄에 기록 | 커밋할 변경 1줄 |
-| 3 | GitHub Environment `app-update-signing` 생성 + **필수 검토자**(본인) 지정 + `v*` 태그에서만 배포 허용 | 승인 없이는 서명 불가 |
+| 3 | GitHub Environment `app-update-signing` 생성 + **필수 검토자**(본인) 지정 + `v*` 태그에서만 배포 허용 | 승인 없이는 서명 불가 (필수 검토자가 실제로 걸려 있을 때만 — 4단계의 2026-12-22 관찰 참고) |
 | 4 | 시드를 그 Environment의 Secret `APP_UPDATE_SIGNING_KEY`로 등록 (`gh secret set`, stdin) | 저장소·로그·아티팩트에 남지 않음 |
 | 5 | 시드 파일을 오프라인 보관 매체로 옮기고 로컬 사본을 지우라는 안내 출력 | 로컬 백업(잃으면 `-Rotate`) |
 
@@ -74,9 +77,13 @@ git tag v0.2.0
 git push origin v0.2.0
 ```
 
-태그를 밀면 워크플로가 먼저 **Environment 승인**을 기다립니다(잡 전체가 승인 뒤에 시작합니다).
-GitHub의 *Actions → release → Review deployments*에서 승인하면 빌드, 매니페스트, 서명, 릴리즈 업로드가
-차례로 진행됩니다. 수동 실행(workflow_dispatch)은 Environment가 `v*` 태그만 받으므로 *Use workflow
+태그를 밀면 워크플로가 시작되어 빌드, 매니페스트, 서명, 릴리즈 업로드가 차례로 진행됩니다. Environment
+`app-update-signing`에 **필수 검토자**가 실제로 걸려 있을 때만 잡 전체가 승인(*Actions → release →
+Review deployments*)을 기다립니다. **승인 대기를 안전장치로 믿지 마십시오**: 2026-12-22 릴리즈에서는
+승인 클릭을 기다리지 않고 워크플로가 끝까지 실행되어 릴리즈가 게시되었습니다. 즉 지금은 **`v*` 태그를
+미는 것이 곧 게시**이고, 게시된 릴리즈는 정책이 `auto`인 PC에 스스로 설치됩니다(아래 "소유자 PC의 현재
+구성"). 승인 게이트가 필요하면 *Settings → Environments → app-update-signing*에서 필수 검토자를 확인한
+뒤 태그를 미십시오. 수동 실행(workflow_dispatch)은 Environment가 `v*` 태그만 받으므로 *Use workflow
 from*에서 그 태그를 골라 시작해야 합니다.
 
 ### 5. VM 안에서 오프라인으로 확인 (선택, 권장)
@@ -99,7 +106,8 @@ from*에서 그 태그를 골라 시작해야 합니다.
 
 `--app-update-public-key`를 주지 않으면 **빌드에 박힌 공개키**로 검증합니다(정상 경로). 위처럼 넘기는
 것은 일회용 키로 시험할 때입니다. 설치까지 해 보려면 같은 명령에 `--app-update-apply`를 붙입니다
-(`[PENDING_WINDOWS_HOST_VERIFY]` 항목 — 실제 MSI 교체·서비스 재기동은 VM에서만).
+(`[PENDING_WINDOWS_HOST_VERIFY]` 항목 — 일회용 키·로컬 폴더로 하는 이 설치 시험은 VM에서만. 게시된
+릴리즈의 실제 MSI 교체·서비스 재기동은 정책이 `auto`인 소유자 호스트 PC에서도 일어납니다).
 
 인터넷이 되는 환경이라면 `--app-update-url` 없이 실행해 GitHub Releases의 `latest`를 그대로 확인합니다.
 
@@ -132,6 +140,15 @@ blackwall-tray.exe --print-app-update
 # app_update headline=새 버전 0.2.0 (현재 0.1.0)
 # note kind=app_update_available ... title=새 버전 0.2.0이 있습니다
 ```
+
+### 소유자 PC의 현재 구성 (2026-12-19부터)
+
+- BlackWall은 격리 VM뿐 아니라 **소유자 호스트 PC에도 설치되어 실행 중**이고, 호스트의 정책은 `auto`입니다.
+  게시된 릴리즈는 **6시간 안에 호스트에 스스로 설치**됩니다(드라이버 변경 릴리즈는 알림만).
+- 따라서 `v*` 태그를 미는 것은 "VM에서 시험할 빌드를 만드는 일"이 아니라 **실사용 PC의 보호 프로그램을
+  바꾸는 일**입니다(위 4단계의 승인 대기 주의 참고).
+- **커널 드라이버는 호스트에 설치하지 않습니다.** 드라이버 설치·검증과 공격 파이프라인 시험은 계속
+  **VM에서만** 합니다.
 
 ---
 

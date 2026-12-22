@@ -51,8 +51,11 @@ impl Transition {
     pub fn describe(&self) -> Option<String> {
         match self {
             Transition::Unchanged => None,
+            // The tray only knows that it cannot reach the service: one that is busy,
+            // restarting or being updated may still be protecting, so this must not say
+            // that protection stopped.
             Transition::Lost { .. } => Some(
-                "서비스 연결 끊김 — 보호가 멈춰 있습니다 (자동 재연결을 기다리는 중)".to_string(),
+                "서비스 연결 끊김 — 보호 상태 확인 안 됨 (자동 재연결을 기다리는 중)".to_string(),
             ),
             Transition::Restored {
                 outage,
@@ -86,9 +89,10 @@ impl fmt::Display for Transition {
 /// Connection history of one tray process.
 ///
 /// `online` starts as `None` ("no answer yet"), so the first failed poll is reported as
-/// [`Transition::Lost`] — the user should learn that protection never started, not only that
-/// it stopped. A failed poll while already offline is [`Transition::Unchanged`]: the shield
-/// already says so and the log must not gain a line every two seconds.
+/// [`Transition::Lost`] — the user should learn that the service was never reached, not only
+/// that a working connection dropped. A failed poll while already offline is
+/// [`Transition::Unchanged`]: the shield already says so and the log must not gain a line
+/// every two seconds.
 #[derive(Debug, Default, Clone)]
 pub struct ReconnectTracker {
     online: Option<bool>,
@@ -377,6 +381,18 @@ mod tests {
             tracker.current_outage(at(t0, 6_000)),
             Some(Duration::from_millis(6_000))
         );
+    }
+
+    #[test]
+    fn a_lost_connection_does_not_claim_that_protection_stopped() {
+        // A failed poll is all the tray knows: the service may be busy, restarting or being
+        // updated and still protecting.
+        let mut tracker = ReconnectTracker::new();
+        let lost = tracker.observe(false, Some("pipe unavailable"), clock());
+        let sentence = lost.describe().expect("a sentence for the status row");
+        assert!(sentence.contains("서비스 연결 끊김"), "{sentence}");
+        assert!(sentence.contains("확인 안 됨"), "{sentence}");
+        assert!(!sentence.contains("멈춰"), "{sentence}");
     }
 
     #[test]

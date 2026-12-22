@@ -236,6 +236,7 @@
 | [KH-218](#kh-218-v133-전수-감사--호스트-실측-근거-수정과-설치된-호스트에서-테스트-실행-금지) | v1.3.3 전수 감사 — 호스트 실측 근거 수정과 설치된 호스트에서 테스트 실행 금지 | `crates/blackwall-svc/src/{etw,logging,hygiene,exclusions,app_update,runtime,action_service,pipe_server}.rs`, `crates/blackwall-core/src/{exfil,high_entropy,recover}.rs`, `crates/blackwall-intel/src/lib.rs`, `crates/blackwall-tray/src/{model,pipe_client}.rs` | `#audit` `#etw` `#false-positive` `#testing` | 2026-12-22 |
 | [KH-219](#kh-219-v133-스트레스-테스트-실측--cpu-포화-시-etw-유실과-남은-감사-항목) | v1.3.3 스트레스 테스트 실측 — CPU 포화 시 ETW 유실과 남은 감사 항목 | `crates/blackwall-svc/src/etw.rs`, `scripts/ci-smoke-windows.ps1` | `#stress` `#etw` `#ipc` `#audit` | 2026-12-22 |
 | [KH-220](#kh-220-v134-잔여-감사-항목-수정--etw-드레인-상한과-이름만-보는-제외-규칙) | v1.3.4 잔여 감사 항목 수정 — ETW 드레인 상한과 이름만 보는 제외 규칙 | `crates/blackwall-svc/src/{main.rs,etw.rs,exclusions.rs,runtime.rs}` | `#etw` `#exclusions` `#update` `#audit` | 2026-12-22 |
+| [KH-221](#kh-221-v135-잔여-감사-2차--이름만-믿는-규칙-제거-파이프-토큰-권한-etw-버스트에서-지킬-레코드) | v1.3.5 잔여 감사 2차 — 이름만 믿는 규칙 제거, 파이프 토큰 권한, ETW 버스트에서 지킬 레코드 | `crates/blackwall-core/src/lineage.rs`, `crates/blackwall-svc/src/{etw.rs,exclusions.rs,authz.rs,pipe_server.rs}` | `#etw` `#exclusions` `#authz` `#audit` `#driver` | 2026-12-22 |
 
 ---
 
@@ -3274,3 +3275,25 @@
 - **고치지 않은 것과 이유(모두 VM 검증 필요)**: `wfp.rs` 필터 삭제 실패 보고 — 필터가 세션 범위(`isolation.rs:643`)라 엔진 세션이 끊긴 실패에서는 필터가 이미 없을 수 있고, 그때 오류를 돌려주면 "격리 중"에 갇힌다. `authz.rs` 파이프 토큰 임퍼소네이션, 허용 목록 서명자 결속, `freezer.rs` `classify_image`의 이름만 보는 `blackwall-wd-*.exe` 규칙(`C:\x\blackwall-wd-1.exe`도 never-suspend), 드라이버 9건(`KH-218`).
 - **재발 방지 주의사항**: 제외 규칙은 폴더·파일 **이름**이 아니라 서비스가 실제로 아는 위치에 묶는다. `Runtime` 테스트에서 자기 이미지 제외를 확인할 때는 `ExclusionTable::with_own_dir`로 폴더를 명시한다(`for_this_process()`는 테스트 실행 파일의 폴더다).
 - **적용 후 실측 (호스트 1.3.4, 2026-12-22 20:14~20:17, `KH-219`와 같은 170초 콜드 `cargo check -j 3`)**: `pushed` +547,948 · `dropped` +72,235, 그중 `dropped_full` 71,637 · `dropped_locked` 598. **드레인 상한 제거만으로는 유실이 해소되지 않았다**(유실 비율 약 15% → 약 12%, 이벤트 양이 달라 개선 근거로 쓸 수 없다). 원인은 락 경합(0.8%)이 아니라 소비 루프가 큐 하나(8192건)만큼 밀리는 것이다 — 다음 단계는 서비스 루프의 틱 소요 시간 계측(어느 단계가 수백 ms를 쓰는지)이고, 큐 용량 증설은 메모리 예산과 맞바꾸는 결정이다. 같은 부하 중 IPC 50회 왕복 실패 0 · 최악 11 ms, 탐지·동결 0건.
+
+### [KH-221] v1.3.5 잔여 감사 2차 — 이름만 믿는 규칙 제거, 파이프 토큰 권한, ETW 버스트에서 지킬 레코드
+- **작성일**: 2026-12-22
+- **관련 크레이트/파일**: `crates/blackwall-core/src/lineage.rs`, `crates/blackwall-svc/src/{etw.rs,main.rs,exclusions.rs,authz.rs,pipe_server.rs,app_update.rs,watcher.rs}`, `crates/blackwall-intel/src/app_update.rs`, `crates/blackwall-tray/src/{reconnect.rs,pipe_client.rs}`, `docs/RELEASE_SETUP.md`
+- **태그**: `#etw` `#exclusions` `#authz` `#audit` `#driver`
+- **상황 / 증상**:
+  - ETW 유실을 10초 구간별로 보면 부하 내내가 아니라 **한 구간의 버스트**에서만 난다. 1.3.3: 10초에 207,633건이 들어와 146,261건(70%) 유실. 1.3.4(드레인 상한 제거, `KH-220`): 183,332건 중 71,637건(39%) 유실. 그 밖의 구간은 `dropped_full` 0. 소비 루프의 처리량(약 1만 건/s)이 버스트(약 2만 건/s)에 못 미치는 것이 원인이고, 큐는 종류를 가리지 않고 가장 오래된 레코드를 버렸다 — 카나리 `Create`가 버려지면 그 FileObject의 쓰기는 경로를 찾지 못해 `CanaryTouched`가 되지 못한다.
+  - `lineage::classify_image`가 `blackwall-svc.exe`·`blackwall-tray.exe`·`blackwall-wd-*.exe`라는 **이름만으로** `SelfProtected`(never-suspend)를 돌려줬다 → 페이로드 이름만 바꾸면 동결되지 않는다(`C:\x\blackwall-wd-1.exe`를 never-suspend로 고정한 테스트까지 있었다).
+  - `exclusions.rs`: 클라우드 동기화 제외가 `AppData\Local|Roaming` 아래 폴더 이름까지 인정했고(사용자 권한으로 만들 수 있는 위치), `Program Files`·`ProgramData`·`Windows` 판정이 드라이브를 가리지 않았다(`D:\Program Files\Windows Defender\MsMpEng.exe`).
+  - `authz.rs`: 권한을 `GetNamedPipeClientProcessId`가 준 PID의 프로세스 토큰에서 읽었다 → 비권한 프로세스가 핸들을 자식에게 넘기고 종료한 뒤 그 PID가 승격 프로세스에 재사용되면 자식의 요청이 승격 권한으로 인가된다. 파이프는 원격 클라이언트를 거부하지 않았다.
+  - 그 밖: 업데이트 크기 상한 불일치(검증 256MiB, 전송 32MiB), 304 응답에서 "마지막 확인" 시각이 움직이지 않음, 트레이가 파이프만 끊겨도 "보호가 멈춰 있습니다"라고 표시, `RELEASE_SETUP.md`가 "소유자 PC에서는 VM 밖에서 실행하지 않는다"고 서술.
+- **해결책**:
+  - `EtwQueue::push_kept` + `etw::must_keep`: 프로세스 레코드와 카나리에 닿는 레코드(카나리 `Create`, 그 FileObject의 모든 이벤트, 허용된 `Cleanup/Close`, 이름이 카나리인 레코드)는 락을 기다려 넣고, 큐가 차면 **일반 레코드부터** 버린다(앞쪽 256개 안에서 찾고, 없으면 지킬 레코드 중 가장 오래된 것 — `etw_stats`의 `dropped_kept`). 배치가 512건 이상이면 틱 sleep을 건너뛴다.
+  - `lineage::is_own_image`: 이름이 맞고 **실행 중인 실행 파일의 폴더 또는 등록된 폴더**(`register_own_image_dir`; 서비스가 `config.watchdog_dir`을 등록)일 때만 자기 이미지다.
+  - 클라우드 동기화 제외는 시스템 드라이브의 `Program Files`만. 사용자별 설치본(OneDrive 등)은 서명 fast path가 걸러 준다(`Runtime::on_file_event`에서 `filter.skip_reason`이 제외 표보다 먼저). 시스템·보안·Vanguard 루트는 시스템 드라이브(`freezer::platform_system_root`)에서만 인정한다.
+  - `authz::privilege`: `ImpersonateNamedPipeClient` → `OpenThreadToken(TOKEN_QUERY, OpenAsSelf)` → `RevertToSelf`(실패하면 프로세스 중단). 요청을 읽은 **뒤에** 호출한다(읽기 전의 파이프는 임퍼소네이션이 거부된다). 파이프 모드에 `PIPE_REJECT_REMOTE_CLIENTS`.
+  - `MAX_APP_MSI_BYTES = transport::MAX_TLS_BODY_BYTES`(실제 MSI는 약 5MB), NotModified에서 `checked_at_ms` 갱신, 트레이 문구 "서비스 연결 끊김 — 보호 상태 확인 안 됨", 문서 정정.
+- **고치지 않은 것(근거)**:
+  - **드라이버 9건 — 읽기 검증으로 전부 확인.** `blackwall_policy.c:171-177,195`의 `sizeof(BW_POLICY)`는 344, 서비스가 보내는 정책은 1884바이트 → 모든 정책이 `BAD_LAYOUT`으로 거부된다(커널 집행·자기보호가 꺼진 상태). 이것만 고치면 아직 한 번도 돌지 않은 경로가 켜지므로 `blackwall_flt.c:550`(`FltCancelFileOpen` 누락), `:534`(draining 무시), `:217`(`STATUS_BUFFER_OVERFLOW`)와 **함께, VM에 로드해서** 고쳐야 한다. `driver/` 아래를 한 글자라도 바꾸면 `release.yml`이 `driver_changed=true`로 표시해 `auto` 정책이 알림만 한다. 드라이버는 릴리즈 MSI에 들어가지 않으므로 호스트 영향은 없다. 2026-12-22에는 호스트 여유 메모리가 2.1GB라 VM을 띄우지 않았다.
+  - `watcher.rs` `SYSTEM_IMAGE_NAMES`(쓰기량 폴백 귀속이 이름만으로 건너뜀 — 프로세스마다 경로 조회가 필요해 비용 측정이 먼저), `watchdog.rs`의 킬 귀속(`decoy::is_decoy_image`, 이름만 — 8.3 경로 표기 차이가 CI 스모크의 디코이 귀속을 깨뜨릴 수 있어 그대로 둠), `wfp.rs` 삭제 실패 보고(`KH-220`), intel `sync_tier1`의 락 보유(경합 경로 없음: 서비스 안의 유일한 동기화가 `set_intel` 전에 실행되고 `feed_sync` 기본값이 꺼짐).
+  - 허용 목록 서명자 결속은 만들지 않는다: 서명된 프로그램은 서명 fast path가 걸러 주고(1.3.2부터 `evaluate_exfil_group`도 포함), 서명 없는 프로그램은 해시 결속이 맞다.
+- **재발 방지 주의사항**: "이름이나 폴더 이름이 X면 신뢰"는 사용자 권한으로 만들 수 있는 위치에서는 성립하지 않는다 — 시스템 드라이브의 관리자 전용 루트, 서비스가 아는 폴더, 서명 중 하나에 묶는다. `register_own_image_dir`은 프로세스 전역에 추가만 하므로 테스트는 필요한 폴더를 직접 등록한다. 설치된 호스트에서의 테스트는 이름으로 고른 순수 테스트만(`KH-218`).

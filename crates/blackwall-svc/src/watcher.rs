@@ -1106,7 +1106,7 @@ mod imp {
             };
             let lowered = path.to_string_lossy().to_ascii_lowercase();
             if lowered.is_empty()
-                || lowered.contains("\\windows\\")
+                || lowered.split('\\').nth(1) == Some("windows")
                 || exclusions.classify(&path).is_some()
             {
                 continue;

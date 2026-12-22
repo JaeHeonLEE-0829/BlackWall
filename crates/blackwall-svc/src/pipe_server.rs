@@ -771,7 +771,7 @@ mod imp {
     };
     use windows::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PeekNamedPipe, NAMED_PIPE_MODE,
-        PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
+        PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
 
     use crate::action_service::ActionDispatcher;
@@ -1251,7 +1251,12 @@ mod imp {
             CreateNamedPipeW(
                 PCWSTR(wide.as_ptr()),
                 FILE_FLAGS_AND_ATTRIBUTES(PIPE_ACCESS_DUPLEX.0),
-                NAMED_PIPE_MODE(PIPE_TYPE_BYTE.0 | PIPE_READMODE_BYTE.0 | PIPE_WAIT.0),
+                NAMED_PIPE_MODE(
+                    PIPE_TYPE_BYTE.0
+                        | PIPE_READMODE_BYTE.0
+                        | PIPE_WAIT.0
+                        | PIPE_REJECT_REMOTE_CLIENTS.0,
+                ),
                 instances.max(1),
                 PIPE_BUFFER_BYTES,
                 PIPE_BUFFER_BYTES,
@@ -1292,16 +1297,16 @@ mod imp {
         ledger: &super::SilenceLedger,
         lane: &'static str,
     ) {
-        // The client's own token decides whether a control action may run. This is read
-        // per request: an unelevated tray cannot gain rights by reusing a connection.
-        let privilege = authz::privilege(handle);
         // The client's own history decides how long its silence is tolerated, not who it is.
         let client = authz::client_pid(handle);
 
         let outcome = receive_request(handle, logger, connections, ledger, client, lane);
+        // The token this connection carries decides whether a control action may run. It is
+        // read per request and only after the request: Windows refuses to impersonate a pipe
+        // nothing was read from, and a silent connection is never impersonated at all.
         let (frame, trimmed) = match outcome {
             Received::Request(request) => {
-                reply_for_request_noted(request, dispatcher, privilege, now_ms())
+                reply_for_request_noted(request, dispatcher, authz::privilege(handle), now_ms())
             }
             // A whole frame whose body was not valid JSON: answer the health check instead
             // of going silent (the client reports a protocol mismatch).
@@ -1310,7 +1315,7 @@ mod imp {
                     "ipc_frame_malformed",
                     &[("detail", detail), ("lane", lane.to_string())],
                 );
-                reply_for_noted(&[], dispatcher, privilege, now_ms())
+                reply_for_noted(&[], dispatcher, authz::privilege(handle), now_ms())
             }
             // A silent, half-written, oversized or closed connection: nothing to answer.
             Received::Rejected(detail) => {

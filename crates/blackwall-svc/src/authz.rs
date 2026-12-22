@@ -6,9 +6,9 @@
 //! service accepts it only from a client whose token is *elevated* (UAC administrator).
 //!
 //! The rule lives here, behind a plain enum, so it is verified on Linux. The Windows pipe
-//! server only has to answer one question — "is the client process elevated?" — through
-//! [`privilege`]. A failed or inconclusive check is [`ClientPrivilege::Unknown`], which is
-//! treated like a standard user: never fail open.
+//! server only has to answer one question — "is the token this connection carries
+//! elevated?" — through [`privilege`]. A failed or inconclusive check is
+//! [`ClientPrivilege::Unknown`], which is treated like a standard user: never fail open.
 
 use blackwall_core::ipc::UserAction;
 
@@ -20,7 +20,7 @@ pub enum ClientPrivilege {
     StandardUser,
     /// Elevated administrator token.
     Elevated,
-    /// The check could not be performed (no client PID, token query failed, ...).
+    /// The check could not be performed (impersonation refused, token query failed, ...).
     Unknown,
 }
 
@@ -69,7 +69,10 @@ pub fn authorize(action: &UserAction, privilege: ClientPrivilege) -> Result<(), 
     Err(Denial::ElevationRequired)
 }
 
-/// Asks the OS whether the connected client runs with an elevated token.
+/// Asks the OS whether the token this pipe connection carries is elevated.
+///
+/// Call it after a request was read from `pipe`: the answer comes from impersonating the
+/// connection, which Windows refuses on a pipe nothing was read from.
 #[cfg(windows)]
 pub fn privilege(pipe: windows::Win32::Foundation::HANDLE) -> ClientPrivilege {
     imp::privilege(pipe)
@@ -117,12 +120,10 @@ pub fn process_is_elevated() -> bool {
 mod imp {
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::Security::{
-        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+        GetTokenInformation, RevertToSelf, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
     };
-    use windows::Win32::System::Pipes::GetNamedPipeClientProcessId;
-    use windows::Win32::System::Threading::{
-        OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
+    use windows::Win32::System::Pipes::{GetNamedPipeClientProcessId, ImpersonateNamedPipeClient};
+    use windows::Win32::System::Threading::{GetCurrentThread, OpenProcessToken, OpenThreadToken};
 
     use super::ClientPrivilege;
 
@@ -151,22 +152,29 @@ mod imp {
         Some(client_pid)
     }
 
-    /// `true` when the client behind `pipe` holds an elevated token.
+    /// `true` when the token carried by the connection behind `pipe` is elevated.
+    ///
+    /// The token comes from the connection itself, never from the client's process id: the
+    /// id names whoever opened the pipe, and once that process exits Windows can hand the id
+    /// to an elevated process while a child still writes through an inherited handle.
     pub fn privilege(pipe: HANDLE) -> ClientPrivilege {
-        let Some(client_pid) = client_pid(pipe) else {
+        // SAFETY: `pipe` is the server end of a connected instance.
+        if unsafe { ImpersonateNamedPipeClient(pipe) }.is_err() {
             return ClientPrivilege::Unknown;
-        };
-
-        // SAFETY: plain Win32 call; the handle is closed by the guard.
-        let process =
-            match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, client_pid) } {
-                Ok(handle) => OwnedHandle(handle),
-                Err(_) => return ClientPrivilege::Unknown,
-            };
+        }
 
         let mut token = HANDLE::default();
-        // SAFETY: valid process handle, `token` is a valid out-parameter.
-        if unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &mut token) }.is_err() {
+        // SAFETY: pseudo handle of this thread, `token` is a valid out-parameter. `true`
+        // (OpenAsSelf) makes the service's own identity pass the access check, so a token
+        // the client only lets us identify can still be queried.
+        let opened = unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut token) };
+        // SAFETY: plain Win32 call that ends the impersonation started above.
+        if unsafe { RevertToSelf() }.is_err() {
+            // Win32 guidance: a thread still wearing the client's identity must not serve
+            // anything else, so the process stops here.
+            std::process::abort();
+        }
+        if opened.is_err() {
             return ClientPrivilege::Unknown;
         }
         let token = OwnedHandle(token);

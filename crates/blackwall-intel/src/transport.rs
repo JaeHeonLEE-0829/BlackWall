@@ -764,7 +764,10 @@ impl<T: HttpTransport> HttpTransport for RetryingTransport<T> {
 
 /// Default per-request timeout for the feed sync and the updater.
 pub const DEFAULT_TLS_TIMEOUT: Duration = Duration::from_secs(10);
-/// Upper bound on a response body (the updater's own asset cap is smaller).
+/// Upper bound on a response body.
+///
+/// `app_update::MAX_APP_MSI_BYTES` is defined as this value, so the largest package a manifest
+/// may pin is always one this transport can deliver.
 pub const MAX_TLS_BODY_BYTES: usize = 32 * 1024 * 1024;
 /// User agent sent with every request.
 pub const TLS_USER_AGENT: &str = concat!("BlackWall/", env!("CARGO_PKG_VERSION"));

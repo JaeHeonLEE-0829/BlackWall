@@ -2470,7 +2470,7 @@ mod tests {
             ));
             tree.push(ProcessInfo::root(
                 502,
-                r"C:\Users\lje\AppData\Local\Microsoft\OneDrive\OneDrive.exe",
+                r"C:\Program Files\Microsoft OneDrive\OneDrive.exe",
                 1,
             ));
             tree.push(ProcessInfo::root(
