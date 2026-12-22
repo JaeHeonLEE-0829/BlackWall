@@ -2482,6 +2482,10 @@ mod tests {
         let isolator = MockNetworkIsolator::with_log(log.clone());
         let mut runtime = runtime(control, isolator);
 
+        // BlackWall's own images are recognised by the folder the service runs from.
+        runtime.exclusions =
+            ExclusionTable::with_own_dir(std::path::PathBuf::from(r"C:\Program Files\BlackWall"));
+
         for (pid, reason) in [
             (500u32, "excluded_os_image"),
             (501, "excluded_security_product"),

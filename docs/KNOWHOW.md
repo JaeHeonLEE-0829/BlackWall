@@ -235,6 +235,7 @@
 | [KH-217](#kh-217-v132-출시-전-적대적-정합성-감사-카탈로그-복사-우회클라우드-스푸핑단축-매직-충돌이름-변경-호스트-보완) | v1.3.2 출시 전 적대적 정합성 감사 — 카탈로그 복사 우회·클라우드 스푸핑·단축 매직 충돌·이름 변경 호스트 보완 | `crates/blackwall-svc/src/{whitelist,exclusions,etw}.rs`, `crates/blackwall-core/src/high_entropy.rs` | `#security` `#windows-api` `#etw` | 2026-12-22 |
 | [KH-218](#kh-218-v133-전수-감사--호스트-실측-근거-수정과-설치된-호스트에서-테스트-실행-금지) | v1.3.3 전수 감사 — 호스트 실측 근거 수정과 설치된 호스트에서 테스트 실행 금지 | `crates/blackwall-svc/src/{etw,logging,hygiene,exclusions,app_update,runtime,action_service,pipe_server}.rs`, `crates/blackwall-core/src/{exfil,high_entropy,recover}.rs`, `crates/blackwall-intel/src/lib.rs`, `crates/blackwall-tray/src/{model,pipe_client}.rs` | `#audit` `#etw` `#false-positive` `#testing` | 2026-12-22 |
 | [KH-219](#kh-219-v133-스트레스-테스트-실측--cpu-포화-시-etw-유실과-남은-감사-항목) | v1.3.3 스트레스 테스트 실측 — CPU 포화 시 ETW 유실과 남은 감사 항목 | `crates/blackwall-svc/src/etw.rs`, `scripts/ci-smoke-windows.ps1` | `#stress` `#etw` `#ipc` `#audit` | 2026-12-22 |
+| [KH-220](#kh-220-v134-잔여-감사-항목-수정--etw-드레인-상한과-이름만-보는-제외-규칙) | v1.3.4 잔여 감사 항목 수정 — ETW 드레인 상한과 이름만 보는 제외 규칙 | `crates/blackwall-svc/src/{main.rs,etw.rs,exclusions.rs,runtime.rs}` | `#etw` `#exclusions` `#update` `#audit` | 2026-12-22 |
 
 ---
 
@@ -3254,3 +3255,21 @@
 - **해석**: 유실은 이벤트율이 아니라 **CPU 포화로 드레인이 밀릴 때** 생긴다(부하 뒤 4,600건/s에서는 0.03%). `EtwQueue::push`는 큐(8192)가 차면 가장 오래된 레코드를 버리고, 드레인이 락을 쥔 순간에는 `try_lock` 실패로 새 레코드를 버린다 — 카나리 쓰기·`vssadmin delete shadows` 시작 레코드도 예외가 아니다(보호 폴더 카나리는 `ReadDirectoryChangesW` 워처가 이중화).
 - **남은 감사 항목(미수정 — 탐지/응답 동작을 바꾸므로 VM 검증 뒤에)**: ① ETW 드레인 지연 시 유실(카나리·프로세스 시작 레코드의 무손실 경로 또는 드레인 우선순위) ② 서비스 Private 예산 10 MB 대 실측 13~22 MB(`FileObjectTracker` 4096개) ③ `scorer.rs:126` `MassUniqueRead(45)+ExfilOutboundConfirmed(65)=110` — 전송 바이트 증거 없이 임계 초과(1.3.1에서 `claude.exe` 2회 동결) ④ 허용 목록 해시 결속이 자가 업데이트 프로그램에서 매번 무효(`allowlist_hash_mismatch`) → 서명자 결속 ⑤ `authz.rs:155` 권한을 클라이언트 PID로 조회(파이프 토큰 임퍼소네이션으로 교체) ⑥ `wfp.rs:665` 필터 삭제 실패를 무시하고 `Ok` ⑦ `intel.rs:620` 스캐너 뮤텍스를 쥔 채 HTTP 동기화 ⑧ `main.rs:2388` 업데이트 확인 실패 뒤 6시간 무재시도 ⑨ `runtime.rs:1490` 동결·차단이 모두 실패한 PID를 10분간 `handled` 처리 ⑩ `etw.rs:388` NameDelete(id 11)를 `Delete`로 간주 ⑪ `exclusions.rs:249`·`:290` 폴더 이름만으로 자기/시스템 제외 ⑫ 드라이버 9건(`blackwall_policy.c:172` 크기 검사 등, KH-218).
 - **재발 방지 주의사항**: 호스트 스트레스는 정상 워크로드와 IPC 프로브까지만 건다 — 공격 모사·카나리 접촉 부하는 CI/VM에서만(설치된 서비스가 세션 트리를 동결한다).
+
+### [KH-220] v1.3.4 잔여 감사 항목 수정 — ETW 드레인 상한과 이름만 보는 제외 규칙
+- **작성일**: 2026-12-22
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/{main.rs,etw.rs,exclusions.rs,runtime.rs}`, `AGENTS.md`
+- **태그**: `#etw` `#exclusions` `#update` `#audit`
+- **상황 / 증상**: `KH-219`의 남은 항목 중 VM 없이 근거를 댈 수 있는 것만 고쳤다.
+  - ETW 유실: 서비스 루프가 틱마다 `etw_queue.drain(.., 512)`로 최대 512건만 꺼냈다. 버스트가 그보다 많으면 큐(8192)가 차서 가장 오래된 레코드를 버렸다(호스트 실측 약 15%, `KH-219`).
+  - `exclusions.rs` `is_own_directory`: 경로에 `/blackwall/` 폴더만 있으면 `blackwall-svc.exe`·`blackwall-tray.exe`를 자기 이미지로 제외했다 → `C:\Users\Public\BlackWall\blackwall-svc.exe`는 동결되지 않았다.
+  - `is_system_root`: 모든 사용자가 파일을 만들 수 있는 `C:\Windows\Temp\svchost.exe`를 OS 이미지로 제외했다.
+  - 업데이트 확인: 부팅 60초 뒤 첫 확인이 실패하면 "확인 실패"가 6시간 남았다.
+- **해결책**:
+  - 드레인 상한 제거(`usize::MAX`; 큐 용량 8192가 곧 상한). `etw_stats` **줄 끝에** `dropped_full`(큐 포화)·`dropped_locked`(드레인 중 락 경합)를 추가했다 — 기존 필드는 그대로다.
+  - 자기 이미지는 실행 중인 서비스의 폴더(`own_dir`)에 있는 것만 인정한다. 워치독(`blackwall-wd-N.exe`)은 이 표가 아니라 `freezer::classify_image`와 보호 PID가 다룬다.
+  - Windows 폴더 바로 아래 `temp`/`tmp`는 시스템 루트가 아니다(`whitelist.rs` 카탈로그 신뢰와 같은 기준).
+  - 확인이 실패하면 10분 뒤 재시도하되 연속 3회까지만(검증에 실패하는 다운로드를 10분마다 받지 않도록), 그다음은 정책 주기.
+  - `AGENTS.md`: 서비스 10MB 상한이 유휴 기준임을 적었다.
+- **고치지 않은 것과 이유(모두 VM 검증 필요)**: `wfp.rs` 필터 삭제 실패 보고 — 필터가 세션 범위(`isolation.rs:643`)라 엔진 세션이 끊긴 실패에서는 필터가 이미 없을 수 있고, 그때 오류를 돌려주면 "격리 중"에 갇힌다. `authz.rs` 파이프 토큰 임퍼소네이션, 허용 목록 서명자 결속, `freezer.rs` `classify_image`의 이름만 보는 `blackwall-wd-*.exe` 규칙(`C:\x\blackwall-wd-1.exe`도 never-suspend), 드라이버 9건(`KH-218`).
+- **재발 방지 주의사항**: 제외 규칙은 폴더·파일 **이름**이 아니라 서비스가 실제로 아는 위치에 묶는다. `Runtime` 테스트에서 자기 이미지 제외를 확인할 때는 `ExclusionTable::with_own_dir`로 폴더를 명시한다(`for_this_process()`는 테스트 실행 파일의 폴더다).

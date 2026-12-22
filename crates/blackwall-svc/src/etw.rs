@@ -867,7 +867,8 @@ impl RecentProcessTable {
 pub struct EtwQueue {
     inner: Mutex<VecDeque<EtwRecord>>,
     capacity: usize,
-    dropped: std::sync::atomic::AtomicU64,
+    full_drops: std::sync::atomic::AtomicU64,
+    lock_drops: std::sync::atomic::AtomicU64,
     pushed: std::sync::atomic::AtomicU64,
 }
 
@@ -883,7 +884,8 @@ impl EtwQueue {
         Self {
             inner: Mutex::new(VecDeque::new()),
             capacity: capacity.max(1),
-            dropped: std::sync::atomic::AtomicU64::new(0),
+            full_drops: std::sync::atomic::AtomicU64::new(0),
+            lock_drops: std::sync::atomic::AtomicU64::new(0),
             pushed: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -895,7 +897,7 @@ impl EtwQueue {
             Ok(mut queue) => {
                 if queue.len() >= self.capacity {
                     queue.pop_front();
-                    self.dropped
+                    self.full_drops
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 queue.push_back(record);
@@ -903,7 +905,7 @@ impl EtwQueue {
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             Err(_) => {
-                self.dropped
+                self.lock_drops
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
@@ -925,7 +927,17 @@ impl EtwQueue {
 
     /// Records dropped because the queue was full or locked.
     pub fn dropped(&self) -> u64 {
-        self.dropped.load(std::sync::atomic::Ordering::Relaxed)
+        self.dropped_full() + self.dropped_locked()
+    }
+
+    /// Oldest records dropped because the consumer fell a whole queue behind.
+    pub fn dropped_full(&self) -> u64 {
+        self.full_drops.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Records dropped because the consumer held the lock at that instant.
+    pub fn dropped_locked(&self) -> u64 {
+        self.lock_drops.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Records waiting to be drained.
@@ -2772,6 +2784,35 @@ mod tests {
     }
 
     // ---------------------------------------------------------------- queue
+
+    #[test]
+    fn the_queue_counts_full_and_locked_drops_apart() {
+        let queue = EtwQueue::new(1);
+        for pid in 1..=2 {
+            queue.push(etw_record(
+                EtwProvider::KernelProcess,
+                PROCESS_START_ID,
+                pid,
+                RawFields::default(),
+            ));
+        }
+        assert_eq!((queue.dropped_full(), queue.dropped_locked()), (1, 0));
+
+        {
+            // The consumer is mid-drain: the callback does not wait, the record is lost.
+            let _held = queue.inner.lock();
+            queue.push(etw_record(
+                EtwProvider::KernelProcess,
+                PROCESS_START_ID,
+                3,
+                RawFields::default(),
+            ));
+        }
+        assert_eq!((queue.dropped_full(), queue.dropped_locked()), (1, 1));
+        assert_eq!(queue.dropped(), 2);
+        assert_eq!(queue.pushed(), 2);
+        assert_eq!(queue.len(), 1);
+    }
 
     #[test]
     fn the_queue_drops_the_oldest_record_when_full() {

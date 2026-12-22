@@ -2021,8 +2021,9 @@ pub(crate) fn run_service_loop(
     // The memory line has its own, slower cadence: it is a budget fact, not an event.
     let mut last_memory = Instant::now();
     // Program update: the first check waits a minute so a start-up never blocks on a network
-    // timeout; after that the policy's interval decides.
+    // timeout; after that the policy's interval decides (a failed check retries sooner).
     let mut next_app_update = Instant::now() + Duration::from_secs(60);
+    let mut app_update_quick_retries = 0u32;
 
     while !stop.load(Ordering::SeqCst) {
         if let Some(max_seconds) = config.max_seconds {
@@ -2192,7 +2193,10 @@ pub(crate) fn run_service_loop(
 
         // ETW records: exact PIDs for file writes and command lines for recovery tampering.
         etw_records.clear();
-        etw_queue.drain(&mut etw_records, 512);
+        // The whole queue, not a fixed batch: 512 a tick capped the consumer below a burst's
+        // arrival rate, so the queue overflowed and dropped its oldest records. Bounded by the
+        // queue's capacity; the lock is held for the move only, the work happens after it.
+        etw_queue.drain(&mut etw_records, usize::MAX);
         for record in etw_records.drain(..) {
             let now = etw::now_ms();
             let outcome = etw_processor.on_record(&record, now);
@@ -2261,6 +2265,8 @@ pub(crate) fn run_service_loop(
                         "tracked_objects",
                         etw_processor.tracked_objects().to_string(),
                     ),
+                    ("dropped_full", etw_queue.dropped_full().to_string()),
+                    ("dropped_locked", etw_queue.dropped_locked().to_string()),
                 ],
             );
             #[cfg(windows)]
@@ -2385,6 +2391,9 @@ pub(crate) fn run_service_loop(
         // The clock first: `policy()` reads the policy file, and asking it on every tick was
         // twenty file reads a second (most of this loop's CPU on a busy host).
         if Instant::now() >= next_app_update && app_updates.policy().checks() {
+            // A failed check (often: no network yet, a minute after boot) is retried after this
+            // long instead of leaving "check failed" standing for the whole interval.
+            const RETRY_AFTER_FAILED_CHECK: Duration = Duration::from_secs(10 * 60);
             next_app_update = Instant::now() + app_updates.interval();
             let outcome = app_updates.cycle(
                 now_ms(),
@@ -2392,6 +2401,17 @@ pub(crate) fn run_service_loop(
                 &app_update::MsiexecLauncher::new(),
                 &logger,
             );
+            // At most three quick retries in a row: a failure that is not the network (a download
+            // that never verifies) must not fetch the installer every ten minutes.
+            if matches!(outcome, app_update::CycleOutcome::Failed { .. })
+                && app_update_quick_retries < 3
+            {
+                app_update_quick_retries += 1;
+                let retry = RETRY_AFTER_FAILED_CHECK.min(app_updates.interval());
+                next_app_update = Instant::now() + retry;
+            } else {
+                app_update_quick_retries = 0;
+            }
             logger.info("app_update_cycle", &[("outcome", outcome.summary())]);
             // The first cycle is the largest single step this service takes in Working Set: it
             // maps the TLS stack (winhttp/secur32/crypt32) that was not loaded before (issue

@@ -243,12 +243,8 @@ impl ExclusionTable {
     }
 
     fn is_own_directory(&self, normalized: &str) -> bool {
-        // A directory called `BlackWall` anywhere is ours: the MSI installs into
-        // `C:\Program Files\BlackWall`, CI into `…\BlackWall\target\…`, and a developer build
-        // into `…\BlackWall\target\debug`. Anything else has to be exactly our own folder.
-        if normalized.contains("/blackwall/") {
-            return true;
-        }
+        // Only the folder of the running executable is ours (the MSI install, a CI run, a
+        // developer build). No folder name is: anyone can create a folder called BlackWall.
         match &self.own_dir {
             Some(dir) => {
                 let dir = normalize(dir);
@@ -292,8 +288,18 @@ fn is_system_root(normalized: &str) -> bool {
     // user folder that merely *contains* the word (`c:/users/windows-me/explorer.exe`) is not
     // the system root, which is why the check is per component and not a substring.
     let mut parts = normalized.split('/');
-    parts.next();
-    parts.next().is_some_and(|second| second == "windows") || normalized.starts_with("windows/")
+    let first = parts.next();
+    let second = parts.next();
+    let below = if second == Some("windows") {
+        parts.next()
+    } else if first == Some("windows") && second.is_some() {
+        second
+    } else {
+        return false;
+    };
+    // The Windows temp folder is writable by every user, so a payload dropped there under a
+    // system name is not a system component (the same rule as the catalog-trust check).
+    !matches!(below, Some("temp" | "tmp"))
 }
 
 /// Names of the Windows Installer's front end.
@@ -527,12 +533,51 @@ mod tests {
             table().classify(Path::new(r"C:\Program Files\BlackWall\blackwall-tray.exe")),
             Some(Exclusion::SelfImage)
         );
-        // A debug build inside the repository is ours too.
+        // A debug build inside the repository is ours too: it is the running executable's
+        // folder, not a folder that happens to be called BlackWall.
         let debug = r"D:\dev\BlackWall\target\debug\blackwall-svc.exe";
+        let debug_table = ExclusionTable::with_own_dir(r"D:\dev\BlackWall\target\debug");
         assert_eq!(
-            table().classify(Path::new(debug)),
+            debug_table.classify(Path::new(debug)),
             Some(Exclusion::SelfImage)
         );
+    }
+
+    #[test]
+    fn a_blackwall_folder_elsewhere_is_not_blackwalls_own() {
+        for path in [
+            r"C:\Users\Public\BlackWall\blackwall-svc.exe",
+            r"D:\dev\BlackWall\target\debug\blackwall-svc.exe",
+            r"D:\ProgramData\BlackWall\Quarantine\watchdogs\blackwall-svc.exe",
+            r"C:\ProgramData\BlackWall\Quarantine\watchdogs\blackwall-svc.exe",
+        ] {
+            assert_eq!(table().classify(Path::new(path)), None, "{path}");
+        }
+        // The install folder itself still is.
+        for path in [
+            r"C:\Program Files\BlackWall\blackwall-svc.exe",
+            r"C:\Program Files\BlackWall\blackwall-tray.exe",
+        ] {
+            assert_eq!(
+                table().classify(Path::new(path)),
+                Some(Exclusion::SelfImage),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_windows_temp_folder_is_not_a_system_root() {
+        for path in [
+            r"C:\Windows\Temp\svchost.exe",
+            r"C:\Windows\tmp\explorer.exe",
+            r"C:\Windows\Temp\System32\svchost.exe",
+        ] {
+            assert_eq!(table().classify(Path::new(path)), None, "{path}");
+        }
+        assert!(!is_installer_image(Path::new(
+            r"C:\Windows\Temp\msiexec.exe"
+        )));
     }
 
     #[test]
