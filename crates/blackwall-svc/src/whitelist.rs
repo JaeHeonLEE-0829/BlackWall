@@ -214,16 +214,19 @@ pub fn is_trusted_catalog_location(image: &Path) -> bool {
     if image.as_os_str().is_empty() {
         return false;
     }
+    let normalized = image
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    if normalized.contains(r"\temp\") || normalized.contains(r"\tmp\") {
+        return false;
+    }
     if blackwall_core::lineage::is_under_system_root(
         &image,
         &crate::freezer::platform_system_root(),
     ) {
         return true;
     }
-    let normalized = image
-        .to_string_lossy()
-        .replace('/', "\\")
-        .to_ascii_lowercase();
     let bytes = normalized.as_bytes();
     if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
         let rest = &normalized[2..];
@@ -716,6 +719,9 @@ mod tests {
         assert!(!is_trusted_catalog_location(Path::new(
             r"C:\Temp\programdata\microsoft\windows defender\fake.exe"
         )));
+        assert!(!is_trusted_catalog_location(Path::new(
+            r"C:\Windows\Temp\evil.exe"
+        )));
     }
 
     #[test]
@@ -739,18 +745,25 @@ mod tests {
         let svchost = Path::new(r"C:\Windows\System32\svchost.exe");
         if svchost.is_file() {
             assert_eq!(verify_authenticode(svchost), Verdict::Signed);
+        }
+        // `notepad.exe` is pure catalog-signed (no embedded PE signature) and not in LOLBINS:
+        // valid inside `%SystemRoot%`, rejected once copied outside trusted roots.
+        let notepad = Path::new(r"C:\Windows\System32\notepad.exe");
+        if notepad.is_file() {
+            assert_eq!(verify_authenticode(notepad), Verdict::Signed);
 
             let copy_path = std::env::temp_dir().join(format!(
-                "bw_copied_catalog_svchost_{}.exe",
+                "bw_copied_catalog_notepad_{}.exe",
                 std::process::id()
             ));
-            std::fs::copy(svchost, &copy_path).expect("copy svchost");
+            assert!(!is_trusted_catalog_location(&copy_path));
+            std::fs::copy(notepad, &copy_path).expect("copy notepad");
             let verdict = verify_authenticode(&copy_path);
             let _ = std::fs::remove_file(&copy_path);
             assert_ne!(
                 verdict,
                 Verdict::Signed,
-                "copied catalog-signed binary outside SystemRoot must not bypass via catalog"
+                "copied catalog-only binary outside SystemRoot must not bypass via catalog"
             );
         }
         let cmd = Path::new(r"C:\Windows\System32\cmd.exe");
@@ -761,6 +774,7 @@ mod tests {
                 "bw_copied_catalog_helper_{}.exe",
                 std::process::id()
             ));
+            assert!(!is_trusted_catalog_location(&copy_path));
             std::fs::copy(cmd, &copy_path).expect("copy cmd");
             let verdict = verify_authenticode(&copy_path);
             let _ = std::fs::remove_file(&copy_path);
