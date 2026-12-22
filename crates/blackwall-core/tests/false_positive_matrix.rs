@@ -244,14 +244,14 @@ fn media_and_archive_format_transitions_do_not_trigger_header_destruction() {
     let random = pseudo_random(777, HEADER_WINDOW_BYTES);
     let transitions: [(&str, &[u8]); 10] = [
         ("jpeg", &[0xFF, 0xD8, 0xFF]),
-        ("webp", b"RIFF"),
-        ("gif", b"GIF8"),
-        ("bmp", b"BM"),
+        ("webp", b"RIFF\x00\x10\x00\x00WEBP"),
+        ("gif", b"GIF89a"),
+        ("bmp", b"BM\x36\x10\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00"),
         ("avif", &[0x00, 0x00, 0x00, 0x18, b'f', b't', b'y', b'p']),
         ("zstd", &[0x28, 0xB5, 0x2F, 0xFD]),
-        ("gzip", &[0x1F, 0x8B]),
+        ("gzip", &[0x1F, 0x8B, 0x08]),
         ("xz", &[0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00]),
-        ("bzip2", b"BZh"),
+        ("bzip2", b"BZh9\x31\x41\x59\x26\x53\x59"),
         ("rar", b"Rar!"),
     ];
     for (name, magic) in transitions {

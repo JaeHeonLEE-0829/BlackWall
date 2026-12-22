@@ -365,6 +365,20 @@ fn is_security_root(normalized: &str) -> bool {
 /// Matched per directory component: OneDrive ships as both `…\Microsoft\OneDrive\` and
 /// `…\Microsoft OneDrive\`, and a substring test would miss the second.
 fn is_cloud_sync_root(normalized: &str) -> bool {
+    let under_install_root = normalized.contains("/program files/")
+        || normalized.contains("/program files (x86)/")
+        || normalized.contains("/appdata/local/")
+        || normalized.contains("/appdata/roaming/");
+    if !under_install_root
+        || normalized.contains("/temp/")
+        || normalized.contains("/tmp/")
+        || normalized.contains("/downloads/")
+        || normalized.contains("/users/public/")
+        || normalized.contains("/desktop/")
+        || normalized.contains("/documents/")
+    {
+        return false;
+    }
     let mut parts: Vec<&str> = normalized.split('/').collect();
     // The executable's own name is not a directory: `Downloads\OneDrive.exe` is a download,
     // not the sync client.
@@ -591,7 +605,11 @@ mod tests {
             );
         }
         for path in [
+            r"C:\Users\me\AppData\Local\Microsoft\OneDrive\OneDrive.exe",
             r"C:\Program Files\Naver\MYBOX\MyBox.exe",
+            r"C:\Program Files (x86)\Dropbox\Client\Dropbox.exe",
+            r"C:\Users\me\AppData\Roaming\Dropbox\bin\Dropbox.exe",
+            r"C:\Program Files\Box\Box\Box.exe",
             r"C:\Users\me\AppData\Local\SynologyDrive\SynologyDrive.app\bin\cloud-drive-daemon.exe",
             r"C:\Program Files\Synology\SynologyDrive\SynologyDrive.exe",
         ] {
@@ -604,6 +622,10 @@ mod tests {
         for spoofed in [
             r"C:\Users\Public\ekrn.exe",
             r"C:\Users\me\Downloads\mybox.exe",
+            r"C:\Users\me\Downloads\box\payload.exe",
+            r"C:\Users\me\AppData\Local\Temp\onedrive\enc.exe",
+            r"C:\Users\Public\dropbox\drop.exe",
+            r"C:\Temp\naver\mybox.exe",
             r"C:\Temp\V3Svc.exe",
             r"C:\Temp\smartscreen.exe",
         ] {

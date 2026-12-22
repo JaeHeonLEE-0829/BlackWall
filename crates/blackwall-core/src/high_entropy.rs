@@ -740,20 +740,59 @@ pub fn has_benign_magic(header: &[u8]) -> bool {
     if KnownMagicKind::from_header(header).is_some() {
         return true;
     }
-    if header.len() >= 2
-        && (header[0..2] == [0x1F, 0x8B] || &header[0..2] == b"BM" || &header[0..2] == b"MZ")
+    // GZIP (RFC 1952): magic `1F 8B` + DEFLATE compression method `08`.
+    if header.len() >= 3 && header[0..3] == [0x1F, 0x8B, 0x08] {
+        return true;
+    }
+    // GIF: full 6-byte signature `GIF87a` or `GIF89a`.
+    if header.len() >= 6 && (&header[0..6] == b"GIF87a" || &header[0..6] == b"GIF89a") {
+        return true;
+    }
+    // XZ: 6-byte header signature.
+    if header.len() >= 6 && header[0..6] == [0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00] {
+        return true;
+    }
+    // BZip2: `BZh` + block size `'1'..='9'` + pi magic (or empty-stream EOS magic).
+    if header.len() >= 10
+        && &header[0..3] == b"BZh"
+        && (b'1'..=b'9').contains(&header[3])
+        && (header[4..10] == [0x31, 0x41, 0x59, 0x26, 0x53, 0x59]
+            || header[4..10] == [0x17, 0x72, 0x45, 0x38, 0x50, 0x90])
     {
         return true;
     }
-    if header.len() >= 3 && (&header[0..3] == b"BZh" || &header[0..3] == b"ID3") {
+    // ID3v2: `ID3` + valid version bytes (< 0xFF) + 4 syncsafe MSB-zero size bytes.
+    if header.len() >= 10
+        && &header[0..3] == b"ID3"
+        && header[3] < 0xFF
+        && header[4] < 0xFF
+        && ((header[6] | header[7] | header[8] | header[9]) & 0x80 == 0)
+    {
         return true;
+    }
+    // RIFF container: `RIFF` + explicit form type (`WEBP`, `WAVE`, or `AVI `).
+    if header.len() >= 12
+        && &header[0..4] == b"RIFF"
+        && matches!(&header[8..12], b"WEBP" | b"WAVE" | b"AVI ")
+    {
+        return true;
+    }
+    // BMP (`BITMAPFILEHEADER`): `BM` + zeroed `bfReserved1` and `bfReserved2`.
+    if header.len() >= 14 && &header[0..2] == b"BM" && header[6..10] == [0, 0, 0, 0] {
+        return true;
+    }
+    // PE (`IMAGE_DOS_HEADER` + `IMAGE_NT_HEADERS`): `MZ` + in-bounds `e_lfanew` -> `PE\0\0`.
+    if header.len() >= 0x44 && &header[0..2] == b"MZ" {
+        let pe =
+            u32::from_le_bytes([header[0x3C], header[0x3D], header[0x3E], header[0x3F]]) as usize;
+        if pe >= 0x40 && pe.saturating_add(4) <= header.len() && &header[pe..pe + 4] == b"PE\0\0" {
+            return true;
+        }
     }
     if header.len() >= 4 {
         let head4 = &header[0..4];
         if head4 == [0x28, 0xB5, 0x2F, 0xFD] // ZSTD
             || head4 == b"Rar!"
-            || head4 == b"RIFF" // WebP / WAV / AVI
-            || head4 == b"GIF8"
             || head4 == b"OggS"
             || head4 == b"fLaC"
             || head4 == [0x1A, 0x45, 0xDF, 0xA3] // EBML (MKV/WebM)
@@ -761,9 +800,6 @@ pub fn has_benign_magic(header: &[u8]) -> bool {
         {
             return true;
         }
-    }
-    if header.len() >= 6 && header[0..6] == [0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00] {
-        return true; // XZ
     }
     if header.len() >= 8
         && (&header[4..8] == b"ftyp" // ISO BMFF (MP4/MOV/HEIC/AVIF)
@@ -1387,7 +1423,7 @@ mod tests {
             header(KnownMagicKind::Jpeg),
             {
                 let mut webp = random.clone();
-                webp[0..4].copy_from_slice(b"RIFF");
+                webp[0..12].copy_from_slice(b"RIFF\x00\x10\x00\x00WEBP");
                 webp
             },
             {
@@ -1412,5 +1448,54 @@ mod tests {
         // Genuine random overwrite still fires.
         guard.note_write_open(img, 65_536, &header(KnownMagicKind::Png));
         assert_eq!(guard.check_header(img, &random), Some(KnownMagicKind::Png));
+    }
+
+    #[test]
+    fn has_benign_magic_rejects_short_prefixes_and_random_ciphertext() {
+        // Short/truncated prefixes that previously risked collision must be rejected.
+        let mut bare_bm = random_bytes(11, 64);
+        bare_bm[0..2].copy_from_slice(b"BM");
+        bare_bm[6..10].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
+        assert!(!has_benign_magic(&bare_bm));
+
+        let mut bare_mz = random_bytes(12, 128);
+        bare_mz[0..2].copy_from_slice(b"MZ");
+        bare_mz[0x3C..0x40].copy_from_slice(&0x50u32.to_le_bytes());
+        bare_mz[0x50..0x54].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+        assert!(!has_benign_magic(&bare_mz));
+
+        assert!(!has_benign_magic(&[0x1F, 0x8B, 0x99, 0x00]));
+        assert!(!has_benign_magic(b"RIFF\x01\x02\x03\x04XXXX"));
+        assert!(!has_benign_magic(b"GIF80z"));
+        assert!(!has_benign_magic(b"BZh9\x00\x00\x00\x00\x00\x00"));
+        assert!(!has_benign_magic(b"ID3\x03\x00\x00\x80\x00\x00\x00"));
+
+        // Valid spec-compliant headers are accepted.
+        let mut valid_pe = vec![0u8; 128];
+        valid_pe[0..2].copy_from_slice(b"MZ");
+        valid_pe[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        valid_pe[0x40..0x44].copy_from_slice(b"PE\0\0");
+        assert!(has_benign_magic(&valid_pe));
+        assert!(has_benign_magic(
+            b"BM\x36\x10\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00"
+        ));
+        assert!(has_benign_magic(&[0x1F, 0x8B, 0x08, 0x00]));
+        assert!(has_benign_magic(b"RIFF\x00\x10\x00\x00WEBP"));
+        assert!(has_benign_magic(b"GIF89a"));
+        assert!(has_benign_magic(b"BZh9\x31\x41\x59\x26\x53\x59"));
+        assert!(has_benign_magic(b"ID3\x03\x00\x00\x00\x00\x00\x10"));
+
+        // 10,000 random 64-byte ciphertext headers must not match benign magic.
+        let mut false_hits = 0usize;
+        for seed in 0..10_000u64 {
+            let sample = random_bytes(seed + 50_000, 64);
+            if has_benign_magic(&sample) {
+                false_hits += 1;
+            }
+        }
+        assert_eq!(
+            false_hits, 0,
+            "unexpected benign magic collision in random ciphertext: {false_hits}/10000"
+        );
     }
 }

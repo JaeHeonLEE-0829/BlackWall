@@ -117,7 +117,13 @@ impl WhitelistCache {
 
 impl FastPathFilter for WhitelistCache {
     fn skip_reason(&self, pid: ProcessId, image: &Path) -> Option<&'static str> {
-        match self.verdict(pid, image) {
+        let image = crate::runtime::dos_path(image);
+        // Dual-use LOLBins (including embedded-signed `pwsh.exe`), recovery tools, and
+        // `msiexec.exe` must never bypass the behavioral scorer via signature fast-path.
+        if is_catalog_bypass_denied(&image) {
+            return None;
+        }
+        match self.verdict(pid, &image) {
             Verdict::Signed => Some(Verdict::Signed.reason()),
             Verdict::Unsigned | Verdict::Unknown => None,
         }
@@ -197,8 +203,38 @@ pub fn is_catalog_bypass_denied(image: &Path) -> bool {
         )
 }
 
+/// `true` when `image` resides in an OS-protected directory where catalog signatures are
+/// legitimately valid (`%SystemRoot%` or the Windows Defender platform/program roots).
+///
+/// Restricting the hash-based catalog fallback to these roots prevents an attacker from copying
+/// a catalog-signed OS binary or LOLBin into a user-writable folder (`C:\Temp\helper.exe`,
+/// `C:\Temp\svchost.exe`) to bypass detection via hash match or DLL sideloading.
+pub fn is_trusted_catalog_location(image: &Path) -> bool {
+    let image = crate::runtime::dos_path(image);
+    if image.as_os_str().is_empty() {
+        return false;
+    }
+    if blackwall_core::lineage::is_under_system_root(
+        &image,
+        &crate::freezer::platform_system_root(),
+    ) {
+        return true;
+    }
+    let normalized = image
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    let bytes = normalized.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+        let rest = &normalized[2..];
+        return rest.starts_with(r"\programdata\microsoft\windows defender\")
+            || rest.starts_with(r"\program files\windows defender\");
+    }
+    false
+}
+
 /// Verifies the Authenticode signature of an executable (embedded, with catalog fallback for
-/// non-LOLBin OS/platform binaries).
+/// non-LOLBin OS/platform binaries inside trusted system roots).
 pub fn verify_authenticode(image: &Path) -> Verdict {
     let image = crate::runtime::dos_path(image);
     #[cfg(windows)]
@@ -338,7 +374,7 @@ mod imp {
         if status == 0 {
             return Verdict::Signed;
         }
-        if super::is_catalog_bypass_denied(image) {
+        if super::is_catalog_bypass_denied(image) || !super::is_trusted_catalog_location(image) {
             return Verdict::Unsigned;
         }
         verify_catalog(image, &wide)
@@ -657,16 +693,82 @@ mod tests {
         )));
     }
 
+    #[test]
+    fn catalog_locations_require_system_or_defender_roots() {
+        assert!(is_trusted_catalog_location(Path::new(
+            r"C:\Windows\System32\svchost.exe"
+        )));
+        assert!(is_trusted_catalog_location(Path::new(
+            r"C:\ProgramData\Microsoft\Windows Defender\Platform\MsMpEng.exe"
+        )));
+        assert!(is_trusted_catalog_location(Path::new(
+            r"C:\Program Files\Windows Defender\MsMpEng.exe"
+        )));
+        assert!(!is_trusted_catalog_location(Path::new(
+            r"C:\Users\me\AppData\Local\Temp\svchost.exe"
+        )));
+        assert!(!is_trusted_catalog_location(Path::new(
+            r"C:\Temp\helper.exe"
+        )));
+        assert!(!is_trusted_catalog_location(Path::new(
+            r"C:\Users\Public\cmd.exe"
+        )));
+        assert!(!is_trusted_catalog_location(Path::new(
+            r"C:\Temp\programdata\microsoft\windows defender\fake.exe"
+        )));
+    }
+
+    #[test]
+    fn embedded_signed_lolbin_never_skips_via_whitelist_cache() {
+        let cache = WhitelistCache::new();
+        let pwsh = Path::new(r"C:\Program Files\PowerShell\7\pwsh.exe");
+        let pid = ProcessId(7777);
+        cache.verdicts.lock().expect("lock").insert(
+            CacheKey {
+                pid: pid.as_u32(),
+                image: pwsh.display().to_string(),
+            },
+            Verdict::Signed,
+        );
+        assert_eq!(cache.skip_reason(pid, pwsh), None);
+    }
+
     #[cfg(windows)]
     #[test]
-    fn catalog_signed_os_binary_is_signed_while_lolbin_is_not_bypassed() {
+    fn catalog_signed_os_binary_is_signed_while_lolbin_and_copies_are_not_bypassed() {
         let svchost = Path::new(r"C:\Windows\System32\svchost.exe");
         if svchost.is_file() {
             assert_eq!(verify_authenticode(svchost), Verdict::Signed);
+
+            let copy_path = std::env::temp_dir().join(format!(
+                "bw_copied_catalog_svchost_{}.exe",
+                std::process::id()
+            ));
+            std::fs::copy(svchost, &copy_path).expect("copy svchost");
+            let verdict = verify_authenticode(&copy_path);
+            let _ = std::fs::remove_file(&copy_path);
+            assert_ne!(
+                verdict,
+                Verdict::Signed,
+                "copied catalog-signed binary outside SystemRoot must not bypass via catalog"
+            );
         }
         let cmd = Path::new(r"C:\Windows\System32\cmd.exe");
         if cmd.is_file() {
             assert_ne!(verify_authenticode(cmd), Verdict::Signed);
+
+            let copy_path = std::env::temp_dir().join(format!(
+                "bw_copied_catalog_helper_{}.exe",
+                std::process::id()
+            ));
+            std::fs::copy(cmd, &copy_path).expect("copy cmd");
+            let verdict = verify_authenticode(&copy_path);
+            let _ = std::fs::remove_file(&copy_path);
+            assert_ne!(
+                verdict,
+                Verdict::Signed,
+                "renamed LOLBin copy outside SystemRoot must not bypass via catalog"
+            );
         }
     }
 }

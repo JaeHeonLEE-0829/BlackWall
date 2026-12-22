@@ -336,9 +336,9 @@ pub fn run_benign_workloads(target: &Path, exfil_port: Option<u16>) -> Result<()
     png[0..8].copy_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
     let transitions: [(&str, &[u8]); 4] = [
         ("to_jpeg.dat", &[0xFF, 0xD8, 0xFF]),
-        ("to_webp.dat", b"RIFF"),
+        ("to_webp.dat", b"RIFF\x00\x10\x00\x00WEBP"),
         ("to_zstd.dat", &[0x28, 0xB5, 0x2F, 0xFD]),
-        ("to_gzip.dat", &[0x1F, 0x8B]),
+        ("to_gzip.dat", &[0x1F, 0x8B, 0x08]),
     ];
     for (idx, (name, magic)) in transitions.iter().enumerate() {
         let path = conv_dir.join(name);

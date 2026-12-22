@@ -232,6 +232,7 @@
 | [KH-210](#kh-210-개발빌드캐시-경로는-약한-신호에서만-제외하고-브라우저런처는-설치-경로-이중-조건으로-신뢰-경계에-포함하라) | 개발·빌드·캐시 경로는 약한 신호에서만 제외하고, 브라우저·런처는 설치 경로 이중 조건으로 신뢰 경계에 포함하라 | `crates/blackwall-core/src/{high_entropy,lineage}.rs`, `crates/blackwall-svc/src/runtime.rs` | `#security` `#rust` | 2026-12-22 |
 | [KH-211](#kh-211-windows-카탈로그-서명-폴백은-lolbins복구-도구msiexec를-거부한-채-사용하라) | Windows 카탈로그 서명 폴백은 LOLBins·복구 도구·`msiexec.exe`를 거부한 채 사용하라 | `Cargo.toml`, `crates/blackwall-svc/src/whitelist.rs` | `#windows-api` `#security` `#rust` | 2026-12-22 |
 | [KH-212](#kh-212-오탐-방어-회귀는-정상-워크로드-시뮬레이터benign-workloads와-비허용목록-복사본으로-ci에서-실증하라) | 오탐 방어 회귀는 정상 워크로드 시뮬레이터(`benign-workloads`)와 비허용목록 복사본으로 CI에서 실증하라 | `crates/blackwall-sim/src/{main,phase4_scenarios}.rs`, `scripts/ci-smoke-windows.ps1`, `crates/blackwall-core/tests/false_positive_matrix.rs` | `#tooling` `#vm-test` `#security` | 2026-12-22 |
+| [KH-217](#kh-217-v132-출시-전-적대적-정합성-감사-카탈로그-복사-우회클라우드-스푸핑단축-매직-충돌이름-변경-호스트-보완) | v1.3.2 출시 전 적대적 정합성 감사 — 카탈로그 복사 우회·클라우드 스푸핑·단축 매직 충돌·이름 변경 호스트 보완 | `crates/blackwall-svc/src/{whitelist,exclusions,etw}.rs`, `crates/blackwall-core/src/high_entropy.rs` | `#security` `#windows-api` `#etw` | 2026-12-22 |
 
 ---
 
@@ -3211,3 +3212,20 @@
   - `blackwall-sim` + `ci-smoke-windows.ps1`: `benign-cli-quoting`(실제 `findstr.exe`), `benign-loopback`(비훅 포트 `45124`), `burst-then-attack`(1,500 `.pyc`/2,500 FS ops 후 카나리 공격 → 동결 `< 500ms`) 실기 스모크 추가(`TimeoutSec=230`).
 - **재발 방지 주의사항**: 라이브 호스트에서 발견된 동결 PID(`claude.exe` `pid=19192`)는 승격·사용자 세션 소유이므로 자동 종료/재개하지 않고 소유자에게 보고한다.
 - **재발 방지 주의사항**: 보안 에이전트가 상주하는 개발 PC에서 자기 제품의 단위 테스트를 돌릴 때는 테스트가 디코이 파일명을 디스크에 생성하는지 먼저 확인하라. 헬퍼 바이너리(`language_server.exe`) 신뢰 경계는 반드시 제품 전용 하위 경로까지 좁혀 스푸핑을 막는다.
+
+### [KH-217] v1.3.2 출시 전 적대적 정합성 감사 — 카탈로그 복사 우회·클라우드 스푸핑·단축 매직 충돌·이름 변경 호스트 보완
+
+- **작성일**: 2026-12-22
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/{whitelist,exclusions,etw}.rs`, `crates/blackwall-core/src/high_entropy.rs`, `crates/blackwall-core/tests/false_positive_matrix.rs`, `crates/blackwall-sim/src/phase4_scenarios.rs`
+- **태그**: `#security` `#windows-api` `#etw`
+- **상황 / 증상**: `747cf06..a596271` 프로덕션 디프 3,244줄 적대적 줄단위 감사에서 4건의 과추론/모순을 발견:
+  1. `whitelist.rs::imp::verify`: 해시 기반 카탈로그 폴백이 경로 제한 없이 동작해, `cmd.exe`/`svchost.exe`를 `C:\Temp\helper.exe`로 복사하면 카탈로그 해시 일치로 `Verdict::Signed`가 될 수 있었음. 또한 내장 서명이 있는 `pwsh.exe`가 `lineage.rs`(`SuspendableLolbin`)와 모순되게 `WhitelistCache::skip_reason`을 통과할 수 있었음.
+  2. `exclusions.rs::is_cloud_sync_root`: 설치 루트 검증이 없어 `C:\Users\me\Downloads\box\payload.exe`나 `C:\Temp\naver\mybox.exe`가 `Exclusion::CloudSync`로 오분류될 수 있었음.
+  3. `high_entropy.rs::has_benign_magic`: 2바이트(`[0x1F, 0x8B]`, `BM`, `MZ`)·단축 프리픽스(`BZh`, `ID3`, `RIFF`, `GIF8`)가 무작위 암호문과 충돌(`~1/21,845`)할 수 있었음.
+  4. `etw.rs::detect_recovery_disable`: `NON_EXEC_COMMAND_HOSTS`가 실행 경로와 셸 플래그를 검사하지 않아 `C:\Temp\notepad.exe /c vssadmin delete shadows /all` 같은 이름 변경 셸 실행을 놓칠 수 있었음.
+- **검증된 해결책**:
+  - `whitelist.rs`: `is_trusted_catalog_location`으로 `%SystemRoot%` 및 드라이브 루트 고정 Windows Defender 디렉터리에서만 카탈로그 폴백을 허용하고, `WhitelistCache::skip_reason`에서 `is_catalog_bypass_denied`를 `WTD_CHOICE_FILE`보다 먼저 검사해 내장 서명 LOLBin(`pwsh.exe`)도 행동 스코어러를 거치도록 수정(단 `verify_authenticode` 자체는 진실한 서명 상태를 보고).
+  - `exclusions.rs`: `is_cloud_sync_root`에 `/program files/`, `/program files (x86)/`, `/appdata/local/`, `/appdata/roaming/` 설치 루트 요구 및 `/temp/`, `/tmp/`, `/downloads/`, `/users/public/`, `/desktop/`, `/documents/` 거부 가드 추가.
+  - `high_entropy.rs`: GZIP(`1F 8B 08`), GIF(`GIF87a`/`GIF89a`), BZip2(`BZh[1-9]` + π/EOS 매직), ID3v2(버전 < `0xFF` + syncsafe MSB 0), RIFF(`WEBP`/`WAVE`/`AVI `), BMP(`bfReserved1/2 == 0`), PE(`MZ` + 유효 `e_lfanew` → `PE\0\0`)로 강화. 무작위 64바이트 암호문 10,000건 충돌 `0`건 테스트 고정.
+  - `etw.rs`: `is_suspicious_non_exec_invocation`으로 드롭 폴더(`\temp\`, `\tmp\`, `\downloads\`, `\users\public\`) 실행 및 `/c`, `/k`, `-command`, `/command`, `-encodedcommand`, `/encodedcommand`, `-enc`, `/enc` 인자 포함 시 `NON_EXEC_COMMAND_HOSTS` 제외를 해제(`git -c ...`, `findstr /C:...`는 계속 제외).
+- **재발 방지 주의사항**: 해시 기반 신뢰(카탈로그 서명)는 항상 경로 경계와 함께 적용하고, 예외 목록/매직 시그니처는 스펙이 강제하는 불변 바이트와 설치 루트를 요구하라.

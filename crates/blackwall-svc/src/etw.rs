@@ -1035,13 +1035,36 @@ const NON_EXEC_COMMAND_HOSTS: &[&str] = &[
     "wc",
 ];
 
+fn is_suspicious_non_exec_invocation(tokens: &[String]) -> bool {
+    let head = tokens[0].replace('/', "\\").to_ascii_lowercase();
+    if head.contains(r"\temp\")
+        || head.contains(r"\tmp\")
+        || head.contains(r"\downloads\")
+        || head.contains(r"\users\public\")
+    {
+        return true;
+    }
+    tokens[1..].iter().any(|token| {
+        matches!(
+            token.to_ascii_lowercase().as_str(),
+            "/c" | "/k"
+                | "-command"
+                | "/command"
+                | "-encodedcommand"
+                | "/encodedcommand"
+                | "-enc"
+                | "/enc"
+        )
+    })
+}
+
 pub fn detect_recovery_disable(command_line: &str) -> Option<RecoveryDisable> {
     let tokens = tokenize(command_line);
     if tokens.is_empty() {
         return None;
     }
     if let Some(host) = binary_name(&tokens[0]) {
-        if NON_EXEC_COMMAND_HOSTS.contains(&host) {
+        if NON_EXEC_COMMAND_HOSTS.contains(&host) && !is_suspicious_non_exec_invocation(&tokens) {
             return None;
         }
     }
@@ -3004,13 +3027,23 @@ mod tests {
     fn non_exec_cli_hosts_quoting_recovery_strings_are_not_flagged() {
         for benign in [
             r#"git commit -m "fix vssadmin delete shadows /all false positive""#,
+            r#"git -c user.name=dev commit -m "vssadmin delete shadows /all""#,
             r#"rg "wbadmin delete catalog" crates/"#,
             r#"findstr "bcdedit /set {default} recoveryenabled no" docs\PROGRESS.md"#,
+            r#"findstr.exe /I "/C:vssadmin delete shadows /all" probe.txt"#,
             r#"cargo test -- "wmic shadowcopy delete""#,
             r#"code.exe notes.md"#,
         ] {
             assert_eq!(detect_recovery_disable(benign), None, "{benign}");
         }
+        assert_eq!(
+            detect_recovery_disable(r#"C:\Temp\notepad.exe /c vssadmin delete shadows /all"#),
+            Some(RecoveryDisable::VssadminDeleteShadows)
+        );
+        assert_eq!(
+            detect_recovery_disable(r#"notepad.exe -Command "vssadmin delete shadows /all""#),
+            Some(RecoveryDisable::VssadminDeleteShadows)
+        );
         assert_eq!(
             detect_recovery_disable(r#"cmd.exe /c "vssadmin delete shadows /all /quiet""#),
             Some(RecoveryDisable::VssadminDeleteShadows)
