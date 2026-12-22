@@ -237,6 +237,7 @@
 | [KH-219](#kh-219-v133-스트레스-테스트-실측--cpu-포화-시-etw-유실과-남은-감사-항목) | v1.3.3 스트레스 테스트 실측 — CPU 포화 시 ETW 유실과 남은 감사 항목 | `crates/blackwall-svc/src/etw.rs`, `scripts/ci-smoke-windows.ps1` | `#stress` `#etw` `#ipc` `#audit` | 2026-12-22 |
 | [KH-220](#kh-220-v134-잔여-감사-항목-수정--etw-드레인-상한과-이름만-보는-제외-규칙) | v1.3.4 잔여 감사 항목 수정 — ETW 드레인 상한과 이름만 보는 제외 규칙 | `crates/blackwall-svc/src/{main.rs,etw.rs,exclusions.rs,runtime.rs}` | `#etw` `#exclusions` `#update` `#audit` | 2026-12-22 |
 | [KH-221](#kh-221-v135-잔여-감사-2차--이름만-믿는-규칙-제거-파이프-토큰-권한-etw-버스트에서-지킬-레코드) | v1.3.5 잔여 감사 2차 — 이름만 믿는 규칙 제거, 파이프 토큰 권한, ETW 버스트에서 지킬 레코드 | `crates/blackwall-core/src/lineage.rs`, `crates/blackwall-svc/src/{etw.rs,exclusions.rs,authz.rs,pipe_server.rs}` | `#etw` `#exclusions` `#authz` `#audit` `#driver` | 2026-12-22 |
+| [KH-222](#kh-222-v136-잔여-감사-3차--덤프-여유-공간-재측정-사건-db-실패-로그-서비스-무응답-알림) | v1.3.6 잔여 감사 3차 — 덤프 여유 공간 재측정, 사건 DB 실패 로그, 서비스 무응답 알림 | `crates/blackwall-svc/src/{freezer.rs,runtime.rs,main.rs}`, `crates/blackwall-tray/src/{notify.rs,reconnect.rs,tray_win.rs}` | `#etw` `#dump` `#tray` `#audit` | 2026-12-22 |
 
 ---
 
@@ -3262,7 +3263,7 @@
 - **관련 크레이트/파일**: `crates/blackwall-svc/src/{main.rs,etw.rs,exclusions.rs,runtime.rs}`, `AGENTS.md`
 - **태그**: `#etw` `#exclusions` `#update` `#audit`
 - **상황 / 증상**: `KH-219`의 남은 항목 중 VM 없이 근거를 댈 수 있는 것만 고쳤다.
-  - ETW 유실: 서비스 루프가 틱마다 `etw_queue.drain(.., 512)`로 최대 512건만 꺼냈다. 버스트가 그보다 많으면 큐(8192)가 차서 가장 오래된 레코드를 버린다고 **추정**했다(호스트 실측 약 15%, `KH-219`) — 아래 적용 후 실측에서 주원인이 아님이 드러났다.
+  - ETW 유실: 서비스 루프가 틱마다 `etw_queue.drain(.., 512)`로 최대 512건만 꺼냈다. 버스트가 그보다 많으면 큐(8192)가 차서 가장 오래된 레코드를 버린다고 **추정**했다(호스트 실측 약 15%, `KH-219`) — 적용 후 총량만 보고 주원인이 아니라고 적었으나 **정정**: 10초 구간별로 보면 유실은 한 번의 버스트에 몰려 있고, 상한 제거로 그 구간의 유실률이 70%→39%로 줄었다(`KH-221`).
   - `exclusions.rs` `is_own_directory`: 경로에 `/blackwall/` 폴더만 있으면 `blackwall-svc.exe`·`blackwall-tray.exe`를 자기 이미지로 제외했다 → `C:\Users\Public\BlackWall\blackwall-svc.exe`는 동결되지 않았다.
   - `is_system_root`: 모든 사용자가 파일을 만들 수 있는 `C:\Windows\Temp\svchost.exe`를 OS 이미지로 제외했다.
   - 업데이트 확인: 부팅 60초 뒤 첫 확인이 실패하면 "확인 실패"가 6시간 남았다.
@@ -3297,3 +3298,25 @@
   - `watcher.rs` `SYSTEM_IMAGE_NAMES`(쓰기량 폴백 귀속이 이름만으로 건너뜀 — 프로세스마다 경로 조회가 필요해 비용 측정이 먼저), `watchdog.rs`의 킬 귀속(`decoy::is_decoy_image`, 이름만 — 8.3 경로 표기 차이가 CI 스모크의 디코이 귀속을 깨뜨릴 수 있어 그대로 둠), `wfp.rs` 삭제 실패 보고(`KH-220`), intel `sync_tier1`의 락 보유(경합 경로 없음: 서비스 안의 유일한 동기화가 `set_intel` 전에 실행되고 `feed_sync` 기본값이 꺼짐).
   - 허용 목록 서명자 결속은 만들지 않는다: 서명된 프로그램은 서명 fast path가 걸러 주고(1.3.2부터 `evaluate_exfil_group`도 포함), 서명 없는 프로그램은 해시 결속이 맞다.
 - **재발 방지 주의사항**: "이름이나 폴더 이름이 X면 신뢰"는 사용자 권한으로 만들 수 있는 위치에서는 성립하지 않는다 — 시스템 드라이브의 관리자 전용 루트, 서비스가 아는 폴더, 서명 중 하나에 묶는다. `register_own_image_dir`은 프로세스 전역에 추가만 하므로 테스트는 필요한 폴더를 직접 등록한다. 설치된 호스트에서의 테스트는 이름으로 고른 순수 테스트만(`KH-218`).
+
+### [KH-222] v1.3.6 잔여 감사 3차 — 덤프 여유 공간 재측정, 사건 DB 실패 로그, 서비스 무응답 알림
+- **작성일**: 2026-12-22
+- **관련 크레이트/파일**: `crates/blackwall-svc/src/{freezer.rs,runtime.rs,main.rs}`, `crates/blackwall-tray/src/{notify.rs,reconnect.rs,tray_win.rs}`
+- **태그**: `#etw` `#dump` `#tray` `#audit`
+- **1.3.5 적용 후 실측(호스트, 2026-12-22 21:16)**: `KH-219`와 같은 부하(170초 cold `cargo check -j 3`)에서 `pushed` 617,974 / `dropped_full` 36,932 / `dropped_locked` 797 / **`dropped_kept` 0**. 유실은 이번에도 한 구간(10초에 193,813건 중 36,932건, 19%)뿐이다 — 버스트 구간 유실률 70%(1.3.3) → 39%(1.3.4) → 19%(1.3.5), 지켜야 할 레코드(프로세스·카나리)는 0건 유실. IPC 100/100, 최대 44ms, private 12.0MB, 탐지 0. 권한 경로: 승격 셸에서 존재하지 않는 PID에 `--action false-positive-resume`을 보내면 로그에 `privilege=elevated`로 인가된 뒤 `OpenProcess` 실패로 응답한다(= 파이프 임퍼소네이션이 실제 서비스에서 동작).
+- **상황 / 증상**:
+  - 메모리 덤프 상한은 서비스 시작 때 한 번만 여유 공간에 맞췄다(`preflight::dump_cap`). 며칠 뒤 사건이 나면 그 사이 디스크가 찼어도 옛 상한(기본 128MiB)으로 쓴다 → 시스템 드라이브의 마지막 여유 공간을 덤프가 가져갈 수 있다.
+  - `Runtime::respond`가 `let _ = intel.record_incident(..)`로 타임라인 DB 기록 실패를 버렸다 → 사건이 대시보드 타임라인에서 빠져도 로그에 흔적이 없다.
+  - 서비스가 죽어 있어도 트레이는 주황 방패만 보여 주고 알림을 띄우지 않았다(`NotificationCenter::observe`는 실패한 폴링을 일부러 무시한다). 방패가 오버플로 영역에 숨어 있으면 사용자는 보호가 없는 줄 모른다.
+- **해결책**:
+  - `freezer.rs` `dump_private_readwrite`: 사건 시점에 `hygiene::free_space_bytes`로 다시 재고 `retention::dump_allowance`(기존 함수)로 상한을 줄이거나 건너뛴다. 사건 폴더가 아직 없을 수 있어 존재하는 가장 가까운 상위 폴더에 묻는다.
+  - 기록 실패는 `artifact_error`에 `incident_db: …`로 붙이고, 아티팩트가 정상일 때는 `incident_db_write_failed` 로그 줄로 남긴다.
+  - `reconnect::OUTAGE_NOTICE_AFTER`(5분) 이상 응답이 없으면 `NotificationCenter::service_unreachable`이 장애당 한 번 알린다. 5분은 재시작·업데이트(이 PC에서 1~3분)보다 길어 그때는 울리지 않는다. 문구는 "보호 중단"이 아니라 "보호 상태를 확인할 수 없습니다"(`KH-221`의 트레이 문구와 같은 근거).
+- **확인만 하고 바꾸지 않은 것(근거)**:
+  - **`NameDelete`(11) → `Delete` 매핑**: 서명된 `node.exe`로 카나리 이름 파일 4개를 만들고 30초 뒤 stat 3회·읽기 2회·열고 닫기 2회·삭제 1회를 했다. stat/읽기/열고 닫기는 `delete` 레코드 0건, 실제 삭제 1회는 같은 시각에 2건(`DeletePath` + `NameDelete`). 즉 과추론(지우지 않았는데 삭제로 읽힘)은 재현되지 않았고, 중복은 무해하다 — 카나리 판정은 PID당 한 번이고(`handled`), `Delete`는 카나리 경로에서만 쓰인다. 호스트 로그의 `MSPCManagerCore.exe` "삭제" 44건(임시 폴더의 카나리 이름 파일, 파일당 2건)도 같은 모양이다(청소 프로그램의 실제 삭제, 서명 fast path로 무시됨). `NameDelete`는 delete-on-close처럼 `DeletePath`가 없는 삭제를 잡아 주므로 그대로 둔다.
+  - 응답이 완전히 실패한 PID를 10분간 `handled`로 두는 것: `KH-019`의 의도된 결정(이미 끝난 프로세스의 잔여 알림마다 응답 전체를 다시 돌리지 않기 위함). 경보는 사용자에게 가고, 지속되는 실패 원인(보호 프로세스)은 다시 시도해도 같다.
+  - `active_alerts`(= `pending_alerts`)가 응답 실패 경보에서 줄지 않는 것: 트레이는 이 값을 쓰지 않고 동결 목록 길이로 계산한다(`dashboard/overview.rs`). 진단 출력에만 남는 값이다.
+  - FileObject 추적기의 FIFO 축출(4096), `whitelist` Unknown 판정 캐시(PID 수명·4096건 상한 안에서만 유지, 원인이 결정적이라 재시도해도 같다), `wfp.rs` 엔진 핸들 재개방(필터가 세션 스코프라 핸들을 닫으면 격리가 풀린다 — BFE 재시작 관측 없이 건드리지 않는다), `recover.rs` `write_atomic`의 존재 확인-이름 변경 사이(단일 사용자 CLI), 트레이 2초 폴링(로컬 파이프 열기 1회).
+  - 시작 때 디스크가 부족해 줄어든 덤프 상한은 그 뒤 공간이 생겨도 재시작 전까지 유지된다(보수적인 방향이라 그대로 둠).
+- **남은 것**: 드라이버 9건(`KH-221`, VM 필요), `watcher.rs`/`watchdog.rs`의 이름 기반 규칙(`KH-221`), `~\.local\bin\claude.exe` 같은 서명된 에이전트 CLI를 계보의 신뢰 경계로 둘지(소유자 결정 — 지금은 `Untrusted`라 자식이 탐지되면 부모 세션까지 동결 대상이다).
+- **재발 방지 주의사항**: ETW 이벤트의 의미가 의심되면 서명된 프로그램으로 카나리 **이름**의 파일을 보호 폴더 밖에 만들어 서비스 로그(`etw_canary_write`)로 확인한다 — 로그는 이름으로 걸러 찍고, 판정은 보호 루트와 서명에서 걸러지므로 아무것도 동결되지 않는다. 서명 없는 도구로 하지 않는다.

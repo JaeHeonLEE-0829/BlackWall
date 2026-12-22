@@ -118,7 +118,7 @@ Tier 1(Linux) · Tier 2(`windows-latest`)는 컴파일·단위 테스트·스모
 | `tray/pipe_client.rs` | `PipeTransport` 트레이트 + `PipeClient`(`status`, `action`), 4바이트 LE 프레임 왕복/부분 프레임 누적 읽기, `ActionReply::{Confirmed, Unconfirmed}`, overlapped I/O + 5초 데드라인(KH-022) | 7 |
 | `tray/options.rs` | `--status` / `--print-menu` / `--action false-positive-resume|terminate|host-isolate|host-unisolate --pid N` 헤드리스 CLI 파서(KH-017) | 8 |
 | `tray/tray_win.rs` | `#[cfg(windows)]` Win32 `PeekMessage` 메시지 루프 + `tray-icon`(0.19)+`muda` 메뉴, 2초 상태 폴링, 아이콘/툴팁 갱신, 클릭→IPC 액션→결과 표시 | 3 |
-| `svc/authz.rs` | 클라이언트 토큰 승격 판정(`GetNamedPipeClientProcessId`→`TokenElevation`), `ClientPrivilege`/`Denial`, fail-closed 정책 | 2 |
+| `svc/authz.rs` | 클라이언트 토큰 승격 판정(파이프 임퍼소네이션 `ImpersonateNamedPipeClient`→`OpenThreadToken`→`TokenElevation`, 1.3.5부터), `ClientPrivilege`/`Denial`, fail-closed 정책 | 2 |
 | `svc/allowlist.rs` | `allowlist.json` 영속화(원자적 tmp→rename), 대소문자 무시 경로 매칭, 손상 파일 복구, SHA-256 감사 기록 | 6 |
 | `svc/action_service.rs` | `ServiceState`(런타임 Mutex 공유) + `ActionDispatcher`: 인가→실행→감사 로그를 한 경로로 강제 | 6 |
 | `svc/runtime.rs` (확장) | `dispatch`/`false_positive_resume`(resume→unblock→allowlist)/`terminate`(사용자 결정 전용)/`isolate_host`/`unisolate_host`, `handled` 맵으로 PID당 1회 대응(KH-019), 처리된 알림 수 반영 | 18 |

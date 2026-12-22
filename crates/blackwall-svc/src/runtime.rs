@@ -1506,7 +1506,7 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
             } else {
                 "RESPONSE_INCOMPLETE"
             };
-            let _ = intel.record_incident(&blackwall_intel::db::NewIncident {
+            let recorded = intel.record_incident(&blackwall_intel::db::NewIncident {
                 pid: alert.pid,
                 image_path: alert.image_path.clone(),
                 sha256: alert.sha256.clone(),
@@ -1515,6 +1515,15 @@ impl<C: ProcessControl, N: NetworkIsolator> Runtime<C, N> {
                 quarantine_dir: dir.display().to_string(),
                 created_at: (now_ms / 1_000) as i64,
             });
+            // The response stands either way; only the timeline loses this incident, so the
+            // detection's own log has to say it.
+            if let Err(err) = recorded {
+                let note = format!("incident_db: {err}");
+                artifact_error = Some(match artifact_error.take() {
+                    Some(earlier) => format!("{earlier}; {note}"),
+                    None => note,
+                });
+            }
         }
 
         EventVerdict::Frozen(Box::new(DetectionOutcome {

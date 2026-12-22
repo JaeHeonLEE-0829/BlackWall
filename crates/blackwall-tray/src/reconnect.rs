@@ -17,6 +17,13 @@
 use std::fmt;
 use std::time::{Duration, Instant};
 
+/// How long the service must stay unreachable before the tray says so in a balloon.
+///
+/// Longer than any restart or update (one to three minutes on the owner's PC), so neither
+/// ever fires it; short enough that a service which did not come back is not left to an
+/// amber icon in the overflow area.
+pub const OUTAGE_NOTICE_AFTER: Duration = Duration::from_secs(5 * 60);
+
 /// What one poll changed about the tray/service connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Transition {

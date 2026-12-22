@@ -3294,6 +3294,10 @@ fn log_detection(logger: &Arc<Logger>, outcome: &DetectionOutcome) {
             )],
         ),
     }
+    // Set next to complete artifacts only when the timeline could not store the incident.
+    if let (Some(_), Some(detail)) = (outcome.artifacts.as_ref(), outcome.artifact_error.as_ref()) {
+        logger.error("incident_db_write_failed", &[("detail", detail.clone())]);
+    }
 
     if !response.errors.is_empty() {
         logger.warn(

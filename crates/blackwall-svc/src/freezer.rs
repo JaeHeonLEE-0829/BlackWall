@@ -147,7 +147,24 @@ impl ProcessControl for PlatformProcessControl {
         pid: ProcessId,
         out_dir: &Path,
     ) -> Result<DumpReport, OsError> {
-        crate::dumper::dump_private_readwrite(pid, out_dir, self.max_dump_bytes)
+        // The cap was fitted to the volume at start-up; the dump is written days later, so the
+        // room is measured again here (the incident folder may not exist yet: ask upwards).
+        let free = out_dir
+            .ancestors()
+            .find(|dir| dir.is_dir())
+            .and_then(crate::hygiene::free_space_bytes);
+        let allowance = blackwall_core::retention::dump_allowance(
+            self.max_dump_bytes,
+            free,
+            crate::hygiene::policy().disk_reserve_bytes,
+        );
+        if allowance.skip {
+            return Err(OsError::new(
+                "dump_skipped",
+                allowance.note.unwrap_or("no room for a dump"),
+            ));
+        }
+        crate::dumper::dump_private_readwrite(pid, out_dir, allowance.cap)
     }
 }
 

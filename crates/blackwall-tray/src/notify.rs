@@ -372,6 +372,8 @@ pub struct NotificationCenter {
     was_protected: Option<bool>,
     /// Version whose update balloon was already shown (one balloon per release).
     announced_update: Option<String>,
+    /// `true` once the current outage was announced (one balloon per outage).
+    outage_announced: bool,
     /// Everything this center ever dispatched (tests and `--notify-selftest`).
     shown: Vec<Notification>,
 }
@@ -392,6 +394,7 @@ impl NotificationCenter {
             was_isolated: None,
             was_protected: None,
             announced_update: None,
+            outage_announced: false,
             shown: Vec::new(),
         }
     }
@@ -536,6 +539,33 @@ impl NotificationCenter {
             "자가진단 실패",
             format!(
                 "치명적 점검 {failed}건이 실패했습니다. [보호 상태 열기] → 자가진단에서 확인해 주십시오."
+            ),
+        )]
+    }
+
+    /// The service has not answered for `outage` (`None` while it answers): say so once, when
+    /// the outage has outlasted any restart or update.
+    ///
+    /// Kept out of [`Self::observe`], which never speaks about a failed poll: the amber shield
+    /// covers a short outage. A lasting one is the only state nothing else reports — the
+    /// service that would report it is the thing that is missing.
+    #[allow(dead_code)]
+    pub fn service_unreachable(&mut self, outage: Option<Duration>) -> Vec<Notification> {
+        let Some(outage) = outage else {
+            self.outage_announced = false;
+            return Vec::new();
+        };
+        if self.outage_announced || outage < crate::reconnect::OUTAGE_NOTICE_AFTER {
+            return Vec::new();
+        }
+        self.outage_announced = true;
+        vec![Notification::new(
+            NotificationKind::ProtectionLost,
+            Level::Warning,
+            "BlackWall 서비스 연결 끊김",
+            format!(
+                "{}분째 서비스가 응답하지 않아 보호 상태를 확인할 수 없습니다. 관리자 명령 창에서 `sc query BlackWall`로 확인하고, 멈춰 있으면 `sc start BlackWall`로 시작해 주십시오.",
+                outage.as_secs() / 60
             ),
         )]
     }
@@ -1107,6 +1137,31 @@ pub fn selftest_lines() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lasting_outage_is_announced_once_and_a_short_one_never() {
+        use crate::reconnect::OUTAGE_NOTICE_AFTER;
+        let mut center = NotificationCenter::default();
+        // A restart or an update: the amber shield is enough.
+        assert!(center
+            .service_unreachable(Some(Duration::from_secs(120)))
+            .is_empty());
+        let notes = center.service_unreachable(Some(OUTAGE_NOTICE_AFTER));
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].kind, NotificationKind::ProtectionLost);
+        assert!(notes[0].body.contains("5분째"), "{}", notes[0].body);
+        // Unreachable is not the same claim as unprotected.
+        assert!(!notes[0].title.contains("중단"), "{}", notes[0].title);
+        assert!(center
+            .service_unreachable(Some(OUTAGE_NOTICE_AFTER * 4))
+            .is_empty());
+        // The service answered: the next outage is a new event.
+        assert!(center.service_unreachable(None).is_empty());
+        assert_eq!(
+            center.service_unreachable(Some(OUTAGE_NOTICE_AFTER)).len(),
+            1
+        );
+    }
 
     #[test]
     fn a_new_version_is_announced_once_with_its_driver_flag() {

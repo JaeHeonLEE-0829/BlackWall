@@ -253,7 +253,11 @@ pub fn run() -> ExitCode {
 
             // Notifications first: they describe what just changed, whatever the icon does
             // with it.
-            let delivered = center.poll(&state, Instant::now(), &sink);
+            let mut delivered = center.poll(&state, Instant::now(), &sink);
+            // An outage that outlasts any restart or update is said once: the service that
+            // would report it is the thing that is missing.
+            let lasting = center.service_unreachable(tracker.current_outage(now));
+            delivered += center.dispatch(lasting, &sink);
             if delivered > 0 {
                 last_result = Some(format!("알림 {delivered}건 표시"));
                 state.last_result = last_result.clone();
